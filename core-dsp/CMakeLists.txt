@@ -4,20 +4,17 @@ project(android_daw_core_dsp VERSION 0.1.0 LANGUAGES CXX)
 
 option(CORE_DSP_BUILD_TESTS "Build core-dsp unit tests" OFF)
 
-add_library(core_dsp INTERFACE)
+add_library(core_dsp STATIC src/WavFile.cpp)
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
-target_include_directories(core_dsp
-    INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-)
-target_compile_features(core_dsp INTERFACE cxx_std_20)
+target_include_directories(core_dsp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(core_dsp PUBLIC cxx_std_20)
 
 if(CORE_DSP_BUILD_TESTS)
     enable_testing()
 
     include(FetchContent)
+    find_package(Threads REQUIRED)
     set(BUILD_GMOCK OFF CACHE BOOL "Disable GoogleMock for this project" FORCE)
     set(INSTALL_GTEST OFF CACHE BOOL "Do not install GoogleTest" FORCE)
 
@@ -31,11 +28,14 @@ if(CORE_DSP_BUILD_TESTS)
 
     add_executable(core_dsp_tests
         tests/RingBufferTest.cpp
+        tests/InputRouterTest.cpp
+        tests/WavFileTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE
             android_daw::core_dsp
             GTest::gtest_main
+            Threads::Threads
     )
     target_compile_features(core_dsp_tests PRIVATE cxx_std_20)
 

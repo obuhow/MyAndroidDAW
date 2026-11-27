@@ -87,6 +87,7 @@ Engine producer     ──SPSC meters/status▶ UI/control consumer
 - Consumer публикует read index после чтения; producer проверяет его соответствующим acquire/release порядком.
 - Каждую очередь обслуживает строго один producer и один consumer. Для нескольких источников создаются отдельные очереди либо применяется неблокирующий arbiter вне callback.
 - Реализованный `dsp::SpscRingBuffer<T>` находится в `core-dsp/include/dsp/RingBuffer.h`: ёмкость округляется вверх до степени двойки, payload хранится в заранее выделенном `std::vector<T>`, а индексы `std::atomic<std::size_t>` разделены `alignas(64)`. `write/read/push/pop` не выделяют память; для своего индекса используется `relaxed`, чужой индекс читается через `acquire`, новый индекс публикуется через `release`. `reset()` разрешён только при остановленных producer и consumer.
+- Реализованный `dsp::InputRouter` (`core-dsp/include/dsp/InputRouter.h`) маршрутизирует interleaved stereo L/R к Mono In 1/Mono In 2/Stereo In 1-2 без аллокаций и блокировок; поддерживает моно-сумму stereo и stereo interleaved destination.
 - Очереди передаются между потоками при запуске; lifetime не заканчивается, пока callback использует буфер.
 - Audio payload фиксированной длины/формата; control commands используют preallocated fixed-size records. Никакие указатели на временные Kotlin/stack buffers в очередь не передаются.
 - Meters/transport snapshots по возможности используют atomics или отдельную SPSC очередь с ограничением частоты обновления.
@@ -152,6 +153,7 @@ UI хранит пользовательскую поправку в милли�
 
 ## 7. Project, WAV и presets
 
+- `dsp::WavWriter`/`dsp::WavReader` (`WavFile.h/.cpp`) выполняют disk-thread I/O для RIFF/WAVE PCM24 и IEEE Float32, mono/stereo. Reader проверяет chunk bounds и пропускает неизвестные чанки с RIFF padding; writer завершает header с корректными data/RIFF sizes и pad byte для нечётного payload.
 - Project JSON владеет структурой сессии и ссылками на отдельные WAV media; schema содержит версию и все временные позиции в frames.
 - WAV parsing/writing/flush выполняются Disk I/O worker или offline renderer. Callback видит только очереди аудиоблоков.
 - Effect presets — отдельный versioned JSON, параметры проверяются по типам и диапазонам до engine apply; невалидный preset отклоняется целиком, не оставляя chain в частично обновлённом состоянии.
@@ -163,7 +165,7 @@ UI хранит пользовательскую поправку в милли�
 
 - `core-dsp` конфигурируется и компилируется на Linux x86_64 через CMake и C++20 независимо от Android SDK.
 - GoogleTest подключён через CMake `FetchContent` с закреплённым release tag; первый configure требует сетевой доступ к GitHub. CI кеширование может быть добавлено позже, не меняя тестовую модель.
-- CTest запускает unit suite. `RingBufferTest.cpp` покрывает FIFO, empty/full, пакетный wrap-around, capacity/reset и SPSC передачу 1 000 000 последовательных `float` между потоками с проверкой порядка/потерь.
+- CTest запускает unit suite: SPSC RingBuffer FIFO/wrap-around и stress transfer, Focusrite channel routing, а также WAV Float32/PCM24 mono/stereo round-trip, clipping, little-endian boundaries, unknown chunks, seek и corrupt-file handling.
 - Дополнительные проверки по мере роста ядра: address/undefined sanitizers в отдельном CI job, compiler warnings, reference vectors.
 
 ### 8.2 Kotlin / JUnit5
@@ -178,4 +180,4 @@ UI хранит пользовательскую поправку в милли�
 
 ### 8.4 CI и текущее состояние
 
-GitHub Actions запускается на push и pull request в `main`. Workflow `ci.yml` конфигурирует `core-dsp` с `-DCORE_DSP_BUILD_TESTS=ON`, строит targets и выполняет `ctest --test-dir build --output-on-failure` без игнорирования отсутствующих тестов. GoogleTest v1.15.2 загружается через FetchContent. Закомментированная Kotlin/JUnit job включается после добавления `app` module и Gradle wrapper. Текущий CI не заявляет, что Android APK или DSP-модули помимо SPSC ring buffer уже реализованы.
+GitHub Actions запускается на push и pull request в `main`. Workflow `ci.yml` конфигурирует `core-dsp` с `-DCORE_DSP_BUILD_TESTS=ON`, строит static library/test target и выполняет `ctest --test-dir build --output-on-failure` без игнорирования отсутствующих тестов. GoogleTest v1.15.2 загружается через FetchContent. Закомментированная Kotlin/JUnit job включается после добавления `app` module и Gradle wrapper. Текущий CI не заявляет, что Android APK или Oboe engine уже собираются/запускаются.

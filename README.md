@@ -2,7 +2,7 @@
 
 Нативная Android DAW для многодорожечной записи, базового монтажа и сведения через USB Audio Class 2.0 интерфейсы. Цель проекта — надёжная запись и воспроизведение на планшете в альбомной ориентации, с аппаратным Direct Monitor и собственным переносимым DSP-ядром.
 
-> **Статус:** этап M1 начат. Первый модуль `core-dsp` — lock-free SPSC RingBuffer — реализован и покрыт GoogleTest. Oboe engine и остальные компоненты M1–M3 ещё не реализованы; Android-модуль `app/` пока пуст.
+> **Статус:** этап M1 в работе. В `core-dsp` реализованы lock-free SPSC RingBuffer, real-time `InputRouter` и фоновые `WavWriter`/`WavReader` для PCM24 и IEEE Float32. Oboe duplex engine, управление транспортом и запись дорожек ещё предстоит реализовать; Android-модуль `app/` пока пуст.
 
 ## Целевая платформа
 
@@ -16,8 +16,8 @@
 - Kotlin, Jetpack Compose — UI и прикладная логика.
 - JNI — управляющая граница Kotlin/native; вызовы только вне audio callback.
 - C++20, Google Oboe — нативный duplex audio engine.
-- Чистый C++20 в `core-dsp/` — собственные EQ, compressor, limiter и reverb; без Android SDK.
-- CMake + GoogleTest — Linux-сборка и unit-тесты DSP.
+- Чистый C++20 в `core-dsp/` — SPSC RingBuffer, маршрутизация входов, WAV I/O и будущие DSP-модули; без Android SDK.
+- CMake static library + GoogleTest — Linux-сборка и unit-тесты DSP/audio utilities.
 - GitHub Actions — CI для `core-dsp` с обязательным обнаружением и запуском тестов.
 
 ## Архитектура
@@ -38,9 +38,9 @@ Audio callback ⇄ preallocated lock-free SPSC queues ⇄ Disk I/O / control
 .github/workflows/   GitHub Actions
 app/                 будущий Android/Kotlin/Compose модуль
 core-dsp/
-  include/dsp/       публичные заголовки DSP
-  src/               реализация DSP
-  tests/             GoogleTest (SPSC RingBuffer suite)
+  include/dsp/       RingBuffer, InputRouter и WavFile API
+  src/               WAV reader/writer implementation
+  tests/             GoogleTest для RingBuffer, InputRouter и WAV I/O
   CMakeLists.txt     независимая Linux-сборка core-dsp
 docs/                продуктовые требования и техническая архитектура
 ```
@@ -65,4 +65,4 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-`CORE_DSP_BUILD_TESTS` по умолчанию выключена; CI и локальный тестовый запуск должны явно включать её. Сейчас suite содержит шесть GoogleTest cases для FIFO, пустого/полного состояния, wrap-around, capacity/reset и SPSC передачи 1 000 000 элементов между потоками. При добавлении новых DSP модулей suite расширяется соответствующими тестами.
+`CORE_DSP_BUILD_TESTS` по умолчанию выключена; CI и локальный тестовый запуск должны явно включать её. Сейчас suite содержит 20 GoogleTest cases: SPSC FIFO/wrap-around и передача 1 000 000 элементов, маршрутизация Mono/Stereo, а также Float32/PCM24 WAV round-trip, chunk parsing и seek.

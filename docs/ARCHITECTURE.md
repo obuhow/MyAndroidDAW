@@ -86,6 +86,7 @@ Engine producer     ──SPSC meters/status▶ UI/control consumer
 - Producer записывает payload в свободную ячейку, затем публикует write index с `release`; consumer читает опубликованный индекс через `acquire`.
 - Consumer публикует read index после чтения; producer проверяет его соответствующим acquire/release порядком.
 - Каждую очередь обслуживает строго один producer и один consumer. Для нескольких источников создаются отдельные очереди либо применяется неблокирующий arbiter вне callback.
+- Реализованный `dsp::SpscRingBuffer<T>` находится в `core-dsp/include/dsp/RingBuffer.h`: ёмкость округляется вверх до степени двойки, payload хранится в заранее выделенном `std::vector<T>`, а индексы `std::atomic<std::size_t>` разделены `alignas(64)`. `write/read/push/pop` не выделяют память; для своего индекса используется `relaxed`, чужой индекс читается через `acquire`, новый индекс публикуется через `release`. `reset()` разрешён только при остановленных producer и consumer.
 - Очереди передаются между потоками при запуске; lifetime не заканчивается, пока callback использует буфер.
 - Audio payload фиксированной длины/формата; control commands используют preallocated fixed-size records. Никакие указатели на временные Kotlin/stack buffers в очередь не передаются.
 - Meters/transport snapshots по возможности используют atomics или отдельную SPSC очередь с ограничением частоты обновления.
@@ -162,7 +163,7 @@ UI хранит пользовательскую поправку в милли�
 
 - `core-dsp` конфигурируется и компилируется на Linux x86_64 через CMake и C++20 независимо от Android SDK.
 - GoogleTest подключён через CMake `FetchContent` с закреплённым release tag; первый configure требует сетевой доступ к GitHub. CI кеширование может быть добавлено позже, не меняя тестовую модель.
-- CTest будет запускать unit suite после добавления первых тестов. На начальном scaffold test sources намеренно отсутствуют; CI допускает отсутствие зарегистрированных тестов через `--no-tests=ignore`, поэтому зелёный job сейчас подтверждает конфигурацию/сборку, а не поведение DSP.
+- CTest запускает unit suite. `RingBufferTest.cpp` покрывает FIFO, empty/full, пакетный wrap-around, capacity/reset и SPSC передачу 1 000 000 последовательных `float` между потоками с проверкой порядка/потерь.
 - Дополнительные проверки по мере роста ядра: address/undefined sanitizers в отдельном CI job, compiler warnings, reference vectors.
 
 ### 8.2 Kotlin / JUnit5
@@ -177,4 +178,4 @@ UI хранит пользовательскую поправку в милли�
 
 ### 8.4 CI и текущее состояние
 
-GitHub Actions запускается на push и pull request в `main`. Workflow `ci.yml` конфигурирует `core-dsp` с `-DCORE_DSP_BUILD_TESTS=ON`, строит targets и выполняет `ctest --test-dir build --output-on-failure --no-tests=ignore`. GoogleTest v1.15.2 загружается через FetchContent; test target пока закомментирован до появления первого теста. Закомментированная Kotlin/JUnit job включается после добавления `app` module и Gradle wrapper. Текущий CI намеренно не заявляет, что Android APK или DSP-тесты уже собираются/запускаются.
+GitHub Actions запускается на push и pull request в `main`. Workflow `ci.yml` конфигурирует `core-dsp` с `-DCORE_DSP_BUILD_TESTS=ON`, строит targets и выполняет `ctest --test-dir build --output-on-failure` без игнорирования отсутствующих тестов. GoogleTest v1.15.2 загружается через FetchContent. Закомментированная Kotlin/JUnit job включается после добавления `app` module и Gradle wrapper. Текущий CI не заявляет, что Android APK или DSP-модули помимо SPSC ring buffer уже реализованы.

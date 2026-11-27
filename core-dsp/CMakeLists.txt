@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 project(android_daw_core_dsp VERSION 0.1.0 LANGUAGES CXX)
 
-option(CORE_DSP_BUILD_TESTS "Configure the GoogleTest test dependencies" OFF)
+option(CORE_DSP_BUILD_TESTS "Build core-dsp unit tests" OFF)
 
 add_library(core_dsp INTERFACE)
 add_library(android_daw::core_dsp ALIAS core_dsp)
@@ -29,11 +29,16 @@ if(CORE_DSP_BUILD_TESTS)
     )
     FetchContent_MakeAvailable(googletest)
 
-    # Enable this target when the first core-dsp test is added (M1).
-    # add_executable(core_dsp_tests
-    #     tests/test_ring_buffer.cpp
-    # )
-    # target_link_libraries(core_dsp_tests PRIVATE android_daw::core_dsp GTest::gtest_main)
-    # include(GoogleTest)
-    # gtest_discover_tests(core_dsp_tests)
+    add_executable(core_dsp_tests
+        tests/RingBufferTest.cpp
+    )
+    target_link_libraries(core_dsp_tests
+        PRIVATE
+            android_daw::core_dsp
+            GTest::gtest_main
+    )
+    target_compile_features(core_dsp_tests PRIVATE cxx_std_20)
+
+    include(GoogleTest)
+    gtest_discover_tests(core_dsp_tests)
 endif()

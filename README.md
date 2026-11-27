@@ -2,7 +2,7 @@
 
 Нативная Android DAW для многодорожечной записи, базового монтажа и сведения через USB Audio Class 2.0 интерфейсы. Цель проекта — надёжная запись и воспроизведение на планшете в альбомной ориентации, с аппаратным Direct Monitor и собственным переносимым DSP-ядром.
 
-> **Статус:** начальный каркас репозитория. M1–M3 ещё не реализованы. В `app/` пока нет Android-приложения; текущий CI проверяет конфигурацию/сборку C++-каркаса и допускает отсутствие зарегистрированных тестов. Первый модуль и его GoogleTest появятся в M1.
+> **Статус:** этап M1 начат. Первый модуль `core-dsp` — lock-free SPSC RingBuffer — реализован и покрыт GoogleTest. Oboe engine и остальные компоненты M1–M3 ещё не реализованы; Android-модуль `app/` пока пуст.
 
 ## Целевая платформа
 
@@ -17,8 +17,8 @@
 - JNI — управляющая граница Kotlin/native; вызовы только вне audio callback.
 - C++20, Google Oboe — нативный duplex audio engine.
 - Чистый C++20 в `core-dsp/` — собственные EQ, compressor, limiter и reverb; без Android SDK.
-- CMake + GoogleTest — Linux-сборка и будущие unit-тесты DSP.
-- GitHub Actions — начальный CI для `core-dsp`.
+- CMake + GoogleTest — Linux-сборка и unit-тесты DSP.
+- GitHub Actions — CI для `core-dsp` с обязательным обнаружением и запуском тестов.
 
 ## Архитектура
 
@@ -40,7 +40,7 @@ app/                 будущий Android/Kotlin/Compose модуль
 core-dsp/
   include/dsp/       публичные заголовки DSP
   src/               реализация DSP
-  tests/             GoogleTest (первый тест добавится в M1)
+  tests/             GoogleTest (SPSC RingBuffer suite)
   CMakeLists.txt     независимая Linux-сборка core-dsp
 docs/                продуктовые требования и техническая архитектура
 ```
@@ -53,23 +53,16 @@ docs/                продуктовые требования и технич
 
 Критерии готовности каждого этапа перечислены в [PRD](docs/PRD.md).
 
-## Сборка и тестовая конфигурация `core-dsp` на Linux
+## Сборка и тесты `core-dsp` на Linux
 
-Требуются CMake 3.22+, компилятор с поддержкой C++20, Git и доступ к GitHub при включённой опции тестов (GoogleTest загружается через CMake FetchContent). Например, Ubuntu:
+Требуются CMake 3.22+, компилятор с поддержкой C++20, Git и доступ к GitHub (GoogleTest загружается через CMake FetchContent при включённой опции тестов). Например, Ubuntu:
 
 ```bash
 sudo apt update
 sudo apt install -y build-essential cmake git
-cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Debug
+cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Release -DCORE_DSP_BUILD_TESTS=ON
 cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-Опция `CORE_DSP_BUILD_TESTS` по умолчанию выключена. CI включает её и проверяет тесты через CTest; пока тестовые исходники не добавлены, `--no-tests=ignore` позволяет workflow успешно завершить CTest без зарегистрированных тестов:
-
-```bash
-cmake -S core-dsp -B /tmp/core-dsp-check -DCORE_DSP_BUILD_TESTS=ON
-cmake --build /tmp/core-dsp-check --parallel
-ctest --test-dir /tmp/core-dsp-check --output-on-failure --no-tests=ignore
-```
-
-После добавления первого GoogleTest в M1 тестовый target будет включён в `core-dsp/CMakeLists.txt`. Android-приложение и Gradle wrapper пока отсутствуют; поэтому Android-команды сборки и тестовый Kotlin job оставлены на будущее.
+`CORE_DSP_BUILD_TESTS` по умолчанию выключена; CI и локальный тестовый запуск должны явно включать её. Сейчас suite содержит шесть GoogleTest cases для FIFO, пустого/полного состояния, wrap-around, capacity/reset и SPSC передачи 1 000 000 элементов между потоками. При добавлении новых DSP модулей suite расширяется соответствующими тестами.

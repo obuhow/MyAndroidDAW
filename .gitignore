@@ -1,0 +1,41 @@
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# CMake and C++ build output
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+Testing/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.class
+
+# Android packages and generated native artifacts
+*.apk
+*.aab
+*.aar
+
+# IDEs and editors
+.idea/
+*.iml
+.vscode/
+
+# Signing credentials — never commit private keys or local signing config
+*.jks
+*.keystore
+*.p12
+*.pfx
+key.properties
+signing.properties

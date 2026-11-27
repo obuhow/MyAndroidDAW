@@ -1,0 +1,180 @@
+# Техническая архитектура
+
+- **Статус:** целевая архитектура; текущий репозиторий содержит документацию и минимальный Linux CI scaffold `core-dsp`.
+- **Продукт:** нативная Android DAW для Xiaomi Pad 7 (Android 14+) и Focusrite Scarlett Solo 3rd Gen.
+- **Связанный документ:** [PRD](PRD.md)
+
+## 1. Слои системы
+
+```text
+┌─────────────────────────────────────────────────────────────┐
+│ 1. UI — Kotlin / Jetpack Compose (landscape)                 │
+│    Transport · tracks · timeline Canvas · waveform · mixer  │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ UI events / StateFlow
+┌──────────────────────────────▼──────────────────────────────┐
+│ 2. Domain / State — Kotlin                                   │
+│    Project/Track/Clip · timeline/sample math · persistence  │
+│    validation · use cases · audio-engine state               │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ JNI control API (non-RT only)
+┌──────────────────────────────▼──────────────────────────────┐
+│ 3. JNI Bridge                                                │
+│    typed commands/results · lifecycle · error translation   │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ native API / atomics / queues
+┌──────────────────────────────▼──────────────────────────────┐
+│ 4. Native Audio Engine & DSP                                 │
+│    Oboe duplex engine · routing · transport · meters         │
+│    core-dsp (portable C++20) · offline renderer              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 1.1 UI — Compose
+
+Отображает transport, настройки аудио/входов, дорожки, timeline, waveform, tempo grid, effect controls и EQ response graph. Compose state получает подготовленные UI-модели, а не PCM-буферы. Canvas drawing не читает WAV, не вызывает JNI для каждого кадра и не сканирует медиа целиком.
+
+### 1.2 Domain / State — Kotlin
+
+Владеет UI-facing project/track/clip model, сериализацией и миграцией JSON проекта, валидацией пользовательских значений, редактированием timeline и передачей команд движку. State публикуется через `StateFlow`; команды и результаты обрабатываются на coroutine dispatcher, предназначенном для control/file work, а не в аудиопотоке. Сложные операции изменения project state проходят валидацию до отправки native-команды.
+
+### 1.3 JNI Bridge
+
+Узкий, типизированный управляющий API: открыть/закрыть устройство, start/stop transport, добавить/удалить дорожку, изменить маршрутизацию, передать immutable engine snapshot, получить диагностику/уровни. JNI запрещён в Oboe callback. Kotlin не передаёт временные ссылки на изменяемые объекты; строки/массивы копируются или преобразуются вне RT-потока. Нативный код не вызывает Kotlin callbacks из audio thread.
+
+### 1.4 Native Audio Engine & DSP
+
+- **Audio engine:** Oboe-managed input/output streams, routing, transport frame clock, заранее выделенные buffers и обработка ошибок устройств. Duplex реализуется управляемой парой input/output streams; callback ownership и clock alignment проверяются для фактического backend/устройства.
+- **`core-dsp`:** платформенно-независимая библиотека C++20, не ссылающаяся на Android SDK, JNI или Oboe. Получает заранее созданные buffers, sample rate и DSP state; обрабатывает samples без heap allocation.
+- **File services/offline renderer:** обычные worker threads вне callback. Читают/пишут WAV и проектные данные; renderer последовательно исполняет clip graph и DSP chain в файл.
+
+## 2. Аудиопуть и многопоточность
+
+### 2.1 Потоки и ответственность
+
+| Поток | Ответственность | Запрещено/ограничения |
+|---|---|---|
+| Oboe Audio Thread(s) | Input callback: получить блок capture; output callback: собрать очередной playback mix/метроном и отдать устройству; выполнить заранее подготовленный realtime DSP | Никаких allocation, mutex, blocking, JNI, disk/network I/O, UI, строкового логирования или ожиданий |
+| Disk I/O Worker | Drain capture queue в WAV; read-ahead playback; проект/медиа I/O и flush; offline rendering на отдельном worker при необходимости | Никогда не удерживает/блокирует audio thread; ошибки/переполнение передаются control layer |
+| Control / JNI Thread | Открытие/закрытие Oboe streams, engine configuration, latency polling, подготовка DSP snapshots, преобразование Kotlin/native данных | Не выполняет тяжёлую работу в Compose main thread, не передаёт mutable payload без синхронизации |
+| UI Thread | Compose rendering, пользовательский ввод и обработка лёгких state updates | Не читает WAV и не блокируется ожиданием audio/filesystem |
+
+Audio callbacks входа и выхода могут обслуживаться разными callback threads/backend context. Архитектура не предполагает, что они синхронно вызываются одним потоком. Capture и playback имеют отдельные очереди/ownership и согласуются через frame/timestamp clock.
+
+### 2.2 Реaltime contract
+
+1. Все PCM buffers, per-track state, DSP delay lines, routing tables, event queues и ring buffers создаются/resize-ятся при подготовке конфигурации вне callback.
+2. На callback допустимы только bounded sample processing, заранее рассчитанные операции и lock-free атомарный обмен. Любой loop имеет верхнюю границу по числу frames/channels/tracks.
+3. Никаких `new`, `malloc`, контейнеров с возможностью роста, mutex/condition variable, файловых вызовов, JNI, `Log`, coroutine или вызовов Compose.
+4. DSP coefficients вычисляются на control thread и передаются целиком через очередь параметров; audio thread применяет snapshot на границе блока. Нельзя безопасно читать/писать обычную mutable struct одновременно — payload должен иметь корректную SPSC ownership/atomic publication.
+5. Если SPSC capture buffer заполнен, callback не ждёт: фиксирует overrun атомиком и продолжает; запись помечается как содержащая gap/error. Если playback buffer пуст, выход заполняется нулями и увеличивается underrun counter.
+6. Queue capacity определяется вне callback по sample rate, размеру блока и допустимому времени отставания; при конфигурации проверяется, что используемые индексы-атомики lock-free для ABI. Counters читаются control/UI thread.
+
+## 3. Lock-free SPSC обмен
+
+Для каждой направленной пары producer→consumer выделяется отдельный single-producer/single-consumer ring buffer с фиксированной ёмкостью (обычно power-of-two). Индексы/данные не требуют динамического роста.
+
+```text
+Oboe input callback ──SPSC capture PCM──▶ Disk worker ──▶ WAV
+Disk read-ahead     ──SPSC playback PCM─▶ Oboe output callback
+Control producer    ──SPSC commands─────▶ Engine/control consumer
+Engine producer     ──SPSC meters/status▶ UI/control consumer
+```
+
+Правила публикации:
+
+- Producer записывает payload в свободную ячейку, затем публикует write index с `release`; consumer читает опубликованный индекс через `acquire`.
+- Consumer публикует read index после чтения; producer проверяет его соответствующим acquire/release порядком.
+- Каждую очередь обслуживает строго один producer и один consumer. Для нескольких источников создаются отдельные очереди либо применяется неблокирующий arbiter вне callback.
+- Очереди передаются между потоками при запуске; lifetime не заканчивается, пока callback использует буфер.
+- Audio payload фиксированной длины/формата; control commands используют preallocated fixed-size records. Никакие указатели на временные Kotlin/stack buffers в очередь не передаются.
+- Meters/transport snapshots по возможности используют atomics или отдельную SPSC очередь с ограничением частоты обновления.
+
+## 4. Focusrite Scarlett Solo input routing
+
+Входной поток Oboe рассматривается как interleaved stereo `L0, R0, L1, R1, ...`. Выбор источника принадлежит track routing metadata; deinterleave выполняется при записи/подготовке track data, не UI:
+
+| Track source | Индекс канала Oboe | Результат |
+|---|---:|---|
+| `Mono In 1` — XLR | 0 (L) | `mono[n] = input[2*n]` |
+| `Mono In 2` — Inst | 1 (R) | `mono[n] = input[2*n + 1]` |
+| `Stereo In 1-2` | 0 и 1 | `left[n] = input[2*n]`, `right[n] = input[2*n + 1]` |
+
+Routing должен проверять входное channel count и фактический channel mask до старта. Если backend отдаёт формат/канальность, отличные от ожидаемой stereo interleaved схемы, engine не должен молча переназначать источники. На целевом устройстве проверяются отдельный тон на XLR и Inst входах, оба канала в stereo режиме и запись более одной track. Direct Monitor остается аппаратной функцией карты; playback приложения идёт через output, без software input monitoring по умолчанию.
+
+## 5. Latency compensation
+
+### 5.1 Оценка
+
+- Control/latency service периодически вызывает `AudioStream::getTimestamp(CLOCK_MONOTONIC, &framePosition, &timeNanoseconds)` вне audio callback.
+- Валидная пара frame position/time задаёт отображение capture frame clock в monotonic time. Между измерениями позиция интерполируется по фактическому sample rate; discontinuity, timestamp error, stream restart и sample-rate change инвалидируют прежнюю оценку.
+- В моменте capture-блока timestamp snapshot сопоставляется с engine/project frame clock, чтобы получить автоматическое смещение захвата. Внутренний результат хранится в frames. Результат не вычисляется из UI clock и не предполагает, что input и output callback имеют один clock.
+- `getTimestamp()` обеспечивает clock mapping/estimate, но сам по себе не гарантирует точное end-to-end analog/USB latency. Физическая round-trip/loopback проверка на Xiaomi Pad 7 + Scarlett Solo используется как аппаратная валидация.
+
+### 5.2 Ручная поправка и запись
+
+UI хранит пользовательскую поправку в миллисекундах; на текущем session sample rate она преобразуется в frames. Положительное значение сдвигает записанный материал раньше, отрицательное — позже. При коммите/take позиции записи вычисляются целыми frames с применением автоматической оценки и ручной поправки; audio callback только передаёт capture blocks и не делает файлового seek. Изменение manual offset не меняет исходный WAV и может быть представлено в take/clip metadata.
+
+Если timestamp недоступен/ошибочен, используется нулевая автоматическая оценка с явным состоянием `unavailable`; пользовательская поправка остаётся применимой. Калибровочные значения должны быть привязаны к конкретному устройству/route и сбрасываться при смене конфигурации.
+
+## 6. Спецификация `core-dsp`
+
+Общие условия: C++20, standalone CMake, include/source API без Android headers и Oboe types; никакая функция realtime processing не выделяет память. Buffers и state создаются/инициализируются заранее. Parameter updates вычисляются вне аудиопотока и передаются завершёнными snapshots. Unit tests используют детерминированные PCM vectors и GoogleTest на Linux x86_64.
+
+### 6.1 Parametric EQ
+
+- Каскад biquad sections; базовая реализация фильтров использует Transposed Direct Form II (TDF-II).
+- Коэффициенты нормализуются по `a0`; параметры каждой полосы (тип, frequency, Q, gain) валидируются вне callback.
+- Состояние задержки (`z1`, `z2`) хранится независимо для каждой полосы и канала; частотный диапазон ограничивается Nyquist и безопасными границами.
+- Коэффициенты рассчитываются вне callback, передаются атомарно опубликованным snapshot/очередью и применяются на безопасной границе блока; smoothing/ramp предотвращает резкие скачки параметров.
+- Тесты: коэффициенты/reference response, стабильность полюсов, bypass, impulse/sine response, channel isolation, граничные параметры и переход параметров.
+
+### 6.2 Feed-forward Compressor
+
+- Feed-forward detector измеряет входной сигнал (peak или RMS — одинаковый режим должен быть явно задан для chain), вычисляет gain reduction и применяет его к основному аудиосигналу.
+- Настройки: threshold, ratio, knee, attack, release, makeup gain; envelope/filter state хранится на канал или в выбранном link mode.
+- Все коэффициенты/коэффициенты временных констант рассчитываются для sample rate вне callback; в callback только bounded arithmetic и state update.
+- Тесты: below-threshold unity, above-threshold ratio, attack/release envelope, knee/makeup, stereo linking и отсутствие NaN/Inf.
+
+### 6.3 4-channel FDN Reverb
+
+- Собственная четырёхлинейная feedback delay network: четыре заранее выделенные delay line, feedback matrix, damping и wet/dry mix.
+- Размеры линий фиксируются при конфигурации sample rate/room параметров, память резервируется до старта потока; runtime изменение размера — только остановка/переконфигурация движка.
+- Параметры ограничиваются так, чтобы петли feedback оставались устойчивыми; wet/dry и decay обновляются сглаженно.
+- Тесты: конечный хвост при конечном decay, стабильность/ограниченная энергия, dry path, impulse response, stereo/channel behavior и разные sample rates.
+
+### 6.4 Lookahead Limiter (master bus)
+
+- Lookahead peak limiter использует preallocated delay line и вычисленный release/gain envelope, предотвращая превышение ceiling на master bus.
+- Lookahead latency известна как число sample frames и учитывается в transport/render alignment; параметр ceiling валидируется, состояние не аллоцируется в callback.
+- Тесты: peak ограничен ceiling на заданных vectors, impulse/transient, release recovery, silence, stereo link и устойчивость состояния.
+
+## 7. Project, WAV и presets
+
+- Project JSON владеет структурой сессии и ссылками на отдельные WAV media; schema содержит версию и все временные позиции в frames.
+- WAV parsing/writing/flush выполняются Disk I/O worker или offline renderer. Callback видит только очереди аудиоблоков.
+- Effect presets — отдельный versioned JSON, параметры проверяются по типам и диапазонам до engine apply; невалидный preset отклоняется целиком, не оставляя chain в частично обновлённом состоянии.
+- Offline rendering читает project/media и запускает тот же набор DSP-математик `core-dsp` без Oboe; итог — interleaved stereo PCM 24-bit / 48 kHz WAV. Ошибка диска/входного WAV приводит к отчёту об ошибке, а не к формально успешному экспорту.
+
+## 8. Стратегия тестирования
+
+### 8.1 C++ / GoogleTest
+
+- `core-dsp` конфигурируется и компилируется на Linux x86_64 через CMake и C++20 независимо от Android SDK.
+- GoogleTest подключён через CMake `FetchContent` с закреплённым release tag; первый configure требует сетевой доступ к GitHub. CI кеширование может быть добавлено позже, не меняя тестовую модель.
+- CTest будет запускать unit suite после добавления первых тестов. На начальном scaffold test sources намеренно отсутствуют; CI допускает отсутствие зарегистрированных тестов через `--no-tests=ignore`, поэтому зелёный job сейчас подтверждает конфигурацию/сборку, а не поведение DSP.
+- Дополнительные проверки по мере роста ядра: address/undefined sanitizers в отдельном CI job, compiler warnings, reference vectors.
+
+### 8.2 Kotlin / JUnit5
+
+- Когда добавится Gradle Android module: JUnit5 tests для domain rules, BPM/frame conversion, clip trim/move, JSON project/preset validation и latency offset sign/rounding.
+- Android framework/Compose не являются зависимостью unit tests Domain. Android instrumentation проверяет разрешения, lifecycle, Oboe route и Compose interaction на emulator/целевом устройстве.
+
+### 8.3 Hardware / integration tests
+
+- Xiaomi Pad 7 + Focusrite Solo: подключение/отключение USB, permissions, negotiated sample rate/channels, L/R routing, Direct Monitor, playback/record одновременно, timestamp availability, latency loopback и длительный capture без потери блоков.
+- Hardware results фиксируют Android build, Oboe/backend, sample rate, channel count, buffer size, ручную latency correction и underrun/overrun counters.
+
+### 8.4 CI и текущее состояние
+
+GitHub Actions запускается на push и pull request в `main`. Workflow `ci.yml` конфигурирует `core-dsp` с `-DCORE_DSP_BUILD_TESTS=ON`, строит targets и выполняет `ctest --test-dir build --output-on-failure --no-tests=ignore`. GoogleTest v1.15.2 загружается через FetchContent; test target пока закомментирован до появления первого теста. Закомментированная Kotlin/JUnit job включается после добавления `app` module и Gradle wrapper. Текущий CI намеренно не заявляет, что Android APK или DSP-тесты уже собираются/запускаются.

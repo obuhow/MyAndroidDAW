@@ -1,0 +1,28 @@
+name: core-dsp Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core-dsp-linux:
+    name: Configure, build and test (Linux x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S core-dsp -B build/core-dsp -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build core-dsp and tests
+        run: cmake --build build/core-dsp --parallel 2
+
+      - name: Run GoogleTest suite
+        run: ctest --test-dir build/core-dsp --output-on-failure

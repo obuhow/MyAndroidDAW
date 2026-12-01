@@ -1,6 +1,6 @@
 # Android DAW
 
-[![CI](https://github.com/obuhow/android-daw/actions/workflows/ci.yml/badge.svg)](https://github.com/obuhow/android-daw/actions/workflows/ci.yml)
+[![CI](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml/badge.svg)](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Compose-purple)
 ![Platform](https://img.shields.io/badge/Platform-Android%2014%2B-green)

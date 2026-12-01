@@ -32,6 +32,11 @@ Audio callback ⇄ preallocated lock-free SPSC queues ⇄ Disk I/O / control
 
 Подробности: [PRD](docs/PRD.md) · [Архитектура](docs/ARCHITECTURE.md)
 
+## Инженерные документы
+
+- [Контракт для AI-агентов](AGENTS.md)
+- [Архитектурные решения (ADR)](docs/adr/)
+
 ## Структура репозитория
 
 ```text

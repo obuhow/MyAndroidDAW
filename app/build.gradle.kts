@@ -1,8 +1,23 @@
+import java.time.Instant
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val buildTimeUtc = Instant.now().toString()
+val buildGitSha = providers.environmentVariable("BUILD_GIT_SHA").orNull
+    ?.take(7)
+    ?: providers.environmentVariable("GITHUB_SHA").orNull
+        ?.take(7)
+    ?: runCatching {
+        ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+            .directory(rootProject.projectDir)
+            .start()
+            .inputStream.bufferedReader()
+            .use { it.readText().trim() }
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "unknown"
 
 android {
     namespace = "com.daw"
@@ -14,6 +29,8 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "BUILD_TIME_UTC", "\"$buildTimeUtc\"")
+        buildConfigField("String", "BUILD_GIT_SHA", "\"$buildGitSha\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -32,6 +49,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
         prefab = true
     }

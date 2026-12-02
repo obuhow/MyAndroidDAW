@@ -131,9 +131,11 @@ AudioEngine::~AudioEngine() {
 }
 
 bool AudioEngine::startRecording(const std::string &filePath, dsp::InputSource source,
-                                 std::int32_t inputDeviceId, std::int32_t captureProfile) {
+                                 std::int32_t inputDeviceId, std::int32_t captureProfile,
+                                 bool allowDuplicatedCapture) {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    return startRecordingLocked(filePath, source, inputDeviceId, captureProfile);
+    return startRecordingLocked(filePath, source, inputDeviceId, captureProfile,
+                                allowDuplicatedCapture);
 }
 
 void AudioEngine::stopRecording() {
@@ -152,7 +154,8 @@ void AudioEngine::stopPlayback() {
 }
 
 bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSource source,
-                                       std::int32_t inputDeviceId, std::int32_t captureProfile) {
+                                       std::int32_t inputDeviceId, std::int32_t captureProfile,
+                                       bool allowDuplicatedCapture) {
     const std::int32_t requestedDeviceId = inputDeviceId == 0 ? oboe::kUnspecified : inputDeviceId;
     stopPlaybackLocked();
     stopRecordingLocked();
@@ -165,6 +168,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     recordingError_.clear();
     inputStreamDiagnostics_ = "Input stream not opened";
     recordingSource_ = source;
+    allowDuplicatedCapture_ = allowDuplicatedCapture;
     recordingChannels_ = channelsFor(source);
     recordingFailure_.store(RecordingFailure::None, std::memory_order_relaxed);
     captureOverrunCount_.store(0, std::memory_order_relaxed);
@@ -201,7 +205,8 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         " · Format=" + audioFormatName(inputStream_->getFormat()) +
         " · HardwareFormat=" + audioFormatName(inputStream_->getHardwareFormat()) +
         " · PerformanceMode=" + performanceModeName(inputStream_->getPerformanceMode()) +
-        " · Profile=" + std::to_string(captureProfile) + " · InputPreset=Generic";
+        " · Profile=" + std::to_string(captureProfile) + " · InputPreset=Generic" +
+        " · DuplicateOverride=" + (allowDuplicatedCapture ? "Allowed" : "Forbidden");
 
     if (actualChannels != 2) {
         recordingError_ = "Stream opened with " + std::to_string(actualChannels) +
@@ -539,14 +544,17 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         channelDifference_.store(channelDifference, std::memory_order_relaxed);
         const bool hasSignal = std::max(rawPeakLeft, rawPeakRight) > kChannelProbePeakThreshold;
         if (hasSignal && channelDifference < kChannelDuplicateThreshold) {
-            const std::uint64_t duplicatedBlocks =
-                duplicatedChannelBlocks_.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (duplicatedBlocks >= kDuplicatedBlocksToFail) {
-                // Fail closed: a duplicated USB capture cannot be separated in DSP.
-                // Stop the callback and let the writer discard the invalid take.
-                recordingFailure_.store(RecordingFailure::ChannelDuplication,
-                                        std::memory_order_release);
-                recordingActive_.store(false, std::memory_order_release);
+            if (duplicatedChannelBlocks_.load(std::memory_order_relaxed) <
+                kDuplicatedBlocksToFail) {
+                const std::uint64_t duplicatedBlocks =
+                    duplicatedChannelBlocks_.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (duplicatedBlocks >= kDuplicatedBlocksToFail && !allowDuplicatedCapture_) {
+                    // Fail closed: a duplicated USB capture cannot be separated in DSP.
+                    // Stop the callback and let the writer discard the invalid take.
+                    recordingFailure_.store(RecordingFailure::ChannelDuplication,
+                                            std::memory_order_release);
+                    recordingActive_.store(false, std::memory_order_release);
+                }
             }
         } else {
             duplicatedChannelBlocks_.store(0, std::memory_order_relaxed);

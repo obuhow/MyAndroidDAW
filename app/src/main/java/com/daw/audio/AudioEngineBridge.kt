@@ -19,6 +19,7 @@ object AudioEngineBridge {
         inputSource: Int,
         inputDeviceId: Int,
         captureProfile: Int,
+        allowDuplicatedCapture: Boolean,
     ): Boolean
     external fun nativeStopRecording(handle: Long)
     external fun nativeStartPlayback(handle: Long, filePath: String): Boolean

@@ -45,7 +45,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeDes
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartRecording(
     JNIEnv *env, jobject, jlong handle, jstring filePath, jint inputSource, jint inputDeviceId,
-    jint captureProfile) {
+    jint captureProfile, jboolean allowDuplicatedCapture) {
     auto *engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
@@ -68,8 +68,10 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
         default:
             return JNI_FALSE;
         }
-        return engine->startRecording(path, source, inputDeviceId, captureProfile) ? JNI_TRUE
-                                                                                   : JNI_FALSE;
+        return engine->startRecording(path, source, inputDeviceId, captureProfile,
+                                      allowDuplicatedCapture == JNI_TRUE)
+                   ? JNI_TRUE
+                   : JNI_FALSE;
     } catch (...) {
         engine->stopRecording();
         return JNI_FALSE;

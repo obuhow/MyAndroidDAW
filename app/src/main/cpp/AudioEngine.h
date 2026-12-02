@@ -33,7 +33,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     AudioEngine &operator=(const AudioEngine &) = delete;
 
     bool startRecording(const std::string &filePath, dsp::InputSource source,
-                        std::int32_t inputDeviceId, std::int32_t captureProfile);
+                        std::int32_t inputDeviceId, std::int32_t captureProfile,
+                        bool allowDuplicatedCapture);
     void stopRecording();
     bool startPlayback(const std::string &filePath);
     void stopPlayback();
@@ -65,7 +66,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     static constexpr std::uint64_t kDuplicatedBlocksToFail = 8U;
 
     bool startRecordingLocked(const std::string &filePath, dsp::InputSource source,
-                              std::int32_t inputDeviceId, std::int32_t captureProfile);
+                              std::int32_t inputDeviceId, std::int32_t captureProfile,
+                              bool allowDuplicatedCapture);
     void stopRecordingLocked();
     bool startPlaybackLocked(const std::string &filePath);
     void stopPlaybackLocked();
@@ -113,6 +115,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::int32_t> playbackSampleRate_{0};
 
     dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;
+    bool allowDuplicatedCapture_ = false;
     std::uint16_t recordingChannels_ = 1;
     std::string inputStreamDiagnostics_ = "Input stream not opened";
     std::string recordingError_;

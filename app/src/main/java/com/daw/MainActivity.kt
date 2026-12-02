@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
@@ -98,6 +99,7 @@ private fun AudioHarness() {
     var captureOverruns by remember { mutableLongStateOf(0L) }
     var playbackUnderruns by remember { mutableLongStateOf(0L) }
     var recording by remember { mutableStateOf(false) }
+    var allowDuplicatedCapture by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Ready") }
@@ -242,6 +244,18 @@ private fun AudioHarness() {
                     selectedIndex = selectedSource,
                     onSelected = { selectedSource = it },
                 )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = allowDuplicatedCapture,
+                        onCheckedChange = { allowDuplicatedCapture = it },
+                        enabled = !recording && !busy,
+                    )
+                    Text(
+                        "Record anyway (diagnostic): save duplicated L/R take",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
 
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -262,6 +276,7 @@ private fun AudioHarness() {
                                             source.nativeValue,
                                             deviceId,
                                             CaptureProfile.entries[selectedProfile].nativeValue,
+                                            allowDuplicatedCapture,
                                         )
                                         RecordingStartResult(
                                             started = started,
@@ -275,10 +290,18 @@ private fun AudioHarness() {
                                 }
                                 recording = result.started
                                 streamDiagnostics = result.diagnostics
-                                status = if (result.started) "Recording to $takePath" else
+                                status = if (result.started) {
+                                    "Recording to $takePath" +
+                                        if (allowDuplicatedCapture) {
+                                            " (diagnostic duplicate override enabled)"
+                                        } else {
+                                            ""
+                                        }
+                                } else {
                                     result.error.ifBlank {
                                         "Could not open the selected input; reconnect and retry"
                                     }
+                                }
                                 busy = false
                             }
                         },
@@ -295,7 +318,16 @@ private fun AudioHarness() {
                                     }
                                 }
                                 recording = false
-                                status = if (error.isBlank()) "Recording saved: $takePath" else error
+                                status = if (error.isBlank()) {
+                                    "Recording saved: $takePath" +
+                                        if (allowDuplicatedCapture) {
+                                            " (diagnostic duplicate override)"
+                                        } else {
+                                            ""
+                                        }
+                                } else {
+                                    error
+                                }
                                 busy = false
                             }
                         },
@@ -351,7 +383,12 @@ private fun AudioHarness() {
                 if (channelDuplicationDetected) {
                     Text(
                         "WARNING: HAL duplicates mono into L/R — Mono In 1/2 isolation is unavailable. " +
-                            "Recording is blocked and the invalid take is discarded.",
+                            if (allowDuplicatedCapture) {
+                                "Diagnostic override is ON: the duplicated take will be saved and is " +
+                                    "not channel-isolated."
+                            } else {
+                                "Recording is blocked and the invalid take is discarded."
+                            },
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )

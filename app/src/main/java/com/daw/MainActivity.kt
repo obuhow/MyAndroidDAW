@@ -453,6 +453,10 @@ enum class CaptureProfile(val nativeValue: Int, val label: String) {
     NATIVE_PCM_FAST(1, "P1 · Native PCM+Fast"),
     OPENSL_ES(2, "P2 · OpenSL ES"),
     LEGACY(3, "P3 · Legacy A/B"),
+    UNPROCESSED(4, "P4 · Unprocessed"),
+    CAMCORDER(5, "P5 · Camcorder"),
+    VOICE_RECOGNITION(6, "P6 · VoiceRecognition"),
+    VOICE_PERFORMANCE(7, "P7 · VoicePerformance"),
 }
 
 private data class EngineTelemetry(

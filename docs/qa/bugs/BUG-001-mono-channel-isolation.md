@@ -121,6 +121,14 @@ low-latency input path на legacy AAudio. Ни один из уже испол�
 | `P1` | то же + `Exclusive` + `LowLatency` + `ChannelMask::Stereo` |
 | `P2` | `setAudioApi(OpenSLES)` — полностью другой backend, `ChannelCount=2` |
 | `P3` | предыдущая конфигурация (Float, `LowLatency`, `Exclusive`, без format conversion) — A/B контроль |
+| `P4` | конфигурация P0 + `InputPreset::Unprocessed` |
+| `P5` | конфигурация P0 + `InputPreset::Camcorder` |
+| `P6` | конфигурация P0 + `InputPreset::VoiceRecognition` |
+| `P7` | конфигурация P0 + `InputPreset::VoicePerformance` |
+
+`P4`–`P7` добавлены после локализации причины (см. «Изоляция причины»):
+проверяют, обходит ли другой input source EC-цепочку Qualcomm PAL.
+Фактический пресет выводится в диагностику как `InputPreset=...`.
 
 В диагностику добавлены `Format`, `HardwareFormat`, `FormatConversion`,
 `PerformanceMode`, `Profile`. Критерий остаётся прежним: при сигнале только на

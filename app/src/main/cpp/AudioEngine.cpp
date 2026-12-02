@@ -98,6 +98,25 @@ const char *performanceModeName(oboe::PerformanceMode mode) noexcept {
     }
 }
 
+const char *inputPresetName(oboe::InputPreset preset) noexcept {
+    switch (preset) {
+    case oboe::InputPreset::Generic:
+        return "Generic";
+    case oboe::InputPreset::Camcorder:
+        return "Camcorder";
+    case oboe::InputPreset::VoiceRecognition:
+        return "VoiceRecognition";
+    case oboe::InputPreset::VoiceCommunication:
+        return "VoiceCommunication";
+    case oboe::InputPreset::Unprocessed:
+        return "Unprocessed";
+    case oboe::InputPreset::VoicePerformance:
+        return "VoicePerformance";
+    default:
+        return "Unspecified/Other";
+    }
+}
+
 struct ChannelIndependenceSums {
     float diffSum = 0.0F;
     float absSum = 0.0F;
@@ -205,7 +224,8 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         " · Format=" + audioFormatName(inputStream_->getFormat()) +
         " · HardwareFormat=" + audioFormatName(inputStream_->getHardwareFormat()) +
         " · PerformanceMode=" + performanceModeName(inputStream_->getPerformanceMode()) +
-        " · Profile=" + std::to_string(captureProfile) + " · InputPreset=Generic" +
+        " · Profile=" + std::to_string(captureProfile) +
+        " · InputPreset=" + inputPresetName(inputStream_->getInputPreset()) +
         " · DuplicateOverride=" + (allowDuplicatedCapture ? "Allowed" : "Forbidden");
 
     if (actualChannels != 2) {
@@ -429,6 +449,28 @@ bool AudioEngine::waitForWorkerResult() {
 }
 
 oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t captureProfile) {
+    // BUG-001 diagnostics: the vendor HAL (Qualcomm PAL) enables an EC chain on
+    // MIC-source deep-buffer capture streams and duplicates the channel. P4-P7
+    // probe whether a different input source avoids that processing; all other
+    // stream parameters stay identical to the P0 reference profile.
+    oboe::InputPreset inputPreset = oboe::InputPreset::Generic;
+    switch (captureProfile) {
+    case 4:
+        inputPreset = oboe::InputPreset::Unprocessed;
+        break;
+    case 5:
+        inputPreset = oboe::InputPreset::Camcorder;
+        break;
+    case 6:
+        inputPreset = oboe::InputPreset::VoiceRecognition;
+        break;
+    case 7:
+        inputPreset = oboe::InputPreset::VoicePerformance;
+        break;
+    default:
+        break;
+    }
+
     oboe::AudioStreamBuilder builder;
     // Common: float callback, but let Oboe open the USB device's NATIVE PCM format
     // and convert to float. A real stereo pair is required: Mono In 1/2 are selected
@@ -439,7 +481,7 @@ oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t ca
         ->setSampleRate(48000)
         ->setChannelConversionAllowed(false)
         ->setDeviceId(deviceId)
-        ->setInputPreset(oboe::InputPreset::Generic)
+        ->setInputPreset(inputPreset)
         ->setDataCallback(this)
         ->setErrorCallback(this);
 
@@ -463,6 +505,10 @@ oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t ca
             ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
             ->setFormatConversionAllowed(false);
         break;
+    case 4: // Source-override probes; stream config identical to P0.
+    case 5:
+    case 6:
+    case 7:
     default: // 0: native PCM -> float without forcing LowLatency/Exclusive.
         builder.setSharingMode(oboe::SharingMode::Shared)
             ->setPerformanceMode(oboe::PerformanceMode::None);

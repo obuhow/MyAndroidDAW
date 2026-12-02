@@ -16,6 +16,12 @@ struct TrackReader {
     TrackMixParams params;
     std::size_t totalFrames = 0;
     bool exhausted = false;
+
+    TrackReader() = default;
+    TrackReader(const TrackReader&) = delete;
+    TrackReader& operator=(const TrackReader&) = delete;
+    TrackReader(TrackReader&&) = default;
+    TrackReader& operator=(TrackReader&&) = default;
 };
 
 } // namespace
@@ -44,37 +50,37 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     }
 
     // Open all input files and validate sample rates
-    std::vector<TrackReader> readers;
+    std::vector<std::unique_ptr<TrackReader>> readers;
     readers.reserve(tracks.size());
 
     std::uint32_t commonSampleRate = 0;
 
     for (const auto& spec : tracks) {
-        TrackReader tr;
-        tr.params = spec.params;
+        auto tr = std::make_unique<TrackReader>();
+        tr->params = spec.params;
 
-        if (!tr.reader.open(spec.wavPath)) {
+        if (!tr->reader.open(spec.wavPath)) {
             result.error = "Failed to open input file: " + spec.wavPath;
             return result;
         }
 
         if (commonSampleRate == 0) {
-            commonSampleRate = tr.reader.sampleRate();
-        } else if (tr.reader.sampleRate() != commonSampleRate) {
+            commonSampleRate = tr->reader.sampleRate();
+        } else if (tr->reader.sampleRate() != commonSampleRate) {
             result.error = "Sample rate mismatch: " + spec.wavPath +
-                           " has " + std::to_string(tr.reader.sampleRate()) +
+                           " has " + std::to_string(tr->reader.sampleRate()) +
                            " Hz, expected " + std::to_string(commonSampleRate) + " Hz";
             return result;
         }
 
-        tr.totalFrames = tr.reader.totalFrames();
+        tr->totalFrames = tr->reader.totalFrames();
         readers.push_back(std::move(tr));
     }
 
     // Determine the maximum length (in frames) across all tracks
     std::size_t maxFrames = 0;
     for (const auto& tr : readers) {
-        maxFrames = std::max(maxFrames, tr.totalFrames);
+        maxFrames = std::max(maxFrames, tr->totalFrames);
     }
 
     if (maxFrames == 0) {
@@ -119,37 +125,40 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             auto& buffer = trackBuffers[i];
 
             // Resize buffer to hold interleaved data for this block
-            const std::size_t bufferFrames = tr.exhausted ? 0 : framesThisBlock;
-            const std::size_t bufferSize = bufferFrames * tr.reader.channels();
+            const std::size_t bufferFrames = tr->exhausted ? 0 : framesThisBlock;
+            const std::size_t bufferSize = bufferFrames * tr->reader.channels();
 
             if (bufferSize > buffer.size()) {
                 buffer.resize(bufferSize);
             }
 
             std::size_t framesRead = 0;
-            if (!tr.exhausted) {
-                framesRead = tr.reader.readFrames(buffer.data(), framesThisBlock);
+            if (!tr->exhausted) {
+                framesRead = tr->reader.readFrames(buffer.data(), framesThisBlock);
             }
 
             if (framesRead < framesThisBlock) {
                 // Pad remaining frames with silence
                 const std::size_t padFrames = framesThisBlock - framesRead;
-                const std::size_t padSamples = padFrames * tr.reader.channels();
-                std::fill_n(buffer.data() + framesRead * tr.reader.channels(), padSamples, 0.0f);
-                tr.exhausted = true;
+                const std::size_t padSamples = padFrames * tr->reader.channels();
+                std::fill_n(buffer.data() + framesRead * tr->reader.channels(), padSamples, 0.0f);
+                tr->exhausted = true;
             }
 
             // Set up track view
             view.data = buffer.data();
-            view.channels = tr.reader.channels();
+            view.channels = tr->reader.channels();
             view.numFrames = framesThisBlock;
         }
 
         // Mix the block
-        mixer.mixBlock(trackViews, 
-                       std::span<const TrackMixParams>(reinterpret_cast<const TrackMixParams*>(readers.data()), readers.size()),
-                       outputBuffer.data(),
-                       framesThisBlock);
+        std::vector<TrackMixParams> mixParams;
+        mixParams.reserve(readers.size());
+        for (const auto& tr : readers) {
+            mixParams.push_back(tr->params);
+        }
+
+        mixer.mixBlock(trackViews, mixParams, outputBuffer.data(), framesThisBlock);
 
         // Update peak level
         for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {

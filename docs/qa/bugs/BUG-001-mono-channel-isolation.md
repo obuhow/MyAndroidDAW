@@ -2,11 +2,11 @@
 
 - **Severity:** Major — нарушено требование M1 о раздельной записи входов
 - **Priority:** High
-- **Status:** Open — причина локализована: вендорский аудио-стек планшета (Qualcomm PAL); остаётся проверка обхода через input source
-- **Блокирует:** M1 Definition of Done ([PRD §8](../../PRD.md), пункт 2) и FR-M1-02
+- **Status:** Fixed — захват открывается через `InputPreset::VoiceRecognition` (P6); изоляция каналов подтверждена приёмочным тестом 2026-12-02 (утечка ниже −100 dBFS)
+- **Блокирует:** M1 Definition of Done ([PRD §8](../../PRD.md), пункт 2) и FR-M1-02 — снято
 - **Found in:** `app-debug.apk`, ветка `ci/android-apk-build`, прогон [Test Run #001](../runs/test-run-m1-001.md), 2026-12-02
 - **Коммит проверенной ветки:** [`530e468b7ef3e15a71de65f892b4ae6bf9e0f41f`](https://github.com/obuhow/MyAndroidDAW/commit/530e468b7ef3e15a71de65f892b4ae6bf9e0f41f)
-- **Последний HIL-прогон:** ветка `fix/001-explicit-stereo-mask`, `fee2d90` (fail-closed + `Record anyway (diagnostic)`)
+- **Последний HIL-прогон:** ветка `fix/001-explicit-stereo-mask`, сборка по `f7afdb3` (P4–P7 + дефолт P6)
 - **Environment:** Xiaomi Pad 7 (HyperOS) + Focusrite Scarlett Solo 3rd Gen; точная версия Android и схема USB-подключения не указаны
 - **Связанные документы:** [Test Strategy](../../TEST_STRATEGY.md) · [HIL checklist](../../HIL_CHECKLIST.md) · [Test Run #001](../runs/test-run-m1-001.md)
 
@@ -422,3 +422,62 @@ unprocessed).
   USB-захвата», waiver на пункт 2 M1 DoD, fail-closed остаётся; реальный фикс
   потребовал бы обхода AudioFlinger (противоречит
   [ADR-001](../../adr/001-oboe-over-custom-usb-driver.md)).
+
+## Фикс: `InputPreset::VoiceRecognition` (2026-12-02)
+
+Профили P4–P7 (сборка по `f7afdb3`) проверены на том же планшете/карте:
+
+| Профиль | Source в системе | Результат |
+|---|---|---|
+| P4 · Unprocessed | `UNPROCESSED` (подтверждён системным логом) | `L/R independence = 0,00` — дубль |
+| P5 · Camcorder | — | дубль |
+| **P6 · VoiceRecognition** | PAL usecase 10, **`EC is disabled`** | **`independence = 0,85–0,94`, изоляция** |
+| P7 · VoicePerformance | — | дубль |
+
+Ключевой logcat PAL для P6:
+
+```
+checkandEnableECForTXStream_l: Enter: setting EC[ON] for usecase 10 of device 35.
+PAL: EC is disabled for usecase 10 of device 35.
+```
+
+Вместо deep-buffer usecase 2 с активной EC-цепочкой (MIC/Generic) поток
+VoiceRecognition открывается как usecase 10, где EC не применяется — каналы
+проходят без дублирования.
+
+### Приёмочный тест M1 (FR-M1-02), P6, override выключен
+
+| Дубль | Режим | Физический сигнал | Файл |
+|---|---|---|---|
+| A | `Mono In 1` | голос в микрофон (Input 1) | rms 0,70 — голос записан |
+| B2 | `Mono In 2` | тот же голос, Input 2 отключён | **peak 0,00002, rms 0,00001 (−100,4 dBFS)** |
+| C | `Stereo In 1-2` | голос в микрофон | L rms 0,17 (голос), R rms 0,12 — постоянный ~1,2 кГц тон, корреляция L/R 0,0155 |
+
+Утечка микрофона в `Mono In 2` — ниже −100 dBFS, т.е. отсутствует на уровне
+шумового пола. `Stereo In 1-2` отдаёт независимые каналы (R в дубле C —
+тестовый тон с телефона в инструментальном входе, тот же сигнал присутствовал
+и в PC-записи; к утечке отношения не имеет).
+
+### Почему это фикс, а не совпадение
+
+1. Карта подтверждена честной на PC (independence 0,944, mic→L, inst→R).
+2. На планшете MIC-source пути (Generic/Unprocessed/Camcorder/VoicePerformance)
+   дают бит-идентичные каналы из-за EC-цепочки PAL.
+3. VoiceRecognition-path снимает EC (logcat) и восстанавливает независимость
+   каналов, что подтверждено и метрикой на экране, и анализом WAV-файлов.
+
+### Что изменилось в коде
+
+- Дефолтный профиль захвата при старте приложения — **P6 · VoiceRecognition**
+  (раньше P0). Матрица P0–P7 сохранена для диагностики на других устройствах.
+- `InputPreset=` в диагностике показывает фактический пресет потока.
+- Fail-closed детектор дублирования и `Record anyway (diagnostic)` сохранены:
+  на других устройствах/прошивках EC-поведение PAL может отличаться, защита
+  по-прежнему обязана блокировать невалидный дубль.
+
+**Ограничение фикса (честная запись):** выбор source, обходящий vendor-обработку,
+найден эмпирически для Xiaomi Pad 7 (HyperOS, Snapdragon/Qualcomm PAL). На других
+хостах поведение может отличаться; матрица профилей остаётся диагностическим
+инструментом, а fail-closed — страховкой по умолчанию. Требование M1 DoD
+(раздельные тестовые сигналы для `Mono In 1`/`Mono In 2`/`Stereo In 1-2`)
+выполнено на целевом оборудовании.

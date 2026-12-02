@@ -84,7 +84,7 @@ private fun AudioHarness() {
         )
     }
     var selectedSource by remember { mutableIntStateOf(InputSource.MONO_IN_1.ordinal) }
-    var selectedProfile by remember { mutableIntStateOf(CaptureProfile.NATIVE_PCM.ordinal) }
+    var selectedProfile by remember { mutableIntStateOf(CaptureProfile.VOICE_RECOGNITION.ordinal) }
     var availableInputs by remember { mutableStateOf(emptyList<AudioDeviceInfo>()) }
     var selectedDeviceId by remember { mutableIntStateOf(0) }
     var autoSelectUsbInput by remember { mutableStateOf(true) }

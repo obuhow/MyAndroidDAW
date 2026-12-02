@@ -2,7 +2,7 @@
 
 - **Severity:** Major — нарушено требование M1 о раздельной записи входов
 - **Priority:** High
-- **Status:** Open — fail-closed mitigation shipped; причина ниже уровня приложения
+- **Status:** Open — причина локализована: вендорский аудио-стек планшета (Qualcomm PAL); остаётся проверка обхода через input source
 - **Блокирует:** M1 Definition of Done ([PRD §8](../../PRD.md), пункт 2) и FR-M1-02
 - **Found in:** `app-debug.apk`, ветка `ci/android-apk-build`, прогон [Test Run #001](../runs/test-run-m1-001.md), 2026-12-02
 - **Коммит проверенной ветки:** [`530e468b7ef3e15a71de65f892b4ae6bf9e0f41f`](https://github.com/obuhow/MyAndroidDAW/commit/530e468b7ef3e15a71de65f892b4ae6bf9e0f41f)
@@ -338,3 +338,79 @@ Android штатно «расширяет» его в стерео дублир�
   остаётся либо документированное ограничение платформы (с waiver на пункт 2
   M1 DoD), либо отдельный проект доступа к USB/ALSA в обход AudioFlinger, что
   противоречит [ADR-001](../../adr/001-oboe-over-custom-usb-driver.md).
+
+## Изоляция причины (2026-12-02, adb/dumpsys + PC-тест)
+
+Серия диагностик с рабочим adb (планшет bc22a7ea, Wi-Fi-adb после
+`adb tcpip 5555`) разделила ответственность между картой и планшетом.
+
+### Что показал планшет
+
+- `/proc/asound/*` и `tinycap` недоступны shell-пользователю (SELinux,
+  production-сборка, `adb root` запрещён, `su` отсутствует) — прямого
+  kernel-уровня с планшета не получить.
+- `dumpsys media.audio_flinger` во время записи (`fee2d90`, `Record anyway`):
+  RecordThread `AudioIn_6B6`, `Standby: no`,
+  `HAL format: 24_BIT_PACKED`, `Channel count: 2`,
+  `Channel mask: 0x0000000c (left, right)`,
+  `Input device: 0x82000000 (AUDIO_DEVICE_IN_USB_HEADSET)`,
+  `Audio source: 1 (AUDIO_SOURCE_MIC)`, `HAL frame count: 960`,
+  `Frames read: 3 143 040`, `0 Effect Chains`.
+- **Захват идёт не через AOSP `usbaudio` HAL**: секция `USB audio module:`
+  присутствует, но `No input streams`. Тракт — вендорский `PrimaryHal adev`
+  с Qualcomm **PAL** (`PAL HIDL enabled`); PAL открыл поток как
+  `PAL_STREAM_DEEP_BUFFER` (не low-latency — согласуется с
+  `SharingMode=Shared`, `PerformanceMode=None`).
+- **PAL включает EC-цепочку на TX-потоке**: logcat при старте записи
+  `checkandEnableECForTXStream_l: setting EC[ON] for usecase 2 of device 35`
+  (`ec_enable_setting:1`), при остановке — `EC[OFF]`. EC-тракт у Qualcomm —
+  моно-обработка; размножение результата в оба канала даёт посемпльное `L==R`.
+- Диагностический стерео-дубль из приложения (`Stereo In 1-2`, override):
+  `2 ch, 24-bit, 48000 Hz, 19.92 s`, `peak L/R 0.7952/0.7952`,
+  **`max |L-R| = 0.000000`, independence 0.000** — каналы бит-в-бит
+  идентичны. Это цифровая копия, а не акустика/кроссток/Direct Monitor.
+
+### Что показала та же карта на PC (Linux, arecord)
+
+- ALSA: `card 2: USB [Scarlett Solo USB]`, hw-параметры устройства:
+  **`CHANNELS: 2`** (единственный вариант — mono alt-setting у карты нет),
+  `FORMAT: S32_LE`, `RATE: [44100 192000]`.
+- Контрольная запись (сигнал сначала только в Input 1, затем только в
+  Input 2): `L/R independence = 0.944`; посекундный анализ — первые ~11 c
+  доминирует L (rms ~0.4–0.6 при R ~0.13), далее доминирует R
+  (rms ~0.7–0.8 при L ~0.003). Карта отдаёт полностью изолированные каналы:
+  микрофон → L, инструмент → R.
+
+### Вывод
+
+1. Карта и USB-тракт исправны и честно стерео (доказано на PC).
+2. Ядро не может открыть карту как mono — у устройства нет mono-варианта.
+3. Приложение получает 2 канала, но бит-идентичные.
+4. Значит, дублирование выполняется **между kernel ALSA и приложением —
+   внутри вендорского аудио-стека Xiaomi Pad 7 (HyperOS): Primary HAL /
+   Qualcomm PAL**, с EC-цепочкой TX-потока как главным подозреваемым.
+
+Ранее рассмотренная гипотеза mono→stereo expansion в AOSP `usbaudio` HAL
+отпадает: этот HAL загружен, но в тракте захвата не участвует.
+
+### Последний рычаг приложения: input source
+
+PAL включает EC именно для MIC-source deep-buffer TX-потока
+(`Audio source: 1 (MIC)` — так маппится `InputPreset::Generic`). Остался один
+обходной кандидат: открывать запись с другим source —
+`UNPROCESSED` / `CAMCORDER` / `VOICE_RECOGNITION` — и проверять по
+`dumpsys media.audio_flinger` (строка `Audio source:`) и logcat PAL
+(`EC[ON/OFF]`), что source реально дошёл и EC выключился.
+
+Прошлый тест с `InputPreset::Unprocessed` не является опровержением: тогда не
+проверялось, какой source реально доставлен до HAL (framework может молча
+подменить UNPROCESSED на MIC, если профиль устройства не декларирует
+unprocessed).
+
+- Если другой source отключает EC и возвращает independence ≈ 1.0 — BUG-001
+  закрывается фиксом в приложении (выбор source в настройках захвата).
+- Если все source дают `L==R` — причина окончательно за платформой: техдолг
+  с формулировкой «Xiaomi Pad 7/HyperOS: Qualcomm PAL дублирует каналы
+  USB-захвата», waiver на пункт 2 M1 DoD, fail-closed остаётся; реальный фикс
+  потребовал бы обхода AudioFlinger (противоречит
+  [ADR-001](../../adr/001-oboe-over-custom-usb-driver.md)).

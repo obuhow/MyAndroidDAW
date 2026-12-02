@@ -92,6 +92,8 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     rawInputPeakLeft_.store(0.0F, std::memory_order_relaxed);
     rawInputPeakRight_.store(0.0F, std::memory_order_relaxed);
     routedPeak_.store(0.0F, std::memory_order_relaxed);
+    channelDifference_.store(0.0F, std::memory_order_relaxed);
+    duplicatedChannelBlocks_.store(0, std::memory_order_relaxed);
     recordingError_.clear();
     inputStreamDiagnostics_ = "Input stream not opened";
     recordingSource_ = source;
@@ -119,7 +121,9 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         " · SampleRate=" + std::to_string(actualSampleRate) +
         " · SharingMode=" + sharingModeName(actualSharingMode) +
         " · FramesPerBurst=" + std::to_string(actualFramesPerBurst) +
-        " · ChannelMask=" + channelMaskName(inputMask) + " · InputPreset=Unprocessed";
+        " · ChannelMask=" + channelMaskName(inputMask) + " · ChannelConversion=" +
+        (inputStream_->isChannelConversionAllowed() ? "Allowed" : "Forbidden") +
+        " · InputPreset=Generic";
 
     if (actualChannels != 2) {
         recordingError_ = "Stream opened with " + std::to_string(actualChannels) +
@@ -209,6 +213,8 @@ void AudioEngine::stopRecordingLocked() {
     rawInputPeakLeft_.store(0.0F, std::memory_order_relaxed);
     rawInputPeakRight_.store(0.0F, std::memory_order_relaxed);
     routedPeak_.store(0.0F, std::memory_order_relaxed);
+    channelDifference_.store(0.0F, std::memory_order_relaxed);
+    duplicatedChannelBlocks_.store(0, std::memory_order_relaxed);
 }
 
 bool AudioEngine::startPlaybackLocked(const std::string &filePath) {
@@ -326,8 +332,9 @@ oboe::Result AudioEngine::openInputStream(std::int32_t deviceId) {
         ->setSharingMode(oboe::SharingMode::Exclusive)
         ->setFormat(oboe::AudioFormat::Float)
         ->setChannelMask(oboe::ChannelMask::Stereo)
+        ->setChannelConversionAllowed(false)
         ->setDeviceId(deviceId)
-        ->setInputPreset(oboe::InputPreset::Unprocessed)
+        ->setInputPreset(oboe::InputPreset::Generic)
         ->setDataCallback(this)
         ->setErrorCallback(this);
     return builder.openStream(inputStream_);
@@ -379,12 +386,18 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         float rawPeakLeft = 0.0F;
         float rawPeakRight = 0.0F;
         float routedPeak = 0.0F;
+        float channelDiffSum = 0.0F;
+        float channelAbsSum = 0.0F;
         while (offset < totalFrames) {
             const std::size_t frameCount = std::min(kMaxCallbackFrames, totalFrames - offset);
             const float *inputChunk = input + offset * 2;
             for (std::size_t frame = 0; frame < frameCount; ++frame) {
-                rawPeakLeft = std::max(rawPeakLeft, std::abs(inputChunk[frame * 2]));
-                rawPeakRight = std::max(rawPeakRight, std::abs(inputChunk[frame * 2 + 1]));
+                const float left = inputChunk[frame * 2];
+                const float right = inputChunk[frame * 2 + 1];
+                rawPeakLeft = std::max(rawPeakLeft, std::abs(left));
+                rawPeakRight = std::max(rawPeakRight, std::abs(right));
+                channelDiffSum += std::abs(left - right);
+                channelAbsSum += std::abs(left) + std::abs(right);
             }
             dsp::InputRouter::routeToInterleaved(inputChunk, frameCount, recordingSource_,
                                                  callbackScratch_.data(), recordingChannels_);
@@ -397,6 +410,15 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 captureOverrunCount_.fetch_add(1, std::memory_order_relaxed);
             }
             offset += frameCount;
+        }
+        const float channelDifference =
+            channelAbsSum > 0.0F ? channelDiffSum / channelAbsSum : 0.0F;
+        channelDifference_.store(channelDifference, std::memory_order_relaxed);
+        const bool hasSignal = std::max(rawPeakLeft, rawPeakRight) > kChannelProbePeakThreshold;
+        if (hasSignal && channelDifference < kChannelDuplicateThreshold) {
+            duplicatedChannelBlocks_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            duplicatedChannelBlocks_.store(0, std::memory_order_relaxed);
         }
         rawInputPeakLeft_.store(rawPeakLeft, std::memory_order_relaxed);
         rawInputPeakRight_.store(rawPeakRight, std::memory_order_relaxed);
@@ -470,6 +492,14 @@ float AudioEngine::rawInputPeakRight() const noexcept {
 
 float AudioEngine::routedPeak() const noexcept {
     return routedPeak_.load(std::memory_order_relaxed);
+}
+
+float AudioEngine::channelDifference() const noexcept {
+    return channelDifference_.load(std::memory_order_relaxed);
+}
+
+bool AudioEngine::channelDuplicationDetected() const noexcept {
+    return duplicatedChannelBlocks_.load(std::memory_order_relaxed) >= kDuplicatedBlocksToFail;
 }
 
 std::string AudioEngine::inputStreamDiagnostics() const {

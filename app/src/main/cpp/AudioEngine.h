@@ -20,6 +20,8 @@ namespace daw {
 
 static_assert(std::atomic<float>::is_always_lock_free,
               "Realtime input peak meters must use lock-free float atomics");
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+              "Realtime xrun/duplication counters must use lock-free atomics");
 
 class AudioEngine final : public oboe::AudioStreamDataCallback,
                           public oboe::AudioStreamErrorCallback {
@@ -38,6 +40,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] float rawInputPeakLeft() const noexcept;
     [[nodiscard]] float rawInputPeakRight() const noexcept;
     [[nodiscard]] float routedPeak() const noexcept;
+    [[nodiscard]] float channelDifference() const noexcept;
+    [[nodiscard]] bool channelDuplicationDetected() const noexcept;
     [[nodiscard]] std::string inputStreamDiagnostics() const;
     [[nodiscard]] std::string recordingError() const;
     [[nodiscard]] double estimatedLatencyMs();
@@ -55,6 +59,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     static constexpr std::size_t kMaxCallbackFrames = 4096;
     static constexpr std::size_t kCaptureCapacity = 1U << 20U;
     static constexpr std::size_t kPlaybackCapacity = 1U << 18U;
+    static constexpr float kChannelProbePeakThreshold = 0.003F;
+    static constexpr float kChannelDuplicateThreshold = 0.02F;
+    static constexpr std::uint64_t kDuplicatedBlocksToFail = 8U;
 
     bool startRecordingLocked(const std::string &filePath, dsp::InputSource source,
                               std::int32_t inputDeviceId);
@@ -92,6 +99,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> rawInputPeakLeft_{0.0F};
     std::atomic<float> rawInputPeakRight_{0.0F};
     std::atomic<float> routedPeak_{0.0F};
+    std::atomic<float> channelDifference_{0.0F};
+    std::atomic<std::uint64_t> duplicatedChannelBlocks_{0};
     std::atomic<std::uint64_t> captureOverrunCount_{0};
     std::atomic<std::uint64_t> playbackUnderrunCount_{0};
     std::atomic<float> manualLatencyOffsetMs_{0.0F};

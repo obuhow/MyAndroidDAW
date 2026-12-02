@@ -123,6 +123,21 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetRoutedPeak(JNIEnv *, jobject, jlon
     return 0.0F;
 }
 
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetChannelDifference(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->channelDifference();
+    return 0.0F;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeIsChannelDuplicationDetected(JNIEnv *, jobject,
+                                                                        jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->channelDuplicationDetected() ? JNI_TRUE : JNI_FALSE;
+    return JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetInputStreamDiagnostics(JNIEnv *env, jobject,
                                                                      jlong handle) {

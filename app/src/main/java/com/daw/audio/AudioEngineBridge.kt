@@ -25,6 +25,8 @@ object AudioEngineBridge {
     external fun nativeGetRawInputPeakLeft(handle: Long): Float
     external fun nativeGetRawInputPeakRight(handle: Long): Float
     external fun nativeGetRoutedPeak(handle: Long): Float
+    external fun nativeGetChannelDifference(handle: Long): Float
+    external fun nativeIsChannelDuplicationDetected(handle: Long): Boolean
     external fun nativeGetInputStreamDiagnostics(handle: Long): String
     external fun nativeGetRecordingError(handle: Long): String
     external fun nativeGetEstimatedLatencyMs(handle: Long): Double

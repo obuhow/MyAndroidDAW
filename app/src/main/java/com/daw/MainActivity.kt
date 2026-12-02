@@ -85,6 +85,8 @@ private fun AudioHarness() {
     var rawPeakLeft by remember { mutableFloatStateOf(0f) }
     var rawPeakRight by remember { mutableFloatStateOf(0f) }
     var routedPeak by remember { mutableFloatStateOf(0f) }
+    var channelDifference by remember { mutableFloatStateOf(0f) }
+    var channelDuplicationDetected by remember { mutableStateOf(false) }
     var streamDiagnostics by remember { mutableStateOf("Input stream not opened") }
     var latencyMs by remember { mutableFloatStateOf(0f) }
     var manualOffsetMs by remember { mutableFloatStateOf(0f) }
@@ -154,6 +156,9 @@ private fun AudioHarness() {
                         rawPeakLeft = AudioEngineBridge.nativeGetRawInputPeakLeft(engineHandle.longValue),
                         rawPeakRight = AudioEngineBridge.nativeGetRawInputPeakRight(engineHandle.longValue),
                         routedPeak = AudioEngineBridge.nativeGetRoutedPeak(engineHandle.longValue),
+                        channelDifference = AudioEngineBridge.nativeGetChannelDifference(engineHandle.longValue),
+                        channelDuplicationDetected =
+                            AudioEngineBridge.nativeIsChannelDuplicationDetected(engineHandle.longValue),
                         streamDiagnostics = AudioEngineBridge.nativeGetInputStreamDiagnostics(engineHandle.longValue),
                         latencyMs = AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle.longValue),
                         captureOverruns = AudioEngineBridge.nativeGetCaptureOverrunCount(engineHandle.longValue),
@@ -166,6 +171,8 @@ private fun AudioHarness() {
             rawPeakLeft = telemetry.rawPeakLeft.coerceIn(0f, 1f)
             rawPeakRight = telemetry.rawPeakRight.coerceIn(0f, 1f)
             routedPeak = telemetry.routedPeak.coerceIn(0f, 1f)
+            channelDifference = telemetry.channelDifference.coerceIn(0f, 1f)
+            channelDuplicationDetected = telemetry.channelDuplicationDetected
             streamDiagnostics = telemetry.streamDiagnostics
             latencyMs = telemetry.latencyMs.toFloat()
             captureOverruns = telemetry.captureOverruns
@@ -323,6 +330,15 @@ private fun AudioHarness() {
                 Text("Raw L (In 1): ${"%.3f".format(rawPeakLeft)}")
                 Text("Raw R (In 2): ${"%.3f".format(rawPeakRight)}")
                 Text("Recorded (Routed): ${"%.3f".format(routedPeak)}")
+                Text("L/R independence: ${"%.2f".format(channelDifference)} (0 = identical channels)")
+                if (channelDuplicationDetected) {
+                    Text(
+                        "WARNING: Android HAL is duplicating a mono capture into both L/R channels. " +
+                            "Mono In 1/2 isolation is unavailable on this route; do not trust this take.",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Text("Input stream: $streamDiagnostics", style = MaterialTheme.typography.bodySmall)
                 Text("Capture overruns: $captureOverruns · Playback underruns: $playbackUnderruns")
                 Text("Estimated Latency: ${"%.2f".format(latencyMs)} ms")
@@ -355,6 +371,8 @@ private data class EngineTelemetry(
     val rawPeakLeft: Float,
     val rawPeakRight: Float,
     val routedPeak: Float,
+    val channelDifference: Float,
+    val channelDuplicationDetected: Boolean,
     val streamDiagnostics: String,
     val latencyMs: Double,
     val captureOverruns: Long,

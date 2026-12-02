@@ -134,9 +134,14 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         closeInputStream();
         return false;
     }
-    if (inputStream_->getFormat() != oboe::AudioFormat::Float || actualSampleRate <= 0 ||
-        (inputMask != oboe::ChannelMask::Unspecified && inputMask != oboe::ChannelMask::Stereo)) {
-        recordingError_ = "Input stream format, channel mask, or sample rate is unsupported";
+    if (inputMask != oboe::ChannelMask::Stereo) {
+        recordingError_ = "Input channel mask is " + std::string(channelMaskName(inputMask)) +
+                          ", not Stereo; Mono In 1/2 isolation cannot be guaranteed";
+        closeInputStream();
+        return false;
+    }
+    if (inputStream_->getFormat() != oboe::AudioFormat::Float || actualSampleRate <= 0) {
+        recordingError_ = "Input stream format or sample rate is unsupported";
         closeInputStream();
         return false;
     }
@@ -320,7 +325,7 @@ oboe::Result AudioEngine::openInputStream(std::int32_t deviceId) {
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
         ->setSharingMode(oboe::SharingMode::Exclusive)
         ->setFormat(oboe::AudioFormat::Float)
-        ->setChannelCount(2)
+        ->setChannelMask(oboe::ChannelMask::Stereo)
         ->setDeviceId(deviceId)
         ->setInputPreset(oboe::InputPreset::Unprocessed)
         ->setDataCallback(this)

@@ -2,13 +2,13 @@
 
 - **Severity:** Major — нарушено требование M1 о раздельной записи входов
 - **Priority:** High
-- **Status:** Fixed — захват открывается через `InputPreset::VoiceRecognition` (P6); изоляция каналов подтверждена приёмочным тестом 2026-12-02 (утечка ниже −100 dBFS)
+- **Status:** Fixed — подтверждено 2026-12-02: изоляция каналов на сборке `f7afdb3` через `InputPreset::VoiceRecognition` (P6), утечка ниже −100 dBFS; см. [Test Run #002](../runs/test-run-m1-002.md)
 - **Блокирует:** M1 Definition of Done ([PRD §8](../../PRD.md), пункт 2) и FR-M1-02 — снято
 - **Found in:** `app-debug.apk`, ветка `ci/android-apk-build`, прогон [Test Run #001](../runs/test-run-m1-001.md), 2026-12-02
 - **Коммит проверенной ветки:** [`530e468b7ef3e15a71de65f892b4ae6bf9e0f41f`](https://github.com/obuhow/MyAndroidDAW/commit/530e468b7ef3e15a71de65f892b4ae6bf9e0f41f)
 - **Последний HIL-прогон:** ветка `fix/001-explicit-stereo-mask`, сборка по `f7afdb3` (P4–P7 + дефолт P6)
 - **Environment:** Xiaomi Pad 7 (HyperOS) + Focusrite Scarlett Solo 3rd Gen; точная версия Android и схема USB-подключения не указаны
-- **Связанные документы:** [Test Strategy](../../TEST_STRATEGY.md) · [HIL checklist](../../HIL_CHECKLIST.md) · [Test Run #001](../runs/test-run-m1-001.md)
+- **Связанные документы:** [Test Strategy](../../TEST_STRATEGY.md) · [HIL checklist](../../HIL_CHECKLIST.md) · [Test Run #001](../runs/test-run-m1-001.md) · [Test Run #002](../runs/test-run-m1-002.md)
 
 ## Описание
 

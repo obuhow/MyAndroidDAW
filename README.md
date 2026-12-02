@@ -1,6 +1,7 @@
 # MyAndroidDAW
 
 [![CI](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml/badge.svg)](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml)
+[![Allure Report](https://img.shields.io/badge/Allure-Test%20Report-brightgreen)](https://obuhow.github.io/MyAndroidDAW/)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Compose-purple)
 ![Platform](https://img.shields.io/badge/Platform-Android%2014%2B-green)
@@ -68,6 +69,7 @@ ctest --test-dir build --output-on-failure
 - [PRD — требования к продукту](docs/PRD.md)
 - [Архитектура и потоки данных](docs/ARCHITECTURE.md)
 - [Стратегия тестирования и Quality Gates](docs/TEST_STRATEGY.md)
+- [Онлайн-отчёт тестов (Allure Report)](https://obuhow.github.io/MyAndroidDAW/)
 - [HIL checklist — приёмка на Xiaomi Pad 7 + Scarlett Solo](docs/HIL_CHECKLIST.md)
 - [Test Run #002 — Targeted Retest BUG-001](docs/qa/runs/test-run-m1-002.md)
 - [Changelog](CHANGELOG.md)
@@ -79,4 +81,4 @@ ctest --test-dir build --output-on-failure
 
 План QA включает строгую сборку C++ (`-Werror`), GoogleTest/JUnit 5, ASan/UBSan, TSan, статический анализ и AI-ревью real-time audio diff. Аппаратная приёмка M1 выполняется на целевой связке Xiaomi Pad 7 + Focusrite Scarlett Solo 3rd Gen. Подробности — в [Test Strategy](docs/TEST_STRATEGY.md) и [HIL checklist](docs/HIL_CHECKLIST.md).
 
-**Allure Report:** _будущая ссылка/бейдж после настройки публикации на GitHub Pages._
+**Allure Report:** [онлайн-отчёт с историей прогонов](https://obuhow.github.io/MyAndroidDAW/) — публикуется в `gh-pages` после каждого push в `main`.

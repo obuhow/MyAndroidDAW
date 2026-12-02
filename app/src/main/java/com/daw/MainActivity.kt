@@ -79,6 +79,7 @@ private fun AudioHarness() {
         )
     }
     var selectedSource by remember { mutableIntStateOf(InputSource.MONO_IN_1.ordinal) }
+    var selectedProfile by remember { mutableIntStateOf(CaptureProfile.NATIVE_PCM.ordinal) }
     var availableInputs by remember { mutableStateOf(emptyList<AudioDeviceInfo>()) }
     var selectedDeviceId by remember { mutableIntStateOf(0) }
     var autoSelectUsbInput by remember { mutableStateOf(true) }
@@ -229,6 +230,22 @@ private fun AudioHarness() {
                     }
                 }
 
+                Text("Capture profile", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Change profile, then Stop + Record again. " +
+                        "L/R independence ≈ 1.0 with signal on ONE input = real stereo.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                CaptureProfile.entries.forEachIndexed { index, profile ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = selectedProfile == index,
+                            onClick = { selectedProfile = index },
+                        )
+                        Text(profile.label, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+
                 Text("Recording source", style = MaterialTheme.typography.titleMedium)
                 InputSource.entries.forEachIndexed { index, source ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -255,6 +272,7 @@ private fun AudioHarness() {
                                             takePath,
                                             source.nativeValue,
                                             deviceId,
+                                            CaptureProfile.entries[selectedProfile].nativeValue,
                                         )
                                         RecordingStartResult(
                                             started = started,
@@ -365,6 +383,13 @@ private fun AudioHarness() {
             }
         }
     }
+}
+
+enum class CaptureProfile(val nativeValue: Int, val label: String) {
+    NATIVE_PCM(0, "P0 · Native PCM→Float (no LowLatency forcing)"),
+    NATIVE_PCM_FAST(1, "P1 · Native PCM→Float + LowLatency/Exclusive"),
+    OPENSL_ES(2, "P2 · OpenSL ES fallback"),
+    LEGACY(3, "P3 · Legacy config (A/B control)"),
 }
 
 private data class EngineTelemetry(

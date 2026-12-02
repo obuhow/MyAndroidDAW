@@ -52,6 +52,34 @@ const char *channelMaskName(oboe::ChannelMask mask) noexcept {
         return "Other";
     }
 }
+
+const char *audioFormatName(oboe::AudioFormat format) noexcept {
+    switch (format) {
+    case oboe::AudioFormat::I16:
+        return "I16";
+    case oboe::AudioFormat::Float:
+        return "Float";
+    case oboe::AudioFormat::I24:
+        return "I24";
+    case oboe::AudioFormat::I32:
+        return "I32";
+    default:
+        return "Unspecified/Other";
+    }
+}
+
+const char *performanceModeName(oboe::PerformanceMode mode) noexcept {
+    switch (mode) {
+    case oboe::PerformanceMode::None:
+        return "None";
+    case oboe::PerformanceMode::PowerSaving:
+        return "PowerSaving";
+    case oboe::PerformanceMode::LowLatency:
+        return "LowLatency";
+    default:
+        return "Unspecified";
+    }
+}
 } // namespace
 
 AudioEngine::AudioEngine() = default;
@@ -63,9 +91,9 @@ AudioEngine::~AudioEngine() {
 }
 
 bool AudioEngine::startRecording(const std::string &filePath, dsp::InputSource source,
-                                 std::int32_t inputDeviceId) {
+                                 std::int32_t inputDeviceId, std::int32_t captureProfile) {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    return startRecordingLocked(filePath, source, inputDeviceId);
+    return startRecordingLocked(filePath, source, inputDeviceId, captureProfile);
 }
 
 void AudioEngine::stopRecording() {
@@ -84,7 +112,7 @@ void AudioEngine::stopPlayback() {
 }
 
 bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSource source,
-                                       std::int32_t inputDeviceId) {
+                                       std::int32_t inputDeviceId, std::int32_t captureProfile) {
     const std::int32_t requestedDeviceId = inputDeviceId == 0 ? oboe::kUnspecified : inputDeviceId;
     stopPlaybackLocked();
     stopRecordingLocked();
@@ -101,7 +129,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     captureOverrunCount_.store(0, std::memory_order_relaxed);
     inputStreamError_.store(false, std::memory_order_relaxed);
 
-    const oboe::Result openResult = openInputStream(requestedDeviceId);
+    const oboe::Result openResult = openInputStream(requestedDeviceId, captureProfile);
     if (openResult != oboe::Result::OK || !inputStream_) {
         recordingError_ = "Could not open input stream (Oboe result " +
                           std::to_string(static_cast<int>(openResult)) + ")";
@@ -123,7 +151,12 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         " · FramesPerBurst=" + std::to_string(actualFramesPerBurst) +
         " · ChannelMask=" + channelMaskName(inputMask) + " · ChannelConversion=" +
         (inputStream_->isChannelConversionAllowed() ? "Allowed" : "Forbidden") +
-        " · InputPreset=Generic";
+        " · FormatConversion=" +
+        (inputStream_->isFormatConversionAllowed() ? "Allowed" : "Forbidden") +
+        " · Format=" + audioFormatName(inputStream_->getFormat()) +
+        " · HardwareFormat=" + audioFormatName(inputStream_->getHardwareFormat()) +
+        " · PerformanceMode=" + performanceModeName(inputStream_->getPerformanceMode()) +
+        " · Profile=" + std::to_string(captureProfile) + " · InputPreset=Generic";
 
     if (actualChannels != 2) {
         recordingError_ = "Stream opened with " + std::to_string(actualChannels) +
@@ -138,7 +171,9 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         closeInputStream();
         return false;
     }
-    if (inputMask != oboe::ChannelMask::Stereo) {
+    // setChannelMask() is AAudio-only (Android 32+). OpenSL ES has no mask API,
+    // so for that backend the actual 2-channel count verified above is sufficient.
+    if (actualApi == oboe::AudioApi::AAudio && inputMask != oboe::ChannelMask::Stereo) {
         recordingError_ = "Input channel mask is " + std::string(channelMaskName(inputMask)) +
                           ", not Stereo; Mono In 1/2 isolation cannot be guaranteed";
         closeInputStream();
@@ -325,18 +360,45 @@ bool AudioEngine::waitForWorkerResult() {
     return workerSucceeded_;
 }
 
-oboe::Result AudioEngine::openInputStream(std::int32_t deviceId) {
+oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t captureProfile) {
     oboe::AudioStreamBuilder builder;
+    // Common: float callback, but let Oboe open the USB device's NATIVE PCM format
+    // and convert to float. This is the one configuration that can reach the real
+    // stereo HAL path instead of the legacy AudioFlinger mono-duplicated capture.
     builder.setDirection(oboe::Direction::Input)
-        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-        ->setSharingMode(oboe::SharingMode::Exclusive)
         ->setFormat(oboe::AudioFormat::Float)
-        ->setChannelMask(oboe::ChannelMask::Stereo)
+        ->setFormatConversionAllowed(true)
+        ->setSampleRate(48000)
         ->setChannelConversionAllowed(false)
         ->setDeviceId(deviceId)
         ->setInputPreset(oboe::InputPreset::Generic)
         ->setDataCallback(this)
         ->setErrorCallback(this);
+
+    switch (captureProfile) {
+    case 1: // Native PCM -> float, still request the low-latency/exclusive path.
+        builder.setSharingMode(oboe::SharingMode::Exclusive)
+            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+            ->setChannelMask(oboe::ChannelMask::Stereo);
+        break;
+    case 2: // Completely different backend. Channel-mask API is AAudio-only.
+        builder.setAudioApi(oboe::AudioApi::OpenSLES)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setPerformanceMode(oboe::PerformanceMode::None)
+            ->setChannelCount(2);
+        break;
+    case 3: // Previous build config, kept for A/B comparison on the same APK.
+        builder.setSharingMode(oboe::SharingMode::Exclusive)
+            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+            ->setFormatConversionAllowed(false)
+            ->setChannelMask(oboe::ChannelMask::Stereo);
+        break;
+    default: // 0: native PCM -> float without forcing LowLatency/Exclusive.
+        builder.setSharingMode(oboe::SharingMode::Shared)
+            ->setPerformanceMode(oboe::PerformanceMode::None)
+            ->setChannelMask(oboe::ChannelMask::Stereo);
+        break;
+    }
     return builder.openStream(inputStream_);
 }
 

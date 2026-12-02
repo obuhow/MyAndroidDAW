@@ -88,8 +88,45 @@
 Метрика `L/R independence` даёт однозначный HIL-сигнал: при сигнале только на одном
 входе и корректном стерео-тракте она близка к **1,0**, при дублировании HAL — к **0**.
 
-**Статус остаётся `Open`:** точная причина на уровне HAL/audio policy не подтверждена
-логами, а HIL-ретест после замены пресета не проведён. Если `Generic` не устранит
-дублирование, это ограничение конкретного Android-устройства/профиля USB, и приложение
-обязано явно блокировать изоляцию, а не подменять каналы (см. `docs/HIL_CHECKLIST.md`
-§2 и `docs/ARCHITECTURE.md` §4).
+**Статус остаётся `Open`.** HIL-ретест на сборке `07a64a3` (APK с `Generic`,
+`ChannelMask=Stereo`, `ChannelConversion=Forbidden` и lock-free детектором)
+**опроверг гипотезу о пресете**: скриншоты показывают
+`L/R independence: 0,00`, `Raw L == Raw R == Recorded == 0,020/0,019` и
+`WARNING: Android HAL is duplicating a mono capture into both L/R channels`.
+Каналы идентичны посемпльно, а не только по пику. Стрим: `Device ID=203`,
+`AAudio`, `Channels=2`, `48000`, **`SharingMode=Shared` при запрошенном
+`Exclusive`**, `FramesPerBurst=960`. Устройство в списке:
+`USB-Audio-ScarlettSoloUSB · ID203 · 2ch`.
+
+Падение `Exclusive → Shared` означает, что MMAP/FAST-путь AAudio недоступен и
+захват идёт через legacy AudioFlinger RecordThread, который открывает USB-карту
+в mono и дублирует канал в стерео **до** Oboe callback. Наиболее вероятный
+блокирующий фактор — `AudioFormat::Float` + `PerformanceMode::LowLatency` +
+`Exclusive`: заголовок Oboe явно предупреждает, что Float может помешать
+low-latency input path на legacy AAudio. Ни один из уже использованных рычагов
+(`setDeviceId`, явный Stereo mask, запрет channel conversion, `Generic`) не
+меняет решения HAL.
+
+### Следующий шаг: матрица профилей в одном APK (ветка `fix/001-explicit-stereo-mask`)
+
+Чтобы не слать по одной догадке за сборку, в UI добавлен выбор профиля захвата
+(`CaptureProfile`), все варианты используют `InputPreset::Generic` и float-callback,
+но по-разному открывают HAL:
+
+| Профиль | Конфигурация |
+|---|---|
+| `P0` | `setFormatConversionAllowed(true)` (Oboe откроет нативный PCM HAL → convert в float), `SharingMode=Shared`, `PerformanceMode=None` |
+| `P1` | то же + `Exclusive` + `LowLatency` + `ChannelMask::Stereo` |
+| `P2` | `setAudioApi(OpenSLES)` — полностью другой backend, `ChannelCount=2` |
+| `P3` | предыдущая конфигурация (Float, `LowLatency`, `Exclusive`, без format conversion) — A/B контроль |
+
+В диагностику добавлены `Format`, `HardwareFormat`, `FormatConversion`,
+`PerformanceMode`, `Profile`. Критерий остаётся прежним: при сигнале только на
+одном физическом входе `L/R independence ≈ 1,0` = настоящий стерео-канал,
+`≈ 0` + WARNING = HAL по-прежнему дублирует. Проверка маски ослаблена только
+для OpenSL ES (там нет API channel mask), фактические 2 канала проверяются всегда.
+
+Если все четыре профиля дадут `0,00`, это подтверждённое ограничение audio policy
+конкретного Xiaomi Pad 7 для данного USB-профиля; приложение обязано явно
+блокировать запись с обещанием изоляции, а не подменять каналы
+(см. `docs/HIL_CHECKLIST.md` §2 и `docs/ARCHITECTURE.md` §4).

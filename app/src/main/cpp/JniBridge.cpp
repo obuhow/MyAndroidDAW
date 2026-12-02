@@ -7,6 +7,10 @@
 #include <string>
 
 namespace {
+static_assert(static_cast<int>(dsp::InputSource::MonoIn1) == 0);
+static_assert(static_cast<int>(dsp::InputSource::MonoIn2) == 1);
+static_assert(static_cast<int>(dsp::InputSource::StereoIn12) == 2);
+
 daw::AudioEngine *fromHandle(jlong handle) noexcept {
     return reinterpret_cast<daw::AudioEngine *>(static_cast<std::uintptr_t>(handle));
 }
@@ -40,7 +44,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeDes
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartRecording(
-    JNIEnv *env, jobject, jlong handle, jstring filePath, jint inputSource) {
+    JNIEnv *env, jobject, jlong handle, jstring filePath, jint inputSource, jint inputDeviceId) {
     auto *engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
@@ -63,17 +67,11 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
         default:
             return JNI_FALSE;
         }
-        return engine->startRecording(path, source) ? JNI_TRUE : JNI_FALSE;
+        return engine->startRecording(path, source, inputDeviceId) ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
         engine->stopRecording();
         return JNI_FALSE;
     }
-}
-
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetInputDeviceId(
-    JNIEnv *, jobject, jlong handle, jint deviceId) {
-    if (auto *engine = fromHandle(handle))
-        engine->setInputDeviceId(deviceId);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -105,10 +103,43 @@ Java_com_daw_audio_AudioEngineBridge_nativeStopPlayback(JNIEnv *, jobject, jlong
 }
 
 extern "C" JNIEXPORT jfloat JNICALL
-Java_com_daw_audio_AudioEngineBridge_nativeGetInputPeak(JNIEnv *, jobject, jlong handle) {
+Java_com_daw_audio_AudioEngineBridge_nativeGetRawInputPeakLeft(JNIEnv *, jobject, jlong handle) {
     if (auto *engine = fromHandle(handle))
-        return engine->inputPeak();
+        return engine->rawInputPeakLeft();
     return 0.0F;
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetRawInputPeakRight(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->rawInputPeakRight();
+    return 0.0F;
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetRoutedPeak(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->routedPeak();
+    return 0.0F;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetInputStreamDiagnostics(JNIEnv *env, jobject,
+                                                                     jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        const std::string diagnostics = engine->inputStreamDiagnostics();
+        return env->NewStringUTF(diagnostics.c_str());
+    }
+    return env->NewStringUTF("Audio engine unavailable");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetRecordingError(JNIEnv *env, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        const std::string error = engine->recordingError();
+        return env->NewStringUTF(error.c_str());
+    }
+    return env->NewStringUTF("Audio engine unavailable");
 }
 
 extern "C" JNIEXPORT jdouble JNICALL

@@ -25,6 +25,25 @@
 - **Инварианты сигнала:** конечные входные векторы не порождают `NaN`/`Inf`; выход не превышает документированные границы/ceiling, кроме явно оговорённых тестов исходного необработанного сигнала; отсутствие незаявленного клиппинга.
 - Новые DSP-модули получают детерминированные тесты на граничные параметры, silence, impulse, sine и длительный прогон до подключения к аудиодвижку.
 
+#### M4 — Дополнительные L1 тест-кейсы
+
+| Модуль | Тест-кейс | Ожидаемый результат |
+|---|---|---|
+| **PitchTracker** | Счистый синус 440.0 Гц (A4), 48 кГц, 2048 frames | `voiced=true, midiNote=69, centsDeviation≈0, confidence>0.95` |
+| **PitchTracker** | Синус 436.5 Гц (A4 -14¢) | `midiNote=69, centsDeviation≈-14` |
+| **PitchTracker** | Синус 466.16 Гц (A#4) | `midiNote=70, centsDeviation≈0` |
+| **PitchTracker** | Silence / белый шум | `voiced=false, confidence<0.3` |
+| **DynamicBiquadEQ** | Синус 1 кГц, threshold -20 дБ, ratio 4:1, depth -6 дБ, сигнал -10 дБ | Gain reduction ≈ -6 дБ (full depth), attack/release timing matches coeffs |
+| **DynamicBiquadEQ** | Тот же сигнал, уровень -30 дБ (ниже threshold) | Gain reduction = 0 дБ (unity) |
+| **SidechainUnmasker** | Vocal: синус 1 кГц пульсирующий (gate), Synth: розовый шум | Synth gain reduction следует за vocal envelope; в паузах reduction → 0 дБ |
+| **SidechainUnmasker** | Static Carve mode: заданные форманты → проверка коэффициентов Biquad | Коэффициенты совпадают с расчётными по частоте/Q/gain |
+| **SmartReverb** | Dry impulse → wet output: проверка HPF 500 Гц / LPF 6 кГц на wet | Wet spectrum: -24 дБ/окт ниже 500 Гц и выше 6 кГц относительно mid-band |
+| **SmartReverb** | Dry continuous signal + ducking: vocal present → wet gain reduced | Wet gain reduction = configured depth; release time matches spec |
+| **OverdubEngine** | autoOffsetFrames=1200, manualOffsetMs=2.5, sampleRate=48000 | `totalOffsetFrames = 1200 + round(2.5*48) = 1320` |
+| **OverdubEngine** | autoAvailable=false, manualOffsetMs=-1.0 | `totalOffsetFrames = 0 + round(-1.0*48) = -48` |
+| **FftAnalyzer** | LTAS на белом шуме 48 кГц, 4096 FFT | Плоское среднее ≈ -3 дБФС (white noise power), нет NaN |
+| **FftAnalyzer** | Детекция пика на 200 Гц (бубнёж) в синтетическом спектре | `problemZones.boom_150_300 = true` |
+
 ### L2. Sanitizers & Static Analysis
 
 - Отдельные конфигурации **ASan + UBSan** и **TSan**; выполнять тестовый набор под каждым sanitizer, а не только собирать бинарники.

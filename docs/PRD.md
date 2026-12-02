@@ -110,6 +110,21 @@
 
 ### M1 — Audio Core
 
+### M4 — Smart Mixing, Vocal Assistant & Overdubbing
+
+Подробная инженерная спецификация: [docs/M4_SMART_MIXING.md](M4_SMART_MIXING.md).
+
+**Ключевые возможности M4:**
+- **Full-Duplex Overdubbing:** одновременная запись новой дорожки с воспроизведением существующих и метрономом только в монитор.
+- **Latency Compensation:** автоматическая оценка через `Oboe::getTimestamp()` + ручная поправка в мс.
+- **Spectral Analysis (FFT/LTAS) & Dynamic EQ:** Radix-2 FFT в `core-dsp`, детекция проблемных зон вокала, `DynamicBiquadEQ`.
+- **Vocal–Synth Unmasking:** Static Carve (зеркальные вырезы) + Sidechain Dynamic EQ (управление эквалайзером синтезатора огибающей вокала).
+- **Vocal Pitch Tracker:** YIN/MPM алгоритм → MIDI нота + cents deviation + confidence; Piano Roll визуализация в Compose.
+- **Smart Reverb:** Abbey Road Trick (HPF/LPF на wet), Pre-delay, Ducking Reverb (сайдчейн).
+- **Author Style Presets:** составной JSON-пресет (Dynamic EQ + Unmasking + Smart Reverb) с factory пресетами.
+
+### M2 — Timeline & Rhythm
+
 Срез считается готовым, когда:
 
 1. Android-приложение открывает Oboe input/output на Xiaomi Pad 7 с подключённой Scarlett Solo через штатный UAC2 стек, без собственного драйвера.

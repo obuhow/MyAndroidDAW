@@ -41,6 +41,17 @@ flowchart LR
 - [ ] Свои C++ DSP-эффекты: Parametric EQ, Compressor, Reverb, мастер-Limiter
 - [ ] График АЧХ, JSON-пресеты и оффлайн-миксдаун
 
+### M4: Smart Mixing, Vocal Assistant & Overdubbing
+
+- [ ] Full-Duplex Overdubbing: запись с воспроизведением дорожек и метрономом только в монитор
+- [ ] Latency Compensation: авто-оценка через `Oboe::getTimestamp()` + ручная поправка в мс
+- [ ] Spectral Analysis: Radix-2 FFT (2048/4096), LTAS, детекция проблемных зон вокала
+- [ ] Dynamic EQ: Biquad + envelope detector для частотно-селективной компрессии
+- [ ] Vocal–Synth Unmasking: Static Carve + Sidechain Dynamic EQ режимы
+- [ ] Vocal Pitch Tracker: YIN/MPM → MIDI + cents, Piano Roll визуализация в Compose
+- [ ] Smart Reverb: Abbey Road Trick (HPF/LPF на wet), Pre-delay, Ducking Reverb
+- [ ] Author Style Presets: составной JSON (Dynamic EQ + Unmasking + Smart Reverb)
+
 ## Запуск тестов `core-dsp` локально
 
 Модуль `core-dsp` не требует Android SDK — достаточно CMake 3.22+ и компилятора с поддержкой C++20:
@@ -57,6 +68,7 @@ ctest --test-dir build --output-on-failure
 - [Архитектура и потоки данных](docs/ARCHITECTURE.md)
 - [Стратегия тестирования и Quality Gates](docs/TEST_STRATEGY.md)
 - [HIL checklist — приёмка на Xiaomi Pad 7 + Scarlett Solo](docs/HIL_CHECKLIST.md)
+- [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)
 

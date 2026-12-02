@@ -1,4 +1,4 @@
-# Android DAW
+# MyAndroidDAW
 
 [![CI](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml/badge.svg)](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
@@ -69,6 +69,8 @@ ctest --test-dir build --output-on-failure
 - [Архитектура и потоки данных](docs/ARCHITECTURE.md)
 - [Стратегия тестирования и Quality Gates](docs/TEST_STRATEGY.md)
 - [HIL checklist — приёмка на Xiaomi Pad 7 + Scarlett Solo](docs/HIL_CHECKLIST.md)
+- [Test Run #002 — Targeted Retest BUG-001](docs/qa/runs/test-run-m1-002.md)
+- [Changelog](CHANGELOG.md)
 - [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)

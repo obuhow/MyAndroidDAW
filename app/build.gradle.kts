@@ -25,6 +25,7 @@ android {
                 arguments += listOf(
                     "-DCMAKE_CXX_STANDARD=20",
                     "-DCORE_DSP_BUILD_TESTS=OFF",
+                    "-DANDROID_STL=c++_shared",
                 )
             }
         }

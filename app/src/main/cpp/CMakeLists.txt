@@ -10,6 +10,19 @@ set(CORE_DSP_BUILD_TESTS OFF CACHE BOOL "Disable core-dsp tests in Android build
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../../core-dsp
              ${CMAKE_CURRENT_BINARY_DIR}/core-dsp)
 
+# Spec 004: the studio transport needs the sample-accurate metronome and the tempo grid.
+# Both live in core-dsp (src/Metronome.cpp and src/TempoGrid.cpp) and are compiled into
+# the android_daw::core_dsp target that is linked into daw_engine below. The check makes
+# the dependency explicit so a broken core-dsp configuration fails at configure time.
+get_target_property(core_dsp_sources core_dsp SOURCES)
+foreach(required_source Metronome.cpp TempoGrid.cpp)
+    if(NOT "${core_dsp_sources}" MATCHES "${required_source}")
+        message(FATAL_ERROR
+                "core-dsp must compile ${required_source}: the Spec 004 metronome "
+                "integration depends on it.")
+    endif()
+endforeach()
+
 find_package(oboe REQUIRED CONFIG)
 
 add_library(daw_engine SHARED AudioEngine.cpp JniBridge.cpp)

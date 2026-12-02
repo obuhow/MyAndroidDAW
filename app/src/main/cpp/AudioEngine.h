@@ -14,7 +14,9 @@
 #include <thread>
 
 #include "dsp/InputRouter.h"
+#include "dsp/Metronome.h"
 #include "dsp/RingBuffer.h"
+#include "dsp/TempoGrid.h"
 
 namespace daw {
 
@@ -22,6 +24,8 @@ static_assert(std::atomic<float>::is_always_lock_free,
               "Realtime input peak meters must use lock-free float atomics");
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
               "Realtime xrun/duplication counters must use lock-free atomics");
+static_assert(std::atomic<std::int64_t>::is_always_lock_free,
+              "Realtime transport playhead must use lock-free 64-bit atomics");
 
 class AudioEngine final : public oboe::AudioStreamDataCallback,
                           public oboe::AudioStreamErrorCallback {
@@ -38,6 +42,27 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void stopRecording();
     bool startPlayback(const std::string &filePath);
     void stopPlayback();
+
+    // --- Spec 004: studio transport -------------------------------------------------
+    // Starts the output stream even when no WAV take exists yet, so the metronome and
+    // the playhead are live from the first second of the session.
+    bool startTransport();
+    void stopTransport();
+    void rewindTransport();
+    void setMetronomeEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool isMetronomeEnabled() const noexcept;
+    void setBpm(double bpm);
+    [[nodiscard]] double bpm() const noexcept;
+    void setTimeSignature(int numerator, int denominator);
+    void setMetronomeGain(float gain) noexcept;
+    void setMasterGainDb(float gainDb) noexcept;
+    [[nodiscard]] std::int64_t playheadFrames() const noexcept;
+    [[nodiscard]] std::int64_t recordedFrames() const noexcept;
+    [[nodiscard]] std::array<std::int32_t, 3> barBeatTick() const;
+    [[nodiscard]] std::array<float, 2> masterPeaks() const noexcept;
+    [[nodiscard]] bool isTransportActive() const noexcept;
+    [[nodiscard]] bool hasOutputStreamError() const noexcept;
+
     [[nodiscard]] float rawInputPeakLeft() const noexcept;
     [[nodiscard]] float rawInputPeakRight() const noexcept;
     [[nodiscard]] float routedPeak() const noexcept;
@@ -64,6 +89,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     static constexpr float kChannelProbePeakThreshold = 0.003F;
     static constexpr float kChannelDuplicateThreshold = 0.02F;
     static constexpr std::uint64_t kDuplicatedBlocksToFail = 8U;
+    static constexpr std::int32_t kDefaultOutputSampleRate = 48000;
+    static constexpr float kMaxMasterGainDb = 12.0F;
 
     bool startRecordingLocked(const std::string &filePath, dsp::InputSource source,
                               std::int32_t inputDeviceId, std::int32_t captureProfile,
@@ -71,6 +98,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void stopRecordingLocked();
     bool startPlaybackLocked(const std::string &filePath);
     void stopPlaybackLocked();
+
+    // Spec 004 transport helpers. The transport owns the Oboe output stream: it carries
+    // the recorded take (when available) and the metronome click.
+    bool startTransportLocked(const std::string &filePath);
+    void stopTransportLocked();
+    void rewindTransportLocked();
+    void openTransportOutputLocked(std::int32_t sampleRate);
+
     void publishWorkerResult(bool succeeded) noexcept;
     bool waitForWorkerResult();
     oboe::Result openInputStream(std::int32_t deviceId, std::int32_t captureProfile);
@@ -91,7 +126,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     dsp::SpscRingBuffer<float> captureBuffer_{kCaptureCapacity};
     dsp::SpscRingBuffer<float> playbackBuffer_{kPlaybackCapacity};
+    // Separate scratch buffers: the input and the output callbacks may run on different
+    // threads at the same time (duplex capture + metronome monitoring).
     std::array<float, kMaxCallbackFrames * 2> callbackScratch_{};
+    std::array<float, kMaxCallbackFrames * 2> outputScratch_{};
 
     std::mutex workerMutex_;
     std::condition_variable workerCondition_;
@@ -114,11 +152,25 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::uint16_t> playbackChannels_{2};
     std::atomic<std::int32_t> playbackSampleRate_{0};
 
+    // Spec 004: realtime transport state. Every value below is exchanged with the audio
+    // thread through lock-free atomics only.
+    dsp::Metronome metronome_;
+    dsp::TempoGrid tempoGrid_{static_cast<double>(kDefaultOutputSampleRate), dsp::kDefaultBpm,
+                              dsp::TimeSignature{}};
+    std::atomic<std::int64_t> playheadFrames_{0};
+    std::atomic<std::int64_t> recordedFrames_{0};
+    std::atomic<bool> isPlaying_{false};
+    std::atomic<float> masterPeakLeft_{0.0F};
+    std::atomic<float> masterPeakRight_{0.0F};
+    std::atomic<float> masterGainLinear_{1.0F};
+
     dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;
     bool allowDuplicatedCapture_ = false;
     std::uint16_t recordingChannels_ = 1;
     std::string inputStreamDiagnostics_ = "Input stream not opened";
     std::string recordingError_;
+    // Path of the take that is currently loaded into the transport (control thread only).
+    std::string activePlaybackPath_;
 };
 
 } // namespace daw

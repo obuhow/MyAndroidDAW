@@ -4,7 +4,11 @@ project(android_daw_core_dsp VERSION 0.1.0 LANGUAGES CXX)
 
 option(CORE_DSP_BUILD_TESTS "Build core-dsp unit tests" OFF)
 
-add_library(core_dsp STATIC src/WavFile.cpp)
+add_library(core_dsp STATIC
+    src/WavFile.cpp
+    src/Mixer.cpp
+    src/OfflineMixdown.cpp
+)
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
 target_include_directories(core_dsp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -30,6 +34,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/RingBufferTest.cpp
         tests/InputRouterTest.cpp
         tests/WavFileTest.cpp
+        tests/MixerTest.cpp
+        tests/OfflineMixdownTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

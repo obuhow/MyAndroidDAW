@@ -27,8 +27,9 @@ flowchart LR
 - [x] Lock-free `SpscRingBuffer` (проверен под TSan)
 - [x] `InputRouter` для разделения входов Focusrite (Mono In 1, Mono In 2, Stereo)
 - [x] `WavWriter` / `WavReader` (24-bit PCM и 32-bit Float)
+- [x] Lock-free многодорожечный `Mixer` (Gain, Pan, Mute, Solo, Master Gain)
+- [x] `OfflineMixdown` — экспорт сырого микса из WAV-дорожек в стерео WAV (Pcm24 / Float32)
 - [ ] Android-модуль `app/` (Compose UI + JNI + Google Oboe) и компенсация задержки
-- [ ] Базовый микшер и экспорт сырого микса в WAV
 
 ### M2: Timeline & Rhythm
 

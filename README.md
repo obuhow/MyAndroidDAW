@@ -68,6 +68,7 @@ ctest --test-dir build --output-on-failure
 
 - [PRD — требования к продукту](docs/PRD.md)
 - [Архитектура и потоки данных](docs/ARCHITECTURE.md)
+- [Дизайн интерфейса (UI/UX)](docs/UI_DESIGN.md)
 - [Стратегия тестирования и Quality Gates](docs/TEST_STRATEGY.md)
 - [Онлайн-отчёт тестов (Allure Report)](https://obuhow.github.io/MyAndroidDAW/)
 - [HIL checklist — приёмка на Xiaomi Pad 7 + Scarlett Solo](docs/HIL_CHECKLIST.md)

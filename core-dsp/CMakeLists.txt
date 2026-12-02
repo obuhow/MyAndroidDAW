@@ -8,6 +8,8 @@ add_library(core_dsp STATIC
     src/WavFile.cpp
     src/Mixer.cpp
     src/OfflineMixdown.cpp
+    src/TempoGrid.cpp
+    src/Metronome.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -36,6 +38,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/WavFileTest.cpp
         tests/MixerTest.cpp
         tests/OfflineMixdownTest.cpp
+        tests/TempoGridTest.cpp
+        tests/MetronomeTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

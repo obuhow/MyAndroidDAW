@@ -34,7 +34,7 @@ flowchart LR
 
 ### M2: Timeline & Rhythm
 
-- [ ] Сэмпл-точный метроном в C++ и сетка BPM
+- [x] Сэмпл-точный метроном в C++ и сетка BPM
 - [ ] Отображение волн, перемещение и обрезка клипов на Compose Canvas
 - [ ] Сохранение и загрузка проектов (JSON + WAV)
 
@@ -75,6 +75,7 @@ ctest --test-dir build --output-on-failure
 - [Test Run #002 — Targeted Retest BUG-001](docs/qa/runs/test-run-m1-002.md)
 - [Changelog](CHANGELOG.md)
 - [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
+- [Spec 003 — Sample-Accurate Metronome & BPM Grid](docs/specs/003-metronome-bpm-grid.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)
 

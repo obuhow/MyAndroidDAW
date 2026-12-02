@@ -10,7 +10,7 @@ Generate three values for each Android build: the existing `versionName` and `ve
 
 `Build: v0.1.0 (1) · 2026-12-02T12:34:56Z · fd2555d`
 
-Gradle should use `GITHUB_SHA` when available (so Actions APKs identify their source revision), otherwise resolve the local Git HEAD; use `unknown` only if neither source is available. The timestamp is generated during Gradle configuration/build in UTC. Keep the existing Android version values unchanged for this diagnostic patch.
+The Android job should set `BUILD_GIT_SHA` to the PR head SHA for pull-request builds or `github.sha` for push builds. Gradle should prefer `BUILD_GIT_SHA`, then `GITHUB_SHA`, then local Git HEAD; use `unknown` only if none is available. The timestamp is generated during Gradle configuration/build in UTC. Keep the existing Android version values unchanged for this diagnostic patch.
 
 ## Alternatives considered
 
@@ -20,7 +20,7 @@ Gradle should use `GITHUB_SHA` when available (so Actions APKs identify their so
 
 ## Scope and constraints
 
-- Modify only Gradle build metadata and the Compose harness UI.
+- Modify Gradle build metadata, the Android build-job environment, and the Compose harness UI.
 - Do not change audio engine behavior, permissions, or routing.
 - Keep the label small and unobtrusive; place it alongside existing take/build diagnostics.
 - Render UTC timestamp exactly as generated; do not format it with device-local timezone.
@@ -29,7 +29,7 @@ Gradle should use `GITHUB_SHA` when available (so Actions APKs identify their so
 
 - Confirm generated metadata is present in the debug BuildConfig and displayed by the Compose screen.
 - Run the GitHub Actions `Android debug APK` job and verify it uploads `app-debug-apk`.
-- Read the displayed version, timestamp, and SHA from the APK on the target device to identify the installed build.
+- Read the displayed version, timestamp, and SHA from the APK on the target device; verify the SHA matches the PR head or pushed commit that produced it.
 - Local APK compilation may be unavailable if the Android SDK is absent; the Android CI job is the build gate.
 
 ## Known limitation

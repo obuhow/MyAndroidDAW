@@ -42,6 +42,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] float routedPeak() const noexcept;
     [[nodiscard]] float channelDifference() const noexcept;
     [[nodiscard]] bool channelDuplicationDetected() const noexcept;
+    [[nodiscard]] static float channelIndependenceSelfTest() noexcept;
     [[nodiscard]] std::string inputStreamDiagnostics() const;
     [[nodiscard]] std::string recordingError() const;
     [[nodiscard]] double estimatedLatencyMs();

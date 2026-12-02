@@ -13,6 +13,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -60,6 +62,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @androidx.compose.runtime.Composable
 private fun AudioHarness() {
     val context = LocalContext.current
@@ -257,7 +260,10 @@ private fun AudioHarness() {
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Button(
                         enabled = hasPermission && !recording && !busy,
                         onClick = {
@@ -349,6 +355,17 @@ private fun AudioHarness() {
                 Text("Raw R (In 2): ${"%.3f".format(rawPeakRight)}")
                 Text("Recorded (Routed): ${"%.3f".format(routedPeak)}")
                 Text("L/R independence: ${"%.2f".format(channelDifference)} (0 = identical channels)")
+                Text(
+                    "Detector self-test (synthetic stereo): ${
+                        "%.2f".format(AudioEngineBridge.nativeGetDetectorSelfTest())
+                    } · expected 0.88",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Control: feed DIFFERENT tones to In 1 and In 2. " +
+                        "Real stereo gives ≈1.0 even with both inputs active.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 if (channelDuplicationDetected) {
                     Text(
                         "WARNING: Android HAL is duplicating a mono capture into both L/R channels. " +
@@ -357,7 +374,10 @@ private fun AudioHarness() {
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                Text("Input stream: $streamDiagnostics", style = MaterialTheme.typography.bodySmall)
+                Text("Input stream:", style = MaterialTheme.typography.bodySmall)
+                streamDiagnostics.split(" · ").forEach { part ->
+                    Text("  $part", style = MaterialTheme.typography.bodySmall)
+                }
                 Text("Capture overruns: $captureOverruns · Playback underruns: $playbackUnderruns")
                 Text("Estimated Latency: ${"%.2f".format(latencyMs)} ms")
                 Text("Manual latency offset: ${"%.1f".format(manualOffsetMs)} ms")
@@ -388,7 +408,7 @@ private fun AudioHarness() {
 enum class CaptureProfile(val nativeValue: Int, val label: String) {
     NATIVE_PCM(0, "P0 · Native PCM→Float (no LowLatency forcing)"),
     NATIVE_PCM_FAST(1, "P1 · Native PCM→Float + LowLatency/Exclusive"),
-    OPENSL_ES(2, "P2 · OpenSL ES fallback"),
+    OPENSL_ES(2, "P2 · OpenSL ES (deprecated / often silent on Android 14+)"),
     LEGACY(3, "P3 · Legacy config (A/B control)"),
 }
 

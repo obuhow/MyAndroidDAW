@@ -80,6 +80,29 @@ const char *performanceModeName(oboe::PerformanceMode mode) noexcept {
         return "Unspecified";
     }
 }
+
+struct ChannelIndependenceSums {
+    float diffSum = 0.0F;
+    float absSum = 0.0F;
+};
+
+// Single source of truth for the L/R metric: the realtime callback AND the
+// in-app self-test both go through these two functions.
+ChannelIndependenceSums accumulateChannelIndependence(const float *interleaved,
+                                                      std::size_t frames) noexcept {
+    ChannelIndependenceSums sums{};
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const float left = interleaved[frame * 2];
+        const float right = interleaved[frame * 2 + 1];
+        sums.diffSum += std::abs(left - right);
+        sums.absSum += std::abs(left) + std::abs(right);
+    }
+    return sums;
+}
+
+float channelIndependence(ChannelIndependenceSums sums) noexcept {
+    return sums.absSum > 0.0F ? sums.diffSum / sums.absSum : 0.0F;
+}
 } // namespace
 
 AudioEngine::AudioEngine() = default;
@@ -448,19 +471,17 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         float rawPeakLeft = 0.0F;
         float rawPeakRight = 0.0F;
         float routedPeak = 0.0F;
-        float channelDiffSum = 0.0F;
-        float channelAbsSum = 0.0F;
+        ChannelIndependenceSums channelSums{};
         while (offset < totalFrames) {
             const std::size_t frameCount = std::min(kMaxCallbackFrames, totalFrames - offset);
             const float *inputChunk = input + offset * 2;
             for (std::size_t frame = 0; frame < frameCount; ++frame) {
-                const float left = inputChunk[frame * 2];
-                const float right = inputChunk[frame * 2 + 1];
-                rawPeakLeft = std::max(rawPeakLeft, std::abs(left));
-                rawPeakRight = std::max(rawPeakRight, std::abs(right));
-                channelDiffSum += std::abs(left - right);
-                channelAbsSum += std::abs(left) + std::abs(right);
+                rawPeakLeft = std::max(rawPeakLeft, std::abs(inputChunk[frame * 2]));
+                rawPeakRight = std::max(rawPeakRight, std::abs(inputChunk[frame * 2 + 1]));
             }
+            const auto chunkSums = accumulateChannelIndependence(inputChunk, frameCount);
+            channelSums.diffSum += chunkSums.diffSum;
+            channelSums.absSum += chunkSums.absSum;
             dsp::InputRouter::routeToInterleaved(inputChunk, frameCount, recordingSource_,
                                                  callbackScratch_.data(), recordingChannels_);
             const std::size_t sampleCount = frameCount * recordingChannels_;
@@ -473,8 +494,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             }
             offset += frameCount;
         }
-        const float channelDifference =
-            channelAbsSum > 0.0F ? channelDiffSum / channelAbsSum : 0.0F;
+        const float channelDifference = channelIndependence(channelSums);
         channelDifference_.store(channelDifference, std::memory_order_relaxed);
         const bool hasSignal = std::max(rawPeakLeft, rawPeakRight) > kChannelProbePeakThreshold;
         if (hasSignal && channelDifference < kChannelDuplicateThreshold) {
@@ -562,6 +582,12 @@ float AudioEngine::channelDifference() const noexcept {
 
 bool AudioEngine::channelDuplicationDetected() const noexcept {
     return duplicatedChannelBlocks_.load(std::memory_order_relaxed) >= kDuplicatedBlocksToFail;
+}
+
+float AudioEngine::channelIndependenceSelfTest() noexcept {
+    constexpr std::array<float, 8> kStereoProbe{0.5F, -0.5F, 0.25F, 0.75F, -0.8F, 0.2F, 0.0F, 1.0F};
+    return channelIndependence(
+        accumulateChannelIndependence(kStereoProbe.data(), kStereoProbe.size() / 2));
 }
 
 std::string AudioEngine::inputStreamDiagnostics() const {

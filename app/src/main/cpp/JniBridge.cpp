@@ -132,6 +132,11 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetChannelDifference(JNIEnv *, jobjec
     return 0.0F;
 }
 
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetDetectorSelfTest(JNIEnv *, jobject) {
+    return daw::AudioEngine::channelIndependenceSelfTest();
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsChannelDuplicationDetected(JNIEnv *, jobject,
                                                                         jlong handle) {

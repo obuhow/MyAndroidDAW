@@ -55,5 +55,13 @@ ctest --test-dir build --output-on-failure
 
 - [PRD — требования к продукту](docs/PRD.md)
 - [Архитектура и потоки данных](docs/ARCHITECTURE.md)
+- [Стратегия тестирования и Quality Gates](docs/TEST_STRATEGY.md)
+- [HIL checklist — приёмка на Xiaomi Pad 7 + Scarlett Solo](docs/HIL_CHECKLIST.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)
+
+## QA & Quality Gates
+
+План QA включает строгую сборку C++ (`-Werror`), GoogleTest/JUnit 5, ASan/UBSan, TSan, статический анализ и AI-ревью real-time audio diff. Аппаратная приёмка M1 выполняется на целевой связке Xiaomi Pad 7 + Focusrite Scarlett Solo 3rd Gen. Подробности — в [Test Strategy](docs/TEST_STRATEGY.md) и [HIL checklist](docs/HIL_CHECKLIST.md).
+
+**Allure Report:** _будущая ссылка/бейдж после настройки публикации на GitHub Pages._

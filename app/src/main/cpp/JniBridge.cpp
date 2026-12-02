@@ -44,7 +44,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeDes
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartRecording(
-    JNIEnv *env, jobject, jlong handle, jstring filePath, jint inputSource, jint inputDeviceId) {
+    JNIEnv *env, jobject, jlong handle, jstring filePath, jint inputSource, jint inputDeviceId,
+    jint captureProfile, jboolean allowDuplicatedCapture) {
     auto *engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
@@ -67,7 +68,10 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
         default:
             return JNI_FALSE;
         }
-        return engine->startRecording(path, source, inputDeviceId) ? JNI_TRUE : JNI_FALSE;
+        return engine->startRecording(path, source, inputDeviceId, captureProfile,
+                                      allowDuplicatedCapture == JNI_TRUE)
+                   ? JNI_TRUE
+                   : JNI_FALSE;
     } catch (...) {
         engine->stopRecording();
         return JNI_FALSE;
@@ -121,6 +125,26 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetRoutedPeak(JNIEnv *, jobject, jlon
     if (auto *engine = fromHandle(handle))
         return engine->routedPeak();
     return 0.0F;
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetChannelDifference(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->channelDifference();
+    return 0.0F;
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetDetectorSelfTest(JNIEnv *, jobject) {
+    return daw::AudioEngine::channelIndependenceSelfTest();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeIsChannelDuplicationDetected(JNIEnv *, jobject,
+                                                                        jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->channelDuplicationDetected() ? JNI_TRUE : JNI_FALSE;
+    return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

@@ -79,7 +79,11 @@ private fun AudioHarness() {
     var selectedSource by remember { mutableIntStateOf(InputSource.MONO_IN_1.ordinal) }
     var availableInputs by remember { mutableStateOf(emptyList<AudioDeviceInfo>()) }
     var selectedDeviceId by remember { mutableIntStateOf(0) }
-    var peak by remember { mutableFloatStateOf(0f) }
+    var autoSelectUsbInput by remember { mutableStateOf(true) }
+    var rawPeakLeft by remember { mutableFloatStateOf(0f) }
+    var rawPeakRight by remember { mutableFloatStateOf(0f) }
+    var routedPeak by remember { mutableFloatStateOf(0f) }
+    var streamDiagnostics by remember { mutableStateOf("Input stream not opened") }
     var latencyMs by remember { mutableFloatStateOf(0f) }
     var manualOffsetMs by remember { mutableFloatStateOf(0f) }
     var captureOverruns by remember { mutableLongStateOf(0L) }
@@ -119,9 +123,16 @@ private fun AudioHarness() {
             availableInputs = devices
             if (selectedDeviceId != 0 && devices.none { it.id == selectedDeviceId }) {
                 selectedDeviceId = 0
+                autoSelectUsbInput = true
                 if (recording) {
                     status = "Input disconnected; recording stopped. Reconnect and press Record to reopen the stream."
                 }
+            }
+            if (selectedDeviceId == 0 && autoSelectUsbInput) {
+                selectedDeviceId = devices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }?.id ?: 0
             }
         }
         val callback = object : AudioDeviceCallback() {
@@ -138,7 +149,10 @@ private fun AudioHarness() {
             val telemetry = withContext(Dispatchers.IO) {
                 synchronized(engineControlLock) {
                     EngineTelemetry(
-                        peak = AudioEngineBridge.nativeGetInputPeak(engineHandle.longValue),
+                        rawPeakLeft = AudioEngineBridge.nativeGetRawInputPeakLeft(engineHandle.longValue),
+                        rawPeakRight = AudioEngineBridge.nativeGetRawInputPeakRight(engineHandle.longValue),
+                        routedPeak = AudioEngineBridge.nativeGetRoutedPeak(engineHandle.longValue),
+                        streamDiagnostics = AudioEngineBridge.nativeGetInputStreamDiagnostics(engineHandle.longValue),
                         latencyMs = AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle.longValue),
                         captureOverruns = AudioEngineBridge.nativeGetCaptureOverrunCount(engineHandle.longValue),
                         playbackUnderruns = AudioEngineBridge.nativeGetPlaybackUnderrunCount(engineHandle.longValue),
@@ -147,7 +161,10 @@ private fun AudioHarness() {
                     )
                 }
             }
-            peak = telemetry.peak.coerceIn(0f, 1f)
+            rawPeakLeft = telemetry.rawPeakLeft.coerceIn(0f, 1f)
+            rawPeakRight = telemetry.rawPeakRight.coerceIn(0f, 1f)
+            routedPeak = telemetry.routedPeak.coerceIn(0f, 1f)
+            streamDiagnostics = telemetry.streamDiagnostics
             latencyMs = telemetry.latencyMs.toFloat()
             captureOverruns = telemetry.captureOverruns
             playbackUnderruns = telemetry.playbackUnderruns
@@ -179,7 +196,13 @@ private fun AudioHarness() {
 
                 Text("Input device", style = MaterialTheme.typography.titleMedium)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = selectedDeviceId == 0, onClick = { selectedDeviceId = 0 })
+                    RadioButton(
+                        selected = selectedDeviceId == 0,
+                        onClick = {
+                            selectedDeviceId = 0
+                            autoSelectUsbInput = false
+                        },
+                    )
                     Text("System default")
                 }
                 availableInputs.forEach { device ->
@@ -188,7 +211,10 @@ private fun AudioHarness() {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(
                             selected = selectedDeviceId == device.id,
-                            onClick = { selectedDeviceId = device.id },
+                            onClick = {
+                                selectedDeviceId = device.id
+                                autoSelectUsbInput = false
+                            },
                         )
                         Text("${device.productName} · ID ${device.id}${if (channels.isNotEmpty()) " · $channels" else ""}")
                     }
@@ -213,18 +239,30 @@ private fun AudioHarness() {
                             val deviceId = selectedDeviceId
                             busy = true
                             scope.launch {
-                                val started = withContext(Dispatchers.IO) {
+                                val result = withContext(Dispatchers.IO) {
                                     synchronized(engineControlLock) {
-                                        AudioEngineBridge.nativeSetInputDeviceId(
-                                            engineHandle.longValue, deviceId,
+                                        val started = AudioEngineBridge.nativeStartRecording(
+                                            engineHandle.longValue,
+                                            takePath,
+                                            source.nativeValue,
+                                            deviceId,
                                         )
-                                        AudioEngineBridge.nativeStartRecording(
-                                            engineHandle.longValue, takePath, source.nativeValue,
+                                        RecordingStartResult(
+                                            started = started,
+                                            error = if (started) "" else
+                                                AudioEngineBridge.nativeGetRecordingError(engineHandle.longValue),
+                                            diagnostics = AudioEngineBridge.nativeGetInputStreamDiagnostics(
+                                                engineHandle.longValue,
+                                            ),
                                         )
                                     }
                                 }
-                                recording = started
-                                status = if (started) "Recording to $takePath" else "Could not open the selected input; reconnect and retry"
+                                recording = result.started
+                                streamDiagnostics = result.diagnostics
+                                status = if (result.started) "Recording to $takePath" else
+                                    result.error.ifBlank {
+                                        "Could not open the selected input; reconnect and retry"
+                                    }
                                 busy = false
                             }
                         },
@@ -280,7 +318,10 @@ private fun AudioHarness() {
                     ) { Text("Stop playback") }
                 }
 
-                Text("Input peak: ${"%.3f".format(peak)}")
+                Text("Raw L (In 1): ${"%.3f".format(rawPeakLeft)}")
+                Text("Raw R (In 2): ${"%.3f".format(rawPeakRight)}")
+                Text("Recorded (Routed): ${"%.3f".format(routedPeak)}")
+                Text("Input stream: $streamDiagnostics", style = MaterialTheme.typography.bodySmall)
                 Text("Capture overruns: $captureOverruns · Playback underruns: $playbackUnderruns")
                 Text("Estimated Latency: ${"%.2f".format(latencyMs)} ms")
                 Text("Manual latency offset: ${"%.1f".format(manualOffsetMs)} ms")
@@ -302,10 +343,19 @@ private fun AudioHarness() {
 }
 
 private data class EngineTelemetry(
-    val peak: Float,
+    val rawPeakLeft: Float,
+    val rawPeakRight: Float,
+    val routedPeak: Float,
+    val streamDiagnostics: String,
     val latencyMs: Double,
     val captureOverruns: Long,
     val playbackUnderruns: Long,
     val recordingActive: Boolean,
     val playbackActive: Boolean,
+)
+
+private data class RecordingStartResult(
+    val started: Boolean,
+    val error: String,
+    val diagnostics: String,
 )

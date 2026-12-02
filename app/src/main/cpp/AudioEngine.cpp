@@ -189,8 +189,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         hardwareChannels > 0 ? std::to_string(hardwareChannels) : "n/a";
     inputStreamDiagnostics_ =
         "Device ID=" + std::to_string(actualDeviceId) + " · API=" + audioApiName(actualApi) +
-        " · Source=" + inputSourceName(source) +
-        " · Channels=" + std::to_string(actualChannels) +
+        " · Source=" + inputSourceName(source) + " · Channels=" + std::to_string(actualChannels) +
         " · HardwareChannels=" + hardwareChannelsText +
         " · SampleRate=" + std::to_string(actualSampleRate) +
         " · SharingMode=" + sharingModeName(actualSharingMode) +
@@ -235,8 +234,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         }
         if (hardwareChannels > 0 && hardwareChannels < actualChannels) {
             recordingError_ = "Hardware delivers " + std::to_string(hardwareChannels) +
-                              " channel(s) while Oboe reports " +
-                              std::to_string(actualChannels) +
+                              " channel(s) while Oboe reports " + std::to_string(actualChannels) +
                               "; Android HAL is duplicating the capture instead of "
                               "providing independent input channels";
             closeInputStream();
@@ -648,8 +646,7 @@ std::string AudioEngine::inputStreamDiagnostics() const {
 
 std::string AudioEngine::recordingError() const {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    if (recordingFailure_.load(std::memory_order_acquire) ==
-        RecordingFailure::ChannelDuplication) {
+    if (recordingFailure_.load(std::memory_order_acquire) == RecordingFailure::ChannelDuplication) {
         return "Recording blocked: Android HAL delivers identical L/R samples, so Mono In 1/2 "
                "cannot be isolated. The invalid take was discarded.";
     }

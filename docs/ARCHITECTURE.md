@@ -119,9 +119,74 @@ UI хранит пользовательскую поправку в милли�
 
 Если timestamp недоступен/ошибочен, используется нулевая автоматическая оценка с явным состоянием `unavailable`; пользовательская поправка остаётся применимой. Калибровочные значения должны быть привязаны к конкретному устройству/route и сбрасываться при смене конфигурации.
 
+## 5.3 Full-Duplex Overdubbing Scheme (M4)
+
+Для записи дублей (overdubbing) требуется одновременный capture + playback с метрономом:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         Oboe Duplex Engine                                  │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  INPUT CALLBACK (capture thread)                  OUTPUT CALLBACK (playback)│
+│  ─────────────────────────────────                ─────────────────────────  │
+│  • Oboe delivers interleaved stereo               • Pulls playback track   │
+│  • InputRouter → selected channel                 •   buffers (pre-mixed   │
+│    (Mono In 1 / 2 / Stereo)                       •   by Disk worker)      │
+│  • Writes to capture SPSC queue                   • Mixer: sums tracks     │
+│  • NO metronome, NO file I/O                      • Adds metronome click   │
+│                                                   •   (generated in C++    │
+│                                                   •   on exact sample      │
+│                                                   •   frames from M2)      │
+│                                                   • DSP chain (EQ/Comp/    │
+│                                                   •   Reverb/Limiter)      │
+│                                                   • Writes to output device│
+│                                                   • METRONOME ONLY HERE    │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Ключевые моменты:**
+- Capture и playback callbacks могут исполняться в разных потоках/контекстах backend'а — архитектура не предполагает их синхронного вызова.
+- Синхронизация через общий `engineFramePosition` (монотонный счётчик frames в output callback) и `captureFramePosition` из `getTimestamp()`.
+- `OverdubEngine` (M4, `core-dsp`) инкапсулирует логику микширования playback + метронома в output callback и компенсации задержки при коммите take.
+- Disk worker читает существующие клипы заранее (read-ahead) и кладёт в playback SPSC queues; output callback только суммирует готовые буферы.
+
 ## 6. Спецификация `core-dsp`
 
 Общие условия: C++20, standalone CMake, include/source API без Android headers и Oboe types; никакая функция realtime processing не выделяет память. Buffers и state создаются/инициализируются заранее. Parameter updates вычисляются вне аудиопотока и передаются завершёнными snapshots. Unit tests используют детерминированные PCM vectors и GoogleTest на Linux x86_64.
+
+### 6.5 M4 Modules (планируемые)
+
+#### 6.5.1 OverdubEngine — Full-Duplex Overdubbing & Metronome
+- Управляет одновременным capture/playback: input callback → capture queue; output callback → микширование существующих дорожек + метроном + DSP цепь.
+- Метроном генерируется в C++ на точных sample frames (из M2) и попадает **только в output mix**, не в записываемый WAV.
+- Latency compensation: автоматическое смещение через `Oboe::getTimestamp(CLOCK_MONOTONIC)` + ручная поправка в мс → итоговый `totalOffsetFrames` применяется к позиции записи клипа.
+- Все буферы (capture queue, playback track buffers, click ring buffer) предвыделяются; real-time callback только bounded arithmetic.
+
+#### 6.5.2 FftAnalyzer — Radix-2 FFT / LTAS
+- Итеративный Radix-2 Cooley-Tukey (in-place, bit-reversal), размеры 2048/4096, Hann/Blackman-Harris окно.
+- Работает в **оффлайн/фоновом режиме** (worker thread), не в real-time callback.
+- Выдаёт LTAS (Long-Term Average Spectrum) в dB, спектрограмму для UI, детекцию проблемных зон (бубнёж 150–300 Гц, резонансы 500–1000 Гц, сибилянты 6–9 кГц) и формант голоса.
+
+#### 6.5.3 DynamicBiquadEQ — Частотно-селективная динамика
+- Каскад Biquad-фильтров (TDF-II) + детектор огибающей (peak/RMS) на полосу.
+- Параметры: frequency, Q, threshold, ratio, attack, release, depth (max reduction/gain).
+- Real-time safe: коэффициенты и envelope coeffs рассчитываются на control thread; callback — только state update.
+
+#### 6.5.4 SidechainUnmasker — Vocal–Synth Unmasking
+- **Static Carve**: автоматическое создание зеркальных статических вырезов на дорожке синтезатора по формантам вокала (LTAS → peaks → Parametric EQ bands).
+- **Sidechain Dynamic EQ**: огибающая вокала (EnvelopeFollower) управляет `DynamicBiquadEQ` на синтезаторе — прижатие конфликтующих частот во время фразы, восстановление в паузах.
+- Оба режима конфигурируются через JSON-пресет стиля.
+
+#### 6.5.5 PitchTracker — Vocal Pitch Tracking (YIN / MPM)
+- Чистый C++20: YIN (cumulative mean normalized difference) или MPM (NSDF + parabolic interpolation).
+- Блок 2048 сэмплов, hop 512 @ 48 кГц → ~93 обновления/сек.
+- Конвертация $f_0$ → MIDI note + cents deviation: $\text{MIDI} = 69 + 12 \cdot \log_2(f_0 / 440)$.
+- Confidence measure для фильтрации ложных срабатываний; результаты для UI Piano Roll.
+
+#### 6.5.6 SmartReverb — Современная реверберация с Ducking
+- Расширяет M3 FDN Reverb: Abbey Road Trick (HPF 400–600 Гц, LPF 5–8 кГц на wet), Pre-delay 15–40 мс, Ducking Reverb (sidechain от dry вокала → gain reduction на wet хвосте).
+- Все параметры в составе Author Style Preset JSON.
 
 ### 6.1 Parametric EQ
 

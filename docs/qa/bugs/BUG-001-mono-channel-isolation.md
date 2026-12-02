@@ -2,9 +2,11 @@
 
 - **Severity:** Major — нарушено требование M1 о раздельной записи входов
 - **Priority:** High
-- **Status:** Fixed (fail-closed), HIL retest pending
+- **Status:** Open — fail-closed mitigation shipped; причина ниже уровня приложения
+- **Блокирует:** M1 Definition of Done ([PRD §8](../../PRD.md), пункт 2) и FR-M1-02
 - **Found in:** `app-debug.apk`, ветка `ci/android-apk-build`, прогон [Test Run #001](../runs/test-run-m1-001.md), 2026-12-02
 - **Коммит проверенной ветки:** [`530e468b7ef3e15a71de65f892b4ae6bf9e0f41f`](https://github.com/obuhow/MyAndroidDAW/commit/530e468b7ef3e15a71de65f892b4ae6bf9e0f41f)
+- **Последний HIL-прогон:** ветка `fix/001-explicit-stereo-mask`, `fee2d90` (fail-closed + `Record anyway (diagnostic)`)
 - **Environment:** Xiaomi Pad 7 (HyperOS) + Focusrite Scarlett Solo 3rd Gen; точная версия Android и схема USB-подключения не указаны
 - **Связанные документы:** [Test Strategy](../../TEST_STRATEGY.md) · [HIL checklist](../../HIL_CHECKLIST.md) · [Test Run #001](../runs/test-run-m1-001.md)
 
@@ -256,9 +258,83 @@ override.
 HAL отдаёт одинаковые L/R, приложение по-прежнему не может восстановить
 потерянный канал.
 
-**Что остаётся проверить на HIL:** повторить оба mono-теста с **разными**
-тонами на входах. Если после фикса HAL всё ещё дублирует, приложение без
-диагностического override должно заблокировать запись и удалить take; если
-independence близка к 1,0 — запись должна пройти и содержать только выбранный
-вход. До этого ретеста статус остаётся «Fixed (fail-closed), HIL retest
-pending».
+### HIL-ретест сборки `fee2d90`
+
+- Override работает: при включённом `Record anyway (diagnostic)` запись не
+  останавливается, статус показывает
+  `Recording to ... (diagnostic duplicate override enabled)`, предупреждение
+  честно сообщает, что take не channel-isolated.
+- Дублирование сохраняется при `DuplicateOverride=Allowed` и на всех режимах:
+  `Raw L == Raw R`, `L/R independence=0,00`, self-test `0,88`.
+- Диагностика открытого потока: `AAudio`, `Channels=2`, `HardwareChannels=2`,
+  `ChannelMask=Stereo`, `48000`, `SharingMode=Shared`, `FramesPerBurst=960`,
+  `Format=Float`, `HardwareFormat=I24`, `ChannelConversion=Forbidden`,
+  `InputPreset=Generic`, `PerformanceMode=None`.
+- Наблюдение вне BUG-001: в тех же прогонах playback останавливается с
+  `Playback stopped by an audio error`, underruns ≈ 323–1135 при capture
+  overruns = 0. Оформлять отдельным дефектом, на изоляцию каналов не влияет.
+
+Вывод: fail-closed и диагностический override работают как заявлено, но
+**изоляция каналов не исправлена**. Причина не в `InputRouter`, не в channel
+mask, не в input preset, не в формате и не в выборе backend.
+
+## Гипотеза с потенциалом: mono → stereo expansion в USB HAL
+
+Просмотр AOSP `hardware/libhardware/modules/usbaudio/audio_hal.c` даёт механизм,
+который в точности объясняет наблюдаемое: `L == R` при `Channels=2` и
+`HardwareChannels=2`.
+
+1. HAL открывает input stream с `in->hal_channel_count`, полученным из
+   запрошенной маски (у нас — stereo → 2), и сообщает это AudioFlinger.
+2. Для ALSA он берёт **фактическое** число каналов устройства:
+   `in->config.channels = profile_get_closest_channel_count(...)`.
+3. В `in_read()` сравниваются `num_device_channels` (что реально отдаёт ALSA) и
+   `num_req_channels` (что обещано AudioFlinger). При расхождении вызывается
+   `adjust_channels(...)`.
+4. `adjust_channels()` при `in=1, out=2` идёт в `expand_channels()` →
+   макрос `EXPAND_MONO_TO_MULTI`, который **копирует единственный канал во все
+   выходные** (`system/media/audio_utils/channels.cpp`).
+
+То есть если планшетный kernel/HAL видит у Scarlett **один** capture-канал,
+Android штатно «расширяет» его в стерео дублированием — ровно наш симптом.
+Приложение в этом случае физически не может получить второй канал: данных о нём
+нет ни в одном буфере выше HAL.
+
+Альтернативная ветка: устройство действительно отдаёт по USB одинаковые L/R
+(например, из-за выбранного alt-setting или режима class-compliant на Android).
+Обе ветки проверяются дешёвыми внешними тестами и обе означают, что фикса в
+коде приложения нет.
+
+### Решающие проверки (в порядке стоимости)
+
+1. **Что видит kernel планшета** (одна команда, ничего не пересобирать):
+   `adb shell cat /proc/asound/card*/stream0` при подключённой Scarlett, плюс
+   `adb shell cat /proc/asound/cards` и
+   `adb shell cat /sys/kernel/debug/usb/devices` (если доступен root/eng).
+   Смотреть `Capture: ... Channels: N` для Scarlett.
+   - `Channels: 2` → устройство/kernel отдают стерео, дублирование происходит
+     выше (HAL/AudioFlinger) → ветка B.
+   - `Channels: 1` → HAL расширяет mono в stereo → ветка A, причина найдена.
+2. **Что делает Android во время дублированной записи:**
+   `adb shell dumpsys media.audio_flinger` и `adb shell dumpsys audio`.
+   Смотреть channel count у RecordThread и у потока HAL, наличие
+   resampler/downmix и подключённых input-эффектов (AEC/NS/AGC, вендорные
+   эффекты HyperOS). Аналогия: на Windows «Audio Enhancements» даёт тот же
+   симптом — stereo-источник записывается как одинаковая mono-копия.
+3. **Ground truth по самому интерфейсу** (исключает и процедуру теста):
+   подключить ту же Scarlett к PC/Mac, подать **разные** тоны (например 440 Гц
+   на XLR и 1000 Гц на Inst) и записать стерео (`arecord -D hw:... -c 2` или
+   любой DAW). Разные каналы → устройство исправно, проблема в Android-хосте;
+   одинаковые → интерфейс/кабель/режим, и приложение тут ни при чём.
+
+### Решение по статусу
+
+- Severity остаётся **Major**, Priority **High**: дефект нарушает FR-M1-02 и
+  блокирует пункт 2 M1 DoD, но благодаря fail-closed не портит данные молча.
+- В техдолг **пока не переводится**: остались две проверяемые гипотезы с
+  дешёвыми решающими тестами (1 и 3 выше). Перевод в tech debt оправдан только
+  после них и только с зафиксированной причиной уровня платформы.
+- Если проверки подтвердят ветку A/B, приложение-Oboe-фикса не существует:
+  остаётся либо документированное ограничение платформы (с waiver на пункт 2
+  M1 DoD), либо отдельный проект доступа к USB/ALSA в обход AudioFlinger, что
+  противоречит [ADR-001](../../adr/001-oboe-over-custom-usb-driver.md).

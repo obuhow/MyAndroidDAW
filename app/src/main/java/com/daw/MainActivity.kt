@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -31,6 +31,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -196,69 +197,48 @@ private fun AudioHarness() {
     MaterialTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(
-                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text("Android DAW · Audio Core Test", style = MaterialTheme.typography.headlineSmall)
-                Text(if (hasPermission) "Microphone permission: granted" else "Microphone permission: required")
+                Text("Android DAW · Audio Core Test · Build ${BuildConfig.BUILD_GIT_SHA}", style = MaterialTheme.typography.titleMedium)
                 if (!hasPermission) {
                     TextButton(onClick = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }) {
                         Text("Grant microphone permission")
                     }
                 }
 
-                Text("Input device", style = MaterialTheme.typography.titleMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(
-                        selected = selectedDeviceId == 0,
-                        onClick = {
-                            selectedDeviceId = 0
-                            autoSelectUsbInput = false
-                        },
-                    )
-                    Text("System default")
-                }
-                availableInputs.forEach { device ->
-                    val channels = device.channelCounts.takeIf { it.isNotEmpty() }
-                        ?.joinToString(separator = ", ") { "$it ch" }.orEmpty()
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = selectedDeviceId == device.id,
-                            onClick = {
-                                selectedDeviceId = device.id
-                                autoSelectUsbInput = false
-                            },
-                        )
-                        Text("${device.productName} · ID ${device.id}${if (channels.isNotEmpty()) " · $channels" else ""}")
-                    }
-                }
-
-                Text("Capture profile", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Change profile, then Stop + Record again. " +
-                        "L/R independence ≈ 1.0 with signal on ONE input = real stereo.",
-                    style = MaterialTheme.typography.bodySmall,
+                    "Input device · " +
+                        if (selectedDeviceId == 0) "System default" else "ID $selectedDeviceId",
+                    style = MaterialTheme.typography.titleSmall,
                 )
-                CaptureProfile.entries.forEachIndexed { index, profile ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = selectedProfile == index,
-                            onClick = { selectedProfile = index },
-                        )
-                        Text(profile.label, style = MaterialTheme.typography.bodySmall)
-                    }
+                val deviceLabels = availableInputs.map { device ->
+                    val channels = device.channelCounts.takeIf { it.isNotEmpty() }
+                        ?.joinToString(",") { "$it" }.orEmpty()
+                    "${device.productName} #${device.id}${if (channels.isNotEmpty()) " ($channels ch)" else ""}"
                 }
+                val deviceItems = listOf("System default") + deviceLabels
+                RadioGrid(
+                    items = deviceItems,
+                    selectedIndex = availableInputs.indexOfFirst { it.id == selectedDeviceId }
+                        .let { if (it >= 0) it + 1 else 0 },
+                    onSelected = { idx ->
+                        selectedDeviceId = if (idx == 0) 0 else availableInputs[idx - 1].id
+                        autoSelectUsbInput = false
+                    },
+                )
 
-                Text("Recording source", style = MaterialTheme.typography.titleMedium)
-                InputSource.entries.forEachIndexed { index, source ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = selectedSource == index,
-                            onClick = { selectedSource = index },
-                        )
-                        Text(source.label)
-                    }
-                }
+                Text("Capture profile · Recording source", style = MaterialTheme.typography.titleSmall)
+                RadioGrid(
+                    items = CaptureProfile.entries.map { it.label },
+                    selectedIndex = selectedProfile,
+                    onSelected = { selectedProfile = it },
+                )
+                RadioGrid(
+                    items = InputSource.entries.map { it.label },
+                    selectedIndex = selectedSource,
+                    onSelected = { selectedSource = it },
+                )
 
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -351,36 +331,32 @@ private fun AudioHarness() {
                     ) { Text("Stop playback") }
                 }
 
-                Text("Raw L (In 1): ${"%.3f".format(rawPeakLeft)}")
-                Text("Raw R (In 2): ${"%.3f".format(rawPeakRight)}")
-                Text("Recorded (Routed): ${"%.3f".format(routedPeak)}")
-                Text("L/R independence: ${"%.2f".format(channelDifference)} (0 = identical channels)")
                 Text(
-                    "Detector self-test (synthetic stereo): ${
-                        "%.2f".format(AudioEngineBridge.nativeGetDetectorSelfTest())
-                    } · expected 0.88",
+                    "Raw L ${"%.3f".format(rawPeakLeft)} · Raw R ${"%.3f".format(rawPeakRight)} · " +
+                        "Routed ${"%.3f".format(routedPeak)} · " +
+                        "L/R independence ${"%.2f".format(channelDifference)} · " +
+                        "self-test ${
+                            "%.2f".format(AudioEngineBridge.nativeGetDetectorSelfTest())
+                        } (exp. 0.88)",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "Control: feed DIFFERENT tones to In 1 and In 2. " +
-                        "Real stereo gives ≈1.0 even with both inputs active.",
+                    "Feed DIFFERENT tones to In 1/In 2: real stereo gives ≈1.0 even with both active.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (channelDuplicationDetected) {
                     Text(
-                        "WARNING: Android HAL is duplicating a mono capture into both L/R channels. " +
-                            "Mono In 1/2 isolation is unavailable on this route; do not trust this take.",
+                        "WARNING: HAL duplicates mono into L/R — Mono In 1/2 isolation is unavailable.",
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                Text("Input stream:", style = MaterialTheme.typography.bodySmall)
-                streamDiagnostics.split(" · ").forEach { part ->
-                    Text("  $part", style = MaterialTheme.typography.bodySmall)
-                }
-                Text("Capture overruns: $captureOverruns · Playback underruns: $playbackUnderruns")
-                Text("Estimated Latency: ${"%.2f".format(latencyMs)} ms")
-                Text("Manual latency offset: ${"%.1f".format(manualOffsetMs)} ms")
+                Text(streamDiagnostics, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "Capture overruns $captureOverruns · Playback underruns $playbackUnderruns · " +
+                        "Latency ${"%.2f".format(latencyMs)} ms · Offset ${"%.1f".format(manualOffsetMs)} ms",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 Slider(
                     value = manualOffsetMs,
                     onValueChange = { value ->
@@ -389,27 +365,52 @@ private fun AudioHarness() {
                     },
                     valueRange = -50f..100f,
                 )
-                Text("−50 ms  ·  0 ms  ·  +100 ms")
-                Text("Status: $status", style = MaterialTheme.typography.bodyMedium)
-                Text("Take file: $takePath", style = MaterialTheme.typography.bodySmall)
+                Text("−50 ms  ·  0 ms  ·  +100 ms", style = MaterialTheme.typography.bodySmall)
+                Text("Status: $status", style = MaterialTheme.typography.bodySmall)
                 SelectionContainer {
                     Text(
-                        "Build: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · " +
+                        "$takePath · v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · " +
                             "${BuildConfig.BUILD_TIME_UTC} · ${BuildConfig.BUILD_GIT_SHA}",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RadioGrid(
+    items: List<String>,
+    selectedIndex: Int,
+    onSelected: (Int) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        items.withIndex().chunked(2).forEach { pair ->
+            Row(modifier = Modifier.fillMaxWidth()) {
+                pair.forEach { (index, label) ->
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = selectedIndex == index,
+                            onClick = { onSelected(index) },
+                        )
+                        Text(label, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                    }
+                }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
             }
         }
     }
 }
 
 enum class CaptureProfile(val nativeValue: Int, val label: String) {
-    NATIVE_PCM(0, "P0 · Native PCM→Float (no LowLatency forcing)"),
-    NATIVE_PCM_FAST(1, "P1 · Native PCM→Float + LowLatency/Exclusive"),
-    OPENSL_ES(2, "P2 · OpenSL ES (deprecated / often silent on Android 14+)"),
-    LEGACY(3, "P3 · Legacy config (A/B control)"),
+    NATIVE_PCM(0, "P0 · Native PCM"),
+    NATIVE_PCM_FAST(1, "P1 · Native PCM+Fast"),
+    OPENSL_ES(2, "P2 · OpenSL ES"),
+    LEGACY(3, "P3 · Legacy A/B"),
 }
 
 private data class EngineTelemetry(

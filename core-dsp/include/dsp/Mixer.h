@@ -26,30 +26,28 @@ struct TrackMixParams {
 };
 
 struct TrackBufferView {
-    const float* data = nullptr;
+    const float *data = nullptr;
     std::uint32_t channels = 1;
     std::size_t numFrames = 0;
 };
 
 class Mixer final {
- public:
+  public:
     Mixer() = default;
     ~Mixer() = default;
 
-    Mixer(const Mixer&) = delete;
-    Mixer& operator=(const Mixer&) = delete;
-    Mixer(Mixer&&) = delete;
-    Mixer& operator=(Mixer&&) = delete;
+    Mixer(const Mixer &) = delete;
+    Mixer &operator=(const Mixer &) = delete;
+    Mixer(Mixer &&) = delete;
+    Mixer &operator=(Mixer &&) = delete;
 
     void setMasterGain(float gain) noexcept;
 
-    void mixBlock(std::span<const TrackBufferView> tracks,
-                  std::span<const TrackMixParams> params,
-                  float* outStereoInterleaved,
-                  std::size_t numFrames) const noexcept;
+    void mixBlock(std::span<const TrackBufferView> tracks, std::span<const TrackMixParams> params,
+                  float *outStereoInterleaved, std::size_t numFrames) const noexcept;
 
- private:
+  private:
     float masterGain_ = 1.0f;
 };
 
-}  // namespace dsp
+} // namespace dsp

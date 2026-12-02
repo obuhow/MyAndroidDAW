@@ -18,45 +18,43 @@ inline std::pair<float, float> computePanGains(float pan) noexcept {
     return {leftGain, rightGain};
 }
 
-inline bool isFinite(float value) noexcept {
-    return std::isfinite(value);
-}
+inline bool isFinite(float value) noexcept { return std::isfinite(value); }
 
-inline float sanitize(float value) noexcept {
-    return isFinite(value) ? value : 0.0f;
-}
+inline float sanitize(float value) noexcept { return isFinite(value) ? value : 0.0f; }
 
-}  // namespace
+} // namespace
 
 void Mixer::setMasterGain(float gain) noexcept {
     masterGain_ = (gain >= 0.0f && isFinite(gain)) ? gain : 1.0f;
 }
 
 void Mixer::mixBlock(std::span<const TrackBufferView> tracks,
-                     std::span<const TrackMixParams> params,
-                     float* outStereoInterleaved,
+                     std::span<const TrackMixParams> params, float *outStereoInterleaved,
                      std::size_t numFrames) const noexcept {
-    if (tracks.size() != params.size() || tracks.size() > kMaxTracks ||
-        outStereoInterleaved == nullptr || numFrames == 0) {
+    if (outStereoInterleaved == nullptr || numFrames == 0) {
+        return;
+    }
+
+    std::fill_n(outStereoInterleaved, 2 * numFrames, 0.0f);
+
+    if (tracks.size() != params.size() || tracks.size() > kMaxTracks) {
         return;
     }
 
     bool anySolo = false;
-    for (const auto& p : params) {
+    for (const auto &p : params) {
         if (p.solo) {
             anySolo = true;
             break;
         }
     }
 
-    std::fill_n(outStereoInterleaved, 2 * numFrames, 0.0f);
-
     for (std::size_t trackIdx = 0; trackIdx < tracks.size(); ++trackIdx) {
-        const auto& track = tracks[trackIdx];
-        const auto& param = params[trackIdx];
+        const auto &track = tracks[trackIdx];
+        const auto &param = params[trackIdx];
 
-        if (track.data == nullptr || track.numFrames < numFrames ||
-            track.channels == 0 || track.channels > 2) {
+        if (track.data == nullptr || track.numFrames < numFrames || track.channels == 0 ||
+            track.channels > 2) {
             continue;
         }
 
@@ -71,8 +69,7 @@ void Mixer::mixBlock(std::span<const TrackBufferView> tracks,
             continue;
         }
 
-        const float trackGain =
-            (param.gain >= 0.0f && isFinite(param.gain)) ? param.gain : 0.0f;
+        const float trackGain = (param.gain >= 0.0f && isFinite(param.gain)) ? param.gain : 0.0f;
         if (trackGain == 0.0f) {
             continue;
         }
@@ -100,4 +97,4 @@ void Mixer::mixBlock(std::span<const TrackBufferView> tracks,
     }
 }
 
-}  // namespace dsp
+} // namespace dsp

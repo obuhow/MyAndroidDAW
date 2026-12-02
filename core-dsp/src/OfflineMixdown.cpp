@@ -16,21 +16,13 @@ struct TrackReader {
     TrackMixParams params;
     std::size_t totalFrames = 0;
     bool exhausted = false;
-
-    TrackReader() = default;
-    TrackReader(const TrackReader&) = delete;
-    TrackReader& operator=(const TrackReader&) = delete;
-    TrackReader(TrackReader&&) = default;
-    TrackReader& operator=(TrackReader&&) = default;
 };
 
-}  // namespace
+} // namespace
 
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
-                             const std::string& outputWavPath,
-                             WavFormat outputFormat,
-                             float masterGain,
-                             std::size_t blockSize) {
+                             const std::string &outputWavPath, WavFormat outputFormat,
+                             float masterGain, std::size_t blockSize) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -53,7 +45,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     std::uint32_t commonSampleRate = 0;
 
-    for (const auto& spec : tracks) {
+    for (const auto &spec : tracks) {
         auto tr = std::make_unique<TrackReader>();
         tr->params = spec.params;
 
@@ -65,9 +57,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         if (commonSampleRate == 0) {
             commonSampleRate = tr->reader.sampleRate();
         } else if (tr->reader.sampleRate() != commonSampleRate) {
-            result.error = "Sample rate mismatch: " + spec.wavPath +
-                           " has " + std::to_string(tr->reader.sampleRate()) +
-                           " Hz, expected " + std::to_string(commonSampleRate) + " Hz";
+            result.error = "Sample rate mismatch: " + spec.wavPath + " has " +
+                           std::to_string(tr->reader.sampleRate()) + " Hz, expected " +
+                           std::to_string(commonSampleRate) + " Hz";
             return result;
         }
 
@@ -76,7 +68,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     }
 
     std::size_t maxFrames = 0;
-    for (const auto& tr : readers) {
+    for (const auto &tr : readers) {
         maxFrames = std::max(maxFrames, tr->totalFrames);
     }
 
@@ -110,9 +102,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         const std::size_t framesThisBlock = std::min(blockSize, maxFrames - framesProcessed);
 
         for (std::size_t i = 0; i < readers.size(); ++i) {
-            auto& tr = readers[i];
-            auto& view = trackViews[i];
-            auto& buffer = trackBuffers[i];
+            auto &tr = readers[i];
+            auto &view = trackViews[i];
+            auto &buffer = trackBuffers[i];
 
             const std::size_t bufferFrames = tr->exhausted ? 0 : framesThisBlock;
             const std::size_t bufferSize = bufferFrames * tr->reader.channels();
@@ -129,8 +121,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             if (framesRead < framesThisBlock) {
                 const std::size_t padFrames = framesThisBlock - framesRead;
                 const std::size_t padSamples = padFrames * tr->reader.channels();
-                std::fill_n(buffer.data() + framesRead * tr->reader.channels(),
-                            padSamples, 0.0f);
+                std::fill_n(buffer.data() + framesRead * tr->reader.channels(), padSamples, 0.0f);
                 tr->exhausted = true;
             }
 
@@ -141,7 +132,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         std::vector<TrackMixParams> mixParams;
         mixParams.reserve(readers.size());
-        for (const auto& tr : readers) {
+        for (const auto &tr : readers) {
             mixParams.push_back(tr->params);
         }
 
@@ -175,4 +166,4 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     return result;
 }
 
-}  // namespace dsp
+} // namespace dsp

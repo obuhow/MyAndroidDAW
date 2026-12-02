@@ -15,7 +15,7 @@
 namespace {
 
 class TemporaryWavFile {
- public:
+  public:
     TemporaryWavFile() {
         static std::atomic<std::uint64_t> nextId{0};
         path_ = std::filesystem::temp_directory_path() /
@@ -29,30 +29,30 @@ class TemporaryWavFile {
         std::filesystem::remove(path_, error);
     }
 
-    const std::filesystem::path& path() const noexcept { return path_; }
+    const std::filesystem::path &path() const noexcept { return path_; }
     std::string pathString() const { return path_.string(); }
 
- private:
+  private:
     std::filesystem::path path_;
 };
 
-void writeMonoWav(const std::filesystem::path& path, std::uint32_t sampleRate,
-                  const std::vector<float>& samples, dsp::WavFormat format) {
+void writeMonoWav(const std::filesystem::path &path, std::uint32_t sampleRate,
+                  const std::vector<float> &samples, dsp::WavFormat format) {
     dsp::WavWriter writer;
     ASSERT_TRUE(writer.open(path, sampleRate, 1, format));
     ASSERT_TRUE(writer.writeFrames(samples.data(), samples.size()));
     ASSERT_TRUE(writer.close());
 }
 
-void writeStereoWav(const std::filesystem::path& path, std::uint32_t sampleRate,
-                    const std::vector<float>& samples, dsp::WavFormat format) {
+void writeStereoWav(const std::filesystem::path &path, std::uint32_t sampleRate,
+                    const std::vector<float> &samples, dsp::WavFormat format) {
     dsp::WavWriter writer;
     ASSERT_TRUE(writer.open(path, sampleRate, 2, format));
     ASSERT_TRUE(writer.writeFrames(samples.data(), samples.size() / 2));
     ASSERT_TRUE(writer.close());
 }
 
-std::vector<float> readWavAllFrames(const std::filesystem::path& path) {
+std::vector<float> readWavAllFrames(const std::filesystem::path &path) {
     dsp::WavReader reader;
     if (!reader.open(path)) {
         return {};
@@ -65,7 +65,7 @@ std::vector<float> readWavAllFrames(const std::filesystem::path& path) {
     return result;
 }
 
-void assertFramesNear(const std::vector<float>& expected, const std::vector<float>& actual,
+void assertFramesNear(const std::vector<float> &expected, const std::vector<float> &actual,
                       float eps = 1e-4f) {
     ASSERT_EQ(expected.size(), actual.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
@@ -73,7 +73,7 @@ void assertFramesNear(const std::vector<float>& expected, const std::vector<floa
     }
 }
 
-}  // namespace
+} // namespace
 
 TEST(OfflineMixdownTest, EmptyTrackListReturnsError) {
     TemporaryWavFile output;
@@ -95,9 +95,8 @@ TEST(OfflineMixdownTest, SampleRateMismatchReturnsError) {
     writeMonoWav(track1.path(), 44100, {0.5f, -0.5f}, dsp::WavFormat::Float32);
     writeMonoWav(track2.path(), 48000, {0.25f, -0.25f}, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}},
-        {track2.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}},
+                                                 {track2.pathString(), {1.0f, 0.0f, false, false}}};
 
     auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Pcm24);
 
@@ -115,14 +114,13 @@ TEST(OfflineMixdownTest, MonoPlusStereoDifferentLengthsPcm24) {
     std::vector<float> monoSamples = {0.5f, -0.25f, 0.125f, -0.125f};
     writeMonoWav(track1.path(), 48000, monoSamples, dsp::WavFormat::Pcm24);
 
-    std::vector<float> stereoSamples = {
-        0.25f, 0.25f,   -0.125f, -0.125f, 0.0625f, 0.0625f,
-        -0.03125f, -0.03125f, 0.015625f, 0.015625f, -0.0078125f, -0.0078125f};
+    std::vector<float> stereoSamples = {0.25f,     0.25f,     -0.125f,     -0.125f,
+                                        0.0625f,   0.0625f,   -0.03125f,   -0.03125f,
+                                        0.015625f, 0.015625f, -0.0078125f, -0.0078125f};
     writeStereoWav(track2.path(), 48000, stereoSamples, dsp::WavFormat::Pcm24);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}},
-        {track2.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}},
+                                                 {track2.pathString(), {1.0f, 0.0f, false, false}}};
 
     auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Pcm24, 1.0f, 2);
 
@@ -167,16 +165,16 @@ TEST(OfflineMixdownTest, MonoPlusStereoDifferentLengthsFloat32) {
     std::vector<float> monoSamples = {0.5f, -0.25f, 0.125f, -0.125f};
     writeMonoWav(track1.path(), 48000, monoSamples, dsp::WavFormat::Float32);
 
-    std::vector<float> stereoSamples = {
-        0.25f, 0.25f,   -0.125f, -0.125f, 0.0625f, 0.0625f,
-        -0.03125f, -0.03125f, 0.015625f, 0.015625f, -0.0078125f, -0.0078125f};
+    std::vector<float> stereoSamples = {0.25f,     0.25f,     -0.125f,     -0.125f,
+                                        0.0625f,   0.0625f,   -0.03125f,   -0.03125f,
+                                        0.015625f, 0.015625f, -0.0078125f, -0.0078125f};
     writeStereoWav(track2.path(), 48000, stereoSamples, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}},
-        {track2.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}},
+                                                 {track2.pathString(), {1.0f, 0.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
 
     EXPECT_TRUE(result.ok) << result.error;
     EXPECT_EQ(result.framesWritten, 6U);
@@ -202,11 +200,11 @@ TEST(OfflineMixdownTest, WithGainAndPan) {
     writeMonoWav(track1.path(), 48000, monoSamples, dsp::WavFormat::Float32);
     writeMonoWav(track2.path(), 48000, monoSamples, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {2.0f, -1.0f, false, false}},
-        {track2.pathString(), {1.0f, 1.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {2.0f, -1.0f, false, false}},
+                                                 {track2.pathString(), {1.0f, 1.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
 
     EXPECT_TRUE(result.ok) << result.error;
     EXPECT_EQ(result.framesWritten, 2U);
@@ -214,9 +212,9 @@ TEST(OfflineMixdownTest, WithGainAndPan) {
     auto outputSamples = readWavAllFrames(output.path());
     EXPECT_EQ(outputSamples.size(), 4U);
 
-    assertFramesNear(std::vector<float>{1.0f, 0.0f, 1.0f, 0.0f},
-                     std::vector<float>{outputSamples[0], outputSamples[1], outputSamples[2],
-                                        outputSamples[3]});
+    assertFramesNear(
+        std::vector<float>{1.0f, 0.5f, 1.0f, 0.5f},
+        std::vector<float>{outputSamples[0], outputSamples[1], outputSamples[2], outputSamples[3]});
 }
 
 TEST(OfflineMixdownTest, WithMuteAndSolo) {
@@ -230,12 +228,12 @@ TEST(OfflineMixdownTest, WithMuteAndSolo) {
     writeMonoWav(track2.path(), 48000, samples, dsp::WavFormat::Float32);
     writeMonoWav(track3.path(), 48000, samples, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, true}},
-        {track2.pathString(), {1.0f, 0.0f, true, false}},
-        {track3.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, true}},
+                                                 {track2.pathString(), {1.0f, 0.0f, true, false}},
+                                                 {track3.pathString(), {1.0f, 0.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
 
     EXPECT_TRUE(result.ok) << result.error;
     EXPECT_EQ(result.framesWritten, 2U);
@@ -255,10 +253,10 @@ TEST(OfflineMixdownTest, MasterGainApplied) {
     std::vector<float> samples = {1.0f, 1.0f};
     writeMonoWav(track1.path(), 48000, samples, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 0.5f, 2);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 0.5f, 2);
 
     EXPECT_TRUE(result.ok) << result.error;
 
@@ -275,10 +273,10 @@ TEST(OfflineMixdownTest, PeakLinearReported) {
     std::vector<float> samples = {0.5f, -0.75f, 0.25f, -1.0f};
     writeMonoWav(track1.path(), 48000, samples, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
 
     EXPECT_TRUE(result.ok) << result.error;
     const float centerGain = std::cos(3.14159265358979323846f / 4.0f);
@@ -304,10 +302,10 @@ TEST(OfflineMixdownTest, InvalidBlockSizeReturnsError) {
     std::vector<float> samples = {0.5f, 0.5f};
     writeMonoWav(track1.path(), 48000, samples, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 0);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 0);
 
     EXPECT_FALSE(result.ok);
     EXPECT_FALSE(result.error.empty());
@@ -320,10 +318,10 @@ TEST(OfflineMixdownTest, InvalidMasterGainReturnsError) {
     std::vector<float> samples = {0.5f, 0.5f};
     writeMonoWav(track1.path(), 48000, samples, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, -1.0f, 2);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, -1.0f, 2);
 
     EXPECT_FALSE(result.ok);
     EXPECT_FALSE(result.error.empty());
@@ -337,11 +335,11 @@ TEST(OfflineMixdownTest, AllTracksEmptyReturnsError) {
     writeMonoWav(track1.path(), 48000, {}, dsp::WavFormat::Float32);
     writeMonoWav(track2.path(), 48000, {}, dsp::WavFormat::Float32);
 
-    std::vector<dsp::MixdownTrackSpec> tracks = {
-        {track1.pathString(), {1.0f, 0.0f, false, false}},
-        {track2.pathString(), {1.0f, 0.0f, false, false}}};
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}},
+                                                 {track2.pathString(), {1.0f, 0.0f, false, false}}};
 
-    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
 
     EXPECT_FALSE(result.ok);
     EXPECT_FALSE(result.error.empty());

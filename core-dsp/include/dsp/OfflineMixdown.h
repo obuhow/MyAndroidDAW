@@ -21,9 +21,7 @@ struct MixdownResult {
 };
 
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
-                             const std::string& outputWavPath,
-                             WavFormat outputFormat,
-                             float masterGain = 1.0f,
-                             std::size_t blockSize = 1024);
+                             const std::string &outputWavPath, WavFormat outputFormat,
+                             float masterGain = 1.0f, std::size_t blockSize = 1024);
 
-}  // namespace dsp
+} // namespace dsp

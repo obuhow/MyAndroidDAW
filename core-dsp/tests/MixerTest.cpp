@@ -19,14 +19,14 @@ void assertNear(float expected, float actual, float eps = kEpsilon) {
     EXPECT_NEAR(expected, actual, eps);
 }
 
-void assertArrayNear(const float* expected, const float* actual, std::size_t count,
+void assertArrayNear(const float *expected, const float *actual, std::size_t count,
                      float eps = kEpsilon) {
     for (std::size_t i = 0; i < count; ++i) {
         EXPECT_NEAR(expected[i], actual[i], eps) << "at index " << i;
     }
 }
 
-}  // namespace
+} // namespace
 
 TEST(MixerTest, DefaultConstructorSetsMasterGainToOne) {
     dsp::Mixer mixer;
@@ -208,17 +208,17 @@ TEST(MixerTest, MonoTrackGainScaling) {
 
     dsp::TrackMixParams params{0.5f, 0.0f, false, false};
     const std::array<dsp::TrackBufferView, 1> views = {view};
-    const std::array<dsp::TrackMixParams, 1> paramArray = {params};
+    std::array<dsp::TrackMixParams, 1> paramArray = {params};
     mixer.mixBlock(views, paramArray, output.data(), 1);
-    const float expectedGain = std::cos(kPi / 4.0f) * 0.5f;
-    assertNear(expectedGain, output[0]);
-    assertNear(expectedGain, output[1]);
+    const float centerGain = std::cos(kPi / 4.0f);
+    assertNear(centerGain * 0.5f, output[0]);
+    assertNear(centerGain * 0.5f, output[1]);
 
-    params.gain = 2.0f;
+    paramArray[0].gain = 2.0f;
     output.fill(0.0f);
     mixer.mixBlock(views, paramArray, output.data(), 1);
-    assertNear(expectedGain * 2.0f, output[0]);
-    assertNear(expectedGain * 2.0f, output[1]);
+    assertNear(centerGain * 2.0f, output[0]);
+    assertNear(centerGain * 2.0f, output[1]);
 }
 
 TEST(MixerTest, StereoTrackUnityGainCenterPan) {
@@ -509,13 +509,13 @@ TEST(MixerTest, PanOutOfRangeClamped) {
 
     dsp::TrackMixParams params{1.0f, 2.0f, false, false};
     const std::array<dsp::TrackBufferView, 1> views = {view};
-    const std::array<dsp::TrackMixParams, 1> paramArray = {params};
+    std::array<dsp::TrackMixParams, 1> paramArray = {params};
     mixer.mixBlock(views, paramArray, output.data(), 1);
     assertNear(0.0f, output[0]);
     assertNear(1.0f * std::sin(kPi / 2.0f), output[1]);
 
     output.fill(0.0f);
-    params.pan = -2.0f;
+    paramArray[0].pan = -2.0f;
     mixer.mixBlock(views, paramArray, output.data(), 1);
     assertNear(1.0f, output[0]);
     assertNear(0.0f, output[1]);

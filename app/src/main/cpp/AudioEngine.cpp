@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <limits>
@@ -18,6 +19,18 @@ constexpr auto kWorkerSleep = std::chrono::milliseconds(2);
 
 std::uint16_t channelsFor(dsp::InputSource source) noexcept {
     return source == dsp::InputSource::StereoIn12 ? 2 : 1;
+}
+
+const char *inputSourceName(dsp::InputSource source) noexcept {
+    switch (source) {
+    case dsp::InputSource::MonoIn1:
+        return "MonoIn1";
+    case dsp::InputSource::MonoIn2:
+        return "MonoIn2";
+    case dsp::InputSource::StereoIn12:
+        return "StereoIn12";
+    }
+    return "Unknown";
 }
 
 const char *audioApiName(oboe::AudioApi api) noexcept {
@@ -44,6 +57,10 @@ const char *sharingModeName(oboe::SharingMode mode) noexcept {
 
 const char *channelMaskName(oboe::ChannelMask mask) noexcept {
     switch (mask) {
+    case oboe::ChannelMask::FrontLeft:
+        return "Mono/FrontLeft";
+    case oboe::ChannelMask::FrontRight:
+        return "FrontRight";
     case oboe::ChannelMask::Stereo:
         return "Stereo";
     case oboe::ChannelMask::Unspecified:
@@ -149,6 +166,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     inputStreamDiagnostics_ = "Input stream not opened";
     recordingSource_ = source;
     recordingChannels_ = channelsFor(source);
+    recordingFailure_.store(RecordingFailure::None, std::memory_order_relaxed);
     captureOverrunCount_.store(0, std::memory_order_relaxed);
     inputStreamError_.store(false, std::memory_order_relaxed);
 
@@ -166,9 +184,14 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     const oboe::AudioApi actualApi = inputStream_->getAudioApi();
     const oboe::SharingMode actualSharingMode = inputStream_->getSharingMode();
     const std::int32_t actualFramesPerBurst = inputStream_->getFramesPerBurst();
+    const std::int32_t hardwareChannels = inputStream_->getHardwareChannelCount();
+    const std::string hardwareChannelsText =
+        hardwareChannels > 0 ? std::to_string(hardwareChannels) : "n/a";
     inputStreamDiagnostics_ =
         "Device ID=" + std::to_string(actualDeviceId) + " · API=" + audioApiName(actualApi) +
+        " · Source=" + inputSourceName(source) +
         " · Channels=" + std::to_string(actualChannels) +
+        " · HardwareChannels=" + hardwareChannelsText +
         " · SampleRate=" + std::to_string(actualSampleRate) +
         " · SharingMode=" + sharingModeName(actualSharingMode) +
         " · FramesPerBurst=" + std::to_string(actualFramesPerBurst) +
@@ -183,7 +206,8 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
 
     if (actualChannels != 2) {
         recordingError_ = "Stream opened with " + std::to_string(actualChannels) +
-                          " channel(s) instead of 2 (Stereo USB required)";
+                          " channel(s) instead of 2 (Stereo USB required); "
+                          "per-input channel isolation cannot be guaranteed";
         closeInputStream();
         return false;
     }
@@ -194,18 +218,30 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         closeInputStream();
         return false;
     }
-    // setChannelMask() is AAudio-only (Android 32+). OpenSL ES has no mask API,
-    // so for that backend the actual 2-channel count verified above is sufficient.
-    if (actualApi == oboe::AudioApi::AAudio && inputMask != oboe::ChannelMask::Stereo) {
-        recordingError_ = "Input channel mask is " + std::string(channelMaskName(inputMask)) +
-                          ", not Stereo; Mono In 1/2 isolation cannot be guaranteed";
-        closeInputStream();
-        return false;
-    }
     if (inputStream_->getFormat() != oboe::AudioFormat::Float || actualSampleRate <= 0) {
         recordingError_ = "Input stream format or sample rate is unsupported";
         closeInputStream();
         return false;
+    }
+    if (actualApi == oboe::AudioApi::AAudio) {
+        // Mono In 1/2 are selected in software from the stereo USB pair. If the
+        // HAL cannot preserve a real stereo mask there is no way to recover the
+        // missing channel, so refuse the route instead of recording a duplicated one.
+        if (inputMask != oboe::ChannelMask::Stereo) {
+            recordingError_ = "Input channel mask is " + std::string(channelMaskName(inputMask)) +
+                              ", not Stereo; Mono In 1/2 isolation cannot be guaranteed";
+            closeInputStream();
+            return false;
+        }
+        if (hardwareChannels > 0 && hardwareChannels < actualChannels) {
+            recordingError_ = "Hardware delivers " + std::to_string(hardwareChannels) +
+                              " channel(s) while Oboe reports " +
+                              std::to_string(actualChannels) +
+                              "; Android HAL is duplicating the capture instead of "
+                              "providing independent input channels";
+            closeInputStream();
+            return false;
+        }
     }
 
     const auto sampleRate = static_cast<std::uint32_t>(actualSampleRate);
@@ -225,8 +261,9 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         }
 
         std::array<float, kWorkerChunkFrames * 2> buffer{};
-        while (recordingActive_.load(std::memory_order_acquire) ||
-               captureBuffer_.availableToRead() > 0) {
+        while ((recordingActive_.load(std::memory_order_acquire) ||
+                captureBuffer_.availableToRead() > 0) &&
+               recordingFailure_.load(std::memory_order_acquire) == RecordingFailure::None) {
             const std::size_t sampleCount = captureBuffer_.read(buffer.data(), buffer.size());
             if (sampleCount == 0) {
                 std::this_thread::sleep_for(kWorkerSleep);
@@ -239,6 +276,11 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
             }
         }
         static_cast<void>(writer.close());
+        if (recordingFailure_.load(std::memory_order_acquire) != RecordingFailure::None) {
+            // A failed capture must not leave a playable take behind: the WAV would
+            // contain the wrong input even though the UI reports an error.
+            static_cast<void>(std::remove(filePath.c_str()));
+        }
     });
     workerMode_ = WorkerMode::Recording;
 
@@ -386,8 +428,8 @@ bool AudioEngine::waitForWorkerResult() {
 oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t captureProfile) {
     oboe::AudioStreamBuilder builder;
     // Common: float callback, but let Oboe open the USB device's NATIVE PCM format
-    // and convert to float. This is the one configuration that can reach the real
-    // stereo HAL path instead of the legacy AudioFlinger mono-duplicated capture.
+    // and convert to float. A real stereo pair is required: Mono In 1/2 are selected
+    // from that pair in software, so a mono/downmixed HAL cannot provide isolation.
     builder.setDirection(oboe::Direction::Input)
         ->setFormat(oboe::AudioFormat::Float)
         ->setFormatConversionAllowed(true)
@@ -398,28 +440,29 @@ oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t ca
         ->setDataCallback(this)
         ->setErrorCallback(this);
 
-    switch (captureProfile) {
-    case 1: // Native PCM -> float, still request the low-latency/exclusive path.
-        builder.setSharingMode(oboe::SharingMode::Exclusive)
-            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setChannelMask(oboe::ChannelMask::Stereo);
-        break;
-    case 2: // Completely different backend. Channel-mask API is AAudio-only.
+    if (captureProfile == 2) {
+        // OpenSL ES has no channel-mask API. Kept only for A/B diagnostics.
         builder.setAudioApi(oboe::AudioApi::OpenSLES)
             ->setSharingMode(oboe::SharingMode::Shared)
             ->setPerformanceMode(oboe::PerformanceMode::None)
             ->setChannelCount(2);
+        return builder.openStream(inputStream_);
+    }
+
+    builder.setChannelMask(oboe::ChannelMask::Stereo);
+    switch (captureProfile) {
+    case 1: // Native PCM -> float, still request the low-latency/exclusive path.
+        builder.setSharingMode(oboe::SharingMode::Exclusive)
+            ->setPerformanceMode(oboe::PerformanceMode::LowLatency);
         break;
     case 3: // Previous build config, kept for A/B comparison on the same APK.
         builder.setSharingMode(oboe::SharingMode::Exclusive)
             ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setFormatConversionAllowed(false)
-            ->setChannelMask(oboe::ChannelMask::Stereo);
+            ->setFormatConversionAllowed(false);
         break;
     default: // 0: native PCM -> float without forcing LowLatency/Exclusive.
         builder.setSharingMode(oboe::SharingMode::Shared)
-            ->setPerformanceMode(oboe::PerformanceMode::None)
-            ->setChannelMask(oboe::ChannelMask::Stereo);
+            ->setPerformanceMode(oboe::PerformanceMode::None);
         break;
     }
     return builder.openStream(inputStream_);
@@ -498,7 +541,15 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         channelDifference_.store(channelDifference, std::memory_order_relaxed);
         const bool hasSignal = std::max(rawPeakLeft, rawPeakRight) > kChannelProbePeakThreshold;
         if (hasSignal && channelDifference < kChannelDuplicateThreshold) {
-            duplicatedChannelBlocks_.fetch_add(1, std::memory_order_relaxed);
+            const std::uint64_t duplicatedBlocks =
+                duplicatedChannelBlocks_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (duplicatedBlocks >= kDuplicatedBlocksToFail) {
+                // Fail closed: a duplicated USB capture cannot be separated in DSP.
+                // Stop the callback and let the writer discard the invalid take.
+                recordingFailure_.store(RecordingFailure::ChannelDuplication,
+                                        std::memory_order_release);
+                recordingActive_.store(false, std::memory_order_release);
+            }
         } else {
             duplicatedChannelBlocks_.store(0, std::memory_order_relaxed);
         }
@@ -597,6 +648,11 @@ std::string AudioEngine::inputStreamDiagnostics() const {
 
 std::string AudioEngine::recordingError() const {
     std::lock_guard<std::mutex> lock(controlMutex_);
+    if (recordingFailure_.load(std::memory_order_acquire) ==
+        RecordingFailure::ChannelDuplication) {
+        return "Recording blocked: Android HAL delivers identical L/R samples, so Mono In 1/2 "
+               "cannot be isolated. The invalid take was discarded.";
+    }
     return recordingError_;
 }
 

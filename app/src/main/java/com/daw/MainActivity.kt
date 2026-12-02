@@ -165,6 +165,7 @@ private fun AudioHarness() {
                         channelDuplicationDetected =
                             AudioEngineBridge.nativeIsChannelDuplicationDetected(engineHandle.longValue),
                         streamDiagnostics = AudioEngineBridge.nativeGetInputStreamDiagnostics(engineHandle.longValue),
+                        recordingError = AudioEngineBridge.nativeGetRecordingError(engineHandle.longValue),
                         latencyMs = AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle.longValue),
                         captureOverruns = AudioEngineBridge.nativeGetCaptureOverrunCount(engineHandle.longValue),
                         playbackUnderruns = AudioEngineBridge.nativeGetPlaybackUnderrunCount(engineHandle.longValue),
@@ -184,7 +185,9 @@ private fun AudioHarness() {
             playbackUnderruns = telemetry.playbackUnderruns
             if (recording && !telemetry.recordingActive && !busy) {
                 recording = false
-                status = "Recording stopped by an audio error. Reconnect the interface and press Record to reopen the stream."
+                status = telemetry.recordingError.ifBlank {
+                    "Recording stopped by an audio error. Reconnect the interface and press Record to reopen the stream."
+                }
             }
             if (playing && !telemetry.playbackActive && !busy) {
                 playing = false
@@ -285,13 +288,14 @@ private fun AudioHarness() {
                         onClick = {
                             busy = true
                             scope.launch {
-                                withContext(Dispatchers.IO) {
+                                val error = withContext(Dispatchers.IO) {
                                     synchronized(engineControlLock) {
                                         AudioEngineBridge.nativeStopRecording(engineHandle.longValue)
+                                        AudioEngineBridge.nativeGetRecordingError(engineHandle.longValue)
                                     }
                                 }
                                 recording = false
-                                status = "Recording saved: $takePath"
+                                status = if (error.isBlank()) "Recording saved: $takePath" else error
                                 busy = false
                             }
                         },
@@ -346,7 +350,8 @@ private fun AudioHarness() {
                 )
                 if (channelDuplicationDetected) {
                     Text(
-                        "WARNING: HAL duplicates mono into L/R — Mono In 1/2 isolation is unavailable.",
+                        "WARNING: HAL duplicates mono into L/R — Mono In 1/2 isolation is unavailable. " +
+                            "Recording is blocked and the invalid take is discarded.",
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -420,6 +425,7 @@ private data class EngineTelemetry(
     val channelDifference: Float,
     val channelDuplicationDetected: Boolean,
     val streamDiagnostics: String,
+    val recordingError: String,
     val latencyMs: Double,
     val captureOverruns: Long,
     val playbackUnderruns: Long,

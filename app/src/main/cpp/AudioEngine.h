@@ -77,6 +77,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void closeOutputStream() noexcept;
 
     enum class WorkerMode { None, Recording, Playback };
+    enum class RecordingFailure : std::uint8_t { None, ChannelDuplication };
+    static_assert(std::atomic<RecordingFailure>::is_always_lock_free,
+                  "Realtime recording failure state must be lock-free");
 
     mutable std::mutex controlMutex_;
     std::shared_ptr<oboe::AudioStream> inputStream_;
@@ -94,6 +97,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     bool workerSucceeded_ = false;
 
     std::atomic<bool> recordingActive_{false};
+    std::atomic<RecordingFailure> recordingFailure_{RecordingFailure::None};
     std::atomic<bool> playbackActive_{false};
     std::atomic<bool> inputStreamError_{false};
     std::atomic<bool> outputStreamError_{false};

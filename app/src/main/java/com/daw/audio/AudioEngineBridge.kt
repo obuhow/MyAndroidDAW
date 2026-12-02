@@ -13,12 +13,20 @@ object AudioEngineBridge {
 
     external fun nativeCreate(): Long
     external fun nativeDestroy(handle: Long)
-    external fun nativeStartRecording(handle: Long, filePath: String, inputSource: Int): Boolean
-    external fun nativeSetInputDeviceId(handle: Long, deviceId: Int)
+    external fun nativeStartRecording(
+        handle: Long,
+        filePath: String,
+        inputSource: Int,
+        inputDeviceId: Int,
+    ): Boolean
     external fun nativeStopRecording(handle: Long)
     external fun nativeStartPlayback(handle: Long, filePath: String): Boolean
     external fun nativeStopPlayback(handle: Long)
-    external fun nativeGetInputPeak(handle: Long): Float
+    external fun nativeGetRawInputPeakLeft(handle: Long): Float
+    external fun nativeGetRawInputPeakRight(handle: Long): Float
+    external fun nativeGetRoutedPeak(handle: Long): Float
+    external fun nativeGetInputStreamDiagnostics(handle: Long): String
+    external fun nativeGetRecordingError(handle: Long): String
     external fun nativeGetEstimatedLatencyMs(handle: Long): Double
     external fun nativeGetCaptureOverrunCount(handle: Long): Long
     external fun nativeGetPlaybackUnderrunCount(handle: Long): Long

@@ -19,6 +19,39 @@ constexpr auto kWorkerSleep = std::chrono::milliseconds(2);
 std::uint16_t channelsFor(dsp::InputSource source) noexcept {
     return source == dsp::InputSource::StereoIn12 ? 2 : 1;
 }
+
+const char *audioApiName(oboe::AudioApi api) noexcept {
+    switch (api) {
+    case oboe::AudioApi::AAudio:
+        return "AAudio";
+    case oboe::AudioApi::OpenSLES:
+        return "OpenSL";
+    default:
+        return "Unspecified/Other";
+    }
+}
+
+const char *sharingModeName(oboe::SharingMode mode) noexcept {
+    switch (mode) {
+    case oboe::SharingMode::Exclusive:
+        return "Exclusive";
+    case oboe::SharingMode::Shared:
+        return "Shared";
+    default:
+        return "Unspecified";
+    }
+}
+
+const char *channelMaskName(oboe::ChannelMask mask) noexcept {
+    switch (mask) {
+    case oboe::ChannelMask::Stereo:
+        return "Stereo";
+    case oboe::ChannelMask::Unspecified:
+        return "Unspecified";
+    default:
+        return "Other";
+    }
+}
 } // namespace
 
 AudioEngine::AudioEngine() = default;
@@ -29,14 +62,10 @@ AudioEngine::~AudioEngine() {
     stopRecordingLocked();
 }
 
-bool AudioEngine::startRecording(const std::string &filePath, dsp::InputSource source) {
+bool AudioEngine::startRecording(const std::string &filePath, dsp::InputSource source,
+                                 std::int32_t inputDeviceId) {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    return startRecordingLocked(filePath, source);
-}
-
-void AudioEngine::setInputDeviceId(std::int32_t deviceId) {
-    std::lock_guard<std::mutex> lock(controlMutex_);
-    inputDeviceId_ = deviceId;
+    return startRecordingLocked(filePath, source, inputDeviceId);
 }
 
 void AudioEngine::stopRecording() {
@@ -54,29 +83,65 @@ void AudioEngine::stopPlayback() {
     stopPlaybackLocked();
 }
 
-bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSource source) {
+bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSource source,
+                                       std::int32_t inputDeviceId) {
+    const std::int32_t requestedDeviceId = inputDeviceId == 0 ? oboe::kUnspecified : inputDeviceId;
     stopPlaybackLocked();
     stopRecordingLocked();
     captureBuffer_.reset();
-    inputPeak_.store(0.0F, std::memory_order_relaxed);
+    rawInputPeakLeft_.store(0.0F, std::memory_order_relaxed);
+    rawInputPeakRight_.store(0.0F, std::memory_order_relaxed);
+    routedPeak_.store(0.0F, std::memory_order_relaxed);
+    recordingError_.clear();
+    inputStreamDiagnostics_ = "Input stream not opened";
     recordingSource_ = source;
     recordingChannels_ = channelsFor(source);
     captureOverrunCount_.store(0, std::memory_order_relaxed);
     inputStreamError_.store(false, std::memory_order_relaxed);
 
-    if (openInputStream(inputDeviceId_) != oboe::Result::OK || !inputStream_) {
+    const oboe::Result openResult = openInputStream(requestedDeviceId);
+    if (openResult != oboe::Result::OK || !inputStream_) {
+        recordingError_ = "Could not open input stream (Oboe result " +
+                          std::to_string(static_cast<int>(openResult)) + ")";
         closeInputStream();
         return false;
     }
     const oboe::ChannelMask inputMask = inputStream_->getChannelMask();
-    if (inputStream_->getFormat() != oboe::AudioFormat::Float ||
-        inputStream_->getChannelCount() != 2 || inputStream_->getSampleRate() <= 0 ||
+    const std::int32_t actualChannels = inputStream_->getChannelCount();
+    const std::int32_t actualDeviceId = inputStream_->getDeviceId();
+    const std::int32_t actualSampleRate = inputStream_->getSampleRate();
+    const oboe::AudioApi actualApi = inputStream_->getAudioApi();
+    const oboe::SharingMode actualSharingMode = inputStream_->getSharingMode();
+    const std::int32_t actualFramesPerBurst = inputStream_->getFramesPerBurst();
+    inputStreamDiagnostics_ =
+        "Device ID=" + std::to_string(actualDeviceId) + " · API=" + audioApiName(actualApi) +
+        " · Channels=" + std::to_string(actualChannels) +
+        " · SampleRate=" + std::to_string(actualSampleRate) +
+        " · SharingMode=" + sharingModeName(actualSharingMode) +
+        " · FramesPerBurst=" + std::to_string(actualFramesPerBurst) +
+        " · ChannelMask=" + channelMaskName(inputMask) + " · InputPreset=Unprocessed";
+
+    if (actualChannels != 2) {
+        recordingError_ = "Stream opened with " + std::to_string(actualChannels) +
+                          " channel(s) instead of 2 (Stereo USB required)";
+        closeInputStream();
+        return false;
+    }
+    if (requestedDeviceId != oboe::kUnspecified && actualDeviceId != requestedDeviceId) {
+        recordingError_ = "Opened device ID " + std::to_string(actualDeviceId) +
+                          " instead of requested input device ID " +
+                          std::to_string(requestedDeviceId);
+        closeInputStream();
+        return false;
+    }
+    if (inputStream_->getFormat() != oboe::AudioFormat::Float || actualSampleRate <= 0 ||
         (inputMask != oboe::ChannelMask::Unspecified && inputMask != oboe::ChannelMask::Stereo)) {
+        recordingError_ = "Input stream format, channel mask, or sample rate is unsupported";
         closeInputStream();
         return false;
     }
 
-    const auto sampleRate = static_cast<std::uint32_t>(inputStream_->getSampleRate());
+    const auto sampleRate = static_cast<std::uint32_t>(actualSampleRate);
     const auto channels = recordingChannels_;
     {
         std::lock_guard<std::mutex> workerLock(workerMutex_);
@@ -136,7 +201,9 @@ void AudioEngine::stopRecordingLocked() {
         workerMode_ = WorkerMode::None;
         captureBuffer_.reset();
     }
-    inputPeak_.store(0.0F, std::memory_order_relaxed);
+    rawInputPeakLeft_.store(0.0F, std::memory_order_relaxed);
+    rawInputPeakRight_.store(0.0F, std::memory_order_relaxed);
+    routedPeak_.store(0.0F, std::memory_order_relaxed);
 }
 
 bool AudioEngine::startPlaybackLocked(const std::string &filePath) {
@@ -304,14 +371,21 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         const auto *input = static_cast<const float *>(audioData);
         const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
         std::size_t offset = 0;
-        float peak = 0.0F;
+        float rawPeakLeft = 0.0F;
+        float rawPeakRight = 0.0F;
+        float routedPeak = 0.0F;
         while (offset < totalFrames) {
             const std::size_t frameCount = std::min(kMaxCallbackFrames, totalFrames - offset);
-            dsp::InputRouter::routeToInterleaved(input + offset * 2, frameCount, recordingSource_,
+            const float *inputChunk = input + offset * 2;
+            for (std::size_t frame = 0; frame < frameCount; ++frame) {
+                rawPeakLeft = std::max(rawPeakLeft, std::abs(inputChunk[frame * 2]));
+                rawPeakRight = std::max(rawPeakRight, std::abs(inputChunk[frame * 2 + 1]));
+            }
+            dsp::InputRouter::routeToInterleaved(inputChunk, frameCount, recordingSource_,
                                                  callbackScratch_.data(), recordingChannels_);
             const std::size_t sampleCount = frameCount * recordingChannels_;
             for (std::size_t i = 0; i < sampleCount; ++i) {
-                peak = std::max(peak, std::abs(callbackScratch_[i]));
+                routedPeak = std::max(routedPeak, std::abs(callbackScratch_[i]));
             }
             const std::size_t written = captureBuffer_.write(callbackScratch_.data(), sampleCount);
             if (written < sampleCount) {
@@ -319,7 +393,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             }
             offset += frameCount;
         }
-        inputPeak_.store(peak, std::memory_order_relaxed);
+        rawInputPeakLeft_.store(rawPeakLeft, std::memory_order_relaxed);
+        rawInputPeakRight_.store(rawPeakRight, std::memory_order_relaxed);
+        routedPeak_.store(routedPeak, std::memory_order_relaxed);
         return oboe::DataCallbackResult::Continue;
     }
 
@@ -379,7 +455,27 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result erro
     workerCondition_.notify_all();
 }
 
-float AudioEngine::inputPeak() const noexcept { return inputPeak_.load(std::memory_order_relaxed); }
+float AudioEngine::rawInputPeakLeft() const noexcept {
+    return rawInputPeakLeft_.load(std::memory_order_relaxed);
+}
+
+float AudioEngine::rawInputPeakRight() const noexcept {
+    return rawInputPeakRight_.load(std::memory_order_relaxed);
+}
+
+float AudioEngine::routedPeak() const noexcept {
+    return routedPeak_.load(std::memory_order_relaxed);
+}
+
+std::string AudioEngine::inputStreamDiagnostics() const {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return inputStreamDiagnostics_;
+}
+
+std::string AudioEngine::recordingError() const {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return recordingError_;
+}
 
 std::uint64_t AudioEngine::captureOverrunCount() const noexcept {
     return captureOverrunCount_.load(std::memory_order_relaxed);

@@ -1,0 +1,193 @@
+name: Allure Report (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: allure-pages
+  cancel-in-progress: false
+
+jobs:
+  allure-report:
+    name: Allure Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure Release build
+        run: >-
+          cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Release
+          -DCORE_DSP_BUILD_TESTS=ON
+          -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror"
+
+      - name: Build core-dsp
+        run: cmake --build build --parallel
+
+      - name: Run GoogleTest with JUnit XML export
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p allure-results
+
+          # Discover the test binaries from CTest so that every GoogleTest
+          # executable gets its own XML file. With a single binary the report
+          # is written to allure-results/gtest.xml.
+          mapfile -t test_binaries < <(
+            ctest --test-dir build --show-only=json-v1 | python3 -c '
+          import json
+          import os
+          import sys
+
+          build_dir = sys.argv[1]
+          data = json.load(sys.stdin)
+          binaries = set()
+          for test in data.get("tests", []):
+              command = test.get("command") or []
+              if not command:
+                  continue
+              binary = command[0]
+              if not os.path.isabs(binary):
+                  binary = os.path.normpath(os.path.join(build_dir, binary))
+              binaries.add(binary)
+          for binary in sorted(binaries):
+              print(binary)
+          ' "$PWD/build"
+          )
+
+          if [ "${#test_binaries[@]}" -eq 0 ]; then
+            echo "::error::CTest discovered no GoogleTest binaries"
+            exit 1
+          fi
+
+          for binary in "${test_binaries[@]}"; do
+            if [ "${#test_binaries[@]}" -eq 1 ]; then
+              xml_file="gtest.xml"
+            else
+              xml_file="$(basename "$binary").xml"
+            fi
+            echo "Running $binary -> allure-results/$xml_file"
+            "$binary" --gtest_output="xml:allure-results/$xml_file"
+          done
+
+      - name: Run full CTest suite
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Validate GoogleTest XML results
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import sys
+          import xml.etree.ElementTree as ET
+
+          files = sorted(glob.glob("allure-results/*.xml"))
+          if not files:
+              print("::error::No XML files found in allure-results/", file=sys.stderr)
+              sys.exit(1)
+
+          total = 0
+          for path in files:
+              try:
+                  root = ET.parse(path).getroot()
+              except ET.ParseError as exc:
+                  print(f"::error::Invalid XML in {path}: {exc}", file=sys.stderr)
+                  sys.exit(1)
+
+              if root.tag == "testsuite":
+                  count = int(root.get("tests", 0))
+              else:
+                  count = sum(int(suite.get("tests", 0)) for suite in root.findall("testsuite"))
+              total += count
+              print(f"{path}: {count} tests")
+
+          if total <= 0:
+              print("::error::GoogleTest XML contains no tests", file=sys.stderr)
+              sys.exit(1)
+          print(f"Total GoogleTest cases: {total}")
+          PY
+
+      - name: Restore Allure history from gh-pages
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git fetch origin +refs/heads/gh-pages:refs/remotes/origin/gh-pages --depth=1; then
+            echo "No gh-pages branch yet; skipping history restore."
+            exit 0
+          fi
+          if git cat-file -e origin/gh-pages:history 2>/dev/null; then
+            mkdir -p allure-results/history
+            git archive origin/gh-pages history | tar -x -C allure-results
+            echo "Restored previous history from gh-pages."
+          else
+            echo "No history/ directory in gh-pages yet; skipping history restore."
+          fi
+
+      - name: Write Allure executor metadata
+        shell: bash
+        run: |
+          cat > allure-results/executor.json <<EOF
+          {
+            "name": "GitHub Actions",
+            "type": "github",
+            "buildName": "Run #${GITHUB_RUN_NUMBER}",
+            "buildOrder": ${GITHUB_RUN_NUMBER},
+            "buildUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}",
+            "reportUrl": "https://obuhow.github.io/MyAndroidDAW/"
+          }
+          EOF
+          cat allure-results/executor.json
+
+      - name: Install Allure CLI 2.30.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/allure-2.30.0.tgz \
+            https://github.com/allure-framework/allure2/releases/download/2.30.0/allure-2.30.0.tgz
+          mkdir -p "$HOME/.allure"
+          tar -xzf /tmp/allure-2.30.0.tgz -C "$HOME/.allure" --strip-components=1
+          echo "$HOME/.allure/bin" >> "$GITHUB_PATH"
+          "$HOME/.allure/bin/allure" --version
+
+      - name: Generate Allure report
+        run: allure generate allure-results --clean -o allure-report
+
+      - name: Validate generated Allure report
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+
+          try:
+              with open("allure-report/widgets/summary.json", encoding="utf-8") as stream:
+                  summary = json.load(stream)
+          except (OSError, json.JSONDecodeError) as exc:
+              print(f"::error::Cannot read Allure summary: {exc}", file=sys.stderr)
+              sys.exit(1)
+
+          total = summary.get("statistic", {}).get("total", 0)
+          if not isinstance(total, int) or total <= 0:
+              print(f"::error::Allure report has no tests (statistic.total={total})", file=sys.stderr)
+              sys.exit(1)
+          print(f"Allure report statistic.total = {total}")
+          PY
+
+      - name: Publish report to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: ./allure-report
+          commit_message: "chore(qa): publish Allure report for run #${{ github.run_number }}"

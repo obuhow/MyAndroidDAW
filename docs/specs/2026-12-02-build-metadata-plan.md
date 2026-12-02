@@ -40,7 +40,9 @@ buildFeatures {
 - [ ] Before the `android {}` block, compute the timestamp and source revision:
 
 ```kotlin
-val buildTimeUtc = java.time.Instant.now().toString()
+import java.time.Instant
+
+val buildTimeUtc = Instant.now().toString()
 val buildGitSha = providers.environmentVariable("BUILD_GIT_SHA").orNull
     ?.take(7)
     ?: providers.environmentVariable("GITHUB_SHA").orNull

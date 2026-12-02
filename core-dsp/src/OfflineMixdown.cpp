@@ -24,7 +24,7 @@ struct TrackReader {
     TrackReader& operator=(TrackReader&&) = default;
 };
 
-} // namespace
+}  // namespace
 
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string& outputWavPath,
@@ -33,7 +33,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              std::size_t blockSize) {
     MixdownResult result;
 
-    // Validate input
     if (tracks.empty()) {
         result.error = "No tracks provided for mixdown";
         return result;
@@ -49,7 +48,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
-    // Open all input files and validate sample rates
     std::vector<std::unique_ptr<TrackReader>> readers;
     readers.reserve(tracks.size());
 
@@ -77,7 +75,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         readers.push_back(std::move(tr));
     }
 
-    // Determine the maximum length (in frames) across all tracks
     std::size_t maxFrames = 0;
     for (const auto& tr : readers) {
         maxFrames = std::max(maxFrames, tr->totalFrames);
@@ -88,43 +85,35 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
-    // Create output writer (stereo)
     WavWriter writer;
     if (!writer.open(outputWavPath, commonSampleRate, 2, outputFormat)) {
         result.error = "Failed to create output file: " + outputWavPath;
         return result;
     }
 
-    // Create mixer
     Mixer mixer;
     mixer.setMasterGain(masterGain);
 
-    // Prepare track views for mixing
     std::vector<TrackBufferView> trackViews;
     trackViews.resize(readers.size());
 
-    // Temporary buffers for reading track data
     std::vector<std::vector<float>> trackBuffers;
     trackBuffers.resize(readers.size());
 
-    // Output buffer for mixed stereo (2 * blockSize frames)
     std::vector<float> outputBuffer(2 * blockSize);
 
     float peakLinear = 0.0f;
     std::size_t totalFramesWritten = 0;
 
-    // Process in blocks
     std::size_t framesProcessed = 0;
     while (framesProcessed < maxFrames) {
         const std::size_t framesThisBlock = std::min(blockSize, maxFrames - framesProcessed);
 
-        // Read data for each track
         for (std::size_t i = 0; i < readers.size(); ++i) {
             auto& tr = readers[i];
             auto& view = trackViews[i];
             auto& buffer = trackBuffers[i];
 
-            // Resize buffer to hold interleaved data for this block
             const std::size_t bufferFrames = tr->exhausted ? 0 : framesThisBlock;
             const std::size_t bufferSize = bufferFrames * tr->reader.channels();
 
@@ -138,20 +127,18 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             }
 
             if (framesRead < framesThisBlock) {
-                // Pad remaining frames with silence
                 const std::size_t padFrames = framesThisBlock - framesRead;
                 const std::size_t padSamples = padFrames * tr->reader.channels();
-                std::fill_n(buffer.data() + framesRead * tr->reader.channels(), padSamples, 0.0f);
+                std::fill_n(buffer.data() + framesRead * tr->reader.channels(),
+                            padSamples, 0.0f);
                 tr->exhausted = true;
             }
 
-            // Set up track view
             view.data = buffer.data();
             view.channels = tr->reader.channels();
             view.numFrames = framesThisBlock;
         }
 
-        // Mix the block
         std::vector<TrackMixParams> mixParams;
         mixParams.reserve(readers.size());
         for (const auto& tr : readers) {
@@ -160,7 +147,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         mixer.mixBlock(trackViews, mixParams, outputBuffer.data(), framesThisBlock);
 
-        // Update peak level
         for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {
             const float absVal = std::abs(outputBuffer[i]);
             if (absVal > peakLinear) {
@@ -168,7 +154,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             }
         }
 
-        // Write to output file
         if (!writer.writeFrames(outputBuffer.data(), framesThisBlock)) {
             result.error = "Failed to write to output file";
             writer.close();
@@ -179,7 +164,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         framesProcessed += framesThisBlock;
     }
 
-    // Finalize output file
     if (!writer.close()) {
         result.error = "Failed to finalize output file";
         return result;
@@ -191,4 +175,4 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     return result;
 }
 
-} // namespace dsp
+}  // namespace dsp

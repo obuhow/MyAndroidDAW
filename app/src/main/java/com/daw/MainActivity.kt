@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.daw.BuildConfig
 import com.daw.audio.AudioEngineBridge
 import com.daw.audio.InputSource
 import java.io.File
@@ -336,6 +338,13 @@ private fun AudioHarness() {
                 Text("−50 ms  ·  0 ms  ·  +100 ms")
                 Text("Status: $status", style = MaterialTheme.typography.bodyMedium)
                 Text("Take file: $takePath", style = MaterialTheme.typography.bodySmall)
+                SelectionContainer {
+                    Text(
+                        "Build: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · " +
+                            "${BuildConfig.BUILD_TIME_UTC} · ${BuildConfig.BUILD_GIT_SHA}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
             }
         }

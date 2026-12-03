@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -49,6 +52,7 @@ import com.daw.ui.components.StudioInputMenu
 import com.daw.ui.components.StudioLevelMeter
 import com.daw.ui.components.StudioStateButton
 import com.daw.ui.components.StudioToolButton
+import com.daw.ui.studio.BringFrameIntoViewRequest
 import com.daw.ui.studio.ClipUi
 import com.daw.ui.studio.TimeSignatureUi
 import com.daw.ui.studio.TrackInput
@@ -56,6 +60,7 @@ import com.daw.ui.studio.TrackUi
 import com.daw.ui.studio.peakBinRange
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
+import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -72,6 +77,12 @@ private val EditBarHeight = 32.dp
 
 /** Height of the bar ruler above the timeline canvas. */
 private val RulerHeight = 36.dp
+
+/** Height of the playhead head triangle on the bar ruler, in pixels. */
+private const val RulerHeadHeight = 11f
+
+/** Half width of the playhead head triangle on the bar ruler, in pixels. */
+private const val RulerHeadHalfWidth = 7f
 
 private val TrackRowHeight = 72.dp
 
@@ -135,6 +146,7 @@ fun TimelineScreen(
     zoomDpPerBeat: Float,
     canUndo: Boolean,
     canRedo: Boolean,
+    bringIntoViewRequest: BringFrameIntoViewRequest? = null,
     onToggleSnap: () -> Unit,
     onSplit: () -> Unit,
     onDelete: () -> Unit,
@@ -142,6 +154,7 @@ fun TimelineScreen(
     onRedo: () -> Unit,
     onSelectClip: (Int?) -> Unit,
     onClipGeometryChanged: (clipId: Int, startFrame: Long, trimStartFrames: Long, lengthFrames: Long) -> Unit,
+    onSeekToFrame: (Long) -> Unit,
     onZoomChange: (Float) -> Unit,
     onAddTrack: () -> Unit,
     onTrackInputChange: (Int, TrackInput) -> Unit,
@@ -165,15 +178,12 @@ fun TimelineScreen(
     val framesPerBeat = safeSampleRate * 60.0 / safeBpm * (4.0 / denominator)
     val framesPerBar = framesPerBeat * beatsPerBar
 
-    val currentBar = (playheadFrames / framesPerBar).toInt() + 1
-    val barCount = max(8, currentBar + 4)
     val beatWidth = zoomDpPerBeat.coerceIn(MinBeatWidth.value, MaxBeatWidth.value)
+    val barWidthDp = beatWidth * beatsPerBar
     val pixelsPerBeat = with(density) { beatWidth.dp.toPx() }
     val pixelsPerBar = pixelsPerBeat * beatsPerBar
     val pixelsPerFrame = (pixelsPerBeat / framesPerBeat).toFloat()
     val trackHeightPx = with(density) { TrackRowHeight.toPx() }
-    val canvasWidthPx = pixelsPerBar * barCount
-    val canvasWidth = with(density) { canvasWidthPx.toDp() }
     val rulerPaint = remember(density) {
         Paint().apply {
             isAntiAlias = true
@@ -196,6 +206,7 @@ fun TimelineScreen(
     val currentZoom by rememberUpdatedState(beatWidth)
     val currentOnSelectClip by rememberUpdatedState(onSelectClip)
     val currentOnGeometryChanged by rememberUpdatedState(onClipGeometryChanged)
+    val currentOnSeekToFrame by rememberUpdatedState(onSeekToFrame)
     val currentOnZoomChange by rememberUpdatedState(onZoomChange)
 
     /** Frame -> pixel mapping, shared by the canvas and the hit test. */
@@ -210,6 +221,19 @@ fun TimelineScreen(
         val step = Math.round(division)
         if (step <= 0L) return frame
         return Math.round(frame.toDouble() / step) * step
+    }
+
+    /**
+     * Ruler x (content pixels) -> transport frame for the scrubbing gesture.
+     *
+     * The pointer positions of the ruler canvas are already content coordinates (the
+     * canvas is the scrolled child), so the scroll offset is included in `x`. Snap
+     * follows the same division as the clip editing: a beat, or half a beat when the
+     * timeline is zoomed in; the result is never below zero.
+     */
+    fun rulerXToFrame(x: Float): Long {
+        val raw = (x / currentPixelsPerFrame).roundToLong().coerceAtLeast(0L)
+        return if (currentSnapEnabled) snapFrame(raw) else raw
     }
 
     /** Clip and action under the finger. */
@@ -318,321 +342,386 @@ fun TimelineScreen(
             onToggleSolo = onToggleSolo,
         )
 
-        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            // Edit bar: Snap / Split / Del / Undo / Redo live in their own strip, the
-            // whole width above the canvas stays free for the bar ruler.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(EditBarHeight)
-                    .background(StudioColors.Surface),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StudioToolButton(
-                        label = "Snap",
-                        testTag = "timeline_snap",
-                        onClick = onToggleSnap,
-                        active = snapEnabled,
-                        accent = StudioColors.Selection,
-                    )
-                    StudioToolButton(
-                        label = "Split",
-                        testTag = "clip_split",
-                        onClick = onSplit,
-                    )
-                    StudioToolButton(
-                        label = "Del",
-                        testTag = "clip_delete",
-                        onClick = onDelete,
-                    )
-                    StudioToolButton(
-                        label = "↶",
-                        testTag = "edit_undo",
-                        onClick = onUndo,
-                        enabled = canUndo,
-                    )
-                    StudioToolButton(
-                        label = "↷",
-                        testTag = "edit_redo",
-                        onClick = onRedo,
-                        enabled = canRedo,
-                    )
+        BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            // --- Full-width timeline (Spec 006) ------------------------------------------
+            // The viewport is measured, not guessed: the grid always fills the whole
+            // visible width at any zoom (12..96 dp per beat) and still extends beyond
+            // the content and the playhead, so no empty cut-off strip remains on the
+            // right, especially on the wide screen of the Xiaomi Pad 7.
+            val viewportWidthDp = maxWidth
+            val viewportWidthPx = with(density) { viewportWidthDp.toPx() }
+            val minViewportBars = ceil(viewportWidthDp.value / barWidthDp).toInt() + 4
+            val playheadBar = (playheadFrames / framesPerBar).toInt() + 1
+            val maxContentBar = clips.maxOfOrNull { clip ->
+                ((clip.startFrame + clip.lengthFrames) / framesPerBar).toInt() + 1
+            } ?: 1
+            val totalBars = maxOf(minViewportBars, maxContentBar + 8, playheadBar + 4, 32)
+            val canvasWidthPx = pixelsPerBar * totalBars
+            val canvasWidth = with(density) { canvasWidthPx.toDp() }
+
+            // After a manual Bar.Beat.Tick jump the timeline scrolls until the target
+            // frame is visible again; the request id makes repeated jumps to the same
+            // position re-run the effect every time.
+            LaunchedEffect(bringIntoViewRequest) {
+                val request = bringIntoViewRequest ?: return@LaunchedEffect
+                val x = frameToX(request.frame)
+                when {
+                    x < scrollState.value -> {
+                        scrollState.scrollTo(x.roundToInt().coerceAtLeast(0))
+                    }
+
+                    x > scrollState.value + viewportWidthPx -> {
+                        scrollState.scrollTo(
+                            (x - viewportWidthPx * 0.5f).roundToInt().coerceAtLeast(0),
+                        )
+                    }
                 }
             }
 
-            // Bar ruler: the same tempo grid as the canvas, the bar numbers sit right
-            // behind the bar line they belong to.
-            Canvas(
-                modifier = Modifier
-                    .horizontalScroll(scrollState)
-                    .width(canvasWidth)
-                    .height(RulerHeight)
-                    .background(StudioColors.Surface),
-            ) {
-                drawTempoGrid(
-                    beatsPerBar = beatsPerBar,
-                    barCount = barCount,
-                    pixelsPerBeat = pixelsPerBeat,
-                    height = size.height,
-                )
-                drawBarNumbers(
-                    barCount = barCount,
-                    pixelsPerBar = pixelsPerBar,
-                    offset = BarNumberOffset.toPx(),
-                    paint = rulerPaint,
-                )
-            }
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Edit bar: Snap / Split / Del / Undo / Redo live in their own strip, the
+                // whole width above the canvas stays free for the bar ruler.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(EditBarHeight)
+                        .background(StudioColors.Surface),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StudioToolButton(
+                            label = "Snap",
+                            testTag = "timeline_snap",
+                            onClick = onToggleSnap,
+                            active = snapEnabled,
+                            accent = StudioColors.Selection,
+                        )
+                        StudioToolButton(
+                            label = "Split",
+                            testTag = "clip_split",
+                            onClick = onSplit,
+                        )
+                        StudioToolButton(
+                            label = "Del",
+                            testTag = "clip_delete",
+                            onClick = onDelete,
+                        )
+                        StudioToolButton(
+                            label = "↶",
+                            testTag = "edit_undo",
+                            onClick = onUndo,
+                            enabled = canUndo,
+                        )
+                        StudioToolButton(
+                            label = "↷",
+                            testTag = "edit_redo",
+                            onClick = onRedo,
+                            enabled = canRedo,
+                        )
+                    }
+                }
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .background(StudioColors.Canvas),
-            ) {
+                // Bar ruler: the same tempo grid as the canvas, the bar numbers sit right
+                // behind the bar line they belong to. The whole strip is also the
+                // scrubbing surface of the playhead: a tap parks the playhead at the
+                // touch point, a drag moves it in real time. Every change is consumed,
+                // so the gesture never leaks into the horizontal scroll of the canvas
+                // below (the same contract as the clip gestures).
                 Canvas(
                     modifier = Modifier
                         .horizontalScroll(scrollState)
                         .width(canvasWidth)
-                        .fillMaxHeight()
+                        .height(RulerHeight)
+                        .background(StudioColors.Surface)
                         .pointerInput(Unit) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
-                                var exceededSlop = false
-                                var pinchDistance = 0f
-                                var pinchZoom = 0f
-
+                                // The tap seeks instantly; the pointer position is
+                                // already a content coordinate of the scrolled ruler.
+                                currentOnSeekToFrame(rulerXToFrame(down.position.x))
+                                down.consume()
                                 while (true) {
                                     val event = awaitPointerEvent()
-                                    val pressed = event.changes.filter { it.pressed }
-                                    if (pressed.isEmpty()) break
-
-                                    if (pressed.size >= 2) {
-                                        // Two fingers: pinch to zoom. A running clip drag
-                                        // is cancelled, the zoom owns the gesture.
-                                        drag = null
-                                        preview = null
-                                        val distance =
-                                            (pressed[0].position - pressed[1].position).getDistance()
-                                        if (pinchDistance <= 0f) {
-                                            pinchDistance = distance
-                                            pinchZoom = currentZoom
-                                        } else if (pinchDistance > 1f) {
-                                            currentOnZoomChange(
-                                                (pinchZoom * (distance / pinchDistance))
-                                                    .coerceIn(
-                                                        MinBeatWidth.value,
-                                                        MaxBeatWidth.value,
-                                                    ),
-                                            )
-                                        }
-                                        event.changes.forEach { it.consume() }
-                                        exceededSlop = true
-                                        continue
-                                    }
-
-                                    val change = pressed.firstOrNull { it.id == down.id }
-                                        ?: pressed.first()
-                                    val delta = change.position - down.position
-                                    if (!exceededSlop) {
-                                        if (hypot(delta.x, delta.y) <= viewConfiguration.touchSlop) {
-                                            continue
-                                        }
-                                        exceededSlop = true
-                                        val hit = hitTest(down.position)
-                                        val clip = hit?.let { entry ->
-                                            currentClips.firstOrNull { it.id == entry.first }
-                                        }
-                                        if (hit == null || clip == null) {
-                                            // Not on the selected clip: the canvas scroll
-                                            // takes the gesture over.
-                                            continue
-                                        }
-                                        drag = ClipDragState(
-                                            mode = hit.second,
-                                            clipId = clip.id,
-                                            startFrame = clip.startFrame,
-                                            trimStartFrames = clip.trimStartFrames,
-                                            lengthFrames = clip.lengthFrames,
-                                            totalFrames = clip.totalFrames,
-                                        )
-                                    }
-
-                                    if (drag != null) {
-                                        updatePreview(change.position.x - down.position.x)
-                                        change.consume()
-                                    }
-                                }
-
-                                // The gesture is over: the preview becomes the real
-                                // geometry, one undo step for the whole gesture.
-                                preview?.let { committed ->
-                                    currentOnGeometryChanged(
-                                        committed.clipId,
-                                        committed.startFrame,
-                                        committed.trimStartFrames,
-                                        committed.lengthFrames,
-                                    )
-                                }
-                                preview = null
-                                drag = null
-
-                                if (!exceededSlop) {
-                                    // A tap selects the clip under the finger, a tap on the
-                                    // empty canvas clears the selection.
-                                    currentOnSelectClip(hitClip(down.position)?.id)
+                                    val change =
+                                        event.changes.firstOrNull { it.id == down.id && it.pressed }
+                                            ?: event.changes.firstOrNull { it.pressed }
+                                            ?: break
+                                    currentOnSeekToFrame(rulerXToFrame(change.position.x))
+                                    change.consume()
                                 }
                             }
                         },
                 ) {
-                    val width = size.width
-                    val height = size.height
-                    val rowHeight = trackHeightPx
-
-                    // Beat grid and bar lines.
                     drawTempoGrid(
                         beatsPerBar = beatsPerBar,
-                        barCount = barCount,
+                        barCount = totalBars,
                         pixelsPerBeat = pixelsPerBeat,
-                        height = height,
+                        height = size.height,
                     )
+                    drawBarNumbers(
+                        barCount = totalBars,
+                        pixelsPerBar = pixelsPerBar,
+                        offset = BarNumberOffset.toPx(),
+                        paint = rulerPaint,
+                    )
+                    // Visible playhead head on the ruler: a small triangle that tops the
+                    // vertical playhead line of the canvas and reads as the grab target.
+                    drawRulerPlayhead(
+                        x = frameToX(playheadFrames),
+                        height = size.height,
+                    )
+                }
 
-                    // Track lanes.
-                    tracks.forEachIndexed { index, _ ->
-                        val top = index * rowHeight
-                        if (index % 2 == 1) {
-                            drawRect(
-                                color = StudioColors.Surface,
-                                topLeft = Offset(0f, top),
-                                size = Size(width, rowHeight),
-                            )
-                        }
-                    }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(StudioColors.Canvas),
+                ) {
+                    Canvas(
+                        modifier = Modifier
+                            .horizontalScroll(scrollState)
+                            .width(canvasWidth)
+                            .fillMaxHeight()
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    var exceededSlop = false
+                                    var pinchDistance = 0f
+                                    var pinchZoom = 0f
 
-                    // Clips with the peak envelope of the recorded audio.
-                    clips.forEach { clip ->
-                        val row = tracks.indexOfFirst { it.id == clip.trackId }
-                        if (row < 0) return@forEach
-                        val live = preview?.takeIf { it.clipId == clip.id }
-                        val clipStart = live?.startFrame ?: clip.startFrame
-                        val clipLength = live?.lengthFrames ?: clip.lengthFrames
-                        val clipTrim = live?.trimStartFrames ?: clip.trimStartFrames
-                        val top = row * rowHeight + 6f
-                        val bottom = top + rowHeight - 12f
-                        val start = frameToX(clipStart)
-                        val end = frameToX(clipStart + clipLength)
-                        val clipWidth = (end - start).coerceAtLeast(24f)
-                        drawRoundRect(
-                            color = StudioColors.SurfaceElevated,
-                            topLeft = Offset(start, top),
-                            size = Size(clipWidth, bottom - top),
-                            cornerRadius = CornerRadius(4f, 4f),
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.filter { it.pressed }
+                                        if (pressed.isEmpty()) break
+
+                                        if (pressed.size >= 2) {
+                                            // Two fingers: pinch to zoom. A running clip drag
+                                            // is cancelled, the zoom owns the gesture.
+                                            drag = null
+                                            preview = null
+                                            val distance =
+                                                (pressed[0].position - pressed[1].position).getDistance()
+                                            if (pinchDistance <= 0f) {
+                                                pinchDistance = distance
+                                                pinchZoom = currentZoom
+                                            } else if (pinchDistance > 1f) {
+                                                currentOnZoomChange(
+                                                    (pinchZoom * (distance / pinchDistance))
+                                                        .coerceIn(
+                                                            MinBeatWidth.value,
+                                                            MaxBeatWidth.value,
+                                                        ),
+                                                )
+                                            }
+                                            event.changes.forEach { it.consume() }
+                                            exceededSlop = true
+                                            continue
+                                        }
+
+                                        val change = pressed.firstOrNull { it.id == down.id }
+                                            ?: pressed.first()
+                                        val delta = change.position - down.position
+                                        if (!exceededSlop) {
+                                            if (hypot(delta.x, delta.y) <= viewConfiguration.touchSlop) {
+                                                continue
+                                            }
+                                            exceededSlop = true
+                                            val hit = hitTest(down.position)
+                                            val clip = hit?.let { entry ->
+                                                currentClips.firstOrNull { it.id == entry.first }
+                                            }
+                                            if (hit == null || clip == null) {
+                                                // Not on the selected clip: the canvas scroll
+                                                // takes the gesture over.
+                                                continue
+                                            }
+                                            drag = ClipDragState(
+                                                mode = hit.second,
+                                                clipId = clip.id,
+                                                startFrame = clip.startFrame,
+                                                trimStartFrames = clip.trimStartFrames,
+                                                lengthFrames = clip.lengthFrames,
+                                                totalFrames = clip.totalFrames,
+                                            )
+                                        }
+
+                                        if (drag != null) {
+                                            updatePreview(change.position.x - down.position.x)
+                                            change.consume()
+                                        }
+                                    }
+
+                                    // The gesture is over: the preview becomes the real
+                                    // geometry, one undo step for the whole gesture.
+                                    preview?.let { committed ->
+                                        currentOnGeometryChanged(
+                                            committed.clipId,
+                                            committed.startFrame,
+                                            committed.trimStartFrames,
+                                            committed.lengthFrames,
+                                        )
+                                    }
+                                    preview = null
+                                    drag = null
+
+                                    if (!exceededSlop) {
+                                        // A tap selects the clip under the finger, a tap on the
+                                        // empty canvas clears the selection.
+                                        currentOnSelectClip(hitClip(down.position)?.id)
+                                    }
+                                }
+                            },
+                    ) {
+                        val width = size.width
+                        val height = size.height
+                        val rowHeight = trackHeightPx
+
+                        // Beat grid and bar lines.
+                        drawTempoGrid(
+                            beatsPerBar = beatsPerBar,
+                            barCount = totalBars,
+                            pixelsPerBeat = pixelsPerBeat,
+                            height = height,
                         )
-                        if (clip.id == selectedClipId) {
-                            drawRoundRect(
-                                color = StudioColors.Selection,
-                                topLeft = Offset(start, top),
-                                size = Size(clipWidth, bottom - top),
-                                cornerRadius = CornerRadius(4f, 4f),
-                                style = Stroke(width = 2f),
-                            )
-                        }
-                        drawClipWaveform(
-                            left = start + 4f,
-                            top = top + 6f,
-                            width = (clipWidth - 8f).coerceAtLeast(1f),
-                            height = (bottom - top - 12f).coerceAtLeast(1f),
-                            peaks = clip.waveformPeaks,
-                            binRange = peakBinRange(
-                                clip.waveformPeaks,
-                                clipTrim,
-                                clipLength,
-                                clip.totalFrames,
-                            ),
-                        )
-                    }
 
-                    // Trim handles of the selected clip.
-                    val selected = clips.firstOrNull { it.id == selectedClipId }
-                    if (selected != null) {
-                        val row = tracks.indexOfFirst { it.id == selected.trackId }
-                        if (row >= 0) {
-                            val live = preview?.takeIf { it.clipId == selected.id }
-                            val clipStart = live?.startFrame ?: selected.startFrame
-                            val clipLength = live?.lengthFrames ?: selected.lengthFrames
+                        // Track lanes.
+                        tracks.forEachIndexed { index, _ ->
+                            val top = index * rowHeight
+                            if (index % 2 == 1) {
+                                drawRect(
+                                    color = StudioColors.Surface,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(width, rowHeight),
+                                )
+                            }
+                        }
+
+                        // Clips with the peak envelope of the recorded audio.
+                        clips.forEach { clip ->
+                            val row = tracks.indexOfFirst { it.id == clip.trackId }
+                            if (row < 0) return@forEach
+                            val live = preview?.takeIf { it.clipId == clip.id }
+                            val clipStart = live?.startFrame ?: clip.startFrame
+                            val clipLength = live?.lengthFrames ?: clip.lengthFrames
+                            val clipTrim = live?.trimStartFrames ?: clip.trimStartFrames
                             val top = row * rowHeight + 6f
                             val bottom = top + rowHeight - 12f
                             val start = frameToX(clipStart)
                             val end = frameToX(clipStart + clipLength)
-                            drawRect(
-                                color = StudioColors.Selection,
-                                topLeft = Offset(start - 2f, top),
-                                size = Size(4f, bottom - top),
+                            val clipWidth = (end - start).coerceAtLeast(24f)
+                            drawRoundRect(
+                                color = StudioColors.SurfaceElevated,
+                                topLeft = Offset(start, top),
+                                size = Size(clipWidth, bottom - top),
+                                cornerRadius = CornerRadius(4f, 4f),
                             )
-                            drawRect(
-                                color = StudioColors.Selection,
-                                topLeft = Offset(end - 2f, top),
-                                size = Size(4f, bottom - top),
+                            if (clip.id == selectedClipId) {
+                                drawRoundRect(
+                                    color = StudioColors.Selection,
+                                    topLeft = Offset(start, top),
+                                    size = Size(clipWidth, bottom - top),
+                                    cornerRadius = CornerRadius(4f, 4f),
+                                    style = Stroke(width = 2f),
+                                )
+                            }
+                            drawClipWaveform(
+                                left = start + 4f,
+                                top = top + 6f,
+                                width = (clipWidth - 8f).coerceAtLeast(1f),
+                                height = (bottom - top - 12f).coerceAtLeast(1f),
+                                peaks = clip.waveformPeaks,
+                                binRange = peakBinRange(
+                                    clip.waveformPeaks,
+                                    clipTrim,
+                                    clipLength,
+                                    clip.totalFrames,
+                                ),
+                            )
+                        }
+
+                        // Trim handles of the selected clip.
+                        val selected = clips.firstOrNull { it.id == selectedClipId }
+                        if (selected != null) {
+                            val row = tracks.indexOfFirst { it.id == selected.trackId }
+                            if (row >= 0) {
+                                val live = preview?.takeIf { it.clipId == selected.id }
+                                val clipStart = live?.startFrame ?: selected.startFrame
+                                val clipLength = live?.lengthFrames ?: selected.lengthFrames
+                                val top = row * rowHeight + 6f
+                                val bottom = top + rowHeight - 12f
+                                val start = frameToX(clipStart)
+                                val end = frameToX(clipStart + clipLength)
+                                drawRect(
+                                    color = StudioColors.Selection,
+                                    topLeft = Offset(start - 2f, top),
+                                    size = Size(4f, bottom - top),
+                                )
+                                drawRect(
+                                    color = StudioColors.Selection,
+                                    topLeft = Offset(end - 2f, top),
+                                    size = Size(4f, bottom - top),
+                                )
+                            }
+                        }
+
+                        // Playhead across all lanes.
+                        val playheadX = frameToX(playheadFrames)
+                        if (playheadX in 0f..width) {
+                            drawLine(
+                                color = StudioColors.TextPrimary,
+                                start = Offset(playheadX, 0f),
+                                end = Offset(playheadX, height),
+                                strokeWidth = 2f,
+                            )
+                            drawCircle(
+                                color = StudioColors.TextPrimary,
+                                radius = 4f,
+                                center = Offset(playheadX, 4f),
                             )
                         }
                     }
 
-                    // Playhead across all lanes.
-                    val playheadX = frameToX(playheadFrames)
-                    if (playheadX in 0f..width) {
-                        drawLine(
-                            color = StudioColors.TextPrimary,
-                            start = Offset(playheadX, 0f),
-                            end = Offset(playheadX, height),
-                            strokeWidth = 2f,
-                        )
-                        drawCircle(
-                            color = StudioColors.TextPrimary,
-                            radius = 4f,
-                            center = Offset(playheadX, 4f),
-                        )
-                    }
-                }
-
-                // The trim handles are also real, findable controls: the grab zone is at
-                // least 28 dp wide on both edges of the selected clip.
-                val selectedClip = clips.firstOrNull { it.id == selectedClipId }
-                if (selectedClip != null) {
-                    val row = tracks.indexOfFirst { it.id == selectedClip.trackId }
-                    if (row >= 0) {
-                        val live = preview?.takeIf { it.clipId == selectedClip.id }
-                        val clipStart = live?.startFrame ?: selectedClip.startFrame
-                        val clipLength = live?.lengthFrames ?: selectedClip.lengthFrames
-                        val grab = with(density) { TrimHandleGrab.toPx() }
-                        val top = row * trackHeightPx
-                        Box(
-                            modifier = Modifier
-                                .offset {
-                                    IntOffset(
-                                        (frameToX(clipStart) - scrollState.value - grab / 2f)
-                                            .roundToInt(),
-                                        top.roundToInt(),
-                                    )
-                                }
-                                .size(TrimHandleGrab, TrackRowHeight)
-                                .testTag("clip_trim_left"),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .offset {
-                                    IntOffset(
-                                        (frameToX(clipStart + clipLength) - scrollState.value - grab / 2f)
-                                            .roundToInt(),
-                                        top.roundToInt(),
-                                    )
-                                }
-                                .size(TrimHandleGrab, TrackRowHeight)
-                                .testTag("clip_trim_right"),
-                        )
+                    // The trim handles are also real, findable controls: the grab zone is at
+                    // least 28 dp wide on both edges of the selected clip.
+                    val selectedClip = clips.firstOrNull { it.id == selectedClipId }
+                    if (selectedClip != null) {
+                        val row = tracks.indexOfFirst { it.id == selectedClip.trackId }
+                        if (row >= 0) {
+                            val live = preview?.takeIf { it.clipId == selectedClip.id }
+                            val clipStart = live?.startFrame ?: selectedClip.startFrame
+                            val clipLength = live?.lengthFrames ?: selectedClip.lengthFrames
+                            val grab = with(density) { TrimHandleGrab.toPx() }
+                            val top = row * trackHeightPx
+                            Box(
+                                modifier = Modifier
+                                    .offset {
+                                        IntOffset(
+                                            (frameToX(clipStart) - scrollState.value - grab / 2f)
+                                                .roundToInt(),
+                                            top.roundToInt(),
+                                        )
+                                    }
+                                    .size(TrimHandleGrab, TrackRowHeight)
+                                    .testTag("clip_trim_left"),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .offset {
+                                        IntOffset(
+                                            (frameToX(clipStart + clipLength) - scrollState.value - grab / 2f)
+                                                .roundToInt(),
+                                            top.roundToInt(),
+                                        )
+                                    }
+                                    .size(TrimHandleGrab, TrackRowHeight)
+                                    .testTag("clip_trim_right"),
+                            )
+                        }
                     }
                 }
             }
@@ -779,6 +868,35 @@ private fun DrawScope.drawBarNumbers(
             native.drawText("${bar + 1}", bar * pixelsPerBar + offset, baseline, paint)
         }
     }
+}
+
+/**
+ * Playhead head on the bar ruler.
+ *
+ * A small contrast triangle tops the vertical playhead line of the canvas below and
+ * makes the scrubbing target findable at a glance, at every zoom level.
+ */
+private fun DrawScope.drawRulerPlayhead(
+    x: Float,
+    height: Float,
+) {
+    if (x < 0f || x > size.width) return
+
+    // Thin vertical line down the ruler, aligned with the playhead line of the canvas.
+    drawLine(
+        color = StudioColors.TextPrimary,
+        start = Offset(x, RulerHeadHeight),
+        end = Offset(x, height),
+        strokeWidth = 2f,
+    )
+    // The head: a filled triangle at the top edge of the ruler.
+    val head = Path().apply {
+        moveTo(x - RulerHeadHalfWidth, 0f)
+        lineTo(x + RulerHeadHalfWidth, 0f)
+        lineTo(x, RulerHeadHeight)
+        close()
+    }
+    drawPath(head, color = StudioColors.Selection)
 }
 
 /**

@@ -45,11 +45,14 @@ import com.daw.audio.InputSource
 import com.daw.ui.components.BpmDialog
 import com.daw.ui.components.DiagnosticsSheet
 import com.daw.ui.components.ExportWavDialog
+import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
 import com.daw.ui.screens.MixerScreen
 import com.daw.ui.screens.TimelineScreen
+import com.daw.ui.studio.BarBeatTickUi
+import com.daw.ui.studio.BringFrameIntoViewRequest
 import com.daw.ui.studio.ClipUi
 import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.ProjectSnapshot
@@ -98,6 +101,8 @@ fun StudioApp() {
     var selectedTab by remember { mutableStateOf(StudioTab.TIMELINE) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
     var bpmDialogOpen by remember { mutableStateOf(false) }
+    var jumpDialogOpen by remember { mutableStateOf(false) }
+    var bringIntoViewRequest by remember { mutableStateOf<BringFrameIntoViewRequest?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
     var exportInProgress by remember { mutableStateOf(false) }
     var exportResultText by remember { mutableStateOf<String?>(null) }
@@ -562,6 +567,7 @@ fun StudioApp() {
                     pendingTempoSnapshot = currentSnapshot()
                     bpmDialogOpen = true
                 },
+                onPositionClick = { jumpDialogOpen = true },
                 onMetronomeToggle = { session.updateMetronomeEnabled(it) },
                 onTabSelected = { selectedTab = it },
                 onUsbStatusClick = { diagnosticsOpen = true },
@@ -589,6 +595,7 @@ fun StudioApp() {
                         zoomDpPerBeat = zoomDpPerBeat,
                         canUndo = canUndo,
                         canRedo = canRedo,
+                        bringIntoViewRequest = bringIntoViewRequest,
                         onToggleSnap = { snapEnabled = !snapEnabled },
                         onSplit = { splitSelectedClip() },
                         onDelete = { deleteSelectedClip() },
@@ -597,6 +604,11 @@ fun StudioApp() {
                         onSelectClip = { selectedClipId = it },
                         onClipGeometryChanged = { clipId, start, trim, length ->
                             applyClipGeometry(clipId, start, trim, length)
+                        },
+                        onSeekToFrame = { frame ->
+                            // Ruler scrubbing: the native seek is lock-free, so the
+                            // playhead follows the finger during playback as well.
+                            session.seekToFrame(frame)
                         },
                         onZoomChange = { zoomDpPerBeat = it },
                         onAddTrack = { addTrack() },
@@ -728,6 +740,28 @@ fun StudioApp() {
             manualOffsetMs = session.manualOffsetMs,
             onManualOffsetChange = { session.updateManualLatencyOffsetMs(it) },
             onDismiss = { diagnosticsOpen = false },
+        )
+    }
+
+    if (jumpDialogOpen) {
+        JumpToPositionDialog(
+            position = snapshot.barBeatTick,
+            timeSignature = session.timeSignature,
+            onGo = { bar, beat, tick ->
+                jumpDialogOpen = false
+                // The conversion runs in the engine's own dsp::TempoGrid, so the
+                // manual position lands exactly on the grid of the timeline.
+                val frame = session.barBeatTickToFrame(bar, beat, tick)
+                session.seekToFrame(frame)
+                // Bring the new position into the viewport (the request id makes a
+                // repeated jump to the same position scroll again).
+                bringIntoViewRequest = BringFrameIntoViewRequest(
+                    frame = frame,
+                    requestId = (bringIntoViewRequest?.requestId ?: 0) + 1,
+                )
+                session.updateStatus("Jumped to ${BarBeatTickUi(bar, beat, tick).format()}")
+            },
+            onDismiss = { jumpDialogOpen = false },
         )
     }
 

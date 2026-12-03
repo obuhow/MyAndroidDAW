@@ -53,6 +53,7 @@ fun TopTransportBar(
     onStop: () -> Unit,
     onRecord: () -> Unit,
     onBpmClick: () -> Unit,
+    onPositionClick: () -> Unit,
     onMetronomeToggle: (Boolean) -> Unit,
     onTabSelected: (StudioTab) -> Unit,
     onUsbStatusClick: () -> Unit,
@@ -106,11 +107,27 @@ fun TopTransportBar(
                     enabled = recordEnabled,
                     accent = StudioColors.Rec,
                 )
-                Text(
-                    text = position.format(),
-                    style = StudioText.Mono,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
+                // Spec 006: the mono Bar.Beat.Tick counter is a pill button in the style
+                // of the BPM button - it opens the manual JumpToPositionDialog.
+                Surface(
+                    color = StudioColors.SurfaceElevated,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .height(44.dp)
+                        .testTag("transport_position")
+                        .clickable(onClick = onPositionClick),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = position.format(),
+                            style = StudioText.Mono,
+                            color = StudioColors.TextPrimary,
+                        )
+                    }
+                }
                 Surface(
                     color = if (metronomeEnabled) StudioColors.TextPrimary else StudioColors.SurfaceElevated,
                     shape = RoundedCornerShape(8.dp),

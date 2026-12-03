@@ -132,6 +132,21 @@ Java_com_daw_audio_AudioEngineBridge_nativeRewindTransport(JNIEnv *, jobject, jl
         engine->rewindTransport();
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetPlayheadFrames(
+    JNIEnv *, jobject, jlong handle, jlong frame) {
+    if (auto *engine = fromHandle(handle))
+        engine->setPlayheadFrames(static_cast<std::int64_t>(frame));
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeBarBeatTickToFrame(
+    JNIEnv *, jobject, jlong handle, jint bar, jint beat, jint tick) {
+    if (auto *engine = fromHandle(handle)) {
+        return static_cast<jlong>(engine->barBeatTickToFrame(
+            static_cast<int>(bar), static_cast<int>(beat), static_cast<int>(tick)));
+    }
+    return 0;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMetronomeEnabled(
     JNIEnv *, jobject, jlong handle, jboolean enabled) {
     if (auto *engine = fromHandle(handle))

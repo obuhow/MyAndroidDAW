@@ -70,6 +70,20 @@ object AudioEngineBridge {
     external fun nativeStartTransport(handle: Long): Boolean
     external fun nativeStopTransport(handle: Long)
     external fun nativeRewindTransport(handle: Long)
+
+    /**
+     * Spec 006: lock-free transport seek. The playhead jumps to [frame] (clamped to
+     * `>= 0`) even while the transport is running; the audio callback and the
+     * metronome continue from the new position on the next block.
+     */
+    external fun nativeSetPlayheadFrames(handle: Long, frame: Long)
+
+    /**
+     * Converts a 1-based `Bar.Beat.Tick` position into transport frames through the
+     * engine's own `dsp::TempoGrid`, so the manual input matches the tempo grid of
+     * the timeline exactly (same rounding as `core-dsp`).
+     */
+    external fun nativeBarBeatTickToFrame(handle: Long, bar: Int, beat: Int, tick: Int): Long
     external fun nativeSetMetronomeEnabled(handle: Long, enabled: Boolean)
     external fun nativeIsMetronomeEnabled(handle: Long): Boolean
     external fun nativeSetBpm(handle: Long, bpm: Double)

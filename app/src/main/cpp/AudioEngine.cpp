@@ -429,6 +429,25 @@ void AudioEngine::rewindTransport() {
     rewindTransportLocked();
 }
 
+void AudioEngine::setPlayheadFrames(std::int64_t frame) noexcept {
+    // Lock-free seek: no allocation, no mutex, no I/O - only the preallocated
+    // atomic playhead is exchanged, so the audio thread picks the new position
+    // up at the next block boundary. The metronome click scheduler is driven by
+    // the transport frames as well and therefore stays in sync with the new
+    // position without any extra state.
+    playheadFrames_.store(std::max<std::int64_t>(0, frame), std::memory_order_relaxed);
+}
+
+std::int64_t AudioEngine::barBeatTickToFrame(int bar, int beat, int tick) const {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    const dsp::BarBeatTick position{
+        static_cast<std::int64_t>(bar),
+        static_cast<std::int32_t>(beat),
+        static_cast<std::int32_t>(tick),
+    };
+    return tempoGrid_.barBeatTickToFrame(position);
+}
+
 bool AudioEngine::startTransportLocked() {
     stopRecordingLocked();
     stopPlaybackLocked();
@@ -440,7 +459,9 @@ bool AudioEngine::startTransportLocked() {
     for (auto &peak : trackPeak_) {
         peak.store(0.0F, std::memory_order_relaxed);
     }
-    playheadFrames_.store(0, std::memory_order_relaxed);
+    // Spec 006 playhead scrubbing: the transport keeps the position the user set
+    // (ruler scrub, manual Bar.Beat.Tick jump), so Play and Record start exactly
+    // there. The Rewind button is the explicit way back to frame 0.
     metronome_.reset();
 
     const std::int32_t sampleRate = loadedTrackSampleRateLocked();

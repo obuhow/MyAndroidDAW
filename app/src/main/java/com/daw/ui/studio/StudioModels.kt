@@ -116,6 +116,15 @@ data class BarBeatTickUi(val bar: Int = 1, val beat: Int = 1, val tick: Int = 0)
     fun format(): String = "%03d.%d.%03d".format(bar, beat, tick)
 }
 
+/**
+ * One-shot request to bring a transport frame into the visible area of the timeline
+ * (Spec 006 manual position input).
+ *
+ * [requestId] separates consecutive requests with the same frame: jumping to the
+ * same Bar.Beat.Tick twice must scroll/verify every time, not just on the first.
+ */
+data class BringFrameIntoViewRequest(val frame: Long, val requestId: Int)
+
 /** Immutable snapshot of the native engine, polled at 30-60 Hz outside the audio callback. */
 data class EngineSnapshot(
     val rawPeakLeft: Float = 0f,

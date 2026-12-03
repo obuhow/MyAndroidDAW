@@ -371,6 +371,30 @@ class StudioSession(context: Context) {
     }
 
     /**
+     * Spec 006: transport seek used by the ruler scrubbing and by the manual
+     * `Bar.Beat.Tick` input.
+     *
+     * The native side clamps the position to `>= 0` and publishes it through the
+     * lock-free playhead atomic, so the change takes effect immediately, even while
+     * the transport is running (the clips and the metronome continue from the new
+     * position on the next audio block).
+     */
+    fun seekToFrame(frame: Long) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetPlayheadFrames(engineHandle, frame.coerceAtLeast(0L))
+        }
+    }
+
+    /**
+     * Converts a 1-based `Bar.Beat.Tick` position into transport frames with the
+     * engine's own tempo grid, so the manual jump lands exactly on the grid position
+     * the timeline displays (same rounding as `core-dsp`).
+     */
+    fun barBeatTickToFrame(bar: Int, beat: Int, tick: Int): Long = synchronized(engineLock) {
+        AudioEngineBridge.nativeBarBeatTickToFrame(engineHandle, bar, beat, tick)
+    }
+
+    /**
      * Record: captures [source] into a unique WAV for [trackId], starting at [startFrame].
      *
      * The native output stream keeps mixing every other loaded clip and the metronome,

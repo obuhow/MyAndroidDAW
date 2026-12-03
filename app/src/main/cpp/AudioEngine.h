@@ -77,6 +77,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     bool startTransport();
     void stopTransport();
     void rewindTransport();
+    // Spec 006: lock-free transport seek. The playhead is published through the
+    // lock-free atomic, so the audio callback (and the metronome click scheduler,
+    // which is driven by the same transport frames) continues from the new position
+    // on the next block, even while the transport is running.
+    void setPlayheadFrames(std::int64_t frame) noexcept;
+    // Converts a 1-based Bar.Beat.Tick position into transport frames with the
+    // same dsp::TempoGrid the timeline uses, so the manual input matches the grid.
+    [[nodiscard]] std::int64_t barBeatTickToFrame(int bar, int beat, int tick) const;
     void setMetronomeEnabled(bool enabled) noexcept;
     [[nodiscard]] bool isMetronomeEnabled() const noexcept;
     void setBpm(double bpm);

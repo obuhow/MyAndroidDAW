@@ -156,6 +156,19 @@ object AudioEngineBridge {
     /** Maximum limiter gain reduction of the last block in dB (`<= 0f`, `0f` when off). */
     external fun nativeGetMasterGainReductionDb(handle: Long): Float
 
+    /** Spec 009: per-track post-fader reverb send, `0f..1f`. */
+    external fun nativeSetTrackReverbSend(handle: Long, trackIndex: Int, send: Float)
+
+    /** Spec 009: master reverb return parameters. */
+    external fun nativeSetMasterReverbParams(
+        handle: Long,
+        enabled: Boolean,
+        roomSize: Float,
+        damping: Float,
+        width: Float,
+        returnGain: Float,
+    )
+
     /**
      * Exact analytic magnitude response of a [com.daw.ui.studio.ChannelEqUi] configuration
      * in dB, computed by the real `dsp::ChannelEq::magnitudeDbAt` (the RBJ biquad math is
@@ -196,6 +209,12 @@ object AudioEngineBridge {
         limiterEnabled: Boolean,
         limiterCeilingDb: Float,
         limiterReleaseMs: Float,
+        reverbSends: FloatArray?,
+        reverbEnabled: Boolean,
+        reverbRoomSize: Float,
+        reverbDamping: Float,
+        reverbWidth: Float,
+        reverbReturnGain: Float,
     ): String
 
     external fun nativeGetRawInputPeakLeft(handle: Long): Float

@@ -21,6 +21,7 @@
 #include "dsp/Metronome.h"
 #include "dsp/Mixer.h"
 #include "dsp/RingBuffer.h"
+#include "dsp/StereoReverb.h"
 #include "dsp/TempoGrid.h"
 
 namespace daw {
@@ -83,6 +84,11 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // value actually changed. Setters are called on the control thread only.
     void setTrackEqParams(std::int32_t trackIndex, const dsp::ChannelEqParams &params) noexcept;
     void setMasterLimiterParams(const dsp::MasterLimiterParams &params) noexcept;
+    // Spec 009: per-track post-fader reverb send (0..1) and the master reverb return.
+    // Every value crosses the thread boundary through lock-free atomics like the EQ and
+    // limiter parameters; the reverb tail is reset on requestFxReset().
+    void setTrackReverbSend(std::int32_t trackIndex, float send) noexcept;
+    void setMasterReverbParams(const dsp::ReverbParams &params) noexcept;
     [[nodiscard]] float masterGainReductionDb() const noexcept;
     // Requests a filter/limiter state reset on the next audio block (lock-free; used
     // by rewind and seek so no resonant filter tail survives the jump).
@@ -317,6 +323,18 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> limiterReleaseMs_{80.0F};
     std::atomic<float> masterGainReductionDb_{0.0F};
     std::atomic<bool> fxResetRequested_{false};
+
+    // Spec 009: master send reverb. Same pattern as the Spec 008 FX: the dsp::StereoReverb
+    // lives only on the audio thread, the parameters cross the boundary through lock-free
+    // atomics, and the preallocated send buffer keeps the callback allocation-free.
+    dsp::StereoReverb sendReverb_{};
+    std::atomic<bool> reverbEnabled_{false};
+    std::atomic<float> reverbRoomSize_{0.55F};
+    std::atomic<float> reverbDamping_{0.45F};
+    std::atomic<float> reverbWidth_{1.0F};
+    std::atomic<float> reverbReturnGain_{0.50F};
+    std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
+    std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
 
     dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;
     bool allowDuplicatedCapture_ = false;

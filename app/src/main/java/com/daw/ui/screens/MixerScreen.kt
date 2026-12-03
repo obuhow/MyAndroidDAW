@@ -61,10 +61,12 @@ fun MixerScreen(
     masterGainReductionDb: Float,
     masterGainDb: Float,
     limiterEnabled: Boolean,
+    reverbEnabled: Boolean,
     onMasterGainChange: (Float) -> Unit,
     onExportWav: () -> Unit,
     onOpenTrackEq: (Int) -> Unit,
     onOpenMasterLimiter: () -> Unit,
+    onOpenMasterReverb: () -> Unit,
     onMixEditStart: () -> Unit = {},
     onMixEditEnd: () -> Unit = {},
     onTrackInputChange: (Int, TrackInput) -> Unit,
@@ -73,6 +75,7 @@ fun MixerScreen(
     onToggleSolo: (Int) -> Unit,
     onTrackGainChange: (Int, Float) -> Unit,
     onTrackPanChange: (Int, Float) -> Unit,
+    onTrackReverbSendChange: (Int, Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -93,6 +96,7 @@ fun MixerScreen(
                     onGainChange = { onTrackGainChange(track.id, it) },
                     onPanChange = { onTrackPanChange(track.id, it) },
                     onOpenEq = { onOpenTrackEq(track.id) },
+                    onReverbSendChange = { onTrackReverbSendChange(track.id, it) },
                     onMixEditStart = onMixEditStart,
                     onMixEditEnd = onMixEditEnd,
                 )
@@ -105,9 +109,11 @@ fun MixerScreen(
             gainReductionDb = masterGainReductionDb,
             gainDb = masterGainDb,
             limiterEnabled = limiterEnabled,
+            reverbEnabled = reverbEnabled,
             onGainChange = onMasterGainChange,
             onExportWav = onExportWav,
             onOpenLimiter = onOpenMasterLimiter,
+            onOpenReverb = onOpenMasterReverb,
             onMixEditStart = onMixEditStart,
             onMixEditEnd = onMixEditEnd,
         )
@@ -124,6 +130,7 @@ private fun ChannelStrip(
     onGainChange: (Float) -> Unit,
     onPanChange: (Float) -> Unit,
     onOpenEq: () -> Unit,
+    onReverbSendChange: (Float) -> Unit,
     onMixEditStart: () -> Unit,
     onMixEditEnd: () -> Unit,
 ) {
@@ -168,6 +175,23 @@ private fun ChannelStrip(
             // Spec 008: compact EQ button above Arm / M / S; highlighted while the
             // channel EQ is enabled so processed tracks are recognisable at a glance.
             EqStripButton(eq = track.eq, testTag = "track_eq_${track.id}", onClick = onOpenEq)
+            // Spec 009: post-fader reverb send, 0-100 %, double-tap resets to 0.
+            Text(
+                text = "Rev ${"%.0f".format(track.reverbSend * 100f)}%",
+                style = StudioText.MonoSmall,
+                color = StudioColors.TextMuted,
+            )
+            StudioHorizontalFader(
+                position = track.reverbSend.coerceIn(0f, 1f),
+                onPositionChange = onReverbSendChange,
+                onReset = { onReverbSendChange(0f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(24.dp),
+                testTag = "track_reverb_send_${track.id}",
+                onDragStart = onMixEditStart,
+                onDragEnd = onMixEditEnd,
+            )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -258,9 +282,11 @@ private fun MasterSection(
     gainReductionDb: Float,
     gainDb: Float,
     limiterEnabled: Boolean,
+    reverbEnabled: Boolean,
     onGainChange: (Float) -> Unit,
     onExportWav: () -> Unit,
     onOpenLimiter: () -> Unit,
+    onOpenReverb: () -> Unit,
     onMixEditStart: () -> Unit,
     onMixEditEnd: () -> Unit,
 ) {
@@ -304,6 +330,26 @@ private fun MasterSection(
                         text = "Lim",
                         style = StudioText.MonoSmall,
                         color = if (limiterEnabled) StudioColors.Selection else StudioColors.TextMuted,
+                    )
+                }
+                // Spec 009: Rev opens the master reverb dialog; highlighted while the
+                // reverb is enabled.
+                Box(
+                    modifier = Modifier
+                        .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
+                        .border(
+                            1.dp,
+                            if (reverbEnabled) StudioColors.Selection else StudioColors.Border,
+                            RoundedCornerShape(4.dp),
+                        )
+                        .testTag("master_reverb_button")
+                        .clickable(onClick = onOpenReverb)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "Rev",
+                        style = StudioText.MonoSmall,
+                        color = if (reverbEnabled) StudioColors.Selection else StudioColors.TextMuted,
                     )
                 }
             }

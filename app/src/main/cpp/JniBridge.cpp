@@ -454,6 +454,29 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetMasterGainReductionDb(JNIEnv *, jo
     return 0.0F;
 }
 
+// --- Spec 009: master send reverb ------------------------------------------------------
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackReverbSend(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jfloat send) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setTrackReverbSend(static_cast<std::int32_t>(trackIndex), send);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterReverbParams(
+    JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat roomSize, jfloat damping,
+    jfloat width, jfloat returnGain) {
+    if (auto *engine = fromHandle(handle)) {
+        dsp::ReverbParams params;
+        params.enabled = enabled == JNI_TRUE;
+        params.roomSize = roomSize;
+        params.damping = damping;
+        params.width = width;
+        params.returnGain = returnGain;
+        engine->setMasterReverbParams(params);
+    }
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeSampleChannelEqCurve(
     JNIEnv *env, jobject, jdouble sampleRate, jboolean enabled, jboolean hpfEnabled,
@@ -513,7 +536,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     jint formatId, jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled, jfloatArray eqHpfFreqHz,
     jfloatArray eqLowGainDb, jfloatArray eqMidGainDb, jfloatArray eqMidFreqHz,
     jfloatArray eqHighGainDb, jboolean limiterEnabled, jfloat limiterCeilingDb,
-    jfloat limiterReleaseMs) {
+    jfloat limiterReleaseMs, jfloatArray reverbSends, jboolean reverbEnabled, jfloat reverbRoomSize,
+    jfloat reverbDamping, jfloat reverbWidth, jfloat reverbReturnGain) {
     const auto jniError = [env](const std::string &message) {
         return env->NewStringUTF(("ERROR|" + message).c_str());
     };
@@ -551,6 +575,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         env->GetFloatArrayRegion(pans, 0, count, panValues.data());
         env->GetBooleanArrayRegion(muted, 0, count, mutedValues.data());
         env->GetBooleanArrayRegion(solo, 0, count, soloValues.data());
+
+        // Spec 009: optional per-track reverb sends (null -> zeros), read before the
+        // spec assembly below uses them.
+        std::vector<jfloat> sendValues(static_cast<std::size_t>(count), 0.0F);
+        if (reverbSends != nullptr && env->GetArrayLength(reverbSends) == count) {
+            env->GetFloatArrayRegion(reverbSends, 0, count, sendValues.data());
+        }
 
         // Spec 008: per-track EQ parameters for the offline mixdown. The arrays are
         // optional (legacy Kotlin callers may pass null), a null degrades to a bypass.
@@ -617,6 +648,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                 spec.eq.midFreqHz = eqMidFreqValues[slot];
                 spec.eq.highGainDb = eqHighGainValues[slot];
             }
+            spec.reverbSend = sendValues[slot];
             specs.push_back(std::move(spec));
         }
 
@@ -630,8 +662,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         limiterParams.enabled = limiterEnabled == JNI_TRUE;
         limiterParams.ceilingDb = limiterCeilingDb;
         limiterParams.releaseMs = limiterReleaseMs;
-        const dsp::MixdownResult result =
-            dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024, limiterParams);
+
+        // Spec 009: master reverb parameters for the offline mixdown; the per-track
+        // send values were read above.
+        dsp::ReverbParams reverbParams;
+        reverbParams.enabled = reverbEnabled == JNI_TRUE;
+        reverbParams.roomSize = reverbRoomSize;
+        reverbParams.damping = reverbDamping;
+        reverbParams.width = reverbWidth;
+        reverbParams.returnGain = reverbReturnGain;
+
+        const dsp::MixdownResult result = dsp::exportMixToWav(specs, outputPath, format, masterGain,
+                                                              1024, limiterParams, reverbParams);
         if (!result.ok) {
             return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
         }

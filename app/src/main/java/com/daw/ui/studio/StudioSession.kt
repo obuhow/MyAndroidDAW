@@ -122,6 +122,10 @@ class StudioSession(context: Context) {
     var masterLimiter by mutableStateOf(MasterLimiterUi())
         private set
 
+    /** Spec 009: master reverb state, pushed to the engine immediately on change. */
+    var masterReverb by mutableStateOf(MasterReverbUi())
+        private set
+
     var manualOffsetMs by mutableFloatStateOf(0f)
         private set
 
@@ -260,6 +264,12 @@ class StudioSession(context: Context) {
                             track.pan,
                             track.muted,
                             track.solo,
+                        )
+                        // Spec 009: the reverb send resyncs with the rest of the strip.
+                        AudioEngineBridge.nativeSetTrackReverbSend(
+                            engineHandle,
+                            engineIndex,
+                            track.reverbSend.coerceIn(0f, 1f),
                         )
                     }
                     for (index in tracks.size until MAX_TRACKS) {
@@ -527,6 +537,12 @@ class StudioSession(context: Context) {
             // Spec 008: the EQ travels with the track, so the strip and the engine are
             // always in sync after an Undo / Redo or a project load.
             updateTrackEqLocked(track.id - 1, track.eq)
+            // Spec 009: the reverb send travels with the track as well.
+            AudioEngineBridge.nativeSetTrackReverbSend(
+                engineHandle,
+                track.id - 1,
+                track.reverbSend.coerceIn(0f, 1f),
+            )
         }
     }
 
@@ -563,6 +579,21 @@ class StudioSession(context: Context) {
                 limiter.enabled,
                 limiter.ceilingDb,
                 limiter.releaseMs,
+            )
+        }
+    }
+
+    /** Pushes the master reverb parameters to the realtime engine (Spec 009). */
+    fun updateMasterReverb(reverb: MasterReverbUi) {
+        masterReverb = reverb
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetMasterReverbParams(
+                engineHandle,
+                reverb.enabled,
+                reverb.roomSize,
+                reverb.damping,
+                reverb.width,
+                reverb.returnGain,
             )
         }
     }
@@ -612,6 +643,7 @@ class StudioSession(context: Context) {
         clips: List<ClipUi>,
         formatId: Int,
         masterLimiter: MasterLimiterUi,
+        masterReverb: MasterReverbUi = MasterReverbUi(),
     ): WavExportResult = withContext(Dispatchers.IO) {
         val trackById = tracks.associateBy { it.id }
         val exportClips = clips.filter { clip ->
@@ -674,6 +706,11 @@ class StudioSession(context: Context) {
         val eqHighGainDb = FloatArray(exportClips.size) {
             trackById[exportClips[it].trackId]?.eq?.highGainDb ?: 0f
         }
+        // Spec 009: the export carries the same per-track reverb sends and the same
+        // master reverb as the live engine, so the rendered WAV matches playback.
+        val reverbSends = FloatArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.reverbSend ?: 0f
+        }
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
         val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
@@ -702,6 +739,12 @@ class StudioSession(context: Context) {
                     masterLimiter.enabled,
                     masterLimiter.ceilingDb,
                     masterLimiter.releaseMs,
+                    reverbSends,
+                    masterReverb.enabled,
+                    masterReverb.roomSize,
+                    masterReverb.damping,
+                    masterReverb.width,
+                    masterReverb.returnGain,
                 )
             }
             val parts = response.split("|", limit = 5)

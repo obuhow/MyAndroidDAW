@@ -1,4 +1,5 @@
 #include "dsp/OfflineMixdown.h"
+#include "dsp/StereoReverb.h"
 #include "dsp/WavFile.h"
 
 #include <algorithm>
@@ -11,6 +12,8 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+
+constexpr float kPi = 3.14159265358979323846f;
 
 namespace {
 
@@ -71,6 +74,14 @@ void assertFramesNear(const std::vector<float> &expected, const std::vector<floa
     for (std::size_t i = 0; i < expected.size(); ++i) {
         EXPECT_NEAR(expected[i], actual[i], eps) << "at frame " << i;
     }
+}
+
+float peakOfVector(const std::vector<float> &data) {
+    float peak = 0.0f;
+    for (const float s : data) {
+        peak = std::max(peak, std::abs(s));
+    }
+    return peak;
 }
 
 } // namespace
@@ -637,4 +648,184 @@ TEST(OfflineMixdownTest, MasterLimiterCapsLoudMix) {
     for (const float sample : limitedSamples) {
         EXPECT_LE(std::abs(sample), ceiling + 1e-5f);
     }
+}
+
+// Spec 009: a post-fader send feeds the reverb and the wet return is added
+// into the mix before the limiter.
+TEST(OfflineMixdownTest, ReverbSendAddsWetTail) {
+    TemporaryWavFile track;
+    TemporaryWavFile outputDry;
+    TemporaryWavFile outputWet;
+
+    std::vector<float> samples(48000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.5f * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 48000.0);
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec drySpec;
+    drySpec.wavPath = track.pathString();
+    drySpec.params = {1.0f, 0.0f, false, false};
+
+    dsp::MixdownTrackSpec wetSpec = drySpec;
+    wetSpec.reverbSend = 0.8f;
+
+    dsp::ReverbParams reverbParams;
+    reverbParams.enabled = true;
+    reverbParams.roomSize = 0.6f;
+    reverbParams.damping = 0.4f;
+    reverbParams.width = 1.0f;
+    reverbParams.returnGain = 1.0f;
+
+    const auto dryResult =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({drySpec}),
+                            outputDry.pathString(), dsp::WavFormat::Float32, 1.0f, 512);
+    const auto wetResult = dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({wetSpec}),
+                                               outputWet.pathString(), dsp::WavFormat::Float32,
+                                               1.0f, 512, {}, reverbParams);
+
+    EXPECT_TRUE(dryResult.ok) << dryResult.error;
+    EXPECT_TRUE(wetResult.ok) << wetResult.error;
+
+    // The tail extends past the last clip frame.
+    EXPECT_GT(wetResult.framesWritten, dryResult.framesWritten);
+
+    auto drySamples = readWavAllFrames(outputDry.path());
+    auto wetSamples = readWavAllFrames(outputWet.path());
+    ASSERT_GT(wetSamples.size(), drySamples.size());
+
+    // The dry region must differ (wet is added) somewhere.
+    bool differs = false;
+    for (std::size_t i = 0; i < drySamples.size(); ++i) {
+        if (std::abs(drySamples[i] - wetSamples[i]) > 1e-4f) {
+            differs = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(differs);
+
+    // The tail region (past the dry end) decays away: its very end is quiet.
+    const std::size_t wetFrames = wetResult.framesWritten;
+    float tailPeak = 0.0f;
+    for (std::size_t i = 2 * (wetFrames - 2400); i < wetSamples.size(); ++i) {
+        tailPeak = std::max(tailPeak, std::abs(wetSamples[i]));
+    }
+    EXPECT_GT(tailPeak, 0.0f);
+    EXPECT_LT(tailPeak, 0.05f);
+}
+
+// Spec 009: the tail terminates even with a large room, and never blows up.
+TEST(OfflineMixdownTest, ReverbTailIsCappedAndDecays) {
+    TemporaryWavFile track;
+    TemporaryWavFile output;
+
+    std::vector<float> samples(4800);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.9f * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 44100.0);
+    }
+    writeMonoWav(track.path(), 44100, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec spec;
+    spec.wavPath = track.pathString();
+    spec.params = {1.0f, 0.0f, false, false};
+    spec.reverbSend = 1.0f;
+
+    dsp::ReverbParams reverbParams;
+    reverbParams.enabled = true;
+    reverbParams.roomSize = 0.95f;
+    reverbParams.damping = 0.0f;
+    reverbParams.returnGain = 1.5f;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({spec}), output.pathString(),
+                            dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
+    EXPECT_TRUE(result.ok) << result.error;
+
+    // +3.0 s cap on top of ~0.11 s of source audio.
+    EXPECT_LE(result.framesWritten, 4800 + 3 * 44100);
+    EXPECT_GT(result.framesWritten, 4800);
+
+    auto outputSamples = readWavAllFrames(output.path());
+    for (const float s : outputSamples) {
+        EXPECT_TRUE(std::isfinite(s));
+    }
+}
+
+// Spec 009: a disabled reverb (or all-zero sends) is bit-exact with the
+// legacy Spec 008 export.
+TEST(OfflineMixdownTest, ReverbDisabledKeepsLegacyOutput) {
+    TemporaryWavFile track;
+    TemporaryWavFile outputLegacy;
+    TemporaryWavFile outputReverbStruct;
+
+    std::vector<float> samples(6000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.4f * std::sin(2.0 * kPi * 220.0 * static_cast<double>(i) / 48000.0);
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec legacySpec;
+    legacySpec.wavPath = track.pathString();
+    legacySpec.params = {1.0f, 0.3f, false, false};
+
+    dsp::MixdownTrackSpec sendSpec = legacySpec;
+    sendSpec.reverbSend = 0.9f;
+
+    dsp::ReverbParams reverbParams; // enabled = false
+
+    const auto legacyResult =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({legacySpec}),
+                            outputLegacy.pathString(), dsp::WavFormat::Float32, 1.0f, 512);
+    const auto reverbResult = dsp::exportMixToWav(
+        std::span<const dsp::MixdownTrackSpec>({sendSpec}), outputReverbStruct.pathString(),
+        dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
+
+    EXPECT_TRUE(legacyResult.ok) << legacyResult.error;
+    EXPECT_TRUE(reverbResult.ok) << reverbResult.error;
+    EXPECT_EQ(legacyResult.framesWritten, reverbResult.framesWritten);
+
+    EXPECT_EQ(readWavAllFrames(outputLegacy.path()), readWavAllFrames(outputReverbStruct.path()));
+}
+
+// Spec 009: a soloed / muted mix applies to the send too (post-fader).
+TEST(OfflineMixdownTest, ReverbSendFollowsMuteAndSolo) {
+    TemporaryWavFile track;
+    TemporaryWavFile outputMuted;
+    TemporaryWavFile outputActive;
+
+    std::vector<float> samples(4800);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.5f * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 48000.0);
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::ReverbParams reverbParams;
+    reverbParams.enabled = true;
+
+    dsp::MixdownTrackSpec mutedSpec;
+    mutedSpec.wavPath = track.pathString();
+    mutedSpec.params = {1.0f, 0.0f, true, false};
+    mutedSpec.reverbSend = 1.0f;
+
+    dsp::MixdownTrackSpec activeSpec = mutedSpec;
+    activeSpec.params.muted = false;
+
+    const auto mutedResult = dsp::exportMixToWav(
+        std::span<const dsp::MixdownTrackSpec>({mutedSpec}), outputMuted.pathString(),
+        dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
+    const auto activeResult = dsp::exportMixToWav(
+        std::span<const dsp::MixdownTrackSpec>({activeSpec}), outputActive.pathString(),
+        dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
+
+    EXPECT_TRUE(mutedResult.ok) << mutedResult.error;
+    EXPECT_TRUE(activeResult.ok) << activeResult.error;
+
+    // A muted track sends nothing: no tail render at all, dry-only length;
+    // the active track renders the reverb tail past the clip end.
+    EXPECT_EQ(mutedResult.framesWritten, 4800U);
+    EXPECT_GT(activeResult.framesWritten, mutedResult.framesWritten);
+
+    auto mutedSamples = readWavAllFrames(outputMuted.path());
+    ASSERT_EQ(mutedSamples.size(), 2 * mutedResult.framesWritten);
+    EXPECT_LT(peakOfVector(mutedSamples), 1e-6f);
 }

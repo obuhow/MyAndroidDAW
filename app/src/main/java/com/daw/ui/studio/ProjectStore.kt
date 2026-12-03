@@ -165,6 +165,7 @@ class ProjectStore(context: Context) {
                     gainDb = trackJson.optDouble("gain", 0.0).toFloat(),
                     pan = trackJson.optDouble("pan", 0.0).toFloat(),
                     eq = parseEq(trackJson.optJSONObject("eq")),
+                    reverbSend = trackJson.optDouble("reverbSend", 0.0).toFloat().coerceIn(0f, 1f),
                 ),
             )
             val clipsJson = trackJson.optJSONArray("clips") ?: JSONArray()
@@ -203,6 +204,8 @@ class ProjectStore(context: Context) {
                 // Spec 008: legacy M2 projects have no `masterLimiter` object; they load
                 // with a disabled limiter (the bypass default).
                 masterLimiter = parseLimiter(json.optJSONObject("masterLimiter")),
+                // Spec 009: legacy projects without `masterReverb` load with reverb off.
+                masterReverb = parseReverb(json.optJSONObject("masterReverb")),
             ),
         )
     }
@@ -236,6 +239,17 @@ class ProjectStore(context: Context) {
                 .put("releaseMs", snapshot.masterLimiter.releaseMs.toDouble()),
         )
 
+        // Spec 009: the master reverb lives at the project root, next to the limiter.
+        json.put(
+            "masterReverb",
+            JSONObject()
+                .put("enabled", snapshot.masterReverb.enabled)
+                .put("roomSize", snapshot.masterReverb.roomSize.toDouble())
+                .put("damping", snapshot.masterReverb.damping.toDouble())
+                .put("width", snapshot.masterReverb.width.toDouble())
+                .put("returnGain", snapshot.masterReverb.returnGain.toDouble()),
+        )
+
         val tracksJson = JSONArray()
         snapshot.tracks.forEach { track ->
             val trackJson = JSONObject()
@@ -247,6 +261,7 @@ class ProjectStore(context: Context) {
             trackJson.put("muted", track.muted)
             trackJson.put("solo", track.solo)
             trackJson.put("armed", track.armed)
+            trackJson.put("reverbSend", track.reverbSend.toDouble())
             // Spec 008: the channel EQ travels with its track. Older readers simply
             // ignore this object, so the schema stays backward compatible.
             trackJson.put(
@@ -305,6 +320,18 @@ class ProjectStore(context: Context) {
             enabled = limiterJson.optBoolean("enabled", false),
             ceilingDb = limiterJson.optDouble("ceilingDb", -0.3).toFloat(),
             releaseMs = limiterJson.optDouble("releaseMs", 80.0).toFloat(),
+        )
+    }
+
+    /** Master reverb; a missing object (legacy projects) means "reverb off" (Spec 009). */
+    private fun parseReverb(reverbJson: JSONObject?): MasterReverbUi {
+        if (reverbJson == null) return MasterReverbUi()
+        return MasterReverbUi(
+            enabled = reverbJson.optBoolean("enabled", false),
+            roomSize = reverbJson.optDouble("roomSize", 0.55).toFloat().coerceIn(0f, 1f),
+            damping = reverbJson.optDouble("damping", 0.45).toFloat().coerceIn(0f, 1f),
+            width = reverbJson.optDouble("width", 1.0).toFloat().coerceIn(0f, 1f),
+            returnGain = reverbJson.optDouble("returnGain", 0.50).toFloat().coerceIn(0f, 1.5f),
         )
     }
 

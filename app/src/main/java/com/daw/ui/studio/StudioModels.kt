@@ -40,6 +40,25 @@ data class MasterLimiterUi(
 val DefaultChannelEq = ChannelEqUi()
 
 /**
+ * Master reverb state (Spec 009), mirrored 1:1 from `dsp::ReverbParams`.
+ *
+ * The defaults describe a disabled reverb, so legacy projects that carry no
+ * `masterReverb` object load with these values and sound unchanged.
+ */
+data class MasterReverbUi(
+    val enabled: Boolean = false,
+    val roomSize: Float = 0.55f,
+    val damping: Float = 0.45f,
+    val width: Float = 1.0f,
+    val returnGain: Float = 0.50f,
+) {
+    companion object {
+        /** Factory defaults of the reverb (used by the Reset button). */
+        val Default = MasterReverbUi()
+    }
+}
+
+/**
  * Log-spaced frequency grid of the EQ response curve: 64 points from 20 Hz to exactly
  * 20 kHz (`20 Hz * 1000^(i/63)`), sampled through the native `dsp::ChannelEq`.
  */
@@ -76,6 +95,8 @@ data class TrackUi(
     val pan: Float = 0f,
     val level: Float = 0f,
     val eq: ChannelEqUi = ChannelEqUi(),
+    /** Post-fader reverb send (Spec 009), `0f..1f`. */
+    val reverbSend: Float = 0f,
 )
 
 data class ClipUi(
@@ -154,6 +175,7 @@ data class ProjectSnapshot(
     val timeSignature: TimeSignatureUi,
     val masterGainDb: Float,
     val masterLimiter: MasterLimiterUi = MasterLimiterUi(),
+    val masterReverb: MasterReverbUi = MasterReverbUi(),
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */

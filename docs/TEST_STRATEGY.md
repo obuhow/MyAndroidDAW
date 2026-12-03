@@ -69,6 +69,31 @@
 | **GhostHarmony** | Just Intonation: интервалы `6/5`, `5/4`, `8/5`, `5/3` | Измеренные интервалы `315.64`, `386.31`, `813.69`, `884.36 ¢`, допуск ≤ 0.2 ¢; при JI=off — 300/400/800/900 ¢ |
 | **GhostHarmony** | Короткая нота 100 мс, confidence 0.5, хроматический конфликт без тональности | Гейт закрыт, отзвук отсутствует; на тянущейся ноте fade in/out без щелчков; LPF ≥12 dB/окт выше cutoff |
 
+#### M6 — Дополнительные L1 тест-кейсы
+
+Все тесты M6 детерминированы, используют сгенерированные PCM-векторы и проверяют математику экстракторов и матрицы в изоляции от Oboe/Android. Pitch-тесты подают `PitchTracker::Result` напрямую, без запуска worker.
+
+| Модуль | Тест-кейс | Ожидаемый результат |
+|---|---|---|
+| **PitchToDroneFollower** | Синус с вибрато 6 Гц / ±30 ¢ вокруг устойчивой ноты (220 Гц), 48 кГц, 10 с | `noteSwitchCount = 0`; `droneMidiNote` не меняется; `droneGate = true`, пока confidence выше порога |
+| **PitchToDroneFollower** | Устойчивый шаг > ±35 ¢ (например, +100 ¢ на соседнюю ступень лада), длительность > 100 мс | Ровно одно переключение `droneMidiNote` после `holdMs` 60–100 мс; квинта пересчитана; портаменто без ступеньки |
+| **PitchToDroneFollower** | Квантование в натуральный минор и пентатонику: хроматические входы вокруг корня | Нота всегда принадлежит ладу и диапазону `bassMinMidi…bassMaxMidi`; равное расстояние разрешается детерминированно (нижняя ступень) |
+| **PitchToDroneFollower** | Пропадание voiced/confidence на 300 мс | `droneGate` закрывается после `pitchTimeoutMs` 200 мс; при возврате — мягкая атака 20 мс, без щелчка и зависшей ноты |
+| **VowelFormantTracker** | Синтетическая `/u/`: два резонанса ≈300/800 Гц, 48 кГц, 2 с | `vowelOpenness01` у нижнего конца `[0,1]` (≤ 0.25); `vowelCc01` ближе к 0 |
+| **VowelFormantTracker** | Синтетическая `/a/`: два резонанса ≈750/1200 Гц, 48 кГц, 2 с | `vowelOpenness01` у верхнего конца `[0,1]` (≥ 0.75); разница с `/u/` ≥ 0.4 |
+| **VowelFormantTracker** | Синтетическая `/i/`: резонансы ≈300/2200 Гц | `vowelBrightness01` выше, чем у `/u/`, не менее чем на 0.4; `vowelCc01` ближе к 1 |
+| **VowelFormantTracker** | Глухой согласный/пауза 300 мс после устойчивой гласной | Выход заморожен (Sample-and-Hold); при разморозке максимальный sample-to-sample выброс ≤ 0.02; резких скачков cutoff нет |
+| **VowelFormantTracker** | Одна гласная на 110/220/440 Гц | `vowelOpenness01` отклоняется не более чем на ±0.1 от опорного значения (нормировка по $f_0$) |
+| **BreathUnvoicedDetector** | Белый шум после HPF 2.5 кГц, −20 dBFS, 48 кГц | `breathAmount > 0.8`, `breathGate = true`, `zcr01` высокий |
+| **BreathUnvoicedDetector** | Чистый синус 220/440/1000 Гц, −20 dBFS | `breathAmount < 0.1`, `breathGate = false` |
+| **BreathUnvoicedDetector** | Низкочастотный гул 80 Гц, −6 dBFS | HPF ослабляет ≥ 24 дБ; `breathAmount < 0.1`, `breathGate = false` |
+| **BreathUnvoicedDetector** | Взрывной согласный (короткий broadband burst) | `plosiveDetected = true` на 40–80 мс; breath gate сам по себе не открывается |
+| **ModulationMatrix** | Кривые `Linear`, `Exponential`, `SCurve` на входах 0, 0.25, 0.5, 0.75, 1.0 | Монотонность; `Linear(0)=0`, `Linear(1)=1`; `Exponential(0)=0`, `Exponential(1)=1`; `SCurve(0)=0`, `SCurve(0.5)=0.5`, `SCurve(1)=1`; значения конечны |
+| **ModulationMatrix** | `depth = -1` и `+1` для каждой цели | Результат достигает нижней/верхней границы цели, не выходит за неё; несколько слотов на одну цель суммируются и clamp'ятся |
+| **ModulationMatrix** | Ступенька source `0 → 1`, `slewRateMs = 0/20/500` | При 0 — мгновенно; при 500 мс полный диапазон не быстрее 500 мс; между control tick'ами ramp без «зиппера» |
+| **ModulationMatrix** | NaN/Inf в source, depth или snapshot | Выход всегда конечен; `nonFiniteCount` растёт; цель остаётся в допустимом диапазоне |
+| **ModulationMatrix** | 16 включённых слотов и попытка 17-го; очередь команд capacity 32 | 16 слотов обрабатываются bounded; 17-й отклоняется; переполнение очереди не блокирует consumer, `commandDropCount` корректен |
+
 ### L2. Sanitizers & Static Analysis
 
 - Отдельные конфигурации **ASan + UBSan** и **TSan**; выполнять тестовый набор под каждым sanitizer, а не только собирать бинарники.

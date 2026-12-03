@@ -14,12 +14,14 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../../core-dsp
 # Both live in core-dsp (src/Metronome.cpp and src/TempoGrid.cpp) and are compiled into
 # the android_daw::core_dsp target that is linked into daw_engine below. The check makes
 # the dependency explicit so a broken core-dsp configuration fails at configure time.
+# Spec 007: the mixdown/export path also depends on the channel EQ and the master
+# limiter (src/BiquadFilter.cpp, src/ChannelEq.cpp, src/MasterLimiter.cpp).
 get_target_property(core_dsp_sources core_dsp SOURCES)
-foreach(required_source Metronome.cpp TempoGrid.cpp)
+foreach(required_source Metronome.cpp TempoGrid.cpp BiquadFilter.cpp ChannelEq.cpp MasterLimiter.cpp)
     if(NOT "${core_dsp_sources}" MATCHES "${required_source}")
         message(FATAL_ERROR
-                "core-dsp must compile ${required_source}: the Spec 004 metronome "
-                "integration depends on it.")
+                "core-dsp must compile ${required_source}: the Spec 004 transport and "
+                "Spec 007 mixdown FX integrations depend on it.")
     endif()
 endforeach()
 

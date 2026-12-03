@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dsp/ChannelEq.h"
+#include "dsp/MasterLimiter.h"
 #include "dsp/Mixer.h"
 #include "dsp/WavFile.h"
 
@@ -22,6 +24,10 @@ struct MixdownTrackSpec {
     // Length of the played fragment in frames. Zero means "until the end of the file".
     // Together with trimStartFrames this realises the timeline trim handles.
     std::size_t lengthFrames = 0;
+    // Per-channel EQ (Spec 007). Kept after the timeline fields so that existing
+    // positional aggregate initializers keep compiling; disabled by default, so
+    // existing callers also keep the previous behaviour.
+    ChannelEqParams eq{};
 };
 
 struct MixdownResult {
@@ -33,8 +39,11 @@ struct MixdownResult {
     std::string error;
 };
 
+// The master limiter parameter (Spec 007) defaults to a disabled limiter, so
+// every existing call site stays source-compatible.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
-                             float masterGain = 1.0f, std::size_t blockSize = 1024);
+                             float masterGain = 1.0f, std::size_t blockSize = 1024,
+                             const MasterLimiterParams &masterLimiter = {});
 
 } // namespace dsp

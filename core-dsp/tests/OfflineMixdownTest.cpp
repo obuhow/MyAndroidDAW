@@ -492,3 +492,149 @@ TEST(OfflineMixdownTest, AllTracksEmptyReturnsError) {
     EXPECT_FALSE(result.error.empty());
     EXPECT_NE(result.error.find("empty"), std::string::npos);
 }
+
+// Spec 007: a mono track with an active ChannelEq HPF keeps its panorama (the
+// EQ runs before the mixer pans the signal) and cuts the bass.
+TEST(OfflineMixdownTest, ChannelEqHpfCutsBassInExport) {
+    TemporaryWavFile track;
+    TemporaryWavFile outputWithoutEq;
+    TemporaryWavFile outputWithEq;
+
+    std::vector<float> samples(48000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] =
+            0.5f * std::sin(2.0 * 3.14159265358979323846 * 40.0 * static_cast<double>(i) / 48000.0);
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec trackSpec;
+    trackSpec.wavPath = track.pathString();
+    trackSpec.params = {1.0f, 0.0f, false, false};
+
+    dsp::MixdownTrackSpec eqSpec = trackSpec;
+    eqSpec.eq.enabled = true;
+    eqSpec.eq.hpfEnabled = true;
+    eqSpec.eq.hpfFreqHz = 200.0f;
+
+    std::vector<dsp::MixdownTrackSpec> tracksWithoutEq = {trackSpec};
+    std::vector<dsp::MixdownTrackSpec> tracksWithEq = {eqSpec};
+
+    auto plainResult = dsp::exportMixToWav(tracksWithoutEq, outputWithoutEq.pathString(),
+                                           dsp::WavFormat::Float32, 1.0f, 1024);
+    auto eqResult =
+        dsp::exportMixToWav(tracksWithEq, outputWithEq.pathString(), dsp::WavFormat::Float32);
+
+    EXPECT_TRUE(plainResult.ok) << plainResult.error;
+    EXPECT_TRUE(eqResult.ok) << eqResult.error;
+    ASSERT_EQ(plainResult.framesWritten, eqResult.framesWritten);
+
+    auto plainSamples = readWavAllFrames(outputWithoutEq.path());
+    auto eqSamples = readWavAllFrames(outputWithEq.path());
+    ASSERT_EQ(plainSamples.size(), eqSamples.size());
+    ASSERT_FALSE(plainSamples.empty());
+
+    const auto rms = [](const std::vector<float> &data) {
+        double sum = 0.0;
+        for (const float sample : data) {
+            sum += static_cast<double>(sample) * static_cast<double>(sample);
+        }
+        return std::sqrt(sum / static_cast<double>(data.size()));
+    };
+
+    // HPF @ 200 Hz attenuates the 40 Hz sine by well over 12 dB...
+    EXPECT_LT(rms(eqSamples), rms(plainSamples) * 0.2512);
+
+    // ...and the mono track stays perfectly centered: the EQ never distorts
+    // the panorama because it runs before the mixer.
+    for (std::size_t frame = 0; frame < eqSamples.size() / 2; ++frame) {
+        EXPECT_EQ(eqSamples[2 * frame], eqSamples[2 * frame + 1]) << "at frame " << frame;
+    }
+}
+
+// Spec 007: an EQ struct with disabled == false is a bit-exact no-op, so all
+// pre-Spec-007 exports stay byte-identical.
+TEST(OfflineMixdownTest, ChannelEqDisabledKeepsLegacyOutput) {
+    TemporaryWavFile track;
+    TemporaryWavFile outputLegacy;
+    TemporaryWavFile outputEqStruct;
+
+    std::vector<float> samples(6000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.4f * std::sin(2.0 * 3.14159265358979323846 * 220.0 * static_cast<double>(i) /
+                                     48000.0);
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec legacySpec;
+    legacySpec.wavPath = track.pathString();
+    legacySpec.params = {1.0f, 0.5f, false, false};
+
+    dsp::MixdownTrackSpec eqSpec = legacySpec;
+    eqSpec.eq.hpfEnabled = true;
+    eqSpec.eq.hpfFreqHz = 100.0f;
+    eqSpec.eq.lowGainDb = 6.0f;
+    eqSpec.eq.midGainDb = -3.0f;
+    eqSpec.eq.highGainDb = 4.0f;
+    eqSpec.eq.enabled = false;
+
+    std::vector<dsp::MixdownTrackSpec> legacyTracks = {legacySpec};
+    std::vector<dsp::MixdownTrackSpec> eqTracks = {eqSpec};
+
+    auto legacyResult = dsp::exportMixToWav(legacyTracks, outputLegacy.pathString(),
+                                            dsp::WavFormat::Float32, 1.0f, 512);
+    auto eqResult = dsp::exportMixToWav(eqTracks, outputEqStruct.pathString(),
+                                        dsp::WavFormat::Float32, 1.0f, 512);
+
+    EXPECT_TRUE(legacyResult.ok) << legacyResult.error;
+    EXPECT_TRUE(eqResult.ok) << eqResult.error;
+
+    EXPECT_EQ(readWavAllFrames(outputLegacy.path()), readWavAllFrames(outputEqStruct.path()));
+}
+
+// Spec 007: two loud tracks summed above full scale are capped by the master
+// limiter before the final peak is reported and written.
+TEST(OfflineMixdownTest, MasterLimiterCapsLoudMix) {
+    TemporaryWavFile track1;
+    TemporaryWavFile track2;
+    TemporaryWavFile outputPlain;
+    TemporaryWavFile outputLimited;
+
+    std::vector<float> samples(24000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.9f * std::sin(2.0 * 3.14159265358979323846 * 220.0 * static_cast<double>(i) /
+                                     48000.0);
+    }
+    writeMonoWav(track1.path(), 48000, samples, dsp::WavFormat::Float32);
+    writeMonoWav(track2.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec spec1;
+    spec1.wavPath = track1.pathString();
+    spec1.params = {1.0f, 0.0f, false, false};
+
+    dsp::MixdownTrackSpec spec2 = spec1;
+    spec2.wavPath = track2.pathString();
+
+    std::vector<dsp::MixdownTrackSpec> tracks = {spec1, spec2};
+
+    const auto plainResult =
+        dsp::exportMixToWav(tracks, outputPlain.pathString(), dsp::WavFormat::Float32, 1.0f, 1024);
+    EXPECT_TRUE(plainResult.ok) << plainResult.error;
+    EXPECT_GT(plainResult.peakLinear, 1.0f);
+
+    dsp::MasterLimiterParams limiterParams;
+    limiterParams.enabled = true;
+    limiterParams.ceilingDb = -0.3f;
+
+    const auto limitedResult = dsp::exportMixToWav(
+        tracks, outputLimited.pathString(), dsp::WavFormat::Float32, 1.0f, 1024, limiterParams);
+    EXPECT_TRUE(limitedResult.ok) << limitedResult.error;
+
+    const float ceiling = std::pow(10.0f, limiterParams.ceilingDb / 20.0f);
+    EXPECT_LE(limitedResult.peakLinear, ceiling + 1e-5f);
+
+    auto limitedSamples = readWavAllFrames(outputLimited.path());
+    ASSERT_FALSE(limitedSamples.empty());
+    for (const float sample : limitedSamples) {
+        EXPECT_LE(std::abs(sample), ceiling + 1e-5f);
+    }
+}

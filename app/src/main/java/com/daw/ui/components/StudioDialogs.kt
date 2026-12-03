@@ -136,10 +136,10 @@ fun BpmDialog(
     )
 }
 
-/** WAV export format of the mixer master section. */
-enum class WavExportFormat(val label: String) {
-    PCM24("24-bit PCM"),
-    FLOAT32("32-bit Float"),
+/** WAV export format of the mixer master section (`nativeValue` is the JNI format id). */
+enum class WavExportFormat(val label: String, val nativeValue: Int) {
+    PCM24("24-bit PCM", 0),
+    FLOAT32("32-bit Float", 1),
 }
 
 /** Export WAV dialog of the mixer master section. */
@@ -147,11 +147,13 @@ enum class WavExportFormat(val label: String) {
 fun ExportWavDialog(
     onDismiss: () -> Unit,
     onExport: (WavExportFormat) -> Unit,
+    isExporting: Boolean = false,
+    resultText: String? = null,
 ) {
     var format by remember { mutableStateOf(WavExportFormat.PCM24) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isExporting) onDismiss() },
         containerColor = StudioColors.SurfaceElevated,
         title = {
             Text(
@@ -162,47 +164,85 @@ fun ExportWavDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                WavExportFormat.entries.forEach { candidate ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { format = candidate }
-                            .testTag("export_format_${candidate.name}"),
-                    ) {
-                        RadioButton(
-                            selected = format == candidate,
-                            onClick = { format = candidate },
-                        )
-                        Text(
-                            text = candidate.label,
-                            style = StudioText.MonoSmall,
-                            color = StudioColors.TextPrimary,
-                        )
+                if (resultText != null) {
+                    Text(
+                        text = resultText,
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextPrimary,
+                    )
+                } else {
+                    WavExportFormat.entries.forEach { candidate ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isExporting) { format = candidate }
+                                .testTag("export_format_${candidate.name}"),
+                        ) {
+                            RadioButton(
+                                selected = format == candidate,
+                                onClick = { format = candidate },
+                                enabled = !isExporting,
+                            )
+                            Text(
+                                text = candidate.label,
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.TextPrimary,
+                            )
+                        }
                     }
+                    Text(
+                        text = if (isExporting) {
+                            "Rendering the offline mixdown…"
+                        } else {
+                            "All recorded tracks, their Gain / Pan / Mute / Solo and the " +
+                                "Master Gain are rendered to a stereo WAV in " +
+                                "Downloads/MyAndroidDAW/."
+                        },
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
-                Text(
-                    text = "The offline mixdown renderer of the multitrack engine is planned " +
-                        "for the next iteration. The selected format is applied to the export " +
-                        "job as soon as it is available.",
-                    style = StudioText.MonoSmall,
-                    color = StudioColors.TextMuted,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = { onExport(format) },
-                modifier = Modifier.testTag("export_confirm"),
-            ) {
-                Text("Export", style = StudioText.MonoSmall)
+            when {
+                resultText != null -> {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("export_close"),
+                    ) {
+                        Text("Done", style = StudioText.MonoSmall)
+                    }
+                }
+                isExporting -> {
+                    TextButton(
+                        onClick = {},
+                        enabled = false,
+                        modifier = Modifier.testTag("export_confirm"),
+                    ) {
+                        Text("Exporting…", style = StudioText.MonoSmall)
+                    }
+                }
+                else -> {
+                    TextButton(
+                        onClick = { onExport(format) },
+                        modifier = Modifier.testTag("export_confirm"),
+                    ) {
+                        Text("Export", style = StudioText.MonoSmall)
+                    }
+                }
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss, modifier = Modifier.testTag("export_cancel")) {
-                Text("Cancel", style = StudioText.MonoSmall)
+        dismissButton = if (!isExporting && resultText == null) {
+            {
+                TextButton(onClick = onDismiss, modifier = Modifier.testTag("export_cancel")) {
+                    Text("Cancel", style = StudioText.MonoSmall)
+                }
             }
+        } else {
+            null
         },
     )
 }

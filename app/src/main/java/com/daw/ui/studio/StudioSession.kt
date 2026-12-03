@@ -1,8 +1,11 @@
 package com.daw.ui.studio
 
+import android.content.ContentValues
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -12,6 +15,10 @@ import com.daw.audio.AudioEngineBridge
 import com.daw.audio.CaptureProfile
 import com.daw.audio.InputSource
 import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -73,8 +80,8 @@ private class LivePeakAccumulator(private val maxSamples: Int = 4096) {
  * Owns the native audio engine and the studio session state.
  *
  * Every JNI call is serialised through [engineLock]; the control calls that open or close
- * Oboe streams run on [Dispatchers.IO] so the UI thread never blocks on the audio backend.
- * The realtime audio callback itself never calls into this layer.
+ * Oboe streams and prepare WAV clips run on [Dispatchers.IO] so the UI thread never blocks
+ * on the audio backend. The realtime audio callback itself never calls into this layer.
  */
 class StudioSession(context: Context) {
     private val appContext = context.applicationContext
@@ -110,6 +117,18 @@ class StudioSession(context: Context) {
     var allowDuplicatedCapture by mutableStateOf(false)
     var availableInputs by mutableStateOf(emptyList<AudioDeviceInfo>())
 
+    /** Take currently being written by the native capture worker. */
+    var pendingTake by mutableStateOf<RecordingTake?>(null)
+        private set
+
+    /** Last successfully finished take. */
+    var activeTake by mutableStateOf<RecordingTake?>(null)
+        private set
+
+    /** Take whose capture failed or was abandoned; its live clip must be dropped. */
+    var failedTake by mutableStateOf<RecordingTake?>(null)
+        private set
+
     /**
      * Live peak envelope of the take being recorded.
      *
@@ -128,10 +147,10 @@ class StudioSession(context: Context) {
         private set
 
     private val livePeaks = LivePeakAccumulator()
-
-    val takePath: String =
-        File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "take_latest.wav")
-            .absolutePath
+    private val sessionDir = File(
+        appContext.getExternalFilesDir(null) ?: appContext.filesDir,
+        "session",
+    ).apply { mkdirs() }
 
     fun updateStatus(message: String) {
         status = message
@@ -158,6 +177,10 @@ class StudioSession(context: Context) {
         val next = synchronized(engineLock) {
             val position = AudioEngineBridge.nativeGetBarBeatTick(engineHandle)
             val peaks = AudioEngineBridge.nativeGetMasterPeaks(engineHandle)
+            val trackPeaks = AudioEngineBridge.nativeGetTrackPeaks(
+                engineHandle,
+                MAX_TRACKS,
+            )
             EngineSnapshot(
                 rawPeakLeft = AudioEngineBridge.nativeGetRawInputPeakLeft(engineHandle),
                 rawPeakRight = AudioEngineBridge.nativeGetRawInputPeakRight(engineHandle),
@@ -184,6 +207,7 @@ class StudioSession(context: Context) {
                 ),
                 masterPeakLeft = peaks.getOrElse(0) { 0f },
                 masterPeakRight = peaks.getOrElse(1) { 0f },
+                trackPeaks = trackPeaks.toList(),
                 bpm = AudioEngineBridge.nativeGetBpm(engineHandle),
                 metronomeEnabled = AudioEngineBridge.nativeIsMetronomeEnabled(engineHandle),
             )
@@ -201,18 +225,64 @@ class StudioSession(context: Context) {
         }
     }
 
-    /** Play: starts the transport with the recorded take when there is one. */
-    suspend fun startTransport() = withContext(Dispatchers.IO) {
-        val hasTake = File(takePath).exists() && File(takePath).length() > 0L
-        val started = synchronized(engineLock) {
-            if (hasTake) {
-                AudioEngineBridge.nativeStartPlayback(engineHandle, takePath)
-            } else {
-                AudioEngineBridge.nativeStartTransport(engineHandle)
+    /** Prepares every UI track clip and mixes into the native engine before transport. */
+    suspend fun syncTracks(tracks: List<TrackUi>, clips: List<ClipUi>) =
+        withContext(Dispatchers.IO) {
+            synchronized(engineLock) {
+                tracks.forEach { track ->
+                    val clip = clips.firstOrNull { it.trackId == track.id }
+                    AudioEngineBridge.nativeSetTrackClip(
+                        engineHandle,
+                        track.id - 1,
+                        clip?.wavPath,
+                        clip?.startFrame ?: 0L,
+                        clip?.trimStartFrames ?: 0L,
+                        clip?.lengthFrames ?: 0L,
+                    )
+                    AudioEngineBridge.nativeSetTrackMixParams(
+                        engineHandle,
+                        track.id - 1,
+                        dbToLinearGain(track.gainDb),
+                        track.pan,
+                        track.muted,
+                        track.solo,
+                    )
+                }
+                for (index in tracks.size until MAX_TRACKS) {
+                    AudioEngineBridge.nativeSetTrackClip(
+                        engineHandle,
+                        index,
+                        null,
+                        0L,
+                        0L,
+                        0L,
+                    )
+                }
             }
         }
+
+    /** Loads or clears one track clip after a take has been recorded. */
+    suspend fun syncTrackClip(trackId: Int, clip: ClipUi?): Boolean =
+        withContext(Dispatchers.IO) {
+            synchronized(engineLock) {
+                AudioEngineBridge.nativeSetTrackClip(
+                    engineHandle,
+                    trackId - 1,
+                    clip?.wavPath,
+                    clip?.startFrame ?: 0L,
+                    clip?.trimStartFrames ?: 0L,
+                    clip?.lengthFrames ?: 0L,
+                )
+            }
+        }
+
+    /** Play: starts the transport with all prepared track clips and the metronome. */
+    suspend fun startTransport() = withContext(Dispatchers.IO) {
+        val started = synchronized(engineLock) {
+            AudioEngineBridge.nativeStartTransport(engineHandle)
+        }
         status = if (started) {
-            if (hasTake) "Playing take_latest.wav with the metronome" else "Transport running (metronome only)"
+            "Transport running: tracks + metronome"
         } else {
             "Could not open the output stream for playback"
         }
@@ -233,25 +303,53 @@ class StudioSession(context: Context) {
         status = "Rewound to the start"
     }
 
-    /** Record: opens the selected input with the selected preset and writes the take WAV. */
-    suspend fun startRecording(): Boolean = withContext(Dispatchers.IO) {
+    /**
+     * Record: captures [source] into a unique WAV for [trackId], starting at [startFrame].
+     *
+     * The native output stream keeps mixing every other loaded clip and the metronome,
+     * so this is an overdub rather than a replacement take.
+     */
+    suspend fun startRecording(
+        trackId: Int,
+        source: InputSource,
+        startFrame: Long,
+    ): Boolean = withContext(Dispatchers.IO) {
+        // A still-pending take means the previous capture ended abnormally (the engine
+        // stops itself on a channel-duplication failure): its live clip is dropped.
+        pendingTake?.let { failed -> failedTake = failed }
+        pendingTake = null
         livePeaks.reset()
         liveRecordingPeaks = emptyList()
         takeWaveformPeaks = emptyList()
+        activeTake = null
+        failedTake = null
+
+        val takePath = uniqueTakePath(trackId)
+        val take = RecordingTake(
+            trackId = trackId,
+            wavPath = takePath,
+            startFrame = startFrame.coerceAtLeast(0L),
+            lengthFrames = 0L,
+        )
+        pendingTake = take
+        selectedSource = source
         val started = synchronized(engineLock) {
             AudioEngineBridge.nativeStartRecording(
                 engineHandle,
                 takePath,
-                selectedSource.nativeValue,
+                source.nativeValue,
                 selectedDeviceId,
                 selectedProfile.nativeValue,
                 allowDuplicatedCapture,
+                trackId - 1,
+                take.startFrame,
             )
         }
         status = if (started) {
-            "Recording to take_latest.wav" +
+            "Recording to Track $trackId: ${File(takePath).name}" +
                 if (allowDuplicatedCapture) " (diagnostic duplicate override)" else ""
         } else {
+            pendingTake = null
             synchronized(engineLock) {
                 AudioEngineBridge.nativeGetRecordingError(engineHandle)
             }.ifBlank { "Could not open the selected input; reconnect and retry" }
@@ -259,19 +357,34 @@ class StudioSession(context: Context) {
         started
     }
 
-    suspend fun stopRecording() = withContext(Dispatchers.IO) {
-        val error = synchronized(engineLock) {
+    /** Stops capture and returns the finished take, or null when the capture failed. */
+    suspend fun stopRecording(): RecordingTake? = withContext(Dispatchers.IO) {
+        val take = pendingTake
+        val result = synchronized(engineLock) {
             AudioEngineBridge.nativeStopRecording(engineHandle)
-            AudioEngineBridge.nativeGetRecordingError(engineHandle)
+            val error = AudioEngineBridge.nativeGetRecordingError(engineHandle)
+            val frames = AudioEngineBridge.nativeGetRecordedFrames(engineHandle)
+            error to frames
         }
-        if (error.isBlank()) {
+        val (error, frames) = result
+        pendingTake = null
+        if (error.isBlank() && take != null && frames > 0L) {
+            val finished = take.copy(lengthFrames = frames)
+            activeTake = finished
+            failedTake = null
             // The disk worker closes the WAV before the engine returns, so the exact peak
             // envelope can be calculated here - on the IO dispatcher, never in the audio
             // thread.
-            takeWaveformPeaks = WaveformPeaks.compute(File(takePath))
-            status = "Recording saved: take_latest.wav"
+            takeWaveformPeaks = WaveformPeaks.compute(File(finished.wavPath))
+            status = "Recording saved on Track ${finished.trackId}: " +
+                File(finished.wavPath).name
+            finished
         } else {
-            status = error
+            activeTake = null
+            failedTake = take
+            takeWaveformPeaks = emptyList()
+            status = error.ifBlank { "Recording failed: no audio was captured" }
+            null
         }
     }
 
@@ -303,10 +416,24 @@ class StudioSession(context: Context) {
         }
     }
 
+    /** Pushes every fader / pan / mute / solo change to the realtime mixer immediately. */
+    fun updateTrackMix(track: TrackUi) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetTrackMixParams(
+                engineHandle,
+                track.id - 1,
+                dbToLinearGain(track.gainDb),
+                track.pan,
+                track.muted,
+                track.solo,
+            )
+        }
+    }
+
     fun updateMasterGainDb(db: Float) {
         masterGainDb = db
         synchronized(engineLock) {
-            AudioEngineBridge.nativeSetMasterGainDb(engineHandle, db)
+            AudioEngineBridge.nativeSetMasterGain(engineHandle, dbToLinearGain(db))
         }
     }
 
@@ -317,15 +444,139 @@ class StudioSession(context: Context) {
         }
     }
 
+    /**
+     * Renders the full mix to a temporary WAV on the IO dispatcher, then publishes it into
+     * `Downloads/MyAndroidDAW/` through MediaStore (no storage permission on Android 10+).
+     */
+    suspend fun exportMix(
+        tracks: List<TrackUi>,
+        clips: List<ClipUi>,
+        formatId: Int,
+    ): WavExportResult = withContext(Dispatchers.IO) {
+        val exportTracks = tracks.mapNotNull { track ->
+            val clip = clips.firstOrNull { it.trackId == track.id && !it.wavPath.isNullOrBlank() }
+                ?: return@mapNotNull null
+            val path = clip.wavPath ?: return@mapNotNull null
+            val file = File(path)
+            if (!file.isFile || file.length() <= 44L) return@mapNotNull null
+            track to clip
+        }
+        if (exportTracks.isEmpty()) {
+            return@withContext WavExportResult(
+                ok = false,
+                error = "Record at least one clip before exporting",
+            )
+        }
+
+        val wavPaths = Array(exportTracks.size) { exportTracks[it].second.wavPath.orEmpty() }
+        val startFrames = LongArray(exportTracks.size) {
+            exportTracks[it].second.startFrame.coerceAtLeast(0L)
+        }
+        val gains = FloatArray(exportTracks.size) {
+            dbToLinearGain(exportTracks[it].first.gainDb)
+        }
+        val pans = FloatArray(exportTracks.size) { exportTracks[it].first.pan }
+        val muted = BooleanArray(exportTracks.size) { exportTracks[it].first.muted }
+        val solo = BooleanArray(exportTracks.size) { exportTracks[it].first.solo }
+
+        val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
+        val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
+        try {
+            val response = synchronized(engineLock) {
+                AudioEngineBridge.nativeExportMixToWav(
+                    engineHandle,
+                    wavPaths,
+                    startFrames,
+                    gains,
+                    pans,
+                    muted,
+                    solo,
+                    dbToLinearGain(masterGainDb),
+                    temp.absolutePath,
+                    formatId,
+                )
+            }
+            val parts = response.split("|", limit = 5)
+            if (parts.firstOrNull() != "OK") {
+                return@withContext WavExportResult(
+                    ok = false,
+                    error = parts.getOrElse(1) { response }.ifBlank { "Offline mixdown failed" },
+                )
+            }
+            val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+            val peakLinear = parts.getOrNull(2)?.toFloatOrNull() ?: 0.0f
+            val renderedPath = parts.getOrNull(3)?.takeIf { it.isNotBlank() }
+                ?: temp.absolutePath
+            val sampleRate = parts.getOrNull(4)?.toIntOrNull()?.takeIf { it > 0 } ?: 48_000
+            val location = publishToDownloads(File(renderedPath), fileName)
+            WavExportResult(
+                ok = true,
+                fileName = fileName,
+                location = location,
+                durationSeconds = framesWritten.toDouble() / sampleRate,
+                peakLinear = peakLinear,
+            )
+        } catch (error: Exception) {
+            WavExportResult(
+                ok = false,
+                error = error.message ?: "Export failed",
+            )
+        } finally {
+            temp.delete()
+        }
+    }
+
     /** Releases the native engine on a background thread when the UI goes away. */
     fun release() {
         val handle = engineHandle
         Thread {
             synchronized(engineLock) {
                 AudioEngineBridge.nativeStopRecording(handle)
-                AudioEngineBridge.nativeStopPlayback(handle)
+                AudioEngineBridge.nativeStopTransport(handle)
                 AudioEngineBridge.nativeDestroy(handle)
             }
         }.start()
+    }
+
+    private fun uniqueTakePath(trackId: Int): String {
+        sessionDir.mkdirs()
+        val stamp = System.currentTimeMillis()
+        var candidate = File(sessionDir, "track_${trackId}_take_${stamp}.wav")
+        var suffix = 1
+        while (candidate.exists()) {
+            candidate = File(sessionDir, "track_${trackId}_take_${stamp}_${suffix}.wav")
+            suffix++
+        }
+        return candidate.absolutePath
+    }
+
+    private fun timestamp(): String =
+        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    private fun publishToDownloads(source: File, fileName: String): String {
+        val resolver = appContext.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "audio/wav")
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/MyAndroidDAW",
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("MediaStore rejected the export destination")
+        try {
+            resolver.openOutputStream(uri)?.use { output ->
+                source.inputStream().use { input -> input.copyTo(output) }
+            } ?: throw IOException("Could not open the MediaStore output stream")
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (error: Exception) {
+            resolver.delete(uri, null, null)
+            throw error
+        }
+        return "Downloads/MyAndroidDAW/$fileName"
     }
 }

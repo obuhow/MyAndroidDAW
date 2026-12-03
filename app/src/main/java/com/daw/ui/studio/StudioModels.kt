@@ -1,5 +1,10 @@
 package com.daw.ui.studio
 
+import kotlin.math.pow
+
+/** Mirrors `dsp::kMaxTracks`; the native engine has exactly this many mixer slots. */
+const val MAX_TRACKS = 16
+
 /** The two studio screens of the Top Transport Bar segment switch. */
 enum class StudioTab(val label: String) {
     TIMELINE("Timeline"),
@@ -42,6 +47,28 @@ data class ClipUi(
      * bins read from the recorded WAV afterwards), the canvas only draws them.
      */
     val waveformPeaks: List<Float> = emptyList(),
+    /** WAV file of the clip; exported and loaded by the native mixer. */
+    val wavPath: String? = null,
+    /** Offset into [wavPath] where this clip starts (used by Split). */
+    val trimStartFrames: Long = 0,
+)
+
+/** Recording take produced by the native capture worker and placed on a timeline track. */
+data class RecordingTake(
+    val trackId: Int,
+    val wavPath: String,
+    val startFrame: Long,
+    val lengthFrames: Long,
+)
+
+/** Result of the offline WAV export, ready for the export dialog. */
+data class WavExportResult(
+    val ok: Boolean,
+    val fileName: String = "",
+    val location: String = "",
+    val durationSeconds: Double = 0.0,
+    val peakLinear: Float = 0.0f,
+    val error: String = "",
 )
 
 /**
@@ -84,6 +111,7 @@ data class EngineSnapshot(
     val barBeatTick: BarBeatTickUi = BarBeatTickUi(),
     val masterPeakLeft: Float = 0f,
     val masterPeakRight: Float = 0f,
+    val trackPeaks: List<Float> = emptyList(),
     val bpm: Double = 120.0,
     val metronomeEnabled: Boolean = false,
 ) {
@@ -134,3 +162,7 @@ fun amplitudeToDb(amplitude: Float): Float {
 fun faderPositionToDb(position: Float): Float = ((position - 1f) * 60f).coerceIn(-60f, 0f)
 
 fun dbToFaderPosition(db: Float): Float = (1f + db / 60f).coerceIn(0f, 1f)
+
+/** Linear gain of a fader value; matches `dsp::dbToLinear` with silence at <= -96 dB. */
+fun dbToLinearGain(db: Float): Float =
+    if (db <= -96f) 0f else 10f.pow(db / 20f)

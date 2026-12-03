@@ -17,7 +17,7 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../../core-dsp
 # Spec 007: the mixdown/export path also depends on the channel EQ and the master
 # limiter (src/BiquadFilter.cpp, src/ChannelEq.cpp, src/MasterLimiter.cpp).
 get_target_property(core_dsp_sources core_dsp SOURCES)
-foreach(required_source Metronome.cpp TempoGrid.cpp BiquadFilter.cpp ChannelEq.cpp MasterLimiter.cpp StereoReverb.cpp)
+foreach(required_source Metronome.cpp TempoGrid.cpp BiquadFilter.cpp ChannelEq.cpp MasterLimiter.cpp StereoReverb.cpp FftAnalyzer.cpp DynamicBiquadEQ.cpp)
     if(NOT "${core_dsp_sources}" MATCHES "${required_source}")
         message(FATAL_ERROR
                 "core-dsp must compile ${required_source}: the Spec 004 transport, "

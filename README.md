@@ -44,7 +44,7 @@ flowchart LR
 - [x] История **Undo / Redo** (до 10 шагов) с ресинхронизацией `AudioEngine`
 - [x] Сохранение и загрузка проектов (JSON + WAV) с автосохранением и автозагрузкой последнего проекта
 
-### M3: DSP Effects (завершён, v0.3.0-m3) — 123 юнит-тестов core-dsp
+### M3: DSP Effects (завершён, v0.3.0-m3) — 132 юнит-тестов core-dsp
 
 - [x] `BiquadFilter` (RBJ, DF2T, моно/стерео), `ChannelEq` (HPF + 3 полосы) и `MasterLimiter` в `core-dsp` — [Spec 007](docs/specs/007-channel-eq-master-limiter.md)
 - [x] Обратно совместимое подключение EQ и Limiter в `OfflineMixdown` (экспорт WAV)
@@ -58,8 +58,8 @@ flowchart LR
 
 - [ ] Full-Duplex Overdubbing: запись с воспроизведением дорожек и метрономом только в монитор
 - [ ] Latency Compensation: авто-оценка через `Oboe::getTimestamp()` + ручная поправка в мс
-- [ ] Spectral Analysis: Radix-2 FFT (2048/4096), LTAS, детекция проблемных зон вокала
-- [ ] Dynamic EQ: Biquad + envelope detector для частотно-селективной компрессии
+- [x] Spectral Analysis: Radix-2 FFT (2048/4096), LTAS, детекция проблемных зон вокала — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md)
+- [x] Dynamic EQ: Biquad + envelope detector для частотно-селективной компрессии — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md)
 - [ ] Vocal–Synth Unmasking: Static Carve + Sidechain Dynamic EQ режимы
 - [ ] Vocal Pitch Tracker: YIN/MPM → MIDI + cents, Piano Roll визуализация в Compose
 - [ ] Smart Reverb: Abbey Road Trick (HPF/LPF на wet), Pre-delay, Ducking Reverb

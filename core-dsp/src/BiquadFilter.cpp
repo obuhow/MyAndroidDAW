@@ -104,6 +104,16 @@ void BiquadFilter::configure(BiquadType type, double sampleRate, double freqHz, 
         a2 = (amp + 1.0) - (amp - 1.0) * cosOmega - twoSqrtAmpAlpha;
         break;
     }
+    case BiquadType::BandPass: {
+        const double alpha = sinOmega / (2.0 * q);
+        b0 = alpha;
+        b1 = 0.0;
+        b2 = -alpha;
+        a0 = 1.0 + alpha;
+        a1 = -2.0 * cosOmega;
+        a2 = 1.0 - alpha;
+        break;
+    }
     case BiquadType::Bypass:
         break;
     }

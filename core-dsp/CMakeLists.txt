@@ -14,6 +14,7 @@ add_library(core_dsp STATIC
     src/ChannelEq.cpp
     src/MasterLimiter.cpp
     src/StereoReverb.cpp
+    src/OverdubEngine.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -47,6 +48,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/ChannelEqTest.cpp
         tests/MasterLimiterTest.cpp
         tests/StereoReverbTest.cpp
+        tests/OverdubEngineTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

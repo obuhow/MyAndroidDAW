@@ -129,6 +129,17 @@ class StudioSession(context: Context) {
     var manualOffsetMs by mutableFloatStateOf(0f)
         private set
 
+    var autoLatencyEnabled by mutableStateOf(true)
+        private set
+    var autoLatencyAvailable by mutableStateOf(false)
+        private set
+    var autoLatencyOffsetFrames by mutableStateOf(0L)
+        private set
+    var totalLatencyOffsetFrames by mutableStateOf(0L)
+        private set
+
+    private val latencyCalibrationStore = LatencyCalibrationStore(appContext)
+
     var selectedProfile by mutableStateOf(CaptureProfile.default)
     var selectedSource by mutableStateOf(InputSource.MONO_IN_1)
     var selectedDeviceId by mutableIntStateOf(0)
@@ -188,6 +199,9 @@ class StudioSession(context: Context) {
                 it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
                     it.type == AudioDeviceInfo.TYPE_USB_HEADSET
             }?.id ?: 0
+            if (selectedDeviceId != 0) {
+                loadLatencyCalibrationForDevice(selectedDeviceId)
+            }
         }
     }
 
@@ -211,6 +225,10 @@ class StudioSession(context: Context) {
                     AudioEngineBridge.nativeGetInputStreamDiagnostics(engineHandle),
                 recordingError = AudioEngineBridge.nativeGetRecordingError(engineHandle),
                 latencyMs = AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle),
+                autoLatencyEnabled = AudioEngineBridge.nativeIsAutoLatencyEnabled(engineHandle),
+                autoLatencyAvailable = AudioEngineBridge.nativeIsAutoLatencyAvailable(engineHandle),
+                autoLatencyOffsetFrames = AudioEngineBridge.nativeGetAutoLatencyOffsetFrames(engineHandle),
+                totalLatencyOffsetFrames = AudioEngineBridge.nativeGetTotalLatencyOffsetFrames(engineHandle),
                 captureOverruns = AudioEngineBridge.nativeGetCaptureOverrunCount(engineHandle),
                 playbackUnderruns = AudioEngineBridge.nativeGetPlaybackUnderrunCount(engineHandle),
                 recordingActive = AudioEngineBridge.nativeIsRecordingActive(engineHandle),
@@ -236,6 +254,10 @@ class StudioSession(context: Context) {
         snapshot = next
         bpm = next.bpm
         metronomeEnabled = next.metronomeEnabled
+        autoLatencyEnabled = next.autoLatencyEnabled
+        autoLatencyAvailable = next.autoLatencyAvailable
+        autoLatencyOffsetFrames = next.autoLatencyOffsetFrames
+        totalLatencyOffsetFrames = next.totalLatencyOffsetFrames
         if (next.recordingActive) {
             // The routed peak of the polled block is bound to the frame it was captured at.
             livePeaks.add(next.recordedFrames, next.routedPeak)
@@ -628,6 +650,68 @@ class StudioSession(context: Context) {
         manualOffsetMs = offsetMs
         synchronized(engineLock) {
             AudioEngineBridge.nativeSetManualLatencyOffsetMs(engineHandle, offsetMs)
+        }
+        if (selectedDeviceId != 0) {
+            latencyCalibrationStore.save(
+                selectedDeviceId,
+                LatencyCalibration(
+                    deviceId = selectedDeviceId,
+                    manualOffsetMs = offsetMs,
+                    autoEnabled = autoLatencyEnabled,
+                ),
+            )
+        }
+    }
+
+    fun updateAutoLatencyEnabled(enabled: Boolean) {
+        autoLatencyEnabled = enabled
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetAutoLatencyEnabled(engineHandle, enabled)
+        }
+        if (selectedDeviceId != 0) {
+            latencyCalibrationStore.save(
+                selectedDeviceId,
+                LatencyCalibration(
+                    deviceId = selectedDeviceId,
+                    manualOffsetMs = manualOffsetMs,
+                    autoEnabled = enabled,
+                ),
+            )
+        }
+    }
+
+    fun selectInputDevice(id: Int) {
+        if (selectedDeviceId != 0 && selectedDeviceId != id) {
+            latencyCalibrationStore.save(
+                selectedDeviceId,
+                LatencyCalibration(
+                    deviceId = selectedDeviceId,
+                    manualOffsetMs = manualOffsetMs,
+                    autoEnabled = autoLatencyEnabled,
+                ),
+            )
+        }
+        selectedDeviceId = id
+        autoSelectUsbInput = false
+        loadLatencyCalibrationForDevice(id)
+    }
+
+    private fun loadLatencyCalibrationForDevice(deviceId: Int) {
+        if (deviceId == 0) return
+        val calibration = latencyCalibrationStore.load(deviceId) ?: return
+        manualOffsetMs = calibration.manualOffsetMs
+        autoLatencyEnabled = calibration.autoEnabled
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetManualLatencyOffsetMs(engineHandle, manualOffsetMs)
+            AudioEngineBridge.nativeSetAutoLatencyEnabled(engineHandle, autoLatencyEnabled)
+        }
+    }
+
+    fun totalLatencyOffsetFramesValue(): Long = totalLatencyOffsetFrames
+
+    fun computeClipStartFrame(engineFrameAtRecordStart: Long): Long {
+        return synchronized(engineLock) {
+            AudioEngineBridge.nativeComputeClipStartFrame(engineHandle, engineFrameAtRecordStart)
         }
     }
 

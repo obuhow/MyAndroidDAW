@@ -262,6 +262,8 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     const std::int32_t actualChannels = inputStream_->getChannelCount();
     const std::int32_t actualDeviceId = inputStream_->getDeviceId();
     const std::int32_t actualSampleRate = inputStream_->getSampleRate();
+    latencySampleRate_.store(actualSampleRate > 0 ? actualSampleRate : kDefaultOutputSampleRate,
+                             std::memory_order_relaxed);
     const oboe::AudioApi actualApi = inputStream_->getAudioApi();
     const oboe::SharingMode actualSharingMode = inputStream_->getSharingMode();
     const std::int32_t actualFramesPerBurst = inputStream_->getFramesPerBurst();
@@ -535,6 +537,9 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
         return false;
     }
     const auto actualSampleRate = outputStream_->getSampleRate();
+    if (actualSampleRate > 0) {
+        latencySampleRate_.store(actualSampleRate, std::memory_order_relaxed);
+    }
     const std::int32_t actualChannels = outputStream_->getChannelCount();
     const oboe::AudioFormat actualFormat = outputStream_->getFormat();
     const std::int32_t actualFramesPerBurst = outputStream_->getFramesPerBurst();
@@ -1466,11 +1471,81 @@ double AudioEngine::estimatedLatencyMs() {
             }
         }
     }
+    const std::int32_t sampleRate =
+        stream ? stream->getSampleRate() : latencySampleRate_.load(std::memory_order_relaxed);
+    if (stream && sampleRate > 0) {
+        const std::int64_t autoFrames =
+            static_cast<std::int64_t>(estimate * static_cast<double>(sampleRate) / 1000.0);
+        autoLatencyOffsetFrames_.store(autoFrames, std::memory_order_relaxed);
+        autoLatencyAvailable_.store(true, std::memory_order_relaxed);
+        latencySampleRate_.store(sampleRate, std::memory_order_relaxed);
+    }
+    // Keep the core-dsp mirror consistent with the latest estimate.
+    {
+        dsp::LatencyState state = overdubEngine_.latencyState();
+        state.autoOffsetFrames = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
+        state.autoAvailable = autoLatencyAvailable_.load(std::memory_order_relaxed);
+        state.autoEnabled = autoLatencyEnabled_.load(std::memory_order_relaxed);
+        state.manualOffsetMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
+        state.sampleRate = latencySampleRate_.load(std::memory_order_relaxed);
+        overdubEngine_.updateLatencyState(state);
+    }
     return estimate + static_cast<double>(manualLatencyOffsetMs_.load(std::memory_order_relaxed));
 }
 
 void AudioEngine::setManualLatencyOffsetMs(float offsetMs) noexcept {
     manualLatencyOffsetMs_.store(std::clamp(offsetMs, -50.0F, 100.0F), std::memory_order_relaxed);
+    dsp::LatencyState state = overdubEngine_.latencyState();
+    state.manualOffsetMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
+    state.sampleRate = latencySampleRate_.load(std::memory_order_relaxed);
+    state.autoOffsetFrames = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
+    state.autoAvailable = autoLatencyAvailable_.load(std::memory_order_relaxed);
+    state.autoEnabled = autoLatencyEnabled_.load(std::memory_order_relaxed);
+    overdubEngine_.updateLatencyState(state);
+}
+
+void AudioEngine::setAutoLatencyEnabled(bool enabled) noexcept {
+    autoLatencyEnabled_.store(enabled, std::memory_order_relaxed);
+    // Keep the core-dsp mirror in sync on the control thread.
+    dsp::LatencyState state = overdubEngine_.latencyState();
+    state.autoEnabled = enabled;
+    state.manualOffsetMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
+    state.autoOffsetFrames = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
+    state.autoAvailable = autoLatencyAvailable_.load(std::memory_order_relaxed);
+    state.sampleRate = latencySampleRate_.load(std::memory_order_relaxed);
+    overdubEngine_.updateLatencyState(state);
+}
+
+bool AudioEngine::isAutoLatencyEnabled() const noexcept {
+    return autoLatencyEnabled_.load(std::memory_order_relaxed);
+}
+
+std::int64_t AudioEngine::autoLatencyOffsetFrames() const noexcept {
+    return autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
+}
+
+bool AudioEngine::autoLatencyAvailable() const noexcept {
+    return autoLatencyAvailable_.load(std::memory_order_relaxed);
+}
+
+std::int64_t AudioEngine::totalLatencyOffsetFrames() const noexcept {
+    const std::int32_t sampleRate = latencySampleRate_.load(std::memory_order_relaxed) > 0
+                                        ? latencySampleRate_.load(std::memory_order_relaxed)
+                                        : kDefaultOutputSampleRate;
+    const float manualMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
+    const std::int64_t manualFrames =
+        std::llround(static_cast<double>(manualMs) * static_cast<double>(sampleRate) / 1000.0);
+    std::int64_t automatic = 0;
+    if (autoLatencyEnabled_.load(std::memory_order_relaxed) &&
+        autoLatencyAvailable_.load(std::memory_order_relaxed)) {
+        automatic = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
+    }
+    return automatic + manualFrames;
+}
+
+std::int64_t
+AudioEngine::computeClipStartFrame(std::int64_t engineFrameAtRecordStart) const noexcept {
+    return engineFrameAtRecordStart - totalLatencyOffsetFrames();
 }
 
 void AudioEngine::setMetronomeEnabled(bool enabled) noexcept { metronome_.setEnabled(enabled); }

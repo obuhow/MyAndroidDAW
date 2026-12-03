@@ -28,6 +28,8 @@ class DynamicBiquadEQ final {
     DynamicBiquadEQ() noexcept;
     explicit DynamicBiquadEQ(std::int32_t sampleRate, std::int32_t maxChannels = 2) noexcept;
     explicit DynamicBiquadEQ(double sampleRate, int maxChannels = 2) noexcept;
+    explicit DynamicBiquadEQ(float sampleRate, int maxChannels = 2) noexcept
+        : DynamicBiquadEQ(static_cast<double>(sampleRate), maxChannels) {}
     ~DynamicBiquadEQ() = default;
 
     DynamicBiquadEQ(const DynamicBiquadEQ &) = delete;
@@ -35,31 +37,91 @@ class DynamicBiquadEQ final {
     DynamicBiquadEQ(DynamicBiquadEQ &&) = delete;
     DynamicBiquadEQ &operator=(DynamicBiquadEQ &&) = delete;
 
-    void prepare(std::int32_t maxBlockFrames) noexcept;
-    void prepare(std::int32_t sampleRate, std::int32_t maxBlockFrames) noexcept;
-    void prepare(double sampleRate, std::int32_t maxBlockFrames) noexcept;
+    void prepare(std::size_t maxBlockFrames) noexcept;
+    template <typename N> void prepare(N maxBlockFrames) noexcept {
+        if (maxBlockFrames <= 0) {
+            prepare(static_cast<std::size_t>(0));
+            return;
+        }
+        prepare(static_cast<std::size_t>(maxBlockFrames));
+    }
+    void prepare(double sampleRate, std::size_t maxBlockFrames) noexcept;
+    template <typename S, typename N> void prepare(S sampleRate, N maxBlockFrames) noexcept {
+        if (maxBlockFrames <= 0) {
+            prepare(static_cast<double>(sampleRate), static_cast<std::size_t>(0));
+            return;
+        }
+        prepare(static_cast<double>(sampleRate), static_cast<std::size_t>(maxBlockFrames));
+    }
+    void prepare() noexcept { prepare(256); }
     void reset() noexcept;
 
     void setSampleRate(std::int32_t sampleRate) noexcept;
     void setSampleRate(double sampleRate) noexcept;
+    void setSampleRate(float sampleRate) noexcept {
+        setSampleRate(static_cast<double>(sampleRate));
+    }
+    template <typename T> void setSampleRate(T sampleRate) noexcept {
+        setSampleRate(static_cast<double>(sampleRate));
+    }
 
     void setBands(const std::vector<DynamicBandConfig> &bands) noexcept;
     void setBands(const DynamicBandConfig *bands, std::size_t count) noexcept;
+    template <typename N> void setBands(const DynamicBandConfig *bands, N count) noexcept {
+        if (count <= 0) {
+            setBands(bands, static_cast<std::size_t>(0));
+            return;
+        }
+        setBands(bands, static_cast<std::size_t>(count));
+    }
     void setBand(std::size_t index, const DynamicBandConfig &band) noexcept;
+    template <typename I> void setBand(I index, const DynamicBandConfig &band) noexcept {
+        if (index < 0) {
+            return;
+        }
+        setBand(static_cast<std::size_t>(index), band);
+    }
 
     std::size_t numBands() const noexcept { return numBands_; }
     const std::array<DynamicBandConfig, kMaxBands> &bands() const noexcept { return bands_; }
     std::int32_t sampleRate() const noexcept { return static_cast<std::int32_t>(sampleRate_); }
+    double sampleRateDouble() const noexcept { return sampleRate_; }
     std::int32_t maxChannels() const noexcept { return maxChannels_; }
+    std::int32_t getSampleRate() const noexcept { return sampleRate(); }
+    std::int32_t getMaxChannels() const noexcept { return maxChannels(); }
+    std::size_t getNumBands() const noexcept { return numBands(); }
 
-    void process(float **channelBuffers, std::int32_t numChannels, std::int32_t frames) noexcept;
-    void process(float **channelBuffers, std::int32_t numChannels, std::size_t frames) noexcept;
+    void process(float **channelBuffers, std::size_t numChannels, std::size_t frames) noexcept;
+    template <typename N, typename F>
+    void process(float **channelBuffers, N numChannels, F frames) noexcept {
+        if (numChannels <= 0 || frames <= 0) {
+            return;
+        }
+        process(channelBuffers, static_cast<std::size_t>(numChannels),
+                static_cast<std::size_t>(frames));
+    }
     void processStereoInPlace(float *stereoInterleaved, std::size_t frames) noexcept;
-    void processStereoInPlace(float *stereoInterleaved, std::int32_t frames) noexcept;
+    template <typename F> void processStereoInPlace(float *stereoInterleaved, F frames) noexcept {
+        if (frames <= 0) {
+            return;
+        }
+        processStereoInPlace(stereoInterleaved, static_cast<std::size_t>(frames));
+    }
     void processMonoInPlace(float *mono, std::size_t frames) noexcept;
-    void processMonoInPlace(float *mono, std::int32_t frames) noexcept;
+    template <typename F> void processMonoInPlace(float *mono, F frames) noexcept {
+        if (frames <= 0) {
+            return;
+        }
+        processMonoInPlace(mono, static_cast<std::size_t>(frames));
+    }
 
-    std::vector<float> getFrequencyResponse(std::int32_t numPoints = 512) const noexcept;
+    std::vector<float> getFrequencyResponse(std::size_t numPoints = 512) const noexcept;
+    template <typename N> std::vector<float> getFrequencyResponse(N numPoints) const noexcept {
+        if (numPoints <= 0) {
+            return getFrequencyResponse(static_cast<std::size_t>(0));
+        }
+        return getFrequencyResponse(static_cast<std::size_t>(numPoints));
+    }
 
   private:
     struct BandRuntime {

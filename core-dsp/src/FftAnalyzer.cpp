@@ -220,20 +220,6 @@ std::vector<float> FftAnalyzer::computeLtas(const float *input, std::size_t numF
     return result;
 }
 
-std::vector<float> FftAnalyzer::computeLtas(const float *input, std::int64_t numFrames) noexcept {
-    if (numFrames <= 0) {
-        return computeLtas(input, static_cast<std::size_t>(0));
-    }
-    return computeLtas(input, static_cast<std::size_t>(numFrames));
-}
-
-std::vector<float> FftAnalyzer::computeLtas(const float *input, int numFrames) noexcept {
-    if (numFrames <= 0) {
-        return computeLtas(input, static_cast<std::size_t>(0));
-    }
-    return computeLtas(input, static_cast<std::size_t>(numFrames));
-}
-
 FftAnalyzer::ProblemZones FftAnalyzer::detectProblemZones(const float *ltasDb) const noexcept {
     ProblemZones zones;
     if (ltasDb == nullptr) {

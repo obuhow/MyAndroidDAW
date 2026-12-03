@@ -44,29 +44,16 @@ void DynamicBiquadEQ::setSampleRate(double sampleRate) noexcept {
     }
 }
 
-void DynamicBiquadEQ::prepare(std::int32_t maxBlockFrames) noexcept {
-    prepare(static_cast<std::int32_t>(sampleRate_), maxBlockFrames);
+void DynamicBiquadEQ::prepare(std::size_t maxBlockFrames) noexcept {
+    prepare(sampleRate_, maxBlockFrames);
 }
 
-void DynamicBiquadEQ::prepare(double sampleRate, std::int32_t maxBlockFrames) noexcept {
+void DynamicBiquadEQ::prepare(double sampleRate, std::size_t maxBlockFrames) noexcept {
     setSampleRate(sampleRate);
-    if (maxBlockFrames <= 0) {
+    if (maxBlockFrames == 0) {
         maxBlockFrames = 256;
     }
-    tempBuffer_.assign(
-        static_cast<std::size_t>(maxBlockFrames) * static_cast<std::size_t>(maxChannels_), 0.0f);
-    for (std::size_t i = 0; i < numBands_; ++i) {
-        configureBand(i);
-    }
-}
-
-void DynamicBiquadEQ::prepare(std::int32_t sampleRate, std::int32_t maxBlockFrames) noexcept {
-    setSampleRate(sampleRate);
-    if (maxBlockFrames <= 0) {
-        maxBlockFrames = 256;
-    }
-    tempBuffer_.assign(
-        static_cast<std::size_t>(maxBlockFrames) * static_cast<std::size_t>(maxChannels_), 0.0f);
+    tempBuffer_.assign(maxBlockFrames * static_cast<std::size_t>(maxChannels_), 0.0f);
     for (std::size_t i = 0; i < numBands_; ++i) {
         configureBand(i);
     }
@@ -169,11 +156,6 @@ void DynamicBiquadEQ::setBand(std::size_t index, const DynamicBandConfig &band) 
     }
 }
 
-void DynamicBiquadEQ::process(float **channelBuffers, std::int32_t numChannels,
-                              std::int32_t frames) noexcept {
-    process(channelBuffers, numChannels, static_cast<std::size_t>(frames));
-}
-
 float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
     if (!std::isfinite(sample)) {
         sample = 0.0f;
@@ -231,12 +213,12 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
     return sample;
 }
 
-void DynamicBiquadEQ::process(float **channelBuffers, std::int32_t numChannels,
+void DynamicBiquadEQ::process(float **channelBuffers, std::size_t numChannels,
                               std::size_t frames) noexcept {
     if (channelBuffers == nullptr || frames == 0) {
         return;
     }
-    const std::int32_t channels = std::min(numChannels, maxChannels_);
+    const std::int32_t channels = std::min(static_cast<std::int32_t>(numChannels), maxChannels_);
     if (channels <= 0) {
         return;
     }
@@ -267,10 +249,6 @@ void DynamicBiquadEQ::processStereoInPlace(float *stereoInterleaved, std::size_t
     }
 }
 
-void DynamicBiquadEQ::processStereoInPlace(float *stereoInterleaved, std::int32_t frames) noexcept {
-    processStereoInPlace(stereoInterleaved, static_cast<std::size_t>(frames));
-}
-
 void DynamicBiquadEQ::processMonoInPlace(float *mono, std::size_t frames) noexcept {
     if (mono == nullptr || frames == 0) {
         return;
@@ -280,21 +258,18 @@ void DynamicBiquadEQ::processMonoInPlace(float *mono, std::size_t frames) noexce
     }
 }
 
-void DynamicBiquadEQ::processMonoInPlace(float *mono, std::int32_t frames) noexcept {
-    processMonoInPlace(mono, static_cast<std::size_t>(frames));
-}
-
-std::vector<float> DynamicBiquadEQ::getFrequencyResponse(std::int32_t numPoints) const noexcept {
+std::vector<float> DynamicBiquadEQ::getFrequencyResponse(std::size_t numPoints) const noexcept {
     std::vector<float> result;
     if (numPoints <= 0) {
         return result;
     }
     result.assign(static_cast<std::size_t>(numPoints), 0.0f);
     const double nyquist = sampleRate_ * 0.5;
-    for (std::int32_t i = 0; i < numPoints; ++i) {
+    for (std::size_t i = 0; i < numPoints; ++i) {
         double freq =
-            20.0 * std::pow(nyquist / 20.0, static_cast<double>(i) /
-                                                static_cast<double>(std::max(1, numPoints - 1)));
+            20.0 * std::pow(nyquist / 20.0,
+                            static_cast<double>(i) /
+                                static_cast<double>(std::max<std::size_t>(1, numPoints - 1)));
         if (freq < 10.0) {
             freq = 10.0;
         }
@@ -307,7 +282,8 @@ std::vector<float> DynamicBiquadEQ::getFrequencyResponse(std::int32_t numPoints)
                 continue;
             }
             BiquadFilter f;
-            f.configure(BiquadType::Peaking, sampleRate_, bands_[b].frequencyHz, bands_[b].q, 0.0);
+            f.configure(BiquadType::Peaking, sampleRate_, bands_[b].frequencyHz, bands_[b].q,
+                        bands_[b].depthDb);
             mag *= f.magnitudeAt(freq, sampleRate_);
         }
         float db = 0.0f;

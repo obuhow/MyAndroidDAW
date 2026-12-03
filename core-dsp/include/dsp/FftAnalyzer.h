@@ -42,25 +42,42 @@ class FftAnalyzer {
     std::size_t fftSize() const noexcept { return static_cast<std::size_t>(cfg_.fftSize); }
     std::size_t numBins() const noexcept { return static_cast<std::size_t>(cfg_.fftSize) / 2 + 1; }
     std::int32_t sampleRate() const noexcept { return cfg_.sampleRate; }
+    double sampleRateDouble() const noexcept { return static_cast<double>(cfg_.sampleRate); }
     std::int32_t hopSize() const noexcept { return cfg_.hopSize; }
     WindowType window() const noexcept { return cfg_.window; }
+    WindowType windowType() const noexcept { return cfg_.window; }
+
+    // Getter-style aliases for API compatibility.
+    std::size_t getFftSize() const noexcept { return fftSize(); }
+    std::size_t getNumBins() const noexcept { return numBins(); }
+    std::int32_t getSampleRate() const noexcept { return sampleRate(); }
+    std::int32_t getHopSize() const noexcept { return hopSize(); }
+    WindowType getWindow() const noexcept { return window(); }
+    WindowType getWindowType() const noexcept { return windowType(); }
 
     // Processes the whole input and returns an LTAS magnitude spectrum in dB.
     // The result has numBins() entries and is floored at -120 dB.
     std::vector<float> computeLtas(const float *input, std::size_t numFrames) noexcept;
-    std::vector<float> computeLtas(const float *input, std::int64_t numFrames) noexcept;
-    std::vector<float> computeLtas(const float *input, int numFrames) noexcept;
-    std::vector<float> compute(const float *input, std::size_t numFrames) noexcept {
+    template <typename N> std::vector<float> computeLtas(const float *input, N numFrames) noexcept {
+        if (numFrames <= 0) {
+            return computeLtas(input, static_cast<std::size_t>(0));
+        }
+        return computeLtas(input, static_cast<std::size_t>(numFrames));
+    }
+    std::vector<float> computeLtas(const std::vector<float> &input) noexcept {
+        return computeLtas(input.empty() ? nullptr : input.data(), input.size());
+    }
+    template <typename N> std::vector<float> compute(const float *input, N numFrames) noexcept {
         return computeLtas(input, numFrames);
     }
-    std::vector<float> compute(const float *input, int numFrames) noexcept {
+    std::vector<float> compute(const std::vector<float> &input) noexcept {
+        return computeLtas(input);
+    }
+    template <typename N> std::vector<float> analyze(const float *input, N numFrames) noexcept {
         return computeLtas(input, numFrames);
     }
-    std::vector<float> analyze(const float *input, std::size_t numFrames) noexcept {
-        return computeLtas(input, numFrames);
-    }
-    std::vector<float> analyze(const float *input, int numFrames) noexcept {
-        return computeLtas(input, numFrames);
+    std::vector<float> analyze(const std::vector<float> &input) noexcept {
+        return computeLtas(input);
     }
 
     // Access to intermediate frames for UI spectrograms.
@@ -68,6 +85,10 @@ class FftAnalyzer {
         return spectrogram_;
     }
     const std::vector<std::vector<float>> &spectrogram() const noexcept { return spectrogram_; }
+    const std::vector<std::vector<float>> &getSpectrogram() const noexcept { return spectrogram_; }
+    const std::vector<std::vector<float>> &spectrogramFrames() const noexcept {
+        return spectrogram_;
+    }
 
     struct ProblemZones {
         bool boom_150_300 = false;

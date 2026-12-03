@@ -152,7 +152,17 @@ std::vector<float> FftAnalyzer::computeLtas(const float *input, std::size_t numF
     std::size_t frameCount = 0;
     spectrogram_.clear();
 
-    for (std::size_t pos = 0; pos < numFrames; pos += hop) {
+    // Frame start positions: prefer full frames; fall back to a single
+    // zero-padded frame for inputs shorter than one FFT window.
+    std::vector<std::size_t> positions;
+    for (std::size_t p = 0; p + n <= numFrames; p += hop) {
+        positions.push_back(p);
+    }
+    if (positions.empty() && numFrames > 0) {
+        positions.push_back(0);
+    }
+
+    for (std::size_t pos : positions) {
         std::vector<std::complex<double>> data(n, std::complex<double>(0.0, 0.0));
         for (std::size_t i = 0; i < n; ++i) {
             const std::size_t src = pos + i;
@@ -191,10 +201,6 @@ std::vector<float> FftAnalyzer::computeLtas(const float *input, std::size_t numF
         }
         spectrogram_.push_back(frameMag);
         ++frameCount;
-
-        if (pos + hop >= numFrames) {
-            break;
-        }
     }
 
     if (frameCount == 0) {

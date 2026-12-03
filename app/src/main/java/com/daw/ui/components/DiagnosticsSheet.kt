@@ -60,6 +60,12 @@ fun DiagnosticsSheet(
     onAllowDuplicatedCaptureChange: (Boolean) -> Unit,
     manualOffsetMs: Float,
     onManualOffsetChange: (Float) -> Unit,
+    autoLatencyEnabled: Boolean = true,
+    onAutoLatencyEnabledChange: (Boolean) -> Unit = {},
+    autoLatencyAvailable: Boolean = false,
+    autoLatencyOffsetFrames: Long = 0L,
+    totalLatencyOffsetFrames: Long = 0L,
+    sampleRate: Int = 48000,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -207,6 +213,32 @@ fun DiagnosticsSheet(
             }
             Text(
                 text = "L/R independence ${"%.2f".format(snapshot.channelDifference)}",
+                style = StudioText.MonoSmall,
+                color = StudioColors.TextMuted,
+            )
+            SectionTitle("Latency compensation")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = autoLatencyEnabled,
+                    onCheckedChange = onAutoLatencyEnabledChange,
+                    enabled = !snapshot.recordingActive,
+                    modifier = Modifier.testTag("diagnostics_auto_latency"),
+                )
+                Text(
+                    text = "Auto round-trip compensation" +
+                        if (autoLatencyAvailable) {
+                            " (${autoLatencyOffsetFrames} fr / %.2f ms)".format(
+                                autoLatencyOffsetFrames * 1000.0 / sampleRate.coerceAtLeast(1),
+                            )
+                        } else {
+                            " (unavailable)"
+                        },
+                    style = StudioText.MonoSmall,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                text = "Total offset ${totalLatencyOffsetFrames} fr",
                 style = StudioText.MonoSmall,
                 color = StudioColors.TextMuted,
             )

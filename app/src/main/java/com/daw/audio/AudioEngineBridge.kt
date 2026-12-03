@@ -231,4 +231,10 @@ object AudioEngineBridge {
     external fun nativeIsRecordingActive(handle: Long): Boolean
     external fun nativeIsPlaybackActive(handle: Long): Boolean
     external fun nativeSetManualLatencyOffsetMs(handle: Long, offsetMs: Float)
+    external fun nativeSetAutoLatencyEnabled(handle: Long, enabled: Boolean)
+    external fun nativeIsAutoLatencyEnabled(handle: Long): Boolean
+    external fun nativeGetAutoLatencyOffsetFrames(handle: Long): Long
+    external fun nativeIsAutoLatencyAvailable(handle: Long): Boolean
+    external fun nativeGetTotalLatencyOffsetFrames(handle: Long): Long
+    external fun nativeComputeClipStartFrame(handle: Long, engineFrameAtRecordStart: Long): Long
 }

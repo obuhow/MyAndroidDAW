@@ -347,6 +347,50 @@ Java_com_daw_audio_AudioEngineBridge_nativeSetManualLatencyOffsetMs(JNIEnv *, jo
         engine->setManualLatencyOffsetMs(offsetMs);
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetAutoLatencyEnabled(
+    JNIEnv *, jobject, jlong handle, jboolean enabled) {
+    if (auto *engine = fromHandle(handle))
+        engine->setAutoLatencyEnabled(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeIsAutoLatencyEnabled(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->isAutoLatencyEnabled() ? JNI_TRUE : JNI_FALSE;
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetAutoLatencyOffsetFrames(JNIEnv *, jobject,
+                                                                      jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return static_cast<jlong>(engine->autoLatencyOffsetFrames());
+    return 0;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeIsAutoLatencyAvailable(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->autoLatencyAvailable() ? JNI_TRUE : JNI_FALSE;
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetTotalLatencyOffsetFrames(JNIEnv *, jobject,
+                                                                       jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return static_cast<jlong>(engine->totalLatencyOffsetFrames());
+    return 0;
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeComputeClipStartFrame(
+    JNIEnv *, jobject, jlong handle, jlong engineFrameAtRecordStart) {
+    if (auto *engine = fromHandle(handle))
+        return static_cast<jlong>(
+            engine->computeClipStartFrame(static_cast<std::int64_t>(engineFrameAtRecordStart)));
+    return engineFrameAtRecordStart;
+}
+
 // --- Spec 005/006: multitrack clips, realtime mix and offline export -----------------
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeClearTrackClips(

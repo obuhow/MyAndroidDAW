@@ -20,6 +20,7 @@
 #include "dsp/MasterLimiter.h"
 #include "dsp/Metronome.h"
 #include "dsp/Mixer.h"
+#include "dsp/OverdubEngine.h"
 #include "dsp/RingBuffer.h"
 #include "dsp/StereoReverb.h"
 #include "dsp/TempoGrid.h"
@@ -142,6 +143,13 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] bool isRecordingActive() const noexcept;
     [[nodiscard]] bool isPlaybackActive() const noexcept;
     void setManualLatencyOffsetMs(float offsetMs) noexcept;
+    void setAutoLatencyEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool isAutoLatencyEnabled() const noexcept;
+    [[nodiscard]] std::int64_t autoLatencyOffsetFrames() const noexcept;
+    [[nodiscard]] bool autoLatencyAvailable() const noexcept;
+    [[nodiscard]] std::int64_t totalLatencyOffsetFrames() const noexcept;
+    [[nodiscard]] std::int64_t
+    computeClipStartFrame(std::int64_t engineFrameAtRecordStart) const noexcept;
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream *stream, void *audioData,
                                           int32_t numFrames) override;
@@ -270,10 +278,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::uint64_t> captureOverrunCount_{0};
     std::atomic<std::uint64_t> playbackUnderrunCount_{0};
     std::atomic<float> manualLatencyOffsetMs_{0.0F};
+    std::atomic<bool> autoLatencyEnabled_{true};
+    std::atomic<bool> autoLatencyAvailable_{false};
+    std::atomic<std::int64_t> autoLatencyOffsetFrames_{0};
+    std::atomic<std::int32_t> latencySampleRate_{kDefaultOutputSampleRate};
 
     // Spec 004/005: realtime transport state. Every value below is exchanged with the
     // audio thread through lock-free atomics only.
     dsp::Metronome metronome_;
+    dsp::OverdubEngine overdubEngine_{};
     dsp::TempoGrid tempoGrid_{static_cast<double>(kDefaultOutputSampleRate), dsp::kDefaultBpm,
                               dsp::TimeSignature{}};
     std::atomic<std::int64_t> playheadFrames_{0};

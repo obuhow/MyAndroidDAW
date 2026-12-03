@@ -587,6 +587,7 @@ fun StudioApp() {
                                 val clip = clips.firstOrNull {
                                     it.wavPath == finished.wavPath
                                 }?.copy(
+                                    startFrame = session.computeClipStartFrame(finished.startFrame),
                                     lengthFrames = finished.lengthFrames,
                                     totalFrames = finished.lengthFrames,
                                     waveformPeaks = session.takeWaveformPeaks,
@@ -594,7 +595,7 @@ fun StudioApp() {
                                     id = nextClipId,
                                     trackId = finished.trackId,
                                     name = "Take · Track ${finished.trackId}",
-                                    startFrame = finished.startFrame,
+                                    startFrame = session.computeClipStartFrame(finished.startFrame),
                                     lengthFrames = finished.lengthFrames,
                                     totalFrames = finished.lengthFrames,
                                     waveformPeaks = session.takeWaveformPeaks,
@@ -817,12 +818,12 @@ fun StudioApp() {
                 .indexOfFirst { it.id == session.selectedDeviceId }
                 .let { if (it >= 0) it + 1 else 0 },
             onSelectDevice = { index ->
-                session.selectedDeviceId = if (index == 0) {
+                val id = if (index == 0) {
                     0
                 } else {
                     session.availableInputs[index - 1].id
                 }
-                session.autoSelectUsbInput = false
+                session.selectInputDevice(id)
             },
             selectedProfile = session.selectedProfile,
             onSelectProfile = { session.selectedProfile = it },
@@ -832,6 +833,12 @@ fun StudioApp() {
             onAllowDuplicatedCaptureChange = { session.allowDuplicatedCapture = it },
             manualOffsetMs = session.manualOffsetMs,
             onManualOffsetChange = { session.updateManualLatencyOffsetMs(it) },
+            autoLatencyEnabled = session.autoLatencyEnabled,
+            onAutoLatencyEnabledChange = { session.updateAutoLatencyEnabled(it) },
+            autoLatencyAvailable = session.autoLatencyAvailable,
+            autoLatencyOffsetFrames = session.autoLatencyOffsetFrames,
+            totalLatencyOffsetFrames = session.totalLatencyOffsetFrames,
+            sampleRate = 48000,
             onDismiss = { diagnosticsOpen = false },
         )
     }

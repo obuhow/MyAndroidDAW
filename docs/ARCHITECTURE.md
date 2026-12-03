@@ -93,6 +93,38 @@ Oboe output callback ──▶ M5Chain::process(vocal, synth, master, control)
 - **Задержка:** `VoiceMasterMicroTuner` сообщает latency дробной линии (≈20 мс), glue — group delay half-band (≈0.7 мс). `M5Chain::latencySamples()` возвращает максимум по параллельным путям, playback и offline render применяют одинаковый PDC.
 - **Параметры:** конфиги M5 рассчитываются на control thread и публикуются snapshot'ом; audio thread применяет их на границе блока или плавно интерполирует. `process()` не содержит allocation, mutex, I/O, JNI и неограниченных циклов.
 
+### 2.4 Voice-to-Control Bus (M6)
+
+M6 превращает вокальный сигнал в три управляющих потока и маршрутизирует их в synth/FX parameters. Он не обрабатывает аудио и не добавляет задержки аудиотракту: это sidechain/analysis tap, который читает вокал и публикует параметры для модулей M4/M5.
+
+```text
+Vocal track (pre-M5 tap)
+        │
+        ├──▶ M4 PitchTracker (analysis worker) ────┐
+        ├──▶ M4 FftAnalyzer  (analysis worker) ────┤
+        │                                           ▼
+        └──▶ M6 Control Extractors (audio tick) ──▶ VoiceControlFrame
+              PitchToDroneFollower                  (POD, fixed-size)
+              VowelFormantTracker                          │
+              BreathUnvoicedDetector                       ▼
+                                                    ModulationMatrix
+                                                    16 preallocated slots
+                                                           │
+                                                           ▼
+                                        Synth / FX parameter targets
+                                        (cutoff, drive, wet, sends, …)
+```
+
+Поток данных внутри одного аудио-тика: **`Vocal Track → Control Extractors → ModulationMatrix → Synth/FX Parameters`**. Порядок фиксирован: обновление pitch-фолловера → дыхание → форманты → сборка `VoiceControlFrame` → матрица → публикация целей. Breath-детектор сообщает `plosiveDetected`, который использует `VowelFormantTracker` для Sample-and-Hold, поэтому этот порядок нельзя менять без тестов.
+
+- **`VoiceControlFrame`** — фиксированная POD-запись без указателей: нота/частота дрона и квинты, `droneGate`, cents, прогресс удержания, `vowelOpenness/Brightness/Cc`, `breathAmount`, `breathGate`, `plosiveDetected`, огибающая и `validFlags`. Запись trivially copyable и не требует аллокаций.
+- **Analysis worker** (не audio callback) запускает M4 `PitchTracker`/`FftAnalyzer` и публикует `ModulationFrame` через `SpscRingBuffer`; M6 использует самый свежий кадр, а при возрасте > 100 мс плавно снижает confidence, > 250 мс — уходит в нейтральные значения.
+- **Audio thread** выполняет `M6Chain::process()` на control hop 128–256 frames: 5 полосовых biquad-фильтров, HPF дыхания и до 16 слотов матрицы. FFT, LPC и аллокации в audio tick отсутствуют.
+- **Один аудио-тик без блокировок:** конфигурация меняется через атомики/SPSC-команды и snapshot с `release/acquire`; audio thread применяет изменения на границе блока. UI читает snapshot 30–60 Гц и никогда не пишет в native-массив напрямую.
+- **Без обратных связей:** M6 tap берётся до M5-модуляций; выходы `SympatheticResonator`/`GhostHarmony` не возвращаются в экстракторы. M6 управляет только синтезатором, эффектами и sends.
+- **Задержка:** M6 не обрабатывает audio, поэтому PDC не меняется. Задержка управления 10–30 мс (analysis hop + smoothing/hold) допустима для медленной экспрессии; sample-accurate live-мониторинг не обещается.
+- **Отказоустойчивость:** потеря analysis-кадра закрывает `droneGate`, уводит vowel в neutral и breath в 0 по таймаутам; переполнение command queue не блокирует callback; нефинитные значения заменяются предыдущими валидными.
+
 ## 3. Lock-free SPSC обмен
 
 Для каждой направленной пары producer→consumer выделяется отдельный single-producer/single-consumer ring buffer с фиксированной ёмкостью (обычно power-of-two). Индексы/данные не требуют динамического роста.
@@ -244,6 +276,35 @@ M5 использует выходы M4 `PitchTracker` и `FftAnalyzer` чере
 - Генерирует phase-continuous additive voice на частоте интервала (ET или точные JI-отношения), с мягким LPF 2.5–4 кГц и гейтом на тянущихся нотах (≥150 мс).
 - Уровень -24…-30 дБ; на быстрых пассажах, низком confidence и хроматических конфликтах без тональности гейт закрыт.
 - `process()` не аллоцирует, latency = 0.
+
+### 6.7 M6 Modules (планируемые)
+
+M6 использует выходы M4 `PitchTracker`/`FftAnalyzer` и интерфейсы M5, публикует управляющие параметры в том же аудио-тике и добавляет четыре модуля в `core-dsp`. Все они не зависят от Android SDK, не аллоцируют и не блокируют в `process()`, не обрабатывают аудио и не меняют PDC.
+
+#### 6.7.1 PitchToDroneFollower — Pitch → Drone / Scale Follower
+- Принимает `PitchTracker::Result`, квантует $f_0$ в выбранный лад (корень + лад) и басовый диапазон; выдаёт `droneMidiNote`, `droneFreqHz`, `fifthMidiNote`, `droneGate` и `ghostReferenceMidi`.
+- Двойной гистерезис: deadband `±35 ¢` вокруг удерживаемой ноты и минимальное удержание кандидата `60–100 мс`; portamento `20–60 мс` при переключении. Вибрато ±30 ¢ не выходит из deadband и не дёргает аккомпанемент.
+- Цели: басовый дрон, low-priority настройка `SympatheticResonator` (активные ноты клавиш приоритетнее), опорная нота `GhostHarmony`, источники матрицы (`DroneGate`, `DroneCents`, `DronePitchNorm`).
+- При потере voiced/confidence дольше `pitchTimeoutMs` гейт закрывается; зависших нот нет.
+
+#### 6.7.2 VowelFormantTracker — Vowel Formants → Timbre CC
+- Оценивает гласную `У → О → А → И` в `vowelOpenness01`, `vowelBrightness01`, `vowelCc01` ∈ `[0,1]`.
+- Основной RT-метод: предвыделенный банк из 5 полосовых biquad-фильтров (300/450/750/1200/2200 Гц), one-pole RMS 10–20 мс, нормировка энергии относительно $f_0$ и поправка наклона источника; классификация по 4 прототипам.
+- Альтернатива `Lpc12` (Левинсон–Дарбин, порядок 10–12) работает только в analysis worker на даунсэмплированном 12 кГц потоке; переключение — crossfade 50 мс.
+- One-pole smoother 30–80 мс и Sample-and-Hold на глухих/взрывных согласных и паузах (`plosiveHoldMs` 40–80 мс, `maxHoldMs` 500 мс) защищают cutoff/драйв от «хлопков».
+- Цели: срез фильтра синтезатора, драйв `BreathGrooveAndGlue`, баланс `TimbralMirror`.
+
+#### 6.7.3 BreathUnvoicedDetector — Breath & Unvoiced Detector
+- Вычисляет `breathAmount` ∈ `[0,1]` и `breathGate` по комбинации ZCR (audio tick), spectral flatness из M4 `FftAnalyzer` и апериодичности YIN (`1 - confidence`).
+- Предварительный HPF выше `2.5 кГц` (два каскада, 24 дБ/окт) отсекает гул комнаты; энергетический порог не даёт тишине открыть гейт.
+- Мягкий гейт с гистерезисом `open 0.45 / close 0.35`, attack 20–40 мс, release 80–150 мс; `plosiveDetected` (40–80 мс) передаётся в vowel S&H, но сам гейт дыхания не открывает.
+- Цели: тактильный/ASMR-посыл, гранулярный воздух, `Wet` реверберации.
+
+#### 6.7.4 ModulationMatrix — матрица маршрутизации
+- Фиксированный массив до 16 слотов `Source → Target`; поля `enabled`, `depth` (`-1.0…+1.0`), `curve` (`Linear`/`Exponential`/`SCurve`), `slewRateMs` (`0…500`), `revision`.
+- Источники: drone/fifth gate и cents, pitch confidence, vowel openness/brightness/cc, breath amount/gate, vocal envelope. Цели: cutoff, drive, timbral balance, resonator/ghost level, breath-groove drive, reverb wet, granular air, tactile send, master glue.
+- Слоты суммируются в нормированное значение цели, затем slew limiter и жёсткий clamp в `min/max` цели; между control tick'ами — линейный ramp. NaN/Inf guard и счётчик `nonFiniteCount`.
+- Конфигурация: одиночные изменения — `SpscRingBuffer<ModulationCommand, 32>` (один producer/consumer), массовая загрузка — double-buffered snapshot с atomic index/revision. Переполнение очереди не блокирует audio thread.
 
 ### 6.1 Parametric EQ
 

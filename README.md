@@ -64,6 +64,15 @@ flowchart LR
 - [ ] GhostHarmony: призрачная терция/секста на -24…-30 дБ для аранжировки и развития слуха
 - [ ] M5 Studio Panel и составной JSON-пресет schema v5
 
+### M6: Voice-to-Control Engine
+
+- [ ] **M6: Voice-to-Control Engine** — [инженерная спецификация](docs/M6_VOICE_TO_CONTROL.md)
+- [ ] PitchToDroneFollower: высота вокала → басовый дрон/квинта с deadband ±35 ¢ и удержанием 60–100 мс
+- [ ] VowelFormantTracker: гласная `У → О → А → И` → `Vowel CC` с банком из 5 biquad-полос и Sample-and-Hold
+- [ ] BreathUnvoicedDetector: ZCR + spectral flatness + апериодичность YIN → гейт дыхания для ASMR/воздуха/реверба
+- [ ] ModulationMatrix: до 16 слотов `Source → Target` с глубиной, кривой, slew rate и clamp
+- [ ] M6 Studio Panel и единый JSON-пресет schema v6 (совместим с M3–M5)
+
 ## Запуск тестов `core-dsp` локально
 
 Модуль `core-dsp` не требует Android SDK — достаточно CMake 3.22+ и компилятора с поддержкой C++20:
@@ -86,6 +95,7 @@ ctest --test-dir build --output-on-failure
 - [Changelog](CHANGELOG.md)
 - [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
 - [M5 Adaptive Acoustics Specification](docs/M5_ADAPTIVE_ACOUSTICS.md)
+- [M6 Voice-to-Control Specification](docs/M6_VOICE_TO_CONTROL.md)
 - [Spec 003 — Sample-Accurate Metronome & BPM Grid](docs/specs/003-metronome-bpm-grid.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)

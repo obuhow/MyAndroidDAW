@@ -59,6 +59,8 @@ object AudioEngineBridge {
         inputDeviceId: Int,
         captureProfile: Int,
         allowDuplicatedCapture: Boolean,
+        trackIndex: Int,
+        startFrame: Long,
     ): Boolean
     external fun nativeStopRecording(handle: Long)
     external fun nativeStartPlayback(handle: Long, filePath: String): Boolean
@@ -74,6 +76,7 @@ object AudioEngineBridge {
     external fun nativeGetBpm(handle: Long): Double
     external fun nativeSetTimeSignature(handle: Long, numerator: Int, denominator: Int)
     external fun nativeSetMetronomeGain(handle: Long, gain: Float)
+    external fun nativeSetMasterGain(handle: Long, gain: Float)
     external fun nativeSetMasterGainDb(handle: Long, gainDb: Float)
     external fun nativeGetPlayheadFrames(handle: Long): Long
     external fun nativeGetBarBeatTick(handle: Long): IntArray
@@ -81,6 +84,39 @@ object AudioEngineBridge {
     external fun nativeIsTransportActive(handle: Long): Boolean
     external fun nativeHasOutputStreamError(handle: Long): Boolean
     external fun nativeGetRecordedFrames(handle: Long): Long
+
+    // Spec 005: multitrack clips, realtime mix and offline export.
+    external fun nativeSetTrackClip(
+        handle: Long,
+        trackIndex: Int,
+        filePath: String?,
+        startFrame: Long,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ): Boolean
+
+    external fun nativeSetTrackMixParams(
+        handle: Long,
+        trackIndex: Int,
+        gain: Float,
+        pan: Float,
+        muted: Boolean,
+        solo: Boolean,
+    )
+
+    external fun nativeGetTrackPeaks(handle: Long, count: Int): FloatArray
+    external fun nativeExportMixToWav(
+        handle: Long,
+        wavPaths: Array<String>,
+        startFrames: LongArray,
+        gains: FloatArray,
+        pans: FloatArray,
+        muted: BooleanArray,
+        solo: BooleanArray,
+        masterGain: Float,
+        outputWavPath: String,
+        formatId: Int,
+    ): String
 
     external fun nativeGetRawInputPeakLeft(handle: Long): Float
     external fun nativeGetRawInputPeakRight(handle: Long): Float

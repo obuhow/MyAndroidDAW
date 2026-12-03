@@ -191,6 +191,68 @@ TEST(OfflineMixdownTest, MonoPlusStereoDifferentLengthsFloat32) {
     EXPECT_EQ(reader.totalFrames(), 6U);
 }
 
+TEST(OfflineMixdownTest, TrackStartFrameOffsetsAudioAndAddsSilence) {
+    TemporaryWavFile track1;
+    TemporaryWavFile track2;
+    TemporaryWavFile output;
+
+    writeMonoWav(track1.path(), 48000, {0.5f, 0.5f, 0.5f, 0.5f}, dsp::WavFormat::Float32);
+    writeMonoWav(track2.path(), 48000, {0.25f, 0.25f, 0.25f, 0.25f}, dsp::WavFormat::Float32);
+
+    std::vector<dsp::MixdownTrackSpec> tracks = {
+        {track1.pathString(), {1.0f, 0.0f, false, false}, 0},
+        {track2.pathString(), {1.0f, 0.0f, false, false}, 2},
+    };
+
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+
+    EXPECT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 6U);
+    EXPECT_EQ(result.sampleRate, 48000U);
+
+    auto outputSamples = readWavAllFrames(output.path());
+    ASSERT_EQ(outputSamples.size(), 12U);
+
+    const float centerGain = std::cos(3.14159265358979323846f / 4.0f);
+    const std::vector<float> expected = {
+        0.5f * centerGain,  0.5f * centerGain,  0.5f * centerGain,  0.5f * centerGain,
+        0.75f * centerGain, 0.75f * centerGain, 0.75f * centerGain, 0.75f * centerGain,
+        0.25f * centerGain, 0.25f * centerGain, 0.25f * centerGain, 0.25f * centerGain,
+    };
+    assertFramesNear(expected, outputSamples);
+}
+
+TEST(OfflineMixdownTest, TrackBeyondItsStartFrameStaysSilent) {
+    TemporaryWavFile track1;
+    TemporaryWavFile output;
+
+    writeMonoWav(track1.path(), 48000, {0.25f, -0.25f}, dsp::WavFormat::Float32);
+
+    std::vector<dsp::MixdownTrackSpec> tracks = {
+        {track1.pathString(), {1.0f, 0.0f, false, false}, 4},
+    };
+
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+
+    EXPECT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 6U);
+
+    auto outputSamples = readWavAllFrames(output.path());
+    ASSERT_EQ(outputSamples.size(), 12U);
+
+    const float centerGain = std::cos(3.14159265358979323846f / 4.0f);
+    for (std::size_t frame = 0; frame < 4; ++frame) {
+        EXPECT_NEAR(outputSamples[frame * 2], 0.0f, 1e-6f);
+        EXPECT_NEAR(outputSamples[frame * 2 + 1], 0.0f, 1e-6f);
+    }
+    EXPECT_NEAR(outputSamples[8], 0.25f * centerGain, 1e-4f);
+    EXPECT_NEAR(outputSamples[9], 0.25f * centerGain, 1e-4f);
+    EXPECT_NEAR(outputSamples[10], -0.25f * centerGain, 1e-4f);
+    EXPECT_NEAR(outputSamples[11], -0.25f * centerGain, 1e-4f);
+}
+
 TEST(OfflineMixdownTest, WithGainAndPan) {
     TemporaryWavFile track1;
     TemporaryWavFile track2;

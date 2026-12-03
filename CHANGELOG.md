@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Многодорожечная запись (overdub): нативный `AudioEngine` держит до 16 подготовленных WAV-клипов, запись идёт строго на вооружённую дорожку с уникальным именем `track_<id>_take_<timestamp>.wav`, остальные дорожки и метроном звучат в мониторе.
+- Реальное сведение через `dsp::Mixer`: Gain / Pan / Mute / Solo каждой дорожки и Master Gain обновляются без блокировок, поканальные и мастер Peak Meters питаются значениями из `onAudioReady`.
+- Реальный экспорт микса в `Downloads/MyAndroidDAW/` через `dsp::OfflineMixdown` и `MediaStore.Downloads` (24-bit PCM / 32-bit Float, диалог с длительностью и пиковым уровнем dBFS).
+- `dsp::MixdownTrackSpec::startFrame` — обратно совместимое смещение дорожки на таймлайне для оффлайн-микса.
+
 ### Fixed
 
 - Studio UI на Xiaomi Pad 7 (HyperOS): корневой контейнер применяет `WindowInsets.safeDrawing`, поэтому `TopTransportBar` больше не перекрывается статус-баром, а нижняя строка — полосой жестов.

@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,6 +46,7 @@ import com.daw.ui.components.WavExportFormat
 import com.daw.ui.screens.MixerScreen
 import com.daw.ui.screens.TimelineScreen
 import com.daw.ui.studio.ClipUi
+import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.StudioSession
 import com.daw.ui.studio.StudioTab
 import com.daw.ui.studio.TrackInput
@@ -54,11 +56,10 @@ import com.daw.ui.studio.parseStreamTelemetry
 import com.daw.ui.studio.slicePeaks
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
+import java.util.Locale
+import kotlin.math.log10
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-
-/** Id of the clip that holds the recorded take. */
-private const val TakeClipId = 1
 
 /**
  * Studio shell of the app: the Top Transport Bar, the Timeline / Mixer screens and the
@@ -75,11 +76,13 @@ fun StudioApp() {
     var diagnosticsOpen by remember { mutableStateOf(false) }
     var bpmDialogOpen by remember { mutableStateOf(false) }
     var exportDialogOpen by remember { mutableStateOf(false) }
+    var exportInProgress by remember { mutableStateOf(false) }
+    var exportResultText by remember { mutableStateOf<String?>(null) }
     var snapEnabled by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<Int?>(null) }
-    var takeEdited by remember { mutableStateOf(false) }
+    var nextClipId by remember { mutableIntStateOf(1) }
     var tracks by remember {
-        mutableStateOf(listOf(TrackUi(id = 1, name = "Track 1")))
+        mutableStateOf(listOf(TrackUi(id = 1, name = "Track 1", armed = true)))
     }
     var clips by remember { mutableStateOf(emptyList<ClipUi>()) }
 
@@ -135,63 +138,76 @@ fun StudioApp() {
         }
     }
 
-    // The recorded take becomes a clip on Track 1: the live envelope while the capture
-    // runs, the exact bins of the WAV file once the take is finished.
-    LaunchedEffect(snapshot.recordingActive, snapshot.recordedFrames) {
-        if (snapshot.recordingActive) {
-            if (clips.none { it.id == TakeClipId }) {
-                clips = listOf(
-                    ClipUi(
-                        id = TakeClipId,
-                        trackId = 1,
-                        name = "Take 1",
-                        startFrame = 0,
-                        lengthFrames = snapshot.recordedFrames.coerceAtLeast(1L),
-                    ),
-                )
-            }
-        } else if (snapshot.recordedFrames > 0L) {
-            // The take is final: the clip covers the whole recording. A take that was
-            // split or deleted by the user is never overwritten.
-            if (!takeEdited) {
-                clips = clips.map { clip ->
-                    if (clip.id == TakeClipId) {
-                        clip.copy(lengthFrames = snapshot.recordedFrames)
-                    } else {
-                        clip
-                    }
+    // Keep the live waveform on the armed track while recording, finalize the clip with
+    // the exact WAV envelope when the take stops, and drop the clip of a failed take.
+    LaunchedEffect(
+        snapshot.recordingActive,
+        snapshot.recordedFrames,
+        session.pendingTake,
+        session.activeTake,
+        session.failedTake,
+        session.liveRecordingPeaks,
+        session.takeWaveformPeaks,
+    ) {
+        session.failedTake?.let { failed ->
+            clips = clips.filterNot { it.wavPath == failed.wavPath }
+            return@LaunchedEffect
+        }
+        val take = session.activeTake
+            ?: (if (snapshot.recordingActive) session.pendingTake else null)
+            ?: return@LaunchedEffect
+        val peaks = session.takeWaveformPeaks.ifEmpty { session.liveRecordingPeaks }
+        val length = when {
+            snapshot.recordingActive -> snapshot.recordedFrames.coerceAtLeast(1L)
+            take.lengthFrames > 0L -> take.lengthFrames
+            else -> 1L
+        }
+        val existing = clips.firstOrNull { it.wavPath == take.wavPath }
+        if (existing == null) {
+            // A fresh take replaces the previous clip of the same track.
+            clips = clips.filterNot { it.trackId == take.trackId } + ClipUi(
+                id = nextClipId++,
+                trackId = take.trackId,
+                name = "Take · Track ${take.trackId}",
+                startFrame = take.startFrame,
+                lengthFrames = length,
+                waveformPeaks = peaks,
+                wavPath = take.wavPath,
+            )
+        } else {
+            clips = clips.map { clip ->
+                if (clip.wavPath == take.wavPath) {
+                    clip.copy(
+                        lengthFrames = length,
+                        waveformPeaks = peaks.ifEmpty { clip.waveformPeaks },
+                    )
+                } else {
+                    clip
                 }
             }
-        } else {
-            clips = clips.filterNot { it.id == TakeClipId }
         }
     }
 
-    // The waveform envelope of the take: the polled routed peak while recording, the exact
-    // peak bins read from the WAV file after the capture.
-    LaunchedEffect(
-        session.liveRecordingPeaks,
-        session.takeWaveformPeaks,
-        snapshot.recordedFrames,
-        takeEdited,
-    ) {
-        if (takeEdited) return@LaunchedEffect
-        val peaks = session.takeWaveformPeaks.ifEmpty { session.liveRecordingPeaks }
-        if (peaks.isEmpty()) return@LaunchedEffect
-        clips = clips.map { clip ->
-            if (clip.id == TakeClipId) {
-                clip.copy(
-                    waveformPeaks = peaks,
-                    lengthFrames = if (snapshot.recordingActive) {
-                        snapshot.recordedFrames.coerceAtLeast(1L)
-                    } else {
-                        clip.lengthFrames
-                    },
-                )
-            } else {
-                clip
-            }
+    fun updateTrack(trackId: Int, transform: (TrackUi) -> TrackUi) {
+        tracks = tracks.map { track -> if (track.id == trackId) transform(track) else track }
+        tracks.firstOrNull { it.id == trackId }?.let { session.updateTrackMix(it) }
+    }
+
+    fun selectArmedTrack(trackId: Int) {
+        val target = tracks.firstOrNull { it.id == trackId } ?: return
+        val arm = !target.armed
+        tracks = tracks.map { track ->
+            track.copy(armed = arm && track.id == trackId)
         }
+    }
+
+    fun addTrack() {
+        if (tracks.size >= MAX_TRACKS) {
+            session.updateStatus("Track limit reached: $MAX_TRACKS tracks")
+            return
+        }
+        val nextId = (tracks.maxOfOrNull { it.id } ?: 0) + 1
+        tracks = tracks + TrackUi(id = nextId, name = "Track $nextId")
     }
 
     val usbStatus = remember(snapshot, session.availableInputs, session.selectedDeviceId) {
@@ -206,9 +222,9 @@ fun StudioApp() {
         )
     }
 
-    val trackLevels = remember(snapshot, tracks) {
+    val trackLevels = remember(snapshot.trackPeaks, tracks) {
         tracks.map { track ->
-            if (track.id == 1) track.copy(level = snapshot.routedPeak) else track
+            track.copy(level = snapshot.trackPeaks.getOrElse(track.id - 1) { 0f })
         }
     }
 
@@ -233,18 +249,58 @@ fun StudioApp() {
                 position = snapshot.barBeatTick,
                 selectedTab = selectedTab,
                 onRewind = { scope.launch { session.rewindTransport() } },
-                onPlay = { scope.launch { session.startTransport() } },
+                onPlay = {
+                    scope.launch {
+                        if (snapshot.transportActive) session.stopTransport()
+                        session.syncTracks(tracks, clips)
+                        session.startTransport()
+                    }
+                },
                 onStop = { scope.launch { session.stopTransport() } },
                 onRecord = {
                     scope.launch {
                         if (snapshot.recordingActive) {
-                            session.stopRecording()
+                            val finished = session.stopRecording()
+                            if (finished != null) {
+                                val clip = clips.firstOrNull {
+                                    it.wavPath == finished.wavPath
+                                }?.copy(
+                                    lengthFrames = finished.lengthFrames,
+                                    waveformPeaks = session.takeWaveformPeaks,
+                                ) ?: ClipUi(
+                                    id = nextClipId++,
+                                    trackId = finished.trackId,
+                                    name = "Take · Track ${finished.trackId}",
+                                    startFrame = finished.startFrame,
+                                    lengthFrames = finished.lengthFrames,
+                                    waveformPeaks = session.takeWaveformPeaks,
+                                    wavPath = finished.wavPath,
+                                )
+                                clips = clips.filterNot {
+                                    it.trackId == finished.trackId
+                                } + clip
+                                session.syncTrackClip(finished.trackId, clip)
+                                selectedClipId = clip.id
+                            }
                         } else {
-                            // A new take replaces the previous one.
-                            takeEdited = false
+                            // Radio Arm: exactly one target. If the user cleared every
+                            // arm, fall back to the first track instead of refusing.
+                            val target = tracks.firstOrNull { it.armed }
+                                ?: tracks.firstOrNull()
+                                ?: TrackUi(id = 1, name = "Track 1")
+                            if (tracks.none { it.id == target.id }) {
+                                tracks = tracks + target
+                            }
+                            tracks = tracks.map {
+                                it.copy(armed = it.id == target.id)
+                            }
                             selectedClipId = null
-                            clips = emptyList()
-                            session.startRecording()
+                            session.syncTracks(tracks, clips)
+                            session.startRecording(
+                                target.id,
+                                target.input.toInputSource(),
+                                snapshot.playheadFrames,
+                            )
                         }
                     }
                 },
@@ -292,14 +348,14 @@ fun StudioApp() {
                                     waveformPeaks = clip.waveformPeaks.slicePeaks(0f, leftRatio),
                                 )
                                 val right = clip.copy(
-                                    id = clip.id + 1,
+                                    id = nextClipId++,
                                     startFrame = playhead,
                                     lengthFrames = rightFrames,
                                     waveformPeaks = clip.waveformPeaks.slicePeaks(leftRatio, 1f),
+                                    trimStartFrames = clip.trimStartFrames + leftFrames,
                                 )
                                 clips = clips.filterNot { it.id == clip.id } + left + right
                                 selectedClipId = right.id
-                                if (clip.id == TakeClipId) takeEdited = true
                                 session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
                             }
                         },
@@ -310,37 +366,23 @@ fun StudioApp() {
                             } else {
                                 clips = clips.filterNot { it.id == clip.id }
                                 selectedClipId = null
-                                if (clip.id == TakeClipId) takeEdited = true
                                 session.updateStatus("Clip deleted")
                             }
                         },
                         onSelectClip = { selectedClipId = it },
-                        onAddTrack = {
-                            val nextId = (tracks.maxOfOrNull { it.id } ?: 0) + 1
-                            tracks = tracks + TrackUi(id = nextId, name = "Track $nextId")
-                        },
+                        onAddTrack = { addTrack() },
                         onTrackInputChange = { trackId, input ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(input = input) else track
-                            }
-                            if (trackId == 1) {
+                            updateTrack(trackId) { it.copy(input = input) }
+                            if (trackId == tracks.firstOrNull { it.armed }?.id) {
                                 session.selectedSource = input.toInputSource()
                             }
                         },
-                        onToggleArm = { trackId ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(armed = !track.armed) else track
-                            }
-                        },
+                        onToggleArm = { trackId -> selectArmedTrack(trackId) },
                         onToggleMute = { trackId ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(muted = !track.muted) else track
-                            }
+                            updateTrack(trackId) { it.copy(muted = !it.muted) }
                         },
                         onToggleSolo = { trackId ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(solo = !track.solo) else track
-                            }
+                            updateTrack(trackId) { it.copy(solo = !it.solo) }
                         },
                     )
 
@@ -350,39 +392,28 @@ fun StudioApp() {
                         masterPeakRight = snapshot.masterPeakRight,
                         masterGainDb = session.masterGainDb,
                         onMasterGainChange = { session.updateMasterGainDb(it) },
-                        onExportWav = { exportDialogOpen = true },
+                        onExportWav = {
+                            exportResultText = null
+                            exportDialogOpen = true
+                        },
                         onTrackInputChange = { trackId, input ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(input = input) else track
-                            }
-                            if (trackId == 1) {
+                            updateTrack(trackId) { it.copy(input = input) }
+                            if (trackId == tracks.firstOrNull { it.armed }?.id) {
                                 session.selectedSource = input.toInputSource()
                             }
                         },
-                        onToggleArm = { trackId ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(armed = !track.armed) else track
-                            }
-                        },
+                        onToggleArm = { trackId -> selectArmedTrack(trackId) },
                         onToggleMute = { trackId ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(muted = !track.muted) else track
-                            }
+                            updateTrack(trackId) { it.copy(muted = !it.muted) }
                         },
                         onToggleSolo = { trackId ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(solo = !track.solo) else track
-                            }
+                            updateTrack(trackId) { it.copy(solo = !it.solo) }
                         },
                         onTrackGainChange = { trackId, db ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(gainDb = db) else track
-                            }
+                            updateTrack(trackId) { it.copy(gainDb = db) }
                         },
                         onTrackPanChange = { trackId, pan ->
-                            tracks = tracks.map { track ->
-                                if (track.id == trackId) track.copy(pan = pan) else track
-                            }
+                            updateTrack(trackId) { it.copy(pan = pan) }
                         },
                     )
                 }
@@ -463,14 +494,45 @@ fun StudioApp() {
 
     if (exportDialogOpen) {
         ExportWavDialog(
-            onDismiss = { exportDialogOpen = false },
-            onExport = { format ->
-                exportDialogOpen = false
-                session.updateStatus(
-                    "Export requested: ${format.label}. The offline mixdown renderer is " +
-                        "scheduled for the next iteration.",
-                )
+            onDismiss = {
+                if (!exportInProgress) {
+                    exportDialogOpen = false
+                    exportResultText = null
+                }
             },
+            onExport = { format ->
+                exportInProgress = true
+                exportResultText = null
+                scope.launch {
+                    val result = session.exportMix(tracks, clips, format.nativeValue)
+                    exportInProgress = false
+                    exportResultText = if (result.ok) {
+                        val peakDb = if (result.peakLinear > 0.00001f) {
+                            20f * log10(result.peakLinear)
+                        } else {
+                            -60f
+                        }
+                        val warning = if (result.peakLinear > 1.0f) {
+                            "\nWarning: the mix clips above 0 dBFS."
+                        } else {
+                            ""
+                        }
+                        buildString {
+                            appendLine("Saved: ${result.location}")
+                            append("Duration: ")
+                            append(String.format(Locale.US, "%.2f s", result.durationSeconds))
+                            appendLine()
+                            append("Peak: ")
+                            append(String.format(Locale.US, "%.2f dBFS", peakDb))
+                            append(warning)
+                        }
+                    } else {
+                        "Export failed:\n${result.error}"
+                    }
+                }
+            },
+            isExporting = exportInProgress,
+            resultText = exportResultText,
         )
     }
 }

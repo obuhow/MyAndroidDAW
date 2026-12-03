@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@ namespace {
 struct TrackReader {
     WavReader reader;
     TrackMixParams params;
+    std::size_t startFrame = 0;
     std::size_t totalFrames = 0;
     bool exhausted = false;
 };
@@ -48,6 +50,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     for (const auto &spec : tracks) {
         auto tr = std::make_unique<TrackReader>();
         tr->params = spec.params;
+        tr->startFrame = spec.startFrame;
 
         if (!tr->reader.open(spec.wavPath)) {
             result.error = "Failed to open input file: " + spec.wavPath;
@@ -69,7 +72,11 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     std::size_t maxFrames = 0;
     for (const auto &tr : readers) {
-        maxFrames = std::max(maxFrames, tr->totalFrames);
+        if (tr->totalFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
+            result.error = "Track start frame is out of range";
+            return result;
+        }
+        maxFrames = std::max(maxFrames, tr->startFrame + tr->totalFrames);
     }
 
     if (maxFrames == 0) {
@@ -106,23 +113,26 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             auto &view = trackViews[i];
             auto &buffer = trackBuffers[i];
 
-            const std::size_t bufferFrames = tr->exhausted ? 0 : framesThisBlock;
-            const std::size_t bufferSize = bufferFrames * tr->reader.channels();
-
+            const std::size_t channels = tr->reader.channels();
+            const std::size_t bufferSize = framesThisBlock * channels;
             if (bufferSize > buffer.size()) {
                 buffer.resize(bufferSize);
             }
+            // Silence before the track start frame and after its end.
+            std::fill_n(buffer.data(), bufferSize, 0.0f);
 
-            std::size_t framesRead = 0;
-            if (!tr->exhausted) {
-                framesRead = tr->reader.readFrames(buffer.data(), framesThisBlock);
-            }
-
-            if (framesRead < framesThisBlock) {
-                const std::size_t padFrames = framesThisBlock - framesRead;
-                const std::size_t padSamples = padFrames * tr->reader.channels();
-                std::fill_n(buffer.data() + framesRead * tr->reader.channels(), padSamples, 0.0f);
-                tr->exhausted = true;
+            const std::size_t blockEnd = framesProcessed + framesThisBlock;
+            if (!tr->exhausted && blockEnd > tr->startFrame) {
+                const std::size_t destFrame =
+                    framesProcessed >= tr->startFrame ? 0 : tr->startFrame - framesProcessed;
+                const std::size_t framesWanted = framesThisBlock - destFrame;
+                if (framesWanted > 0) {
+                    const std::size_t framesRead =
+                        tr->reader.readFrames(buffer.data() + destFrame * channels, framesWanted);
+                    if (framesRead < framesWanted) {
+                        tr->exhausted = true;
+                    }
+                }
             }
 
             view.data = buffer.data();
@@ -162,6 +172,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     result.ok = true;
     result.framesWritten = totalFramesWritten;
+    result.sampleRate = commonSampleRate;
     result.peakLinear = peakLinear;
     return result;
 }

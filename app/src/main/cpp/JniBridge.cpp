@@ -1,11 +1,16 @@
 #include "AudioEngine.h"
 
+#include "dsp/OfflineMixdown.h"
+
 #include <jni.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 static_assert(static_cast<int>(dsp::InputSource::MonoIn1) == 0);
@@ -46,7 +51,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeDes
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartRecording(
     JNIEnv *env, jobject, jlong handle, jstring filePath, jint inputSource, jint inputDeviceId,
-    jint captureProfile, jboolean allowDuplicatedCapture) {
+    jint captureProfile, jboolean allowDuplicatedCapture, jint trackIndex, jlong startFrame) {
     auto *engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
@@ -69,8 +74,9 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
         default:
             return JNI_FALSE;
         }
-        return engine->startRecording(path, source, inputDeviceId, captureProfile,
-                                      allowDuplicatedCapture == JNI_TRUE)
+        return engine->startRecording(
+                   path, source, inputDeviceId, captureProfile, allowDuplicatedCapture == JNI_TRUE,
+                   static_cast<std::int32_t>(trackIndex), static_cast<std::int64_t>(startFrame))
                    ? JNI_TRUE
                    : JNI_FALSE;
     } catch (...) {
@@ -323,4 +329,140 @@ Java_com_daw_audio_AudioEngineBridge_nativeSetManualLatencyOffsetMs(JNIEnv *, jo
                                                                     jfloat offsetMs) {
     if (auto *engine = fromHandle(handle))
         engine->setManualLatencyOffsetMs(offsetMs);
+}
+
+// --- Spec 005: multitrack clips, realtime mix and offline export ---------------------
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackClip(
+    JNIEnv *env, jobject, jlong handle, jint trackIndex, jstring filePath, jlong startFrame,
+    jlong trimStartFrames, jlong lengthFrames) {
+    auto *engine = fromHandle(handle);
+    if (engine == nullptr)
+        return JNI_FALSE;
+    try {
+        const std::string path = copyString(env, filePath);
+        if (path.empty()) {
+            engine->clearTrackClip(static_cast<std::int32_t>(trackIndex));
+            return JNI_TRUE;
+        }
+        return engine->setTrackClip(static_cast<std::int32_t>(trackIndex), path,
+                                    static_cast<std::int64_t>(startFrame),
+                                    static_cast<std::int64_t>(trimStartFrames),
+                                    static_cast<std::int64_t>(lengthFrames))
+                   ? JNI_TRUE
+                   : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackMixParams(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jfloat gain, jfloat pan, jboolean muted,
+    jboolean solo) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setTrackMixParams(static_cast<std::int32_t>(trackIndex), gain, pan,
+                                  muted == JNI_TRUE, solo == JNI_TRUE);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterGain(
+    JNIEnv *, jobject, jlong handle, jfloat gain) {
+    if (auto *engine = fromHandle(handle))
+        engine->setMasterGain(gain);
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_nativeGetTrackPeaks(
+    JNIEnv *env, jobject, jlong handle, jint count) {
+    const auto *engine = fromHandle(handle);
+    const auto allPeaks =
+        engine != nullptr ? engine->trackPeaks() : std::array<float, dsp::kMaxTracks>{};
+    const jint requested = std::clamp<jint>(count, 0, static_cast<jint>(dsp::kMaxTracks));
+    jfloatArray result = env->NewFloatArray(requested);
+    if (result == nullptr)
+        return nullptr;
+    if (requested > 0)
+        env->SetFloatArrayRegion(result, 0, requested, allPeaks.data());
+    return result;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeExportMixToWav(
+    JNIEnv *env, jobject, jlong, jobjectArray wavPaths, jlongArray startFrames, jfloatArray gains,
+    jfloatArray pans, jbooleanArray muted, jbooleanArray solo, jfloat masterGain,
+    jstring outputWavPath, jint formatId) {
+    const auto jniError = [env](const std::string &message) {
+        return env->NewStringUTF(("ERROR|" + message).c_str());
+    };
+
+    if (wavPaths == nullptr || startFrames == nullptr || gains == nullptr || pans == nullptr ||
+        muted == nullptr || solo == nullptr || outputWavPath == nullptr) {
+        return jniError("Missing export arguments");
+    }
+    if (formatId != 0 && formatId != 1) {
+        return jniError("Unsupported WAV export format");
+    }
+
+    const jsize count = env->GetArrayLength(wavPaths);
+    if (count <= 0 || env->GetArrayLength(startFrames) != count ||
+        env->GetArrayLength(gains) != count || env->GetArrayLength(pans) != count ||
+        env->GetArrayLength(muted) != count || env->GetArrayLength(solo) != count) {
+        return jniError("Export arrays must have the same non-zero length");
+    }
+
+    try {
+        std::vector<jlong> starts(static_cast<std::size_t>(count));
+        std::vector<jfloat> gainValues(static_cast<std::size_t>(count));
+        std::vector<jfloat> panValues(static_cast<std::size_t>(count));
+        std::vector<jboolean> mutedValues(static_cast<std::size_t>(count));
+        std::vector<jboolean> soloValues(static_cast<std::size_t>(count));
+        env->GetLongArrayRegion(startFrames, 0, count, starts.data());
+        env->GetFloatArrayRegion(gains, 0, count, gainValues.data());
+        env->GetFloatArrayRegion(pans, 0, count, panValues.data());
+        env->GetBooleanArrayRegion(muted, 0, count, mutedValues.data());
+        env->GetBooleanArrayRegion(solo, 0, count, soloValues.data());
+
+        std::vector<dsp::MixdownTrackSpec> specs;
+        specs.reserve(static_cast<std::size_t>(count));
+        for (jsize index = 0; index < count; ++index) {
+            auto pathString = static_cast<jstring>(env->GetObjectArrayElement(wavPaths, index));
+            if (pathString == nullptr) {
+                return jniError("An export track has no WAV path");
+            }
+            std::string path = copyString(env, pathString);
+            env->DeleteLocalRef(pathString);
+            if (path.empty()) {
+                return jniError("An export track has an empty WAV path");
+            }
+
+            dsp::MixdownTrackSpec spec;
+            spec.wavPath = std::move(path);
+            spec.params.gain = gainValues[static_cast<std::size_t>(index)];
+            spec.params.pan = panValues[static_cast<std::size_t>(index)];
+            spec.params.muted = mutedValues[static_cast<std::size_t>(index)] == JNI_TRUE;
+            spec.params.solo = soloValues[static_cast<std::size_t>(index)] == JNI_TRUE;
+            spec.startFrame = static_cast<std::size_t>(std::max<std::int64_t>(
+                0, static_cast<std::int64_t>(starts[static_cast<std::size_t>(index)])));
+            specs.push_back(std::move(spec));
+        }
+
+        const std::string outputPath = copyString(env, outputWavPath);
+        if (outputPath.empty()) {
+            return jniError("Empty export output path");
+        }
+        const dsp::WavFormat format =
+            formatId == 0 ? dsp::WavFormat::Pcm24 : dsp::WavFormat::Float32;
+        const dsp::MixdownResult result =
+            dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024);
+        if (!result.ok) {
+            return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
+        }
+
+        const std::string response = "OK|" + std::to_string(result.framesWritten) + "|" +
+                                     std::to_string(result.peakLinear) + "|" + outputPath + "|" +
+                                     std::to_string(result.sampleRate);
+        return env->NewStringUTF(response.c_str());
+    } catch (const std::exception &error) {
+        return jniError(error.what());
+    } catch (...) {
+        return jniError("Offline mixdown failed");
+    }
 }

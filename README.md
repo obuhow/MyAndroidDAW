@@ -17,8 +17,10 @@ flowchart LR
     A[Focusrite Solo 3rd Gen] -->|USB Audio / Oboe| B[InputRouter<br/>Mono L / Mono R / Stereo]
     B -->|Lock-Free| C[SpscRingBuffer]
     C -->|Disk I/O Thread| D[WAV 24-bit / 32-bit]
-    C -->|Audio Thread| E[Микшер и DSP<br/>EQ • Comp • Limiter • Reverb]
-    E --> F[Выход + Compose UI]
+    D -->|Prepared clips| E[dsp::Mixer<br/>Gain • Pan • Mute • Solo]
+    C -->|Overdub monitor| E
+    E --> F[Выход + метроном<br/>Peak Meters + Compose UI]
+    E -->|OfflineMixdown| G[Export WAV<br/>Downloads/MyAndroidDAW]
 ```
 
 ## Прогресс (Milestones)
@@ -30,11 +32,13 @@ flowchart LR
 - [x] `WavWriter` / `WavReader` (24-bit PCM и 32-bit Float)
 - [x] Lock-free многодорожечный `Mixer` (Gain, Pan, Mute, Solo, Master Gain)
 - [x] `OfflineMixdown` — экспорт сырого микса из WAV-дорожек в стерео WAV (Pcm24 / Float32)
-- [ ] Android-модуль `app/` (Compose UI + JNI + Google Oboe) и компенсация задержки
+- [x] Android-модуль `app/` (Compose UI + JNI + Google Oboe) и компенсация задержки
 
 ### M2: Timeline & Rhythm
 
 - [x] Сэмпл-точный метроном в C++ и сетка BPM
+- [x] Многодорожечная запись (overdub) на вооружённую дорожку, реальный `dsp::Mixer` и поканальные Peak Meters
+- [x] Экспорт микса в WAV (24-bit PCM / 32-bit Float) в `Downloads/MyAndroidDAW/`
 - [ ] Отображение волн, перемещение и обрезка клипов на Compose Canvas
 - [ ] Сохранение и загрузка проектов (JSON + WAV)
 
@@ -97,6 +101,8 @@ ctest --test-dir build --output-on-failure
 - [M5 Adaptive Acoustics Specification](docs/M5_ADAPTIVE_ACOUSTICS.md)
 - [M6 Voice-to-Control Specification](docs/M6_VOICE_TO_CONTROL.md)
 - [Spec 003 — Sample-Accurate Metronome & BPM Grid](docs/specs/003-metronome-bpm-grid.md)
+- [Spec 004 — Studio UI Shell & Real-Time Metronome](docs/specs/004-studio-ui-metronome.md)
+- [Spec 005 — Multi-Track Recording, Real-Time Mixer & WAV Export](docs/specs/005-multitrack-mixer-export.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)
 

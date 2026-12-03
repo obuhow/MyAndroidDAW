@@ -162,7 +162,21 @@ AudioEngine::AudioEngine() {
         trackMuted_[track].store(false, std::memory_order_relaxed);
         trackSolo_[track].store(false, std::memory_order_relaxed);
         trackPeak_[track].store(0.0F, std::memory_order_relaxed);
+        // Spec 008: the default EQ/limiter state is a complete bypass (Spec 007), so a
+        // session without FX keeps the previous behaviour bit-exactly.
+        eqEnabled_[track].store(false, std::memory_order_relaxed);
+        eqHpfEnabled_[track].store(false, std::memory_order_relaxed);
+        eqHpfFreqHz_[track].store(80.0F, std::memory_order_relaxed);
+        eqLowGainDb_[track].store(0.0F, std::memory_order_relaxed);
+        eqMidGainDb_[track].store(0.0F, std::memory_order_relaxed);
+        eqMidFreqHz_[track].store(1000.0F, std::memory_order_relaxed);
+        eqHighGainDb_[track].store(0.0F, std::memory_order_relaxed);
     }
+    limiterEnabled_.store(false, std::memory_order_relaxed);
+    limiterCeilingDb_.store(-0.3F, std::memory_order_relaxed);
+    limiterReleaseMs_.store(80.0F, std::memory_order_relaxed);
+    masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
+    fxResetRequested_.store(false, std::memory_order_relaxed);
 }
 
 AudioEngine::~AudioEngine() {
@@ -436,6 +450,9 @@ void AudioEngine::setPlayheadFrames(std::int64_t frame) noexcept {
     // the transport frames as well and therefore stays in sync with the new
     // position without any extra state.
     playheadFrames_.store(std::max<std::int64_t>(0, frame), std::memory_order_relaxed);
+    // Spec 008: a seek must not leave a filter/limiter tail ringing from the old
+    // position; the reset itself happens on the audio thread at the next block.
+    requestFxReset();
 }
 
 std::int64_t AudioEngine::barBeatTickToFrame(int bar, int beat, int tick) const {
@@ -487,12 +504,17 @@ void AudioEngine::stopTransportLocked() {
     stopRecordingLocked();
     stopPlaybackLocked();
     isPlaying_.store(false, std::memory_order_release);
+    // Spec 008: the GR meter reads 0 dB while the transport is stopped.
+    masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
+    requestFxReset();
 }
 
 void AudioEngine::rewindTransportLocked() {
     // The clips stay prepared in memory, so rewinding is just a transport-clock reset.
     playheadFrames_.store(0, std::memory_order_relaxed);
     metronome_.reset();
+    // Spec 008: drop the EQ/limiter tails on the next audio block.
+    requestFxReset();
 }
 
 bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
@@ -529,6 +551,13 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
                                     : static_cast<double>(kDefaultOutputSampleRate);
     metronome_.prepare(preparedRate);
     tempoGrid_.setSampleRate(preparedRate);
+    // Spec 008: prepare every EQ and the master limiter for the actual stream rate, so
+    // the coefficients are built before the first realtime block (never on the thread).
+    for (auto &eq : trackEq_) {
+        eq.prepare(preparedRate);
+    }
+    masterLimiter_.prepare(preparedRate);
+    fxResetRequested_.store(false, std::memory_order_relaxed);
     isPlaying_.store(true, std::memory_order_release);
     if (outputStream_->requestStart() != oboe::Result::OK) {
         closeOutputStream();
@@ -777,6 +806,54 @@ void AudioEngine::setMasterGain(float gain) noexcept {
     masterGainLinear_.store(safeGain, std::memory_order_relaxed);
 }
 
+// --- Spec 008: real-time channel EQ and master limiter --------------------------------
+
+void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
+                                   const dsp::ChannelEqParams &params) noexcept {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return;
+    }
+    const auto index = static_cast<std::size_t>(trackIndex);
+    // The DSP-side setters clamp every field; the atomics only carry the raw values.
+    eqEnabled_[index].store(params.enabled, std::memory_order_relaxed);
+    eqHpfEnabled_[index].store(params.hpfEnabled, std::memory_order_relaxed);
+    eqHpfFreqHz_[index].store(params.hpfFreqHz, std::memory_order_relaxed);
+    eqLowGainDb_[index].store(params.lowGainDb, std::memory_order_relaxed);
+    eqMidGainDb_[index].store(params.midGainDb, std::memory_order_relaxed);
+    eqMidFreqHz_[index].store(params.midFreqHz, std::memory_order_relaxed);
+    eqHighGainDb_[index].store(params.highGainDb, std::memory_order_relaxed);
+}
+
+void AudioEngine::setMasterLimiterParams(const dsp::MasterLimiterParams &params) noexcept {
+    limiterEnabled_.store(params.enabled, std::memory_order_relaxed);
+    limiterCeilingDb_.store(params.ceilingDb, std::memory_order_relaxed);
+    limiterReleaseMs_.store(params.releaseMs, std::memory_order_relaxed);
+}
+
+float AudioEngine::masterGainReductionDb() const noexcept {
+    return masterGainReductionDb_.load(std::memory_order_relaxed);
+}
+
+void AudioEngine::requestFxReset() noexcept {
+    // Lock-free flag consumed at the next block boundary: the audio thread resets the
+    // EQ and limiter states itself, so the control thread never touches the DSP objects.
+    fxResetRequested_.store(true, std::memory_order_release);
+}
+
+std::vector<float> AudioEngine::sampleChannelEqCurve(double sampleRate,
+                                                     const dsp::ChannelEqParams &params,
+                                                     std::span<const double> freqsHz) {
+    // UI/background thread only: builds a throwaway EQ, no realtime constraints.
+    dsp::ChannelEq eq;
+    eq.prepare(sampleRate);
+    eq.setParams(params);
+    std::vector<float> curve(freqsHz.size());
+    for (std::size_t index = 0; index < freqsHz.size(); ++index) {
+        curve[index] = eq.magnitudeDbAt(freqsHz[index]);
+    }
+    return curve;
+}
+
 std::array<float, dsp::kMaxTracks> AudioEngine::trackPeaks() const noexcept {
     std::array<float, dsp::kMaxTracks> peaks{};
     for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
@@ -982,11 +1059,43 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
     if (!isPlaying_.load(std::memory_order_acquire)) {
         std::fill(output, output + totalFrames * 2, 0.0F);
+        // Spec 008: no limiter is running while the transport is stopped, so the GR
+        // meter must not show a stale value.
+        masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
         return oboe::DataCallbackResult::Continue;
     }
 
     // 1. The transport owns the output buffer: every block starts from silence.
     std::fill(output, output + totalFrames * 2, 0.0F);
+
+    // Spec 008: consume a pending FX reset at the block boundary. All DSP objects live
+    // on this thread, so the reset is lock-free flag exchange only (no locks, no I/O).
+    if (fxResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+        for (auto &eq : trackEq_) {
+            eq.reset();
+        }
+        masterLimiter_.reset();
+    }
+
+    // Spec 008: latch the FX parameters once per block (relaxed loads; the DSP setters
+    // recompute coefficients only when a value actually changed).
+    std::array<dsp::ChannelEqParams, dsp::kMaxTracks> eqParams{};
+    for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+        dsp::ChannelEqParams &params = eqParams[track];
+        params.enabled = eqEnabled_[track].load(std::memory_order_relaxed);
+        params.hpfEnabled = eqHpfEnabled_[track].load(std::memory_order_relaxed);
+        params.hpfFreqHz = eqHpfFreqHz_[track].load(std::memory_order_relaxed);
+        params.lowGainDb = eqLowGainDb_[track].load(std::memory_order_relaxed);
+        params.midGainDb = eqMidGainDb_[track].load(std::memory_order_relaxed);
+        params.midFreqHz = eqMidFreqHz_[track].load(std::memory_order_relaxed);
+        params.highGainDb = eqHighGainDb_[track].load(std::memory_order_relaxed);
+        trackEq_[track].setParams(params);
+    }
+    dsp::MasterLimiterParams limiterParams{};
+    limiterParams.enabled = limiterEnabled_.load(std::memory_order_relaxed);
+    limiterParams.ceilingDb = limiterCeilingDb_.load(std::memory_order_relaxed);
+    limiterParams.releaseMs = limiterReleaseMs_.load(std::memory_order_relaxed);
+    masterLimiter_.setParams(limiterParams);
 
     const bool recording = recordingActive_.load(std::memory_order_acquire);
     const std::int32_t recordingTrack = recordingTrackIndex_.load(std::memory_order_relaxed);
@@ -1119,6 +1228,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 peaks[track] = trackPeak;
             }
 
+            // Spec 008: per-channel EQ before the mixer sums the track. processStereo
+            // InPlace is an instantaneous bypass while the EQ is disabled, so a track
+            // without FX keeps the previous behaviour bit-exactly.
+            trackEq_[track].processStereoInPlace(scratch.data(), chunkFrames);
+
             // The scratch buffer is always stereo-interleaved (mono clips were duplicated
             // into L/R above), so the mixer view must always declare 2 channels. A mono
             // view over the interleaved scratch made dsp::Mixer read L/R pairs as a flat
@@ -1133,6 +1247,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         mixer.mixBlock(std::span<const dsp::TrackBufferView>(views.data(), activeTracks),
                        std::span<const dsp::TrackMixParams>(mixParams.data(), activeTracks),
                        chunkOutput, chunkFrames);
+
+        // Spec 008: the master limiter runs on the summed mix BEFORE the metronome is
+        // mixed in, so the click can never cause limiter pumping and the export path
+        // (dsp::OfflineMixdown) stays bit-identical to the live playback. The GR value
+        // of the last block is published for the master meter.
+        masterLimiter_.processStereoInPlace(chunkOutput, chunkFrames);
 
         // 3. Sample-accurate metronome click, generated on the exact transport frames.
         metronome_.mixIntoStereo(chunkOutput, chunkFrames, currentPlayhead);
@@ -1149,6 +1269,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
     // 4. Advance the transport clock once per callback.
     playheadFrames_.store(currentPlayhead, std::memory_order_relaxed);
+
+    // Spec 008: publish the limiter gain reduction of the last block (<= 0 dB; 0 dB
+    // when the limiter is off or nothing was limited).
+    masterGainReductionDb_.store(masterLimiter_.lastGainReductionDb(), std::memory_order_relaxed);
 
     // 5. Publish the per-track and master peaks for the UI meters.
     float peakLeft = 0.0F;

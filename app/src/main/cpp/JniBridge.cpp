@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -416,6 +417,81 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
         engine->setMasterGain(gain);
 }
 
+// --- Spec 008: real-time channel EQ and master limiter --------------------------------
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackEqParams(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jboolean enabled, jboolean hpfEnabled,
+    jfloat hpfFreqHz, jfloat lowGainDb, jfloat midGainDb, jfloat midFreqHz, jfloat highGainDb) {
+    if (auto *engine = fromHandle(handle)) {
+        dsp::ChannelEqParams params;
+        params.enabled = enabled == JNI_TRUE;
+        params.hpfEnabled = hpfEnabled == JNI_TRUE;
+        params.hpfFreqHz = hpfFreqHz;
+        params.lowGainDb = lowGainDb;
+        params.midGainDb = midGainDb;
+        params.midFreqHz = midFreqHz;
+        params.highGainDb = highGainDb;
+        engine->setTrackEqParams(static_cast<std::int32_t>(trackIndex), params);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterLimiterParams(
+    JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat ceilingDb, jfloat releaseMs) {
+    if (auto *engine = fromHandle(handle)) {
+        dsp::MasterLimiterParams params;
+        params.enabled = enabled == JNI_TRUE;
+        params.ceilingDb = ceilingDb;
+        params.releaseMs = releaseMs;
+        engine->setMasterLimiterParams(params);
+    }
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetMasterGainReductionDb(JNIEnv *, jobject,
+                                                                    jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->masterGainReductionDb();
+    return 0.0F;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeSampleChannelEqCurve(
+    JNIEnv *env, jobject, jdouble sampleRate, jboolean enabled, jboolean hpfEnabled,
+    jfloat hpfFreqHz, jfloat lowGainDb, jfloat midGainDb, jfloat midFreqHz, jfloat highGainDb,
+    jdoubleArray freqsHz) {
+    if (freqsHz == nullptr) {
+        return nullptr;
+    }
+    const jsize count = env->GetArrayLength(freqsHz);
+    if (count <= 0) {
+        return env->NewFloatArray(0);
+    }
+    std::vector<jdouble> freqs(static_cast<std::size_t>(count));
+    env->GetDoubleArrayRegion(freqsHz, 0, count, freqs.data());
+
+    dsp::ChannelEqParams params;
+    params.enabled = enabled == JNI_TRUE;
+    params.hpfEnabled = hpfEnabled == JNI_TRUE;
+    params.hpfFreqHz = hpfFreqHz;
+    params.lowGainDb = lowGainDb;
+    params.midGainDb = midGainDb;
+    params.midFreqHz = midFreqHz;
+    params.highGainDb = highGainDb;
+
+    // Runs the real dsp::ChannelEq::magnitudeDbAt, so the UI curve is the exact
+    // analytic response of the RBJ biquads and never a Kotlin re-implementation.
+    const auto curve = daw::AudioEngine::sampleChannelEqCurve(
+        static_cast<double>(sampleRate), params,
+        std::span<const double>(freqs.data(), static_cast<std::size_t>(count)));
+
+    jfloatArray result = env->NewFloatArray(static_cast<jsize>(curve.size()));
+    if (result == nullptr || curve.empty()) {
+        return result;
+    }
+    env->SetFloatArrayRegion(result, 0, static_cast<jsize>(curve.size()), curve.data());
+    return result;
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_nativeGetTrackPeaks(
     JNIEnv *env, jobject, jlong handle, jint count) {
     const auto *engine = fromHandle(handle);
@@ -434,7 +510,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     JNIEnv *env, jobject, jlong, jobjectArray wavPaths, jlongArray startFrames,
     jlongArray trimStartFrames, jlongArray lengthFrames, jfloatArray gains, jfloatArray pans,
     jbooleanArray muted, jbooleanArray solo, jfloat masterGain, jstring outputWavPath,
-    jint formatId) {
+    jint formatId, jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled, jfloatArray eqHpfFreqHz,
+    jfloatArray eqLowGainDb, jfloatArray eqMidGainDb, jfloatArray eqMidFreqHz,
+    jfloatArray eqHighGainDb, jboolean limiterEnabled, jfloat limiterCeilingDb,
+    jfloat limiterReleaseMs) {
     const auto jniError = [env](const std::string &message) {
         return env->NewStringUTF(("ERROR|" + message).c_str());
     };
@@ -473,6 +552,36 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         env->GetBooleanArrayRegion(muted, 0, count, mutedValues.data());
         env->GetBooleanArrayRegion(solo, 0, count, soloValues.data());
 
+        // Spec 008: per-track EQ parameters for the offline mixdown. The arrays are
+        // optional (legacy Kotlin callers may pass null), a null degrades to a bypass.
+        const bool hasEq = eqEnabled != nullptr && eqHpfEnabled != nullptr &&
+                           eqHpfFreqHz != nullptr && eqLowGainDb != nullptr &&
+                           eqMidGainDb != nullptr && eqMidFreqHz != nullptr &&
+                           eqHighGainDb != nullptr;
+        std::vector<jboolean> eqEnabledValues;
+        std::vector<jboolean> eqHpfEnabledValues;
+        std::vector<jfloat> eqHpfFreqValues;
+        std::vector<jfloat> eqLowGainValues;
+        std::vector<jfloat> eqMidGainValues;
+        std::vector<jfloat> eqMidFreqValues;
+        std::vector<jfloat> eqHighGainValues;
+        if (hasEq) {
+            eqEnabledValues.resize(static_cast<std::size_t>(count));
+            eqHpfEnabledValues.resize(static_cast<std::size_t>(count));
+            eqHpfFreqValues.resize(static_cast<std::size_t>(count));
+            eqLowGainValues.resize(static_cast<std::size_t>(count));
+            eqMidGainValues.resize(static_cast<std::size_t>(count));
+            eqMidFreqValues.resize(static_cast<std::size_t>(count));
+            eqHighGainValues.resize(static_cast<std::size_t>(count));
+            env->GetBooleanArrayRegion(eqEnabled, 0, count, eqEnabledValues.data());
+            env->GetBooleanArrayRegion(eqHpfEnabled, 0, count, eqHpfEnabledValues.data());
+            env->GetFloatArrayRegion(eqHpfFreqHz, 0, count, eqHpfFreqValues.data());
+            env->GetFloatArrayRegion(eqLowGainDb, 0, count, eqLowGainValues.data());
+            env->GetFloatArrayRegion(eqMidGainDb, 0, count, eqMidGainValues.data());
+            env->GetFloatArrayRegion(eqMidFreqHz, 0, count, eqMidFreqValues.data());
+            env->GetFloatArrayRegion(eqHighGainDb, 0, count, eqHighGainValues.data());
+        }
+
         std::vector<dsp::MixdownTrackSpec> specs;
         specs.reserve(static_cast<std::size_t>(count));
         for (jsize index = 0; index < count; ++index) {
@@ -499,6 +608,15 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                 std::max<std::int64_t>(0, static_cast<std::int64_t>(trims[slot])));
             spec.lengthFrames = static_cast<std::size_t>(
                 std::max<std::int64_t>(0, static_cast<std::int64_t>(lengths[slot])));
+            if (hasEq) {
+                spec.eq.enabled = eqEnabledValues[slot] == JNI_TRUE;
+                spec.eq.hpfEnabled = eqHpfEnabledValues[slot] == JNI_TRUE;
+                spec.eq.hpfFreqHz = eqHpfFreqValues[slot];
+                spec.eq.lowGainDb = eqLowGainValues[slot];
+                spec.eq.midGainDb = eqMidGainValues[slot];
+                spec.eq.midFreqHz = eqMidFreqValues[slot];
+                spec.eq.highGainDb = eqHighGainValues[slot];
+            }
             specs.push_back(std::move(spec));
         }
 
@@ -508,8 +626,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         }
         const dsp::WavFormat format =
             formatId == 0 ? dsp::WavFormat::Pcm24 : dsp::WavFormat::Float32;
+        dsp::MasterLimiterParams limiterParams;
+        limiterParams.enabled = limiterEnabled == JNI_TRUE;
+        limiterParams.ceilingDb = limiterCeilingDb;
+        limiterParams.releaseMs = limiterReleaseMs;
         const dsp::MixdownResult result =
-            dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024);
+            dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024, limiterParams);
         if (!result.ok) {
             return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
         }

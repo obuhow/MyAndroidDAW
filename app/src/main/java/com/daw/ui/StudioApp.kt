@@ -43,9 +43,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daw.BuildConfig
 import com.daw.audio.InputSource
 import com.daw.ui.components.BpmDialog
+import com.daw.ui.components.ChannelEqSheet
 import com.daw.ui.components.DiagnosticsSheet
 import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
+import com.daw.ui.components.MasterLimiterDialog
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
@@ -53,8 +55,12 @@ import com.daw.ui.screens.MixerScreen
 import com.daw.ui.screens.TimelineScreen
 import com.daw.ui.studio.BarBeatTickUi
 import com.daw.ui.studio.BringFrameIntoViewRequest
+import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.ClipUi
+import com.daw.ui.studio.EQ_CURVE_FREQS_HZ
+import com.daw.ui.studio.MAX_CLIPS_PER_TRACK
 import com.daw.ui.studio.MAX_TRACKS
+import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.ProjectSnapshot
 import com.daw.ui.studio.ProjectStore
 import com.daw.ui.studio.ProjectSummary
@@ -123,6 +129,11 @@ fun StudioApp() {
     var projectList by remember { mutableStateOf(emptyList<ProjectSummary>()) }
     var pendingTempoSnapshot by remember { mutableStateOf<ProjectSnapshot?>(null) }
     val saveRequests = remember { Channel<ProjectSaveRequest>(Channel.CONFLATED) }
+
+    // Spec 008: FX panels. The EQ sheet is bound to one track id, the limiter dialog is
+    // a plain boolean; both read their live parameters from the session / track state.
+    var eqSheetTrackId by remember { mutableStateOf<Int?>(null) }
+    var limiterDialogOpen by remember { mutableStateOf(false) }
 
     // The autosave writer: the requests are processed one by one on the IO dispatcher.
     LaunchedEffect(saveRequests) {
@@ -197,6 +208,8 @@ fun StudioApp() {
         bpm = session.bpm,
         timeSignature = session.timeSignature,
         masterGainDb = session.masterGainDb,
+        // Spec 008: the limiter participates in Undo / Redo and in the JSON save.
+        masterLimiter = session.masterLimiter,
     )
 
     /** Records the state before an action, so the action can be undone. */
@@ -225,6 +238,9 @@ fun StudioApp() {
             state.timeSignature.denominator,
         )
         session.updateMasterGainDb(state.masterGainDb)
+        // Spec 008: the limiter is resynchronised immediately; every track EQ follows
+        // through syncTracks() below (it pushes gain/pan/mute/solo and the EQ).
+        session.updateMasterLimiter(state.masterLimiter)
         scope.launch { session.syncTracks(state.tracks, state.clips) }
     }
 
@@ -274,6 +290,9 @@ fun StudioApp() {
                 file.snapshot.timeSignature.denominator,
             )
             session.updateMasterGainDb(file.snapshot.masterGainDb)
+            // Spec 008: restore the saved FX state (limiter immediately, every track EQ
+            // through syncTracks below).
+            session.updateMasterLimiter(file.snapshot.masterLimiter)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
@@ -307,6 +326,8 @@ fun StudioApp() {
 
     // Keep the live waveform on the armed track while recording, finalize the clip with
     // the exact WAV envelope when the take stops, and drop the clip of a failed take.
+    // The update addresses the live clip by its wavPath: the other clips of the track
+    // (earlier takes) are never touched.
     LaunchedEffect(
         snapshot.recordingActive,
         snapshot.recordedFrames,
@@ -317,6 +338,7 @@ fun StudioApp() {
         session.takeWaveformPeaks,
     ) {
         session.failedTake?.let { failed ->
+            // A failed take drops only its own clip; the other clips of the track stay.
             clips = clips.filterNot { it.wavPath == failed.wavPath }
             return@LaunchedEffect
         }
@@ -329,10 +351,14 @@ fun StudioApp() {
             take.lengthFrames > 0L -> take.lengthFrames
             else -> 1L
         }
+        // The live clip is addressed by its wavPath: the update touches only the clip
+        // of the running take, the other clips of the track keep their geometry and
+        // waves.
         val existing = clips.firstOrNull { it.wavPath == take.wavPath }
-        if (existing == null) {
-            // A fresh take replaces the previous clips of the same track.
-            clips = clips.filterNot { it.trackId == take.trackId } + ClipUi(
+        clips = if (existing == null) {
+            // A new take is appended to the track: the previously recorded clips of the
+            // same track are preserved (multi-take overdub on one lane).
+            clips + ClipUi(
                 id = nextClipId,
                 trackId = take.trackId,
                 name = "Take · Track ${take.trackId}",
@@ -343,7 +369,7 @@ fun StudioApp() {
                 wavPath = take.wavPath,
             )
         } else {
-            clips = clips.map { clip ->
+            clips.map { clip ->
                 if (clip.wavPath == take.wavPath) {
                     clip.copy(
                         lengthFrames = length,
@@ -360,6 +386,28 @@ fun StudioApp() {
     fun updateTrack(trackId: Int, transform: (TrackUi) -> TrackUi) {
         tracks = tracks.map { track -> if (track.id == trackId) transform(track) else track }
         tracks.firstOrNull { it.id == trackId }?.let { session.updateTrackMix(it) }
+    }
+
+    // --- Spec 008: channel EQ / master limiter edits ---------------------------------
+
+    /** Live EQ change of one track (drag): pushes to the engine instantly, no undo step. */
+    fun updateTrackEq(trackId: Int, eq: ChannelEqUi) {
+        tracks = tracks.map { track -> if (track.id == trackId) track.copy(eq = eq) else track }
+        session.updateTrackEq(trackId, eq)
+    }
+
+    /** Committed EQ change (toggle / reset / double tap reset): one undo step at once. */
+    fun commitTrackEq(trackId: Int, eq: ChannelEqUi) {
+        pushUndoStep()
+        updateTrackEq(trackId, eq)
+        persistProject()
+    }
+
+    /** Committed limiter change (toggle / reset): one undo step at once. */
+    fun commitMasterLimiter(limiter: MasterLimiterUi) {
+        pushUndoStep()
+        session.updateMasterLimiter(limiter)
+        persistProject()
     }
 
     fun selectArmedTrack(trackId: Int) {
@@ -528,9 +576,11 @@ fun StudioApp() {
                                     waveformPeaks = session.takeWaveformPeaks,
                                     wavPath = finished.wavPath,
                                 )
-                                clips = clips.filterNot {
-                                    it.trackId == finished.trackId
-                                } + clip
+                                // The new take is finalized: the undo step pushed at
+                                // record start already covers the whole take (Undo
+                                // removes exactly this clip, Redo restores it), and the
+                                // save persists every clip with its own wavPath.
+                                clips = clips + clip
                                 session.syncTrackClips(
                                     finished.trackId,
                                     clips.filter { it.trackId == finished.trackId },
@@ -549,6 +599,16 @@ fun StudioApp() {
                             }
                             tracks = tracks.map {
                                 it.copy(armed = it.id == target.id)
+                            }
+                            // Clip limit: a new take appends a clip, so recording must
+                            // not start when the lane already holds the maximum.
+                            val trackClipCount = clips.count { it.trackId == target.id }
+                            if (trackClipCount >= MAX_CLIPS_PER_TRACK) {
+                                session.updateStatus(
+                                    "Track ${target.id} is full: $MAX_CLIPS_PER_TRACK clips" +
+                                        " — delete a clip before recording again",
+                                )
+                                return@launch
                             }
                             selectedClipId = null
                             pushUndoStep()
@@ -641,12 +701,16 @@ fun StudioApp() {
                         tracks = trackLevels,
                         masterPeakLeft = snapshot.masterPeakLeft,
                         masterPeakRight = snapshot.masterPeakRight,
+                        masterGainReductionDb = snapshot.masterGainReductionDb,
                         masterGainDb = session.masterGainDb,
+                        limiterEnabled = session.masterLimiter.enabled,
                         onMasterGainChange = { session.updateMasterGainDb(it) },
                         onExportWav = {
                             exportResultText = null
                             exportDialogOpen = true
                         },
+                        onOpenTrackEq = { trackId -> eqSheetTrackId = trackId },
+                        onOpenMasterLimiter = { limiterDialogOpen = true },
                         onMixEditStart = { pushUndoStep() },
                         onMixEditEnd = { persistProject() },
                         onTrackInputChange = { trackId, input ->
@@ -789,6 +853,40 @@ fun StudioApp() {
         )
     }
 
+    // --- Spec 008: FX panels ------------------------------------------------------------
+
+    eqSheetTrackId?.let { trackId ->
+        tracks.firstOrNull { it.id == trackId }?.let { eqTrack ->
+            ChannelEqSheet(
+                trackName = eqTrack.name,
+                eq = eqTrack.eq,
+                onEqChange = { updateTrackEq(trackId, it) },
+                onEditStart = { pushUndoStep() },
+                onEditEnd = { persistProject() },
+                onCommit = { commitTrackEq(trackId, it) },
+                sampleCurve = { eq ->
+                    session.sampleEqCurve(
+                        eq,
+                        EQ_CURVE_FREQS_HZ,
+                        if (usbStatus.sampleRate > 0) usbStatus.sampleRate.toDouble() else 48000.0,
+                    )
+                },
+                onDismiss = { eqSheetTrackId = null },
+            )
+        }
+    }
+
+    if (limiterDialogOpen) {
+        MasterLimiterDialog(
+            limiter = session.masterLimiter,
+            onLimiterChange = { session.updateMasterLimiter(it) },
+            onEditStart = { pushUndoStep() },
+            onEditEnd = { persistProject() },
+            onCommit = { commitMasterLimiter(it) },
+            onDismiss = { limiterDialogOpen = false },
+        )
+    }
+
     if (projectsDialogOpen) {
         ProjectsDialog(
             projects = projectList,
@@ -802,6 +900,10 @@ fun StudioApp() {
                 tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
                 clips = emptyList()
                 selectedClipId = null
+                // Spec 008: a new session starts with a bypass limiter; the default EQ of
+                // the fresh track reaches the engine through syncTracks below.
+                session.updateMasterLimiter(MasterLimiterUi())
+                eqSheetTrackId = null
                 scope.launch { session.syncTracks(tracks, clips) }
                 persistProject()
                 refreshProjectList()
@@ -839,6 +941,7 @@ fun StudioApp() {
                     tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
                     clips = emptyList()
                     selectedClipId = null
+                    session.updateMasterLimiter(MasterLimiterUi())
                     scope.launch { session.syncTracks(tracks, clips) }
                     session.updateStatus("Project deleted")
                 }
@@ -860,7 +963,12 @@ fun StudioApp() {
                 exportInProgress = true
                 exportResultText = null
                 scope.launch {
-                    val result = session.exportMix(tracks, clips, format.nativeValue)
+                    val result = session.exportMix(
+                        tracks,
+                        clips,
+                        format.nativeValue,
+                        session.masterLimiter,
+                    )
                     exportInProgress = false
                     exportResultText = if (result.ok) {
                         val peakDb = if (result.peakLinear > 0.00001f) {

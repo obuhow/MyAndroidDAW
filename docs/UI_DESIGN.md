@@ -2,7 +2,7 @@
 
 - **Статус:** принято; единый источник правды для реализации Jetpack Compose UI, JNI-контракта и L4 UI-тестов.
 - **Дата:** 2026-12-03
-- **Связанные документы:** [ARCHITECTURE.md](ARCHITECTURE.md) · [TEST_STRATEGY.md](TEST_STRATEGY.md) (раздел L4) · [ADR-004: Input Preset для USB-входа](adr/004-usb-input-preset.md) · [specs/006: Timeline Editing, Undo/Redo, Project Save/Load](specs/006-timeline-editing-project-save.md)
+- **Связанные документы:** [ARCHITECTURE.md](ARCHITECTURE.md) · [TEST_STRATEGY.md](TEST_STRATEGY.md) (раздел L4) · [ADR-004: Input Preset для USB-входа](adr/004-usb-input-preset.md) · [specs/006: Timeline Editing, Undo/Redo, Project Save/Load](specs/006-timeline-editing-project-save.md) · [specs/008: Real-Time Channel EQ & Master Limiter, Mixer FX UI & Project Persistence](specs/008-realtime-fx-ui-persistence.md)
 
 ---
 
@@ -198,15 +198,31 @@
 2. Выбор входа `In 1` / `In 2` / `St`.
 3. Слайдер **Pan**; двойной тап сбрасывает в **Center**.
 4. Кнопки **Arm / M / S**.
-5. Длинный вертикальный **фейдер** — **~60% высоты экрана** для точной регулировки пальцем; двойной тап сбрасывает в **0.0 dB**.
-6. **Peak Meter** — узкая полоса рядом с фейдером (пик ≥ 0 dBFS — `#FF453A`).
-7. Числовое значение уровня в **dB** внизу (моноширинный шрифт).
+5. Кнопка **`EQ`** (Spec 008) над кнопками Arm / M / S: выключена — поверхность `#252830`, текст `#8E94A0`; активна (`eq.enabled == true`) — рамка и текст акцентом `#8AB4F8`, чтобы с первого взгляда видеть обработанные дорожки. Тап открывает модальную шторку **ChannelEqSheet** (раздел 5.4).
+6. Длинный вертикальный **фейдер** — **~60% высоты экрана** для точной регулировки пальцем; двойной тап сбрасывает в **0.0 dB**.
+7. **Peak Meter** — узкая полоса рядом с фейдером (пик ≥ 0 dBFS — `#FF453A`).
+8. Числовое значение уровня в **dB** внизу (моноширинный шрифт).
 
 ### 5.3 Master-секция (закреплена справа)
 
 - Закреплённая колонка справа: **не уезжает** при горизонтальном скролле дорожек.
-- Состав: стерео **Peak Meter (L/R)**, **Master Fader** (двойной тап — 0.0 dB), числовой уровень в dB.
-- Кнопка **Export WAV** (`testTag: export_wav`) открывает диалог выбора формата **24-bit PCM / 32-bit Float**; экспорт выполняет `dsp::OfflineMixdown` на offline-рендерере вне аудиопотока (см. [ARCHITECTURE.md, §1.4](ARCHITECTURE.md), [specs/002-multitrack-mixer.md](specs/002-multitrack-mixer.md)).
+- Состав: стерео **Peak Meter (L/R)**, вертикальная шкала **GR (Gain Reduction)**, **Master Fader** (двойной тап — 0.0 dB), числовой уровень в dB.
+- Шкала **GR** (Spec 008): узкая колонка рядом с Peak Meter; заполняется **сверху вниз** от `0 dB` до `-12 dB` янтарным цветом `#FF9F0A` (визуально отделена от Rec `#FF453A` и Solo `#FFD60A`) + компактная моноширинная подпись текущего подавления (например, `-2.4 dB`). Значение приходит из аудиопотока через lock-free атомик (`masterGainReductionDb_`); пока транспорт остановлен или лимитер выключен — `0.0 dB`.
+- Кнопка **`Lim`** (Spec 008) в шапке Master-секции: подсвечивается `#8AB4F8`, когда лимитер включён; тап открывает диалог **MasterLimiterDialog** (раздел 5.4).
+- Кнопка **Export WAV** (`testTag: export_wav`) открывает диалог выбора формата **24-bit PCM / 32-bit Float**; экспорт выполняет `dsp::OfflineMixdown` на offline-рендерере вне аудиопотока — с теми же `ChannelEq` каждой дорожки и тем же `MasterLimiter`, что и живой микшер, поэтому экспорт звучит 1-в-1 с воспроизведением ([ARCHITECTURE.md, §1.4](ARCHITECTURE.md), [specs/008](specs/008-realtime-fx-ui-persistence.md)).
+
+### 5.4 FX-шторки: ChannelEqSheet и MasterLimiterDialog (Spec 008)
+
+**ChannelEqSheet** — модальная нижняя шторка (`FxSheets.kt`), открывается тапом по кнопке `EQ` канального стрипа:
+
+- **Шапка:** название дорожки, тумблер **EQ On/Off** (`eq_enabled_toggle`), кнопка **Reset** (все полосы → `0 dB`, HPF → Off), кнопка закрытия.
+- **Живой график АЧХ** (`Canvas`, ~130 dp): логарифмическая ось частот `20 Hz – 20 kHz` с линиями сетки `100 Hz / 1 kHz / 10 kHz`; ось амплитуды `-15 .. +15 dB` с линиями `+12 / +6 / 0 / -6 / -12 dB` (центральная `0 dB` чуть ярче). Кривая строится по **64 логарифмическим точкам**, рассчитанным нативным `dsp::ChannelEq::magnitudeDbAt` через JNI (`sampleChannelEqCurve(...)`) — математика RBJ-биквадов не дублируется в Kotlin; кривая цвета `#8AB4F8` с полупрозрачной заливкой до линии `0 dB`.
+- **Регуляторы:** HPF (тумблер + лог-слайдер `20–300 Hz`, дефолт `80 Hz`), Low (шейф `120 Hz`, `-12..+12 dB`), Mid (лог-слайдер частоты `250–6000 Hz`, дефолт `1000 Hz` + усиление `-12..+12 dB`), High (шейф `8 kHz`, `-12..+12 dB`).
+- Все слайдеры используют контракт жестов микшера: `pointerInput(Unit)` + `rememberUpdatedState(...)` + `change.consume()` после touch slop, двойной тап — сброс к дефолту.
+
+**MasterLimiterDialog** — компактный диалог Master-секции: тумблер **Enabled** (`limiter_enabled_toggle`), слайдер **Ceiling** (`-6.0 .. 0.0 dB`, дефолт `-0.3 dB`), слайдер **Release** (`10 .. 500 ms`, дефолт `80 ms`), кнопка **Reset**.
+
+Правила Undo/Redo для FX: непрерывное перетаскивание любого слайдера EQ/лимитера обновляет `AudioEngine` и график мгновенно, но фиксирует **один шаг** истории по завершении жеста (`onDragEnd`); тумблеры и Reset пушат один шаг сразу. При Undo/Redo все параметры EQ и лимитера пересинхронизируются с движком.
 
 ## 6. Модальная шторка — Audio & USB Diagnostics (бывший M1 Harness)
 
@@ -270,6 +286,10 @@ UI никогда не читает PCM напрямую и не вызывае�
 | `clip_trim_left` | Левая ручка обрезки | Timeline, Canvas |
 | `clip_trim_right` | Правая ручка обрезки | Timeline, Canvas |
 | `export_wav` | Кнопка Export WAV | Mixer, Master-секция |
+| `track_eq_$index` | Кнопка EQ канального стрипа (Spec 008) | Mixer, Channel Strip |
+| `eq_enabled_toggle` | Тумблер EQ On/Off в шторке EQ (Spec 008) | ChannelEqSheet |
+| `master_limiter_button` | Кнопка Lim Master-секции (Spec 008) | Mixer, Master-секция |
+| `limiter_enabled_toggle` | Тумблер Enabled в диалоге лимитера (Spec 008) | MasterLimiterDialog |
 
 Второстепенные контролы (Rewind/Stop, BPM, метроном, Snap, ручки обрезки, Pan, фейдеры) именуются по тому же шаблону `<компонент>_<контрол>` и не меняются без обновления UI-тестов.
 
@@ -287,3 +307,4 @@ UI никогда не читает PCM напрямую и не вызывае�
 - При холодном старте автоматически открывается **последний активный проект**: клипы загружаются в `AudioEngine`, огибающие волн пересчитываются на `Dispatchers.IO`.
 - Менеджер проектов (кнопка `Projects` в Top Bar, раздел 3.3): список сохранённых проектов (имя, дата, число дорожек) и действия **New Project**, **Save As**, **Rename**, **Open**, **Delete**.
 - Отсутствующий на диске WAV-файл не роняет приложение: клип остаётся в проекте, но не даёт звука.
+- FX-состояние (Spec 008) сохраняется вместе с проектом: объект `eq` внутри каждой дорожки и объект `masterLimiter` в корне `project.json`. Старые проекты M2 без этих полей загружаются без ошибок — EQ и лимитер стартуют выключенными (bypass по умолчанию).

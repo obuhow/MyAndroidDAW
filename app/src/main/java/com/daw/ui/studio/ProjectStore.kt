@@ -164,6 +164,7 @@ class ProjectStore(context: Context) {
                     solo = trackJson.optBoolean("solo", false),
                     gainDb = trackJson.optDouble("gain", 0.0).toFloat(),
                     pan = trackJson.optDouble("pan", 0.0).toFloat(),
+                    eq = parseEq(trackJson.optJSONObject("eq")),
                 ),
             )
             val clipsJson = trackJson.optJSONArray("clips") ?: JSONArray()
@@ -199,6 +200,9 @@ class ProjectStore(context: Context) {
                     denominator = signature?.optInt("denominator", 4) ?: 4,
                 ),
                 masterGainDb = json.optDouble("masterGain", 0.0).toFloat(),
+                // Spec 008: legacy M2 projects have no `masterLimiter` object; they load
+                // with a disabled limiter (the bypass default).
+                masterLimiter = parseLimiter(json.optJSONObject("masterLimiter")),
             ),
         )
     }
@@ -223,6 +227,14 @@ class ProjectStore(context: Context) {
         )
         // The master gain is stored in dB, exactly like the fader of the mixer.
         json.put("masterGain", snapshot.masterGainDb.toDouble())
+        // Spec 008: the master limiter lives at the project root.
+        json.put(
+            "masterLimiter",
+            JSONObject()
+                .put("enabled", snapshot.masterLimiter.enabled)
+                .put("ceilingDb", snapshot.masterLimiter.ceilingDb.toDouble())
+                .put("releaseMs", snapshot.masterLimiter.releaseMs.toDouble()),
+        )
 
         val tracksJson = JSONArray()
         snapshot.tracks.forEach { track ->
@@ -235,6 +247,19 @@ class ProjectStore(context: Context) {
             trackJson.put("muted", track.muted)
             trackJson.put("solo", track.solo)
             trackJson.put("armed", track.armed)
+            // Spec 008: the channel EQ travels with its track. Older readers simply
+            // ignore this object, so the schema stays backward compatible.
+            trackJson.put(
+                "eq",
+                JSONObject()
+                    .put("enabled", track.eq.enabled)
+                    .put("hpfEnabled", track.eq.hpfEnabled)
+                    .put("hpfFreqHz", track.eq.hpfFreqHz.toDouble())
+                    .put("lowGainDb", track.eq.lowGainDb.toDouble())
+                    .put("midGainDb", track.eq.midGainDb.toDouble())
+                    .put("midFreqHz", track.eq.midFreqHz.toDouble())
+                    .put("highGainDb", track.eq.highGainDb.toDouble()),
+            )
 
             val clipsJson = JSONArray()
             snapshot.clips.filter { it.trackId == track.id }.forEach { clip ->
@@ -258,6 +283,30 @@ class ProjectStore(context: Context) {
 
     private fun parseInput(name: String): TrackInput =
         TrackInput.entries.firstOrNull { it.name == name } ?: TrackInput.IN_1
+
+    /** EQ of a track; a missing object (legacy M2 projects) means "EQ off". */
+    private fun parseEq(eqJson: JSONObject?): ChannelEqUi {
+        if (eqJson == null) return ChannelEqUi()
+        return ChannelEqUi(
+            enabled = eqJson.optBoolean("enabled", false),
+            hpfEnabled = eqJson.optBoolean("hpfEnabled", false),
+            hpfFreqHz = eqJson.optDouble("hpfFreqHz", 80.0).toFloat(),
+            lowGainDb = eqJson.optDouble("lowGainDb", 0.0).toFloat(),
+            midGainDb = eqJson.optDouble("midGainDb", 0.0).toFloat(),
+            midFreqHz = eqJson.optDouble("midFreqHz", 1000.0).toFloat(),
+            highGainDb = eqJson.optDouble("highGainDb", 0.0).toFloat(),
+        )
+    }
+
+    /** Master limiter; a missing object (legacy M2 projects) means "limiter off". */
+    private fun parseLimiter(limiterJson: JSONObject?): MasterLimiterUi {
+        if (limiterJson == null) return MasterLimiterUi()
+        return MasterLimiterUi(
+            enabled = limiterJson.optBoolean("enabled", false),
+            ceilingDb = limiterJson.optDouble("ceilingDb", -0.3).toFloat(),
+            releaseMs = limiterJson.optDouble("releaseMs", 80.0).toFloat(),
+        )
+    }
 
     private companion object {
         const val SCHEMA_VERSION = 1

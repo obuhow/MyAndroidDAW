@@ -118,6 +118,10 @@ class StudioSession(context: Context) {
     var masterGainDb by mutableFloatStateOf(0f)
         private set
 
+    /** Spec 008: master limiter state, pushed to the engine immediately on change. */
+    var masterLimiter by mutableStateOf(MasterLimiterUi())
+        private set
+
     var manualOffsetMs by mutableFloatStateOf(0f)
         private set
 
@@ -221,6 +225,8 @@ class StudioSession(context: Context) {
                 trackPeaks = trackPeaks.toList(),
                 bpm = AudioEngineBridge.nativeGetBpm(engineHandle),
                 metronomeEnabled = AudioEngineBridge.nativeIsMetronomeEnabled(engineHandle),
+                masterGainReductionDb =
+                    AudioEngineBridge.nativeGetMasterGainReductionDb(engineHandle),
             )
         }
         snapshot = next
@@ -518,7 +524,66 @@ class StudioSession(context: Context) {
                 track.muted,
                 track.solo,
             )
+            // Spec 008: the EQ travels with the track, so the strip and the engine are
+            // always in sync after an Undo / Redo or a project load.
+            updateTrackEqLocked(track.id - 1, track.eq)
         }
+    }
+
+    /** Pushes the channel EQ of one track to the realtime engine (control thread only). */
+    fun updateTrackEq(trackId: Int, eq: ChannelEqUi) {
+        synchronized(engineLock) {
+            updateTrackEqLocked(trackId - 1, eq)
+        }
+    }
+
+    private fun updateTrackEqLocked(engineIndex: Int, eq: ChannelEqUi) {
+        if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
+            return
+        }
+        AudioEngineBridge.nativeSetTrackEqParams(
+            engineHandle,
+            engineIndex,
+            eq.enabled,
+            eq.hpfEnabled,
+            eq.hpfFreqHz,
+            eq.lowGainDb,
+            eq.midGainDb,
+            eq.midFreqHz,
+            eq.highGainDb,
+        )
+    }
+
+    /** Pushes the master limiter parameters to the realtime engine. */
+    fun updateMasterLimiter(limiter: MasterLimiterUi) {
+        masterLimiter = limiter
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetMasterLimiterParams(
+                engineHandle,
+                limiter.enabled,
+                limiter.ceilingDb,
+                limiter.releaseMs,
+            )
+        }
+    }
+
+    /** Exact EQ magnitude curve in dB via `dsp::ChannelEq::magnitudeDbAt` (JNI). */
+    fun sampleEqCurve(
+        eq: ChannelEqUi,
+        freqsHz: DoubleArray,
+        sampleRateHz: Double = 48000.0,
+    ): FloatArray = synchronized(engineLock) {
+        AudioEngineBridge.nativeSampleChannelEqCurve(
+            sampleRateHz,
+            eq.enabled,
+            eq.hpfEnabled,
+            eq.hpfFreqHz,
+            eq.lowGainDb,
+            eq.midGainDb,
+            eq.midFreqHz,
+            eq.highGainDb,
+            freqsHz,
+        )
     }
 
     fun updateMasterGainDb(db: Float) {
@@ -546,6 +611,7 @@ class StudioSession(context: Context) {
         tracks: List<TrackUi>,
         clips: List<ClipUi>,
         formatId: Int,
+        masterLimiter: MasterLimiterUi,
     ): WavExportResult = withContext(Dispatchers.IO) {
         val trackById = tracks.associateBy { it.id }
         val exportClips = clips.filter { clip ->
@@ -585,6 +651,29 @@ class StudioSession(context: Context) {
         val solo = BooleanArray(exportClips.size) {
             trackById[exportClips[it].trackId]?.solo ?: false
         }
+        // Spec 008: the export must sound identical to the live playback, so every clip
+        // carries the EQ of its track and the master limiter is applied as well.
+        val eqEnabled = BooleanArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.eq?.enabled ?: false
+        }
+        val eqHpfEnabled = BooleanArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.eq?.hpfEnabled ?: false
+        }
+        val eqHpfFreqHz = FloatArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.eq?.hpfFreqHz ?: 80f
+        }
+        val eqLowGainDb = FloatArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.eq?.lowGainDb ?: 0f
+        }
+        val eqMidGainDb = FloatArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.eq?.midGainDb ?: 0f
+        }
+        val eqMidFreqHz = FloatArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.eq?.midFreqHz ?: 1000f
+        }
+        val eqHighGainDb = FloatArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.eq?.highGainDb ?: 0f
+        }
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
         val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
@@ -603,6 +692,16 @@ class StudioSession(context: Context) {
                     dbToLinearGain(masterGainDb),
                     temp.absolutePath,
                     formatId,
+                    eqEnabled,
+                    eqHpfEnabled,
+                    eqHpfFreqHz,
+                    eqLowGainDb,
+                    eqMidGainDb,
+                    eqMidFreqHz,
+                    eqHighGainDb,
+                    masterLimiter.enabled,
+                    masterLimiter.ceilingDb,
+                    masterLimiter.releaseMs,
                 )
             }
             val parts = response.split("|", limit = 5)

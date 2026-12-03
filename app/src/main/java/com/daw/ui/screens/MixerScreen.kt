@@ -1,5 +1,9 @@
 package com.daw.ui.screens
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,11 +16,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.daw.ui.components.StudioHorizontalFader
@@ -25,6 +32,7 @@ import com.daw.ui.components.StudioLevelMeter
 import com.daw.ui.components.StudioStateButton
 import com.daw.ui.components.StudioToolButton
 import com.daw.ui.components.StudioVerticalFader
+import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.TrackInput
 import com.daw.ui.studio.TrackUi
 import com.daw.ui.studio.dbToFaderPosition
@@ -40,15 +48,23 @@ private const val StripWidthDp = 112
  *
  * [onMixEditStart] and [onMixEditEnd] bracket a continuous fader or pan drag, so the
  * undo history records one step per gesture instead of one step per pixel.
+ *
+ * Spec 008 adds the compact `EQ` button of every strip (opens the ChannelEqSheet), the
+ * `Lim` button of the master section (opens the MasterLimiterDialog) and the vertical
+ * gain-reduction (`GR`) scale next to the stereo peak meter.
  */
 @Composable
 fun MixerScreen(
     tracks: List<TrackUi>,
     masterPeakLeft: Float,
     masterPeakRight: Float,
+    masterGainReductionDb: Float,
     masterGainDb: Float,
+    limiterEnabled: Boolean,
     onMasterGainChange: (Float) -> Unit,
     onExportWav: () -> Unit,
+    onOpenTrackEq: (Int) -> Unit,
+    onOpenMasterLimiter: () -> Unit,
     onMixEditStart: () -> Unit = {},
     onMixEditEnd: () -> Unit = {},
     onTrackInputChange: (Int, TrackInput) -> Unit,
@@ -76,6 +92,7 @@ fun MixerScreen(
                     onToggleSolo = { onToggleSolo(track.id) },
                     onGainChange = { onTrackGainChange(track.id, it) },
                     onPanChange = { onTrackPanChange(track.id, it) },
+                    onOpenEq = { onOpenTrackEq(track.id) },
                     onMixEditStart = onMixEditStart,
                     onMixEditEnd = onMixEditEnd,
                 )
@@ -85,9 +102,12 @@ fun MixerScreen(
         MasterSection(
             peakLeft = masterPeakLeft,
             peakRight = masterPeakRight,
+            gainReductionDb = masterGainReductionDb,
             gainDb = masterGainDb,
+            limiterEnabled = limiterEnabled,
             onGainChange = onMasterGainChange,
             onExportWav = onExportWav,
+            onOpenLimiter = onOpenMasterLimiter,
             onMixEditStart = onMixEditStart,
             onMixEditEnd = onMixEditEnd,
         )
@@ -103,6 +123,7 @@ private fun ChannelStrip(
     onToggleSolo: () -> Unit,
     onGainChange: (Float) -> Unit,
     onPanChange: (Float) -> Unit,
+    onOpenEq: () -> Unit,
     onMixEditStart: () -> Unit,
     onMixEditEnd: () -> Unit,
 ) {
@@ -144,6 +165,9 @@ private fun ChannelStrip(
                 onDragStart = onMixEditStart,
                 onDragEnd = onMixEditEnd,
             )
+            // Spec 008: compact EQ button above Arm / M / S; highlighted while the
+            // channel EQ is enabled so processed tracks are recognisable at a glance.
+            EqStripButton(eq = track.eq, testTag = "track_eq_${track.id}", onClick = onOpenEq)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -205,20 +229,45 @@ private fun ChannelStrip(
     }
 }
 
+/**
+ * Compact EQ button of a channel strip (Spec 008): inactive — surface `#252830` with text
+ * `#8E94A0`; enabled — accent frame and text `#8AB4F8`.
+ */
+@Composable
+private fun EqStripButton(eq: ChannelEqUi, testTag: String, onClick: () -> Unit) {
+    val accentColor = if (eq.enabled) StudioColors.Selection else StudioColors.Border
+    val textColor = if (eq.enabled) StudioColors.Selection else StudioColors.TextMuted
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(22.dp)
+            .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
+            .border(1.dp, accentColor, RoundedCornerShape(4.dp))
+            .testTag(testTag)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = "EQ", style = StudioText.MonoSmall, color = textColor)
+    }
+}
+
 @Composable
 private fun MasterSection(
     peakLeft: Float,
     peakRight: Float,
+    gainReductionDb: Float,
     gainDb: Float,
+    limiterEnabled: Boolean,
     onGainChange: (Float) -> Unit,
     onExportWav: () -> Unit,
+    onOpenLimiter: () -> Unit,
     onMixEditStart: () -> Unit,
     onMixEditEnd: () -> Unit,
 ) {
     Surface(
         color = StudioColors.Surface,
         modifier = Modifier
-            .width(180.dp)
+            .width(200.dp)
             .fillMaxHeight(),
     ) {
         Column(
@@ -227,16 +276,42 @@ private fun MasterSection(
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "MASTER",
-                style = StudioText.Mono,
-                color = StudioColors.TextPrimary,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "MASTER",
+                    style = StudioText.Mono,
+                    color = StudioColors.TextPrimary,
+                )
+                // Spec 008: Lim opens the master limiter dialog; highlighted while the
+                // limiter is enabled.
+                Box(
+                    modifier = Modifier
+                        .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
+                        .border(
+                            1.dp,
+                            if (limiterEnabled) StudioColors.Selection else StudioColors.Border,
+                            RoundedCornerShape(4.dp),
+                        )
+                        .testTag("master_limiter_button")
+                        .clickable(onClick = onOpenLimiter)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "Lim",
+                        style = StudioText.MonoSmall,
+                        color = if (limiterEnabled) StudioColors.Selection else StudioColors.TextMuted,
+                    )
+                }
+            }
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
@@ -259,6 +334,20 @@ private fun MasterSection(
                     StudioLevelMeter(
                         level = peakRight,
                         horizontal = false,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+                // Spec 008: narrow gain-reduction scale next to the stereo peak meter,
+                // amber (#FF9F0A), visually separated from Rec (#FF453A) and Solo.
+                Column(
+                    modifier = Modifier.width(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("GR", style = StudioText.MonoSmall, color = StudioColors.TextMuted)
+                    GainReductionMeter(
+                        gainReductionDb = gainReductionDb,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
@@ -287,5 +376,42 @@ private fun MasterSection(
                 onClick = onExportWav,
             )
         }
+    }
+}
+
+/**
+ * Vertical gain-reduction scale (Spec 008): fills top-down from 0 dB to -12 dB in amber
+ * `#FF9F0A` with a monospace readout of the current value (e.g. `-2.4 dB`).
+ */
+@Composable
+private fun GainReductionMeter(gainReductionDb: Float, modifier: Modifier = Modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(StudioColors.Canvas, RoundedCornerShape(2.dp)),
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val segments = 12
+                val reduction = (-gainReductionDb).coerceIn(0f, 12f)
+                val filled = (reduction / 12f * segments).toInt().coerceIn(0, segments)
+                val segmentExtent = size.height / segments
+                for (index in 0 until segments) {
+                    if (index >= filled) break
+                    drawRect(
+                        color = StudioColors.StatusWarning,
+                        topLeft = Offset(0f, index * segmentExtent),
+                        size = Size(size.width, segmentExtent * 0.7f),
+                    )
+                }
+            }
+        }
+        Text(
+            text = "%.1f dB".format(gainReductionDb),
+            style = StudioText.MonoSmall,
+            color = StudioColors.StatusWarning,
+            modifier = Modifier.testTag("master_gr_value"),
+        )
     }
 }

@@ -1,0 +1,571 @@
+package com.daw.ui.components
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.daw.ui.studio.ChannelEqUi
+import com.daw.ui.studio.DefaultChannelEq
+import com.daw.ui.studio.MasterLimiterUi
+import com.daw.ui.theme.StudioColors
+import com.daw.ui.theme.StudioText
+import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.pow
+
+// --- Curve sampling -------------------------------------------------------------------
+
+/** Number of points of the drawn EQ response curve (Spec 008: ~64). */
+private const val EqCurvePoints = 64
+
+/**
+ * Log-spaced frequency grid of the response canvas: exactly `20 Hz * 1000^(i/63)`,
+ * i.e. 20 Hz .. 20 kHz with equal spacing per decade.
+ */
+private val EqCurveFreqsHz: DoubleArray = DoubleArray(EqCurvePoints) { index ->
+    val t = index.toDouble() / (EqCurvePoints - 1).toDouble()
+    20.0 * 1000.0.pow(t)
+}
+
+// --- Log mapping helpers --------------------------------------------------------------
+
+/** Maps a slider position (`0f..1f`) to a frequency on a logarithmic scale. */
+internal fun eqLogPositionToFreq(position: Float, minHz: Float, maxHz: Float): Float {
+    val clamped = position.coerceIn(0f, 1f)
+    return (minHz.toDouble() * (maxHz.toDouble() / minHz.toDouble()).pow(clamped.toDouble()))
+        .toFloat()
+}
+
+/** Maps a frequency to a slider position on a logarithmic scale. */
+internal fun eqFreqToLogPosition(freqHz: Float, minHz: Float, maxHz: Float): Float {
+    val safe = freqHz.coerceAtLeast(minHz)
+    return ((ln(safe.toDouble()) - ln(minHz.toDouble())) /
+        (ln(maxHz.toDouble()) - ln(minHz.toDouble()))).toFloat().coerceIn(0f, 1f)
+}
+
+/** Maps a linear range to a slider position and back. */
+internal fun eqRangeToPosition(value: Float, min: Float, max: Float): Float =
+    ((value - min) / (max - min)).coerceIn(0f, 1f)
+
+internal fun eqPositionToRange(position: Float, min: Float, max: Float): Float =
+    min + position.coerceIn(0f, 1f) * (max - min)
+
+// --- Shared FX toggle -----------------------------------------------------------------
+
+/** Compact two-state pill used for the EQ / HPF / limiter toggles inside the FX sheets. */
+@Composable
+private fun FxToggle(
+    label: String,
+    checked: Boolean,
+    testTag: String,
+    onCheckedChange: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .background(
+                if (checked) StudioColors.Selection else StudioColors.Surface,
+                RoundedCornerShape(4.dp),
+            )
+            .testTag(testTag)
+            .clickable(onClick = onCheckedChange)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = StudioText.MonoSmall,
+            color = if (checked) StudioColors.Canvas else StudioColors.TextMuted,
+        )
+    }
+}
+
+// --- FX slider (verified Compose gesture pattern) --------------------------------------
+
+/**
+ * Horizontal value slider of the FX panels (Spec 008).
+ *
+ * The gesture contract is identical to [StudioHorizontalFader] / [StudioVerticalFader]:
+ * the handler lives in `pointerInput(Unit)` and reads every callback through
+ * `rememberUpdatedState`, so recomposition (the ~30 Hz telemetry poll, live curve
+ * updates) never cancels an active drag; once past touch slop each change is consumed;
+ * a double tap resets the value without ever crossing the slop threshold.
+ *
+ * A continuous drag reports [onDragStart] once and [onDragEnd] when the finger lifts,
+ * so the undo history records one step per gesture.
+ */
+@Composable
+private fun FxSlider(
+    label: String,
+    valueText: String,
+    position: Float,
+    onPositionChange: (Float) -> Unit,
+    onReset: () -> Unit,
+    onDragStart: () -> Unit,
+    onDragEnd: () -> Unit,
+    modifier: Modifier = Modifier,
+    testTag: String? = null,
+) {
+    var extentPx by remember { mutableIntStateOf(0) }
+    val currentOnChange by rememberUpdatedState(onPositionChange)
+    val currentOnReset by rememberUpdatedState(onReset)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(text = label, style = StudioText.MonoSmall, color = StudioColors.TextMuted)
+            Text(
+                text = valueText,
+                style = StudioText.MonoSmall,
+                color = StudioColors.TextPrimary,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp)
+                .onSizeChanged { extentPx = it.width }
+                .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var dragging = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change =
+                                event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                break
+                            }
+                            if (!dragging) {
+                                val moved = change.position - down.position
+                                if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
+                                    dragging = true
+                                    currentOnDragStart()
+                                }
+                            }
+                            if (dragging) {
+                                val extent = extentPx.coerceAtLeast(1)
+                                currentOnChange((change.position.x / extent).coerceIn(0f, 1f))
+                                change.consume()
+                            }
+                        }
+                        if (dragging) {
+                            currentOnDragEnd()
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures(onDoubleTap = { currentOnReset() })
+                },
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val trackHeight = 4.dp.toPx()
+                val center = size.height / 2f
+                drawRect(
+                    color = StudioColors.Border,
+                    topLeft = Offset(0f, center - trackHeight / 2f),
+                    size = Size(size.width, trackHeight),
+                )
+                drawRect(
+                    color = StudioColors.Selection.copy(alpha = 0.5F),
+                    topLeft = Offset(0f, center - trackHeight / 2f),
+                    size = Size(size.width * position.coerceIn(0f, 1f), trackHeight),
+                )
+                val handleWidth = 14.dp.toPx()
+                val travel = (size.width - handleWidth).coerceAtLeast(1f)
+                val handleLeft = travel * position.coerceIn(0f, 1f)
+                drawRect(
+                    color = StudioColors.TextPrimary,
+                    topLeft = Offset(handleLeft, center - 9.dp.toPx()),
+                    size = Size(handleWidth, 18.dp.toPx()),
+                )
+            }
+        }
+    }
+}
+
+// --- Channel EQ sheet ------------------------------------------------------------------
+
+/**
+ * Modal bottom sheet of the channel EQ (Spec 008, docs/UI_DESIGN.md section 5.4).
+ *
+ * Every parameter change reaches [onEqChange] immediately (the engine receives it
+ * through lock-free atomics and the response curve re-samples live); a continuous drag
+ * brackets itself with [onEditStart] / [onEditEnd], so the undo history records one step
+ * per gesture. Toggles and Reset call [onCommit] — they push their own undo step.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChannelEqSheet(
+    trackName: String,
+    eq: ChannelEqUi,
+    onEqChange: (ChannelEqUi) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onCommit: (ChannelEqUi) -> Unit,
+    sampleCurve: suspend (ChannelEqUi) -> FloatArray,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var curveDb by remember { mutableStateOf<FloatArray?>(null) }
+
+    // The curve re-samples on every parameter change (64 analytic magnitude evaluations
+    // through the JNI bridge - microseconds of work, safe even at drag rate).
+    LaunchedEffect(eq) {
+        curveDb = runCatching { sampleCurve(eq) }.getOrNull()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = StudioColors.SurfaceElevated,
+        contentColor = StudioColors.TextPrimary,
+        modifier = Modifier.testTag("channel_eq_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Header: track name, On/Off, Reset, Close.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = trackName,
+                    style = StudioText.Mono,
+                    color = StudioColors.TextPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                FxToggle(
+                    label = if (eq.enabled) "EQ On" else "EQ Off",
+                    checked = eq.enabled,
+                    testTag = "eq_enabled_toggle",
+                    onCheckedChange = { onCommit(eq.copy(enabled = !eq.enabled)) },
+                )
+                StudioToolButton(
+                    label = "Reset",
+                    testTag = "eq_reset",
+                    onClick = { onCommit(DefaultChannelEq) },
+                )
+                StudioToolButton(
+                    label = "✕",
+                    testTag = "eq_close",
+                    onClick = onDismiss,
+                )
+            }
+
+            ChannelEqCurveCanvas(curveDb = curveDb, enabled = eq.enabled)
+
+            // HPF: toggle + logarithmic frequency slider (20..300 Hz, default 80 Hz).
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FxToggle(
+                    label = "HPF",
+                    checked = eq.hpfEnabled,
+                    testTag = "eq_hpf_toggle",
+                    onCheckedChange = { onCommit(eq.copy(hpfEnabled = !eq.hpfEnabled)) },
+                )
+                Text(
+                    text = "%.0f Hz".format(eq.hpfFreqHz),
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextPrimary,
+                )
+            }
+            FxSlider(
+                label = "HPF Frequency",
+                valueText = "%.0f Hz".format(eq.hpfFreqHz),
+                position = eqFreqToLogPosition(eq.hpfFreqHz, 20f, 300f),
+                onPositionChange = { position ->
+                    onEqChange(eq.copy(hpfFreqHz = eqLogPositionToFreq(position, 20f, 300f)))
+                },
+                onReset = { onCommit(eq.copy(hpfFreqHz = 80f)) },
+                onDragStart = onEditStart,
+                onDragEnd = onEditEnd,
+                testTag = "eq_hpf_freq_slider",
+            )
+
+            FxSlider(
+                label = "Low · 120 Hz Shelf",
+                valueText = "%+.1f dB".format(eq.lowGainDb),
+                position = eqRangeToPosition(eq.lowGainDb, -12f, 12f),
+                onPositionChange = { position ->
+                    onEqChange(eq.copy(lowGainDb = eqPositionToRange(position, -12f, 12f)))
+                },
+                onReset = { onCommit(eq.copy(lowGainDb = 0f)) },
+                onDragStart = onEditStart,
+                onDragEnd = onEditEnd,
+                testTag = "eq_low_gain_slider",
+            )
+
+            FxSlider(
+                label = "Mid Frequency",
+                valueText = "%.0f Hz".format(eq.midFreqHz),
+                position = eqFreqToLogPosition(eq.midFreqHz, 250f, 6000f),
+                onPositionChange = { position ->
+                    onEqChange(eq.copy(midFreqHz = eqLogPositionToFreq(position, 250f, 6000f)))
+                },
+                onReset = { onCommit(eq.copy(midFreqHz = 1000f)) },
+                onDragStart = onEditStart,
+                onDragEnd = onEditEnd,
+                testTag = "eq_mid_freq_slider",
+            )
+
+            FxSlider(
+                label = "Mid Gain · Peaking Q 1.0",
+                valueText = "%+.1f dB".format(eq.midGainDb),
+                position = eqRangeToPosition(eq.midGainDb, -12f, 12f),
+                onPositionChange = { position ->
+                    onEqChange(eq.copy(midGainDb = eqPositionToRange(position, -12f, 12f)))
+                },
+                onReset = { onCommit(eq.copy(midGainDb = 0f)) },
+                onDragStart = onEditStart,
+                onDragEnd = onEditEnd,
+                testTag = "eq_mid_gain_slider",
+            )
+
+            FxSlider(
+                label = "High · 8 kHz Shelf",
+                valueText = "%+.1f dB".format(eq.highGainDb),
+                position = eqRangeToPosition(eq.highGainDb, -12f, 12f),
+                onPositionChange = { position ->
+                    onEqChange(eq.copy(highGainDb = eqPositionToRange(position, -12f, 12f)))
+                },
+                onReset = { onCommit(eq.copy(highGainDb = 0f)) },
+                onDragStart = onEditStart,
+                onDragEnd = onEditEnd,
+                testTag = "eq_high_gain_slider",
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+    }
+}
+
+/**
+ * Live magnitude-response canvas of the channel EQ: log-frequency axis 20 Hz – 20 kHz,
+ * amplitude axis -15 .. +15 dB, grid lines at 100 Hz / 1 kHz / 10 kHz and
+ * +12 / +6 / 0 / -6 / -12 dB (Spec 008).
+ */
+@Composable
+private fun ChannelEqCurveCanvas(
+    curveDb: FloatArray?,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(130.dp)
+            .background(StudioColors.Surface, RoundedCornerShape(6.dp))
+            .testTag("eq_curve_canvas"),
+    ) {
+        val topDb = 15f
+        val dbRange = 30f
+
+        fun xForFreq(freq: Double): Float {
+            val lo = ln(20.0)
+            val hi = ln(20000.0)
+            return ((ln(freq.coerceIn(20.0, 20000.0)) - lo) / (hi - lo)).toFloat() * size.width
+        }
+
+        fun yForDb(db: Float): Float =
+            size.height * (1f - ((db.coerceIn(-topDb, topDb) + topDb) / dbRange))
+
+        // Vertical grid: 100 Hz, 1 kHz, 10 kHz.
+        listOf(100.0, 1000.0, 10000.0).forEach { freq ->
+            val x = xForFreq(freq)
+            drawLine(
+                color = StudioColors.Border,
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = 1.dp.toPx(),
+            )
+        }
+
+        // Horizontal grid: ±12 / ±6 / -12 ... dB; the 0 dB line is slightly brighter.
+        listOf(12f, 6f, 0f, -6f, -12f).forEach { db ->
+            val y = yForDb(db)
+            drawLine(
+                color = if (db == 0f) StudioColors.BarLine else StudioColors.Border,
+                start = Offset(0f, y),
+                end = Offset(size.width, y),
+                strokeWidth = if (db == 0f) 1.5F else 1.dp.toPx(),
+            )
+        }
+
+        val curve = curveDb ?: return@Canvas
+        if (!enabled || curve.size != EqCurvePoints) {
+            return@Canvas
+        }
+
+        val path = Path()
+        val fillPath = Path()
+        var started = false
+        curve.forEachIndexed { index, db ->
+            val x = xForFreq(EqCurveFreqsHz[index])
+            val y = yForDb(db)
+            if (!started) {
+                path.moveTo(x, y)
+                fillPath.moveTo(x, yForDb(0f))
+                fillPath.lineTo(x, y)
+                started = true
+            } else {
+                path.lineTo(x, y)
+                fillPath.lineTo(x, y)
+            }
+        }
+        // Fill from the curve down/up to the 0 dB line (Spec 008: translucent accent).
+        fillPath.lineTo(size.width, yForDb(0f))
+        fillPath.close()
+        drawPath(fillPath, StudioColors.Selection.copy(alpha = 0.16F))
+        drawPath(path, StudioColors.Selection, style = Stroke(width = 2.dp.toPx()))
+    }
+}
+
+// --- Master limiter dialog --------------------------------------------------------------
+
+/**
+ * Compact master limiter dialog (Spec 008, docs/UI_DESIGN.md section 5.4).
+ *
+ * Same gesture/undo contract as [ChannelEqSheet]: drags bracket themselves through
+ * [onEditStart] / [onEditEnd], toggles and Reset push their step via [onCommit].
+ */
+@Composable
+fun MasterLimiterDialog(
+    limiter: MasterLimiterUi,
+    onLimiterChange: (MasterLimiterUi) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onCommit: (MasterLimiterUi) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioColors.SurfaceElevated,
+        title = {
+            Text(
+                text = "Master Limiter",
+                style = StudioText.Mono,
+                color = StudioColors.TextPrimary,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Enabled",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    FxToggle(
+                        label = if (limiter.enabled) "On" else "Off",
+                        checked = limiter.enabled,
+                        testTag = "limiter_enabled_toggle",
+                        onCheckedChange = { onCommit(limiter.copy(enabled = !limiter.enabled)) },
+                    )
+                }
+
+                FxSlider(
+                    label = "Ceiling",
+                    valueText = "%.1f dB".format(limiter.ceilingDb),
+                    position = eqRangeToPosition(limiter.ceilingDb, -6f, 0f),
+                    onPositionChange = { position ->
+                        onLimiterChange(
+                            limiter.copy(ceilingDb = eqPositionToRange(position, -6f, 0f)),
+                        )
+                    },
+                    onReset = { onCommit(limiter.copy(ceilingDb = -0.3f)) },
+                    onDragStart = onEditStart,
+                    onDragEnd = onEditEnd,
+                    testTag = "limiter_ceiling_slider",
+                )
+
+                FxSlider(
+                    label = "Release",
+                    valueText = "%.0f ms".format(limiter.releaseMs),
+                    position = eqRangeToPosition(limiter.releaseMs, 10f, 500f),
+                    onPositionChange = { position ->
+                        onLimiterChange(
+                            limiter.copy(releaseMs = eqPositionToRange(position, 10f, 500f)),
+                        )
+                    },
+                    onReset = { onCommit(limiter.copy(releaseMs = 80f)) },
+                    onDragStart = onEditStart,
+                    onDragEnd = onEditEnd,
+                    testTag = "limiter_release_slider",
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StudioToolButton(
+                        label = "Reset",
+                        testTag = "limiter_reset",
+                        onClick = { onCommit(MasterLimiterUi()) },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("limiter_close")) {
+                Text("Close", style = StudioText.MonoSmall)
+            }
+        },
+    )
+}

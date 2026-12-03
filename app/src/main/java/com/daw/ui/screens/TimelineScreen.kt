@@ -150,6 +150,7 @@ fun TimelineScreen(
     onToggleSnap: () -> Unit,
     onSplit: () -> Unit,
     onDelete: () -> Unit,
+    onPitch: () -> Unit = {},
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSelectClip: (Int?) -> Unit,
@@ -409,6 +410,11 @@ fun TimelineScreen(
                             label = "Del",
                             testTag = "clip_delete",
                             onClick = onDelete,
+                        )
+                        StudioToolButton(
+                            label = "Pitch",
+                            testTag = "clip_pitch_button",
+                            onClick = onPitch,
                         )
                         StudioToolButton(
                             label = "↶",

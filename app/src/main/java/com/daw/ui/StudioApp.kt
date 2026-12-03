@@ -49,6 +49,7 @@ import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.MasterLimiterDialog
 import com.daw.ui.components.MasterReverbDialog
+import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
@@ -138,6 +139,10 @@ fun StudioApp() {
     var limiterDialogOpen by remember { mutableStateOf(false) }
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
+    var pitchSheetOpen by remember { mutableStateOf(false) }
+    var pitchPacked by remember { mutableStateOf<FloatArray?>(null) }
+    var pitchLoading by remember { mutableStateOf(false) }
+    var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
 
     // The autosave writer: the requests are processed one by one on the IO dispatcher.
     LaunchedEffect(saveRequests) {
@@ -685,6 +690,22 @@ fun StudioApp() {
                         onSplit = { splitSelectedClip() },
                         onDelete = { deleteSelectedClip() },
                         onUndo = { undo() },
+                        onPitch = {
+                            val clip = clips.firstOrNull { it.id == selectedClipId }
+                            if (clip != null && !clip.wavPath.isNullOrBlank()) {
+                                pitchSheetOpen = true
+                                pitchLoading = true
+                                scope.launch {
+                                    pitchPacked = session.analyzeClipPitch(
+                                        clip.wavPath!!,
+                                        clip.trimStartFrames,
+                                        clip.lengthFrames,
+                                        pitchAlgo,
+                                    )
+                                    pitchLoading = false
+                                }
+                            }
+                        },
                         onRedo = { redo() },
                         onSelectClip = { selectedClipId = it },
                         onClipGeometryChanged = { clipId, start, trim, length ->
@@ -1038,14 +1059,35 @@ fun StudioApp() {
         )
     }
 
-    if (reverbDialogOpen) {
-        MasterReverbDialog(
-            reverb = session.masterReverb,
-            onReverbChange = { updateMasterReverb(it) },
-            onEditStart = { pushUndoStep() },
-            onEditEnd = { persistProject() },
-            onCommit = { commitMasterReverb(it) },
-            onDismiss = { reverbDialogOpen = false },
+    if (pitchSheetOpen) {
+        val clip = clips.firstOrNull { it.id == selectedClipId }
+        PitchRollSheet(
+            clipName = clip?.name ?: "Clip",
+            packed = pitchPacked,
+            loading = pitchLoading,
+            algoLabel = if (pitchAlgo == 1) "MPM" else "YIN",
+            onAlgoToggle = {
+                pitchAlgo = if (pitchAlgo == 1) 0 else 1
+                val c = clips.firstOrNull { it.id == selectedClipId }
+                if (c != null && !c.wavPath.isNullOrBlank()) {
+                    pitchLoading = true
+                    scope.launch {
+                        pitchPacked = session.analyzeClipPitch(
+                            c.wavPath!!,
+                            c.trimStartFrames,
+                            c.lengthFrames,
+                            pitchAlgo,
+                        )
+                        pitchLoading = false
+                    }
+                }
+            },
+            onClose = { pitchSheetOpen = false },
+            onReferenceTone = { midi ->
+                session.playReferenceTone(
+                    440f * kotlin.math.pow(2f, (midi - 69) / 12f),
+                )
+            },
         )
     }
 }

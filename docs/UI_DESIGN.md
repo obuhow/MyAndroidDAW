@@ -297,6 +297,9 @@ UI никогда не читает PCM напрямую и не вызывае�
 | `master_reverb_button` | Кнопка Rev Master-секции (Spec 009) | Mixer, Master-секция |
 | `reverb_enabled_toggle` | Тумблер Enabled в диалоге реверба (Spec 009) | MasterReverbDialog |
 | `track_reverb_send_$index` | Слайдер посылки в реверб канального стрипа (Spec 009) | Mixer, Channel Strip |
+| `clip_pitch_button` | Кнопка Pitch выделенного клипа (Spec 013) | Timeline, Edit & Ruler Bar |
+| `pitch_algo_toggle` | Переключатель алгоритма MPM / YIN (Spec 013) | PitchRollSheet |
+| `pitch_roll_canvas` | Canvas кривой интонации (Spec 013) | PitchRollSheet |
 
 Второстепенные контролы (Rewind/Stop, BPM, метроном, Snap, ручки обрезки, Pan, фейдеры) именуются по тому же шаблону `<компонент>_<контрол>` и не меняются без обновления UI-тестов.
 

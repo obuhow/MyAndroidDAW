@@ -122,6 +122,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void setTimeSignature(int numerator, int denominator);
     void setMetronomeGain(float gain) noexcept;
     void setMasterGainDb(float gainDb) noexcept;
+    void playReferenceTone(float freqHz, std::int32_t durationMs = 450) noexcept;
     [[nodiscard]] std::int64_t playheadFrames() const noexcept;
     [[nodiscard]] std::int64_t recordedFrames() const noexcept;
     [[nodiscard]] std::array<std::int32_t, 3> barBeatTick() const;
@@ -349,8 +350,13 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
 
-    dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;
+    // Spec 013: lock-free reference tone generator state.
+    std::atomic<float> refToneFreqHz_{0.0F};
+    std::atomic<std::int32_t> refToneFramesRemaining_{0};
+    std::atomic<std::int32_t> refToneTotalFrames_{0};
+    float refTonePhase_ = 0.0F;
     bool allowDuplicatedCapture_ = false;
+    dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;
     std::uint16_t recordingChannels_ = 1;
     std::string inputStreamDiagnostics_ = "Input stream not opened";
     std::string recordingError_;

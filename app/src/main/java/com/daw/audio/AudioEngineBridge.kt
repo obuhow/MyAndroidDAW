@@ -237,4 +237,14 @@ object AudioEngineBridge {
     external fun nativeIsAutoLatencyAvailable(handle: Long): Boolean
     external fun nativeGetTotalLatencyOffsetFrames(handle: Long): Long
     external fun nativeComputeClipStartFrame(handle: Long, engineFrameAtRecordStart: Long): Long
+
+    external fun nativePlayReferenceTone(handle: Long, freqHz: Float, durationMs: Int)
+
+    /** Offline vocal pitch analysis. See native side for packed layout. */
+    external fun nativeAnalyzeClipPitch(
+        wavPath: String,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+        algo: Int,
+    ): FloatArray
 }

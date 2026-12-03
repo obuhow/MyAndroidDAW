@@ -1343,6 +1343,40 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         offset += chunkFrames;
     }
 
+    // Spec 013: reference tone generator (lock-free, no allocs).
+    const std::int32_t remaining = refToneFramesRemaining_.load(std::memory_order_relaxed);
+    if (remaining > 0) {
+        const float freq = refToneFreqHz_.load(std::memory_order_relaxed);
+        const std::int32_t srVal = latencySampleRate_.load(std::memory_order_relaxed);
+        const std::int32_t sampleRate = srVal > 0 ? srVal : kDefaultOutputSampleRate;
+        const std::int32_t total = refToneTotalFrames_.load(std::memory_order_relaxed);
+        const std::int32_t done = total - remaining;
+        const float fadeSamples = static_cast<float>(sampleRate) * 0.010F; // 10 ms
+        // use actual sample rate
+        const float sr = static_cast<float>(sampleRate);
+        const float fade = (sr * 0.010F > 0.0F) ? (sr * 0.010F) : 480.0F;
+        const float phaseInc = (freq * 6.2831853F) / sr;
+        for (std::size_t i = 0; i < totalFrames; ++i) {
+            float env = 1.0F;
+            const float idx = static_cast<float>(done + static_cast<std::int32_t>(i));
+            if (idx < fade)
+                env = idx / fade;
+            const float remainingIdx =
+                static_cast<float>(total - (done + static_cast<std::int32_t>(i)));
+            if (remainingIdx < fade)
+                env = std::min(env, remainingIdx / fade);
+            const float sample = std::sin(refTonePhase_) * env * 0.199526F; // -14 dBFS
+            refTonePhase_ += phaseInc;
+            if (refTonePhase_ > 6.2831853F)
+                refTonePhase_ -= 6.2831853F;
+            output[i * 2] = std::clamp(output[i * 2] + sample, -1.0F, 1.0F);
+            output[i * 2 + 1] = std::clamp(output[i * 2 + 1] + sample, -1.0F, 1.0F);
+        }
+        const std::int32_t newRemaining = remaining - static_cast<std::int32_t>(totalFrames);
+        refToneFramesRemaining_.store(newRemaining > 0 ? newRemaining : 0,
+                                      std::memory_order_relaxed);
+    }
+
     // 4. Advance the transport clock once per callback.
     playheadFrames_.store(currentPlayhead, std::memory_order_relaxed);
 
@@ -1578,10 +1612,23 @@ void AudioEngine::setMasterGainDb(float gainDb) noexcept {
     masterGainLinear_.store(std::pow(10.0F, safeGainDb / 20.0F), std::memory_order_relaxed);
 }
 
+void AudioEngine::playReferenceTone(float freqHz, std::int32_t durationMs) noexcept {
+    if (!std::isfinite(freqHz) || freqHz <= 0.0F) {
+        refToneFramesRemaining_.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const std::int32_t sr = latencySampleRate_.load(std::memory_order_relaxed);
+    const std::int32_t sampleRate = sr > 0 ? sr : kDefaultOutputSampleRate;
+    const std::int32_t total =
+        static_cast<std::int32_t>(static_cast<std::int64_t>(durationMs) * sampleRate / 1000);
+    refToneFreqHz_.store(freqHz, std::memory_order_relaxed);
+    refToneTotalFrames_.store(total, std::memory_order_relaxed);
+    refTonePhase_ = 0.0F;
+    refToneFramesRemaining_.store(total, std::memory_order_release);
+}
 std::int64_t AudioEngine::playheadFrames() const noexcept {
     return playheadFrames_.load(std::memory_order_relaxed);
 }
-
 std::int64_t AudioEngine::recordedFrames() const noexcept {
     return recordedFrames_.load(std::memory_order_relaxed);
 }

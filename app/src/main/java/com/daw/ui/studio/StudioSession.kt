@@ -258,6 +258,7 @@ class StudioSession(context: Context) {
         autoLatencyAvailable = next.autoLatencyAvailable
         autoLatencyOffsetFrames = next.autoLatencyOffsetFrames
         totalLatencyOffsetFrames = next.totalLatencyOffsetFrames
+    }
         if (next.recordingActive) {
             // The routed peak of the polled block is bound to the frame it was captured at.
             livePeaks.add(next.recordedFrames, next.routedPeak)
@@ -707,7 +708,24 @@ class StudioSession(context: Context) {
         }
     }
 
-    fun totalLatencyOffsetFramesValue(): Long = totalLatencyOffsetFrames
+    /** Plays a reference sine tone (lock-free). */
+    fun playReferenceTone(freqHz: Float, durationMs: Int = 450) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativePlayReferenceTone(engineHandle, freqHz, durationMs)
+        }
+    }
+
+    /** Analyzes a clip's pitch on Dispatchers.IO. Returns packed result. */
+    suspend fun analyzeClipPitch(
+        wavPath: String,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+        algo: Int,
+    ): FloatArray = withContext(Dispatchers.IO) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeAnalyzeClipPitch(wavPath, trimStartFrames, lengthFrames, algo)
+        }
+    }
 
     fun computeClipStartFrame(engineFrameAtRecordStart: Long): Long {
         return synchronized(engineLock) {

@@ -13,6 +13,7 @@ add_library(core_dsp STATIC
     src/BiquadFilter.cpp
     src/ChannelEq.cpp
     src/MasterLimiter.cpp
+    src/StereoReverb.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -45,6 +46,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/MetronomeTest.cpp
         tests/ChannelEqTest.cpp
         tests/MasterLimiterTest.cpp
+        tests/StereoReverbTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.DefaultChannelEq
 import com.daw.ui.studio.MasterLimiterUi
+import com.daw.ui.studio.MasterReverbUi
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import kotlin.math.hypot
@@ -564,6 +565,141 @@ fun MasterLimiterDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss, modifier = Modifier.testTag("limiter_close")) {
+                Text("Close", style = StudioText.MonoSmall)
+            }
+        },
+    )
+}
+
+/**
+ * Compact master reverb dialog (Spec 009, docs/UI_DESIGN.md section 5.4).
+ *
+ * Same gesture/undo contract as [MasterLimiterDialog]: drags bracket themselves through
+ * [onEditStart] / [onEditEnd], toggles and Reset push their step via [onCommit].
+ */
+@Composable
+fun MasterReverbDialog(
+    reverb: MasterReverbUi,
+    onReverbChange: (MasterReverbUi) -> Unit,
+    onEditStart: () -> Unit,
+    onEditEnd: () -> Unit,
+    onCommit: (MasterReverbUi) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioColors.SurfaceElevated,
+        title = {
+            Text(
+                text = "Master Reverb",
+                style = StudioText.Mono,
+                color = StudioColors.TextPrimary,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Enabled",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    FxToggle(
+                        label = if (reverb.enabled) "On" else "Off",
+                        checked = reverb.enabled,
+                        testTag = "reverb_enabled_toggle",
+                        onCheckedChange = { onCommit(reverb.copy(enabled = !reverb.enabled)) },
+                    )
+                }
+
+                // Presets: one tap sets Room / Damping / Width / Return in a single
+                // undo step (Spec 009).
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StudioToolButton(
+                        label = "Vocal Plate",
+                        testTag = "reverb_preset_plate",
+                        onClick = { onCommit(MasterReverbUi(enabled = true, roomSize = 0.52f, damping = 0.35f, width = 0.90f, returnGain = 0.45f)) },
+                    )
+                    StudioToolButton(
+                        label = "Small Room",
+                        testTag = "reverb_preset_room",
+                        onClick = { onCommit(MasterReverbUi(enabled = true, roomSize = 0.30f, damping = 0.60f, width = 0.75f, returnGain = 0.35f)) },
+                    )
+                    StudioToolButton(
+                        label = "Hall",
+                        testTag = "reverb_preset_hall",
+                        onClick = { onCommit(MasterReverbUi(enabled = true, roomSize = 0.80f, damping = 0.40f, width = 1.00f, returnGain = 0.55f)) },
+                    )
+                }
+
+                FxSlider(
+                    label = "Room",
+                    valueText = "%.0f %%".format(reverb.roomSize * 100f),
+                    position = reverb.roomSize.coerceIn(0f, 1f),
+                    onPositionChange = { position ->
+                        onReverbChange(reverb.copy(roomSize = position))
+                    },
+                    onReset = { onCommit(reverb.copy(roomSize = 0.55f)) },
+                    onDragStart = onEditStart,
+                    onDragEnd = onEditEnd,
+                    testTag = "reverb_room_slider",
+                )
+
+                FxSlider(
+                    label = "Damping",
+                    valueText = "%.0f %%".format(reverb.damping * 100f),
+                    position = reverb.damping.coerceIn(0f, 1f),
+                    onPositionChange = { position ->
+                        onReverbChange(reverb.copy(damping = position))
+                    },
+                    onReset = { onCommit(reverb.copy(damping = 0.45f)) },
+                    onDragStart = onEditStart,
+                    onDragEnd = onEditEnd,
+                    testTag = "reverb_damping_slider",
+                )
+
+                FxSlider(
+                    label = "Width",
+                    valueText = "%.0f %%".format(reverb.width * 100f),
+                    position = reverb.width.coerceIn(0f, 1f),
+                    onPositionChange = { position ->
+                        onReverbChange(reverb.copy(width = position))
+                    },
+                    onReset = { onCommit(reverb.copy(width = 1.0f)) },
+                    onDragStart = onEditStart,
+                    onDragEnd = onEditEnd,
+                    testTag = "reverb_width_slider",
+                )
+
+                FxSlider(
+                    label = "Return",
+                    valueText = "%.0f %%".format(reverb.returnGain * 100f),
+                    position = (reverb.returnGain / 1.5f).coerceIn(0f, 1f),
+                    onPositionChange = { position ->
+                        onReverbChange(reverb.copy(returnGain = position * 1.5f))
+                    },
+                    onReset = { onCommit(reverb.copy(returnGain = 0.50f)) },
+                    onDragStart = onEditStart,
+                    onDragEnd = onEditEnd,
+                    testTag = "reverb_return_slider",
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StudioToolButton(
+                        label = "Reset",
+                        testTag = "reverb_reset",
+                        onClick = { onCommit(MasterReverbUi()) },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("reverb_close")) {
                 Text("Close", style = StudioText.MonoSmall)
             }
         },

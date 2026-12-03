@@ -49,6 +49,7 @@ flowchart LR
 - [x] `BiquadFilter` (RBJ, DF2T, моно/стерео), `ChannelEq` (HPF + 3 полосы) и `MasterLimiter` в `core-dsp` — [Spec 007](docs/specs/007-channel-eq-master-limiter.md)
 - [x] Обратно совместимое подключение EQ и Limiter в `OfflineMixdown` (экспорт WAV)
 - [x] Подключение EQ/Limiter в живой микшер и индикатор GR — [Spec 008](docs/specs/008-realtime-fx-ui-persistence.md)
+- [x] Стерео-реверб send bus (8 comb + 4 allpass, пост-фейдерные посылки, пресеты, экспорт хвоста) — [Spec 009](docs/specs/009-send-reverb-bus.md)
 - [ ] Parametric EQ, Compressor, Reverb
 - [x] График АЧХ в UI (`sampleChannelEqCurve` через JNI), JSON-персистентность FX в проектах, оффлайн-миксдаун с эффектами
 - [ ] JSON-пресеты эффектов (импорт/экспорт пользовательских пресетов)
@@ -113,6 +114,7 @@ ctest --test-dir build --output-on-failure
 - [Spec 006 — Timeline Editing, Undo/Redo, Project Save/Load & Transport Ergonomics](docs/specs/006-timeline-editing-project-save.md)
 - [Spec 007 — Channel EQ (HPF + 3-Band) & Master Limiter](docs/specs/007-channel-eq-master-limiter.md)
 - [Spec 008 — Real-Time Channel EQ & Master Limiter Integration, Mixer FX UI & Project Persistence](docs/specs/008-realtime-fx-ui-persistence.md)
+- [Spec 009 — Send FX Bus: Stereo Algorithmic Reverb](docs/specs/009-send-reverb-bus.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)
 

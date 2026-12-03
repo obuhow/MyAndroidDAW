@@ -48,6 +48,7 @@ import com.daw.ui.components.DiagnosticsSheet
 import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.MasterLimiterDialog
+import com.daw.ui.components.MasterReverbDialog
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
@@ -61,6 +62,7 @@ import com.daw.ui.studio.EQ_CURVE_FREQS_HZ
 import com.daw.ui.studio.MAX_CLIPS_PER_TRACK
 import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
+import com.daw.ui.studio.MasterReverbUi
 import com.daw.ui.studio.ProjectSnapshot
 import com.daw.ui.studio.ProjectStore
 import com.daw.ui.studio.ProjectSummary
@@ -134,6 +136,8 @@ fun StudioApp() {
     // a plain boolean; both read their live parameters from the session / track state.
     var eqSheetTrackId by remember { mutableStateOf<Int?>(null) }
     var limiterDialogOpen by remember { mutableStateOf(false) }
+    // Spec 009: the master reverb dialog.
+    var reverbDialogOpen by remember { mutableStateOf(false) }
 
     // The autosave writer: the requests are processed one by one on the IO dispatcher.
     LaunchedEffect(saveRequests) {
@@ -210,6 +214,8 @@ fun StudioApp() {
         masterGainDb = session.masterGainDb,
         // Spec 008: the limiter participates in Undo / Redo and in the JSON save.
         masterLimiter = session.masterLimiter,
+        // Spec 009: the reverb participates in Undo / Redo and in the JSON save.
+        masterReverb = session.masterReverb,
     )
 
     /** Records the state before an action, so the action can be undone. */
@@ -241,6 +247,8 @@ fun StudioApp() {
         // Spec 008: the limiter is resynchronised immediately; every track EQ follows
         // through syncTracks() below (it pushes gain/pan/mute/solo and the EQ).
         session.updateMasterLimiter(state.masterLimiter)
+        // Spec 009: the reverb is resynchronised as well.
+        session.updateMasterReverb(state.masterReverb)
         scope.launch { session.syncTracks(state.tracks, state.clips) }
     }
 
@@ -293,6 +301,8 @@ fun StudioApp() {
             // Spec 008: restore the saved FX state (limiter immediately, every track EQ
             // through syncTracks below).
             session.updateMasterLimiter(file.snapshot.masterLimiter)
+            // Spec 009: restore the saved master reverb as well.
+            session.updateMasterReverb(file.snapshot.masterReverb)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
@@ -407,6 +417,20 @@ fun StudioApp() {
     fun commitMasterLimiter(limiter: MasterLimiterUi) {
         pushUndoStep()
         session.updateMasterLimiter(limiter)
+        persistProject()
+    }
+
+    // --- Spec 009: master reverb edits --------------------------------------------------
+
+    /** Live reverb change (drag): pushes to the engine instantly, no undo step. */
+    fun updateMasterReverb(reverb: MasterReverbUi) {
+        session.updateMasterReverb(reverb)
+    }
+
+    /** Committed reverb change (toggle / preset / reset): one undo step at once. */
+    fun commitMasterReverb(reverb: MasterReverbUi) {
+        pushUndoStep()
+        session.updateMasterReverb(reverb)
         persistProject()
     }
 
@@ -704,6 +728,7 @@ fun StudioApp() {
                         masterGainReductionDb = snapshot.masterGainReductionDb,
                         masterGainDb = session.masterGainDb,
                         limiterEnabled = session.masterLimiter.enabled,
+                        reverbEnabled = session.masterReverb.enabled,
                         onMasterGainChange = { session.updateMasterGainDb(it) },
                         onExportWav = {
                             exportResultText = null
@@ -711,6 +736,7 @@ fun StudioApp() {
                         },
                         onOpenTrackEq = { trackId -> eqSheetTrackId = trackId },
                         onOpenMasterLimiter = { limiterDialogOpen = true },
+                        onOpenMasterReverb = { reverbDialogOpen = true },
                         onMixEditStart = { pushUndoStep() },
                         onMixEditEnd = { persistProject() },
                         onTrackInputChange = { trackId, input ->
@@ -741,6 +767,9 @@ fun StudioApp() {
                         },
                         onTrackPanChange = { trackId, pan ->
                             updateTrack(trackId) { it.copy(pan = pan) }
+                        },
+                        onTrackReverbSendChange = { trackId, send ->
+                            updateTrack(trackId) { it.copy(reverbSend = send.coerceIn(0f, 1f)) }
                         },
                     )
                 }
@@ -942,6 +971,7 @@ fun StudioApp() {
                     clips = emptyList()
                     selectedClipId = null
                     session.updateMasterLimiter(MasterLimiterUi())
+                    session.updateMasterReverb(MasterReverbUi())
                     scope.launch { session.syncTracks(tracks, clips) }
                     session.updateStatus("Project deleted")
                 }
@@ -968,6 +998,7 @@ fun StudioApp() {
                         clips,
                         format.nativeValue,
                         session.masterLimiter,
+                        session.masterReverb,
                     )
                     exportInProgress = false
                     exportResultText = if (result.ok) {
@@ -997,6 +1028,17 @@ fun StudioApp() {
             },
             isExporting = exportInProgress,
             resultText = exportResultText,
+        )
+    }
+
+    if (reverbDialogOpen) {
+        MasterReverbDialog(
+            reverb = session.masterReverb,
+            onReverbChange = { updateMasterReverb(it) },
+            onEditStart = { pushUndoStep() },
+            onEditEnd = { persistProject() },
+            onCommit = { commitMasterReverb(it) },
+            onDismiss = { reverbDialogOpen = false },
         )
     }
 }

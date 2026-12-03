@@ -3,6 +3,7 @@
 #include "dsp/ChannelEq.h"
 #include "dsp/MasterLimiter.h"
 #include "dsp/Mixer.h"
+#include "dsp/StereoReverb.h"
 #include "dsp/WavFile.h"
 
 #include <cstdint>
@@ -28,6 +29,9 @@ struct MixdownTrackSpec {
     // positional aggregate initializers keep compiling; disabled by default, so
     // existing callers also keep the previous behaviour.
     ChannelEqParams eq{};
+    // Post-fader reverb send (Spec 009), 0..1. Kept last so existing positional
+    // aggregate initializers keep compiling; zero by default.
+    float reverbSend = 0.0f;
 };
 
 struct MixdownResult {
@@ -39,11 +43,13 @@ struct MixdownResult {
     std::string error;
 };
 
-// The master limiter parameter (Spec 007) defaults to a disabled limiter, so
-// every existing call site stays source-compatible.
+// The master limiter parameter (Spec 007) and the master reverb parameters
+// (Spec 009) default to disabled, so every existing call site stays
+// source-compatible.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
-                             const MasterLimiterParams &masterLimiter = {});
+                             const MasterLimiterParams &masterLimiter = {},
+                             const ReverbParams &reverb = {});
 
 } // namespace dsp

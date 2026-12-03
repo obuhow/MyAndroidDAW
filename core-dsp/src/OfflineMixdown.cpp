@@ -12,6 +12,23 @@ namespace dsp {
 
 namespace {
 
+constexpr float kPi = 3.14159265358979323846f;
+
+// Spec 009: the send bus applies the same equal-power pan law as the dry mix
+// (see Mixer.cpp computePanGains), minus the master gain: the send is tapped
+// post-fader, before the master stage. The wet return is multiplied by the
+// master gain after the reverb.
+struct SendPanGains {
+    float left;
+    float right;
+};
+
+inline SendPanGains computeSendPanGains(float pan) noexcept {
+    pan = std::clamp(pan, -1.0f, 1.0f);
+    const float theta = (pan + 1.0f) * kPi / 4.0f;
+    return {std::cos(theta), std::sin(theta)};
+}
+
 struct TrackReader {
     WavReader reader;
     TrackMixParams params;
@@ -23,6 +40,8 @@ struct TrackReader {
     // Frames of the trimmed region that are still to be read.
     std::size_t remainingFrames = 0;
     bool exhausted = false;
+    // Post-fader reverb send (Spec 009), clamped to 0..1.
+    float reverbSend = 0.0f;
 };
 
 } // namespace
@@ -30,7 +49,7 @@ struct TrackReader {
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain, std::size_t blockSize,
-                             const MasterLimiterParams &masterLimiter) {
+                             const MasterLimiterParams &masterLimiter, const ReverbParams &reverb) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -57,6 +76,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         auto tr = std::make_unique<TrackReader>();
         tr->params = spec.params;
         tr->startFrame = spec.startFrame;
+        tr->reverbSend =
+            std::isfinite(spec.reverbSend) ? std::clamp(spec.reverbSend, 0.0f, 1.0f) : 0.0f;
 
         if (!tr->reader.open(spec.wavPath)) {
             result.error = "Failed to open input file: " + spec.wavPath;
@@ -110,6 +131,33 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
+    // Spec 009: the send bus is only active when the reverb is enabled and at
+    // least one audible track sends something into it (muted tracks send
+    // nothing, matching the real-time path).
+    bool reverbActive = reverb.enabled;
+    bool anySolo = false;
+    for (const auto &tr : readers) {
+        if (tr->params.solo) {
+            anySolo = true;
+            break;
+        }
+    }
+    bool anySend = false;
+    for (const auto &tr : readers) {
+        const bool audible = anySolo ? tr->params.solo : !tr->params.muted;
+        if (audible && tr->reverbSend > 0.0f) {
+            anySend = true;
+            break;
+        }
+    }
+    reverbActive = reverbActive && anySend;
+
+    StereoReverb sendReverb;
+    if (reverbActive) {
+        sendReverb.prepare(static_cast<double>(commonSampleRate));
+        sendReverb.setParams(reverb);
+    }
+
     WavWriter writer;
     if (!writer.open(outputWavPath, commonSampleRate, 2, outputFormat)) {
         result.error = "Failed to create output file: " + outputWavPath;
@@ -138,13 +186,25 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     mixParams.reserve(readers.size());
 
     std::vector<float> outputBuffer(2 * blockSize);
+    // Spec 009: preallocated stereo send bus accumulator, filled per block.
+    std::vector<float> sendBuffer(2 * blockSize);
 
     float peakLinear = 0.0f;
     std::size_t totalFramesWritten = 0;
 
+    // Spec 009: with an active reverb, keep rendering after the last clip so
+    // the tail decays into the file. Stop when the tail drops below -72 dBFS
+    // or after the +3.0 s cap, whichever comes first.
+    const std::size_t tailCapFrames =
+        static_cast<std::size_t>(static_cast<double>(commonSampleRate) * 3.0);
+    const float tailThreshold = 0.000251188643f; // -72 dBFS
+    bool tailFinished = false;
+
     std::size_t framesProcessed = 0;
-    while (framesProcessed < maxFrames) {
-        const std::size_t framesThisBlock = std::min(blockSize, maxFrames - framesProcessed);
+    // Spec 009: hard cap for the tail render, so a slow decay still terminates.
+    const std::size_t hardRenderLimit = reverbActive ? maxFrames + tailCapFrames : maxFrames;
+    while (framesProcessed < hardRenderLimit && (framesProcessed < maxFrames || !tailFinished)) {
+        const std::size_t framesThisBlock = std::min(blockSize, hardRenderLimit - framesProcessed);
 
         mixParams.clear();
         mixParams.reserve(readers.size());
@@ -196,7 +256,89 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             mixParams.push_back(tr->params);
         }
 
+        std::fill_n(sendBuffer.data(), 2 * framesThisBlock, 0.0f);
+        if (reverbActive) {
+            // Spec 009: accumulate the post-fader send bus. The mute / solo /
+            // gain / pan logic mirrors Mixer::mixBlock exactly (without the
+            // master gain), so the export stays sample-identical to the
+            // real-time engine path.
+            bool anySolo = false;
+            for (const auto &param : mixParams) {
+                if (param.solo) {
+                    anySolo = true;
+                    break;
+                }
+            }
+
+            for (std::size_t trackIdx = 0; trackIdx < readers.size(); ++trackIdx) {
+                const auto &tr = readers[trackIdx];
+                const auto &param = mixParams[trackIdx];
+                const auto &view = trackViews[trackIdx];
+
+                if (view.data == nullptr || view.channels == 0 || view.channels > 2) {
+                    continue;
+                }
+
+                const bool isActive = anySolo ? param.solo : !param.muted;
+                if (!isActive) {
+                    continue;
+                }
+
+                const float trackGain =
+                    (param.gain >= 0.0f && std::isfinite(param.gain)) ? param.gain : 0.0f;
+                const float send = tr->reverbSend;
+                if (trackGain == 0.0f || send == 0.0f) {
+                    continue;
+                }
+
+                const auto gains = computeSendPanGains(param.pan);
+                const float gainLeft = trackGain * send * gains.left;
+                const float gainRight = trackGain * send * gains.right;
+
+                if (view.channels == 1) {
+                    for (std::size_t frame = 0; frame < framesThisBlock; ++frame) {
+                        const float sample = view.data[frame];
+                        const std::size_t idx = 2 * frame;
+                        sendBuffer[idx] += sample * gainLeft;
+                        sendBuffer[idx + 1] += sample * gainRight;
+                    }
+                } else if (view.channels == 2) {
+                    for (std::size_t frame = 0; frame < framesThisBlock; ++frame) {
+                        const std::size_t idx = 2 * frame;
+                        sendBuffer[idx] += view.data[idx] * gainLeft;
+                        sendBuffer[idx + 1] += view.data[idx + 1] * gainRight;
+                    }
+                }
+            }
+
+            // 100 % wet processing; the buffer is zeroed when disabled.
+            sendReverb.processWetStereoInPlace(sendBuffer.data(), framesThisBlock);
+        }
+
         mixer.mixBlock(trackViews, mixParams, outputBuffer.data(), framesThisBlock);
+
+        // Spec 009: the wet return is scaled by the master gain and added to
+        // the dry mix before the limiter, exactly like the engine path.
+        if (reverbActive) {
+            float wetPeak = 0.0f;
+            for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {
+                const float wet = sendBuffer[i] * masterGain;
+                outputBuffer[i] += wet;
+                const float absWet = std::abs(wet);
+                if (absWet > wetPeak) {
+                    wetPeak = absWet;
+                }
+            }
+            // Once the clips are over, only the decaying tail is rendered.
+            if (framesProcessed >= maxFrames && wetPeak < tailThreshold) {
+                tailFinished = true;
+            }
+        } else {
+            // No reverb: stop as soon as the clips are over.
+            if (framesProcessed >= maxFrames) {
+                tailFinished = true;
+            }
+        }
 
         if (limiterActive) {
             limiter.processStereoInPlace(outputBuffer.data(), framesThisBlock);

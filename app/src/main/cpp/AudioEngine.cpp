@@ -177,6 +177,15 @@ AudioEngine::AudioEngine() {
     limiterReleaseMs_.store(80.0F, std::memory_order_relaxed);
     masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
     fxResetRequested_.store(false, std::memory_order_relaxed);
+    // Spec 009: the send reverb starts disabled; every track sends nothing.
+    reverbEnabled_.store(false, std::memory_order_relaxed);
+    reverbRoomSize_.store(0.55F, std::memory_order_relaxed);
+    reverbDamping_.store(0.45F, std::memory_order_relaxed);
+    reverbWidth_.store(1.0F, std::memory_order_relaxed);
+    reverbReturnGain_.store(0.50F, std::memory_order_relaxed);
+    for (auto &send : trackReverbSend_) {
+        send.store(0.0F, std::memory_order_relaxed);
+    }
 }
 
 AudioEngine::~AudioEngine() {
@@ -557,6 +566,9 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
         eq.prepare(preparedRate);
     }
     masterLimiter_.prepare(preparedRate);
+    // Spec 009: the reverb delay buffers are allocated before the stream starts, never
+    // inside the realtime callback.
+    sendReverb_.prepare(preparedRate);
     fxResetRequested_.store(false, std::memory_order_relaxed);
     isPlaying_.store(true, std::memory_order_release);
     if (outputStream_->requestStart() != oboe::Result::OK) {
@@ -830,6 +842,24 @@ void AudioEngine::setMasterLimiterParams(const dsp::MasterLimiterParams &params)
     limiterReleaseMs_.store(params.releaseMs, std::memory_order_relaxed);
 }
 
+// --- Spec 009: master send reverb ------------------------------------------------------
+
+void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexcept {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return;
+    }
+    trackReverbSend_[static_cast<std::size_t>(trackIndex)].store(send, std::memory_order_relaxed);
+}
+
+void AudioEngine::setMasterReverbParams(const dsp::ReverbParams &params) noexcept {
+    // The DSP-side setter clamps every field; the atomics only carry the raw values.
+    reverbEnabled_.store(params.enabled, std::memory_order_relaxed);
+    reverbRoomSize_.store(params.roomSize, std::memory_order_relaxed);
+    reverbDamping_.store(params.damping, std::memory_order_relaxed);
+    reverbWidth_.store(params.width, std::memory_order_relaxed);
+    reverbReturnGain_.store(params.returnGain, std::memory_order_relaxed);
+}
+
 float AudioEngine::masterGainReductionDb() const noexcept {
     return masterGainReductionDb_.load(std::memory_order_relaxed);
 }
@@ -1075,6 +1105,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             eq.reset();
         }
         masterLimiter_.reset();
+        // Spec 009: no reverb tail survives a stop/rewind/seek/project switch.
+        sendReverb_.reset();
     }
 
     // Spec 008: latch the FX parameters once per block (relaxed loads; the DSP setters
@@ -1096,6 +1128,17 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     limiterParams.ceilingDb = limiterCeilingDb_.load(std::memory_order_relaxed);
     limiterParams.releaseMs = limiterReleaseMs_.load(std::memory_order_relaxed);
     masterLimiter_.setParams(limiterParams);
+
+    // Spec 009: latch the master reverb parameters once per block. The reverb only
+    // processes when it is enabled, so a session without reverb stays bit-identical.
+    dsp::ReverbParams reverbParams{};
+    reverbParams.enabled = reverbEnabled_.load(std::memory_order_relaxed);
+    reverbParams.roomSize = reverbRoomSize_.load(std::memory_order_relaxed);
+    reverbParams.damping = reverbDamping_.load(std::memory_order_relaxed);
+    reverbParams.width = reverbWidth_.load(std::memory_order_relaxed);
+    reverbParams.returnGain = reverbReturnGain_.load(std::memory_order_relaxed);
+    sendReverb_.setParams(reverbParams);
+    const bool reverbActive = reverbParams.enabled;
 
     const bool recording = recordingActive_.load(std::memory_order_acquire);
     const std::int32_t recordingTrack = recordingTrackIndex_.load(std::memory_order_relaxed);
@@ -1233,6 +1276,23 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             // without FX keeps the previous behaviour bit-exactly.
             trackEq_[track].processStereoInPlace(scratch.data(), chunkFrames);
 
+            // Spec 009: post-fader send into the reverb bus. The send is tapped after
+            // the EQ and the fader gain/pan, before the master gain (the wet return is
+            // scaled by the master gain after the reverb, like the export path). The
+            // armed recording track is skipped above, so it cannot send anything.
+            if (reverbActive && trackIsAudible(params, anySolo)) {
+                const float send = trackReverbSend_[track].load(std::memory_order_relaxed);
+                if (params.gain > 0.0F && send > 0.0F) {
+                    const auto [panLeft, panRight] = panGains(params.pan);
+                    const float gainLeft = params.gain * send * panLeft;
+                    const float gainRight = params.gain * send * panRight;
+                    for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
+                        reverbSendBuffer_[frame * 2] += scratch[frame * 2] * gainLeft;
+                        reverbSendBuffer_[frame * 2 + 1] += scratch[frame * 2 + 1] * gainRight;
+                    }
+                }
+            }
+
             // The scratch buffer is always stereo-interleaved (mono clips were duplicated
             // into L/R above), so the mixer view must always declare 2 channels. A mono
             // view over the interleaved scratch made dsp::Mixer read L/R pairs as a flat
@@ -1247,6 +1307,17 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         mixer.mixBlock(std::span<const dsp::TrackBufferView>(views.data(), activeTracks),
                        std::span<const dsp::TrackMixParams>(mixParams.data(), activeTracks),
                        chunkOutput, chunkFrames);
+
+        // Spec 009: the reverb return is 100 % wet, scaled by the master gain and added
+        // into the dry mix before the limiter, exactly like dsp::OfflineMixdown.
+        if (reverbActive) {
+            sendReverb_.processWetStereoInPlace(reverbSendBuffer_.data(), chunkFrames);
+            const float wetGain = reverbParams.returnGain * masterGain;
+            for (std::size_t sample = 0; sample < chunkFrames * 2; ++sample) {
+                chunkOutput[sample] += reverbSendBuffer_[sample] * wetGain;
+            }
+            std::fill_n(reverbSendBuffer_.data(), chunkFrames * 2, 0.0F);
+        }
 
         // Spec 008: the master limiter runs on the summed mix BEFORE the metronome is
         // mixed in, so the click can never cause limiter pumping and the export path

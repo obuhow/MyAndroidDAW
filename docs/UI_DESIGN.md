@@ -209,6 +209,8 @@
 - Состав: стерео **Peak Meter (L/R)**, вертикальная шкала **GR (Gain Reduction)**, **Master Fader** (двойной тап — 0.0 dB), числовой уровень в dB.
 - Шкала **GR** (Spec 008): узкая колонка рядом с Peak Meter; заполняется **сверху вниз** от `0 dB` до `-12 dB` янтарным цветом `#FF9F0A` (визуально отделена от Rec `#FF453A` и Solo `#FFD60A`) + компактная моноширинная подпись текущего подавления (например, `-2.4 dB`). Значение приходит из аудиопотока через lock-free атомик (`masterGainReductionDb_`); пока транспорт остановлен или лимитер выключен — `0.0 dB`.
 - Кнопка **`Lim`** (Spec 008) в шапке Master-секции: подсвечивается `#8AB4F8`, когда лимитер включён; тап открывает диалог **MasterLimiterDialog** (раздел 5.4).
+- Кнопка **`Rev`** (Spec 009) рядом с `Lim`: подсвечивается `#8AB4F8`, когда реверб включён (`masterReverb.enabled`); тап открывает диалог **MasterReverbDialog** (раздел 5.4).
+- Слайдер **`Rev`** (Spec 009) в канальном стрипе: пост-фейдерная посылка в reverb bus `0–100 %` (`testTag: track_reverb_send_$index`), подпись `Rev N%`; двойной тап — сброс в `0 %`.
 - Кнопка **Export WAV** (`testTag: export_wav`) открывает диалог выбора формата **24-bit PCM / 32-bit Float**; экспорт выполняет `dsp::OfflineMixdown` на offline-рендерере вне аудиопотока — с теми же `ChannelEq` каждой дорожки и тем же `MasterLimiter`, что и живой микшер, поэтому экспорт звучит 1-в-1 с воспроизведением ([ARCHITECTURE.md, §1.4](ARCHITECTURE.md), [specs/008](specs/008-realtime-fx-ui-persistence.md)).
 
 ### 5.4 FX-шторки: ChannelEqSheet и MasterLimiterDialog (Spec 008)
@@ -221,6 +223,8 @@
 - Все слайдеры используют контракт жестов микшера: `pointerInput(Unit)` + `rememberUpdatedState(...)` + `change.consume()` после touch slop, двойной тап — сброс к дефолту.
 
 **MasterLimiterDialog** — компактный диалог Master-секции: тумблер **Enabled** (`limiter_enabled_toggle`), слайдер **Ceiling** (`-6.0 .. 0.0 dB`, дефолт `-0.3 dB`), слайдер **Release** (`10 .. 500 ms`, дефолт `80 ms`), кнопка **Reset**.
+
+**MasterReverbDialog** (Spec 009) — компактный диалог Master-секции: тумблер **Enabled** (`reverb_enabled_toggle`), пресеты **Vocal Plate / Small Room / Hall** (одним шагом задают Room/Damping/Width/Return), слайдеры **Room** (`0–100 %`, дефолт `55 %`), **Damping** (`0–100 %`, дефолт `45 %`), **Width** (`0–100 %`, дефолт `100 %`), **Return** (`0–150 %`, дефолт `50 %`), кнопка **Reset** (возвращает все параметры к дефолтам при выключенном ревербе).
 
 Правила Undo/Redo для FX: непрерывное перетаскивание любого слайдера EQ/лимитера обновляет `AudioEngine` и график мгновенно, но фиксирует **один шаг** истории по завершении жеста (`onDragEnd`); тумблеры и Reset пушат один шаг сразу. При Undo/Redo все параметры EQ и лимитера пересинхронизируются с движком.
 
@@ -290,6 +294,9 @@ UI никогда не читает PCM напрямую и не вызывае�
 | `eq_enabled_toggle` | Тумблер EQ On/Off в шторке EQ (Spec 008) | ChannelEqSheet |
 | `master_limiter_button` | Кнопка Lim Master-секции (Spec 008) | Mixer, Master-секция |
 | `limiter_enabled_toggle` | Тумблер Enabled в диалоге лимитера (Spec 008) | MasterLimiterDialog |
+| `master_reverb_button` | Кнопка Rev Master-секции (Spec 009) | Mixer, Master-секция |
+| `reverb_enabled_toggle` | Тумблер Enabled в диалоге реверба (Spec 009) | MasterReverbDialog |
+| `track_reverb_send_$index` | Слайдер посылки в реверб канального стрипа (Spec 009) | Mixer, Channel Strip |
 
 Второстепенные контролы (Rewind/Stop, BPM, метроном, Snap, ручки обрезки, Pan, фейдеры) именуются по тому же шаблону `<компонент>_<контрол>` и не меняются без обновления UI-тестов.
 
@@ -308,3 +315,4 @@ UI никогда не читает PCM напрямую и не вызывае�
 - Менеджер проектов (кнопка `Projects` в Top Bar, раздел 3.3): список сохранённых проектов (имя, дата, число дорожек) и действия **New Project**, **Save As**, **Rename**, **Open**, **Delete**.
 - Отсутствующий на диске WAV-файл не роняет приложение: клип остаётся в проекте, но не даёт звука.
 - FX-состояние (Spec 008) сохраняется вместе с проектом: объект `eq` внутри каждой дорожки и объект `masterLimiter` в корне `project.json`. Старые проекты M2 без этих полей загружаются без ошибок — EQ и лимитер стартуют выключенными (bypass по умолчанию).
+- Send-состояние (Spec 009) сохраняется так же: `reverbSend` внутри каждой дорожки и объект `masterReverb` в корне `project.json`; старые проекты без этих полей загружаются с выключенным ревербом и нулевыми посылками.

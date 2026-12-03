@@ -191,6 +191,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     recordingChannels_ = channelsFor(source);
     recordingFailure_.store(RecordingFailure::None, std::memory_order_relaxed);
     captureOverrunCount_.store(0, std::memory_order_relaxed);
+    recordedFrames_.store(0, std::memory_order_relaxed);
     inputStreamError_.store(false, std::memory_order_relaxed);
 
     const oboe::Result openResult = openInputStream(requestedDeviceId, captureProfile);
@@ -269,6 +270,9 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
 
     const auto sampleRate = static_cast<std::uint32_t>(actualSampleRate);
     const auto channels = recordingChannels_;
+    // Metronome monitoring while recording. The output stream is optional: a failure
+    // must not block the capture, but it is reported through the output stream error.
+    openTransportOutputLocked(kDefaultOutputSampleRate);
     {
         std::lock_guard<std::mutex> workerLock(workerMutex_);
         workerReady_ = false;
@@ -297,6 +301,8 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
                 recordingActive_.store(false, std::memory_order_release);
                 break;
             }
+            recordedFrames_.fetch_add(static_cast<std::int64_t>(frameCount),
+                                      std::memory_order_relaxed);
         }
         static_cast<void>(writer.close());
         if (recordingFailure_.load(std::memory_order_acquire) != RecordingFailure::None) {
@@ -333,6 +339,9 @@ void AudioEngine::stopRecordingLocked() {
         workerMode_ = WorkerMode::None;
         captureBuffer_.reset();
     }
+    // The output stream only carries the metronome while the capture is running.
+    closeOutputStream();
+    isPlaying_.store(false, std::memory_order_release);
     rawInputPeakLeft_.store(0.0F, std::memory_order_relaxed);
     rawInputPeakRight_.store(0.0F, std::memory_order_relaxed);
     routedPeak_.store(0.0F, std::memory_order_relaxed);
@@ -341,84 +350,7 @@ void AudioEngine::stopRecordingLocked() {
 }
 
 bool AudioEngine::startPlaybackLocked(const std::string &filePath) {
-    stopPlaybackLocked();
-    stopRecordingLocked();
-    playbackBuffer_.reset();
-    playbackUnderrunCount_.store(0, std::memory_order_relaxed);
-    outputStreamError_.store(false, std::memory_order_relaxed);
-    playbackActive_.store(false, std::memory_order_relaxed);
-    playbackSampleRate_.store(0, std::memory_order_relaxed);
-
-    {
-        std::lock_guard<std::mutex> workerLock(workerMutex_);
-        workerReady_ = false;
-        workerSucceeded_ = false;
-    }
-    workerThread_ = std::thread([this, filePath]() {
-        dsp::WavReader reader;
-        const bool opened = reader.open(filePath) &&
-                            (reader.channels() == 1 || reader.channels() == 2) &&
-                            reader.sampleRate() > 0;
-        if (opened) {
-            playbackChannels_.store(reader.channels(), std::memory_order_relaxed);
-            playbackSampleRate_.store(static_cast<std::int32_t>(reader.sampleRate()),
-                                      std::memory_order_relaxed);
-        }
-        publishWorkerResult(opened);
-        if (!opened) {
-            return;
-        }
-
-        std::array<float, kWorkerChunkFrames * 2> buffer{};
-        while (!playbackActive_.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(kWorkerSleep);
-        }
-        while (playbackActive_.load(std::memory_order_acquire)) {
-            const std::size_t frameCount = reader.readFrames(buffer.data(), kWorkerChunkFrames);
-            if (frameCount == 0)
-                break;
-            const std::size_t sampleCount = frameCount * reader.channels();
-            std::size_t written = 0;
-            while (written < sampleCount && playbackActive_.load(std::memory_order_acquire)) {
-                written += playbackBuffer_.write(buffer.data() + written, sampleCount - written);
-                if (written < sampleCount)
-                    std::this_thread::sleep_for(kWorkerSleep);
-            }
-        }
-        reader.close();
-    });
-    workerMode_ = WorkerMode::Playback;
-
-    if (!waitForWorkerResult()) {
-        if (workerThread_.joinable())
-            workerThread_.join();
-        workerMode_ = WorkerMode::None;
-        return false;
-    }
-
-    playbackActive_.store(true, std::memory_order_release);
-    if (openOutputStream(playbackSampleRate_.load(std::memory_order_relaxed)) != oboe::Result::OK ||
-        !outputStream_) {
-        playbackActive_.store(false, std::memory_order_release);
-        workerCondition_.notify_all();
-        if (workerThread_.joinable())
-            workerThread_.join();
-        workerMode_ = WorkerMode::None;
-        playbackBuffer_.reset();
-        closeOutputStream();
-        return false;
-    }
-    if (outputStream_->requestStart() != oboe::Result::OK) {
-        playbackActive_.store(false, std::memory_order_release);
-        workerCondition_.notify_all();
-        closeOutputStream();
-        if (workerThread_.joinable())
-            workerThread_.join();
-        workerMode_ = WorkerMode::None;
-        playbackBuffer_.reset();
-        return false;
-    }
-    return true;
+    return startTransportLocked(filePath);
 }
 
 void AudioEngine::stopPlaybackLocked() {
@@ -430,6 +362,164 @@ void AudioEngine::stopPlaybackLocked() {
             workerThread_.join();
         workerMode_ = WorkerMode::None;
         playbackBuffer_.reset();
+    }
+}
+
+bool AudioEngine::startTransport() {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return startTransportLocked({});
+}
+
+void AudioEngine::stopTransport() {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    stopTransportLocked();
+}
+
+void AudioEngine::rewindTransport() {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    rewindTransportLocked();
+}
+
+bool AudioEngine::startTransportLocked(const std::string &filePath) {
+    stopRecordingLocked();
+    stopPlaybackLocked();
+    playbackBuffer_.reset();
+    playbackUnderrunCount_.store(0, std::memory_order_relaxed);
+    outputStreamError_.store(false, std::memory_order_relaxed);
+    playbackActive_.store(false, std::memory_order_relaxed);
+    playbackSampleRate_.store(0, std::memory_order_relaxed);
+    masterPeakLeft_.store(0.0F, std::memory_order_relaxed);
+    masterPeakRight_.store(0.0F, std::memory_order_relaxed);
+    playheadFrames_.store(0, std::memory_order_relaxed);
+    metronome_.reset();
+
+    std::int32_t sampleRate = kDefaultOutputSampleRate;
+    if (!filePath.empty()) {
+        {
+            std::lock_guard<std::mutex> workerLock(workerMutex_);
+            workerReady_ = false;
+            workerSucceeded_ = false;
+        }
+        workerThread_ = std::thread([this, filePath]() {
+            dsp::WavReader reader;
+            const bool opened = reader.open(filePath) &&
+                                (reader.channels() == 1 || reader.channels() == 2) &&
+                                reader.sampleRate() > 0;
+            if (opened) {
+                playbackChannels_.store(reader.channels(), std::memory_order_relaxed);
+                playbackSampleRate_.store(static_cast<std::int32_t>(reader.sampleRate()),
+                                          std::memory_order_relaxed);
+            }
+            publishWorkerResult(opened);
+            if (!opened) {
+                return;
+            }
+
+            std::array<float, kWorkerChunkFrames * 2> buffer{};
+            while (!playbackActive_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(kWorkerSleep);
+            }
+            while (playbackActive_.load(std::memory_order_acquire)) {
+                const std::size_t frameCount = reader.readFrames(buffer.data(), kWorkerChunkFrames);
+                if (frameCount == 0)
+                    break;
+                const std::size_t sampleCount = frameCount * reader.channels();
+                std::size_t written = 0;
+                while (written < sampleCount && playbackActive_.load(std::memory_order_acquire)) {
+                    written +=
+                        playbackBuffer_.write(buffer.data() + written, sampleCount - written);
+                    if (written < sampleCount)
+                        std::this_thread::sleep_for(kWorkerSleep);
+                }
+            }
+            reader.close();
+        });
+        workerMode_ = WorkerMode::Playback;
+
+        if (!waitForWorkerResult()) {
+            if (workerThread_.joinable())
+                workerThread_.join();
+            workerMode_ = WorkerMode::None;
+            return false;
+        }
+        playbackActive_.store(true, std::memory_order_release);
+        const std::int32_t takeSampleRate = playbackSampleRate_.load(std::memory_order_relaxed);
+        sampleRate = takeSampleRate > 0 ? takeSampleRate : kDefaultOutputSampleRate;
+    }
+
+    if (openOutputStream(sampleRate) != oboe::Result::OK || !outputStream_) {
+        playbackActive_.store(false, std::memory_order_release);
+        workerCondition_.notify_all();
+        if (workerThread_.joinable())
+            workerThread_.join();
+        workerMode_ = WorkerMode::None;
+        playbackBuffer_.reset();
+        closeOutputStream();
+        return false;
+    }
+
+    const auto actualSampleRate = outputStream_->getSampleRate();
+    const double preparedRate = actualSampleRate > 0
+                                    ? static_cast<double>(actualSampleRate)
+                                    : static_cast<double>(kDefaultOutputSampleRate);
+    metronome_.prepare(preparedRate);
+    tempoGrid_.setSampleRate(preparedRate);
+    activePlaybackPath_ = filePath;
+    isPlaying_.store(true, std::memory_order_release);
+
+    if (outputStream_->requestStart() != oboe::Result::OK) {
+        isPlaying_.store(false, std::memory_order_release);
+        playbackActive_.store(false, std::memory_order_release);
+        workerCondition_.notify_all();
+        closeOutputStream();
+        if (workerThread_.joinable())
+            workerThread_.join();
+        workerMode_ = WorkerMode::None;
+        playbackBuffer_.reset();
+        activePlaybackPath_.clear();
+        return false;
+    }
+    return true;
+}
+
+void AudioEngine::stopTransportLocked() {
+    stopRecordingLocked();
+    stopPlaybackLocked();
+    isPlaying_.store(false, std::memory_order_release);
+    activePlaybackPath_.clear();
+}
+
+void AudioEngine::rewindTransportLocked() {
+    const bool wasPlaying = isPlaying_.load(std::memory_order_acquire);
+    const std::string path = activePlaybackPath_;
+    if (wasPlaying && !path.empty()) {
+        // Restart the loaded take from its first frame.
+        static_cast<void>(startTransportLocked(path));
+        return;
+    }
+    playheadFrames_.store(0, std::memory_order_relaxed);
+    metronome_.reset();
+}
+
+void AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
+    closeOutputStream();
+    if (openOutputStream(sampleRate) != oboe::Result::OK || !outputStream_) {
+        closeOutputStream();
+        outputStreamError_.store(true, std::memory_order_release);
+        isPlaying_.store(false, std::memory_order_release);
+        return;
+    }
+    const auto actualSampleRate = outputStream_->getSampleRate();
+    const double preparedRate = actualSampleRate > 0
+                                    ? static_cast<double>(actualSampleRate)
+                                    : static_cast<double>(kDefaultOutputSampleRate);
+    metronome_.prepare(preparedRate);
+    tempoGrid_.setSampleRate(preparedRate);
+    isPlaying_.store(true, std::memory_order_release);
+    if (outputStream_->requestStart() != oboe::Result::OK) {
+        closeOutputStream();
+        outputStreamError_.store(true, std::memory_order_release);
+        isPlaying_.store(false, std::memory_order_release);
     }
 }
 
@@ -618,38 +708,66 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     if (stream->getFormat() != oboe::AudioFormat::Float || stream->getChannelCount() != 2) {
         return oboe::DataCallbackResult::Continue;
     }
-    if (!playbackActive_.load(std::memory_order_acquire)) {
-        std::fill(output, output + static_cast<std::size_t>(numFrames) * 2, 0.0F);
+    const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
+    if (!isPlaying_.load(std::memory_order_acquire)) {
+        std::fill(output, output + totalFrames * 2, 0.0F);
         return oboe::DataCallbackResult::Continue;
     }
 
-    const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
-    const std::uint16_t sourceChannels = playbackChannels_.load(std::memory_order_relaxed);
-    std::size_t offset = 0;
-    while (offset < totalFrames) {
-        const std::size_t frameCount = std::min(kMaxCallbackFrames, totalFrames - offset);
-        if (sourceChannels == 1) {
-            const std::size_t framesRead =
-                playbackBuffer_.read(callbackScratch_.data(), frameCount);
-            for (std::size_t frame = 0; frame < framesRead; ++frame) {
-                output[(offset + frame) * 2] = callbackScratch_[frame];
-                output[(offset + frame) * 2 + 1] = callbackScratch_[frame];
+    // 1. The transport owns the output buffer: every block starts from silence.
+    std::fill(output, output + totalFrames * 2, 0.0F);
+
+    // 2. Mix the recorded take into the block (mono is duplicated into L/R) with the
+    //    master gain applied.
+    const float masterGain = masterGainLinear_.load(std::memory_order_relaxed);
+    if (playbackActive_.load(std::memory_order_acquire)) {
+        const std::uint16_t sourceChannels = playbackChannels_.load(std::memory_order_relaxed);
+        std::size_t offset = 0;
+        while (offset < totalFrames) {
+            const std::size_t frameCount = std::min(kMaxCallbackFrames, totalFrames - offset);
+            if (sourceChannels == 1) {
+                const std::size_t framesRead =
+                    playbackBuffer_.read(outputScratch_.data(), frameCount);
+                for (std::size_t frame = 0; frame < framesRead; ++frame) {
+                    const float sample = outputScratch_[frame] * masterGain;
+                    output[(offset + frame) * 2] += sample;
+                    output[(offset + frame) * 2 + 1] += sample;
+                }
+                if (framesRead < frameCount) {
+                    playbackUnderrunCount_.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                const std::size_t samplesRead =
+                    playbackBuffer_.read(outputScratch_.data(), frameCount * 2);
+                const std::size_t framesRead = samplesRead / 2;
+                for (std::size_t frame = 0; frame < framesRead; ++frame) {
+                    output[(offset + frame) * 2] += outputScratch_[frame * 2] * masterGain;
+                    output[(offset + frame) * 2 + 1] += outputScratch_[frame * 2 + 1] * masterGain;
+                }
+                if (framesRead < frameCount) {
+                    playbackUnderrunCount_.fetch_add(1, std::memory_order_relaxed);
+                }
             }
-            std::fill(output + (offset + framesRead) * 2, output + (offset + frameCount) * 2, 0.0F);
-            if (framesRead < frameCount) {
-                playbackUnderrunCount_.fetch_add(1, std::memory_order_relaxed);
-            }
-        } else {
-            const std::size_t samplesRead =
-                playbackBuffer_.read(output + offset * 2, frameCount * 2);
-            const std::size_t framesRead = samplesRead / 2;
-            std::fill(output + (offset + framesRead) * 2, output + (offset + frameCount) * 2, 0.0F);
-            if (framesRead < frameCount) {
-                playbackUnderrunCount_.fetch_add(1, std::memory_order_relaxed);
-            }
+            offset += frameCount;
         }
-        offset += frameCount;
     }
+
+    // 3. Sample-accurate metronome click, generated on the exact transport frames.
+    const std::int64_t currentPlayhead = playheadFrames_.load(std::memory_order_relaxed);
+    metronome_.mixIntoStereo(output, totalFrames, currentPlayhead);
+
+    // 4. Advance the transport clock.
+    playheadFrames_.fetch_add(static_cast<std::int64_t>(totalFrames), std::memory_order_relaxed);
+
+    // 5. Publish the master peaks for the UI meters.
+    float peakLeft = 0.0F;
+    float peakRight = 0.0F;
+    for (std::size_t frame = 0; frame < totalFrames; ++frame) {
+        peakLeft = std::max(peakLeft, std::abs(output[frame * 2]));
+        peakRight = std::max(peakRight, std::abs(output[frame * 2 + 1]));
+    }
+    masterPeakLeft_.store(peakLeft, std::memory_order_relaxed);
+    masterPeakRight_.store(peakRight, std::memory_order_relaxed);
     return oboe::DataCallbackResult::Continue;
 }
 
@@ -663,6 +781,7 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result erro
     } else {
         outputStreamError_.store(true, std::memory_order_release);
         playbackActive_.store(false, std::memory_order_release);
+        isPlaying_.store(false, std::memory_order_release);
     }
     workerCondition_.notify_all();
 }
@@ -759,6 +878,64 @@ double AudioEngine::estimatedLatencyMs() {
 
 void AudioEngine::setManualLatencyOffsetMs(float offsetMs) noexcept {
     manualLatencyOffsetMs_.store(std::clamp(offsetMs, -50.0F, 100.0F), std::memory_order_relaxed);
+}
+
+void AudioEngine::setMetronomeEnabled(bool enabled) noexcept { metronome_.setEnabled(enabled); }
+
+bool AudioEngine::isMetronomeEnabled() const noexcept { return metronome_.isEnabled(); }
+
+void AudioEngine::setBpm(double bpm) {
+    const double safeBpm =
+        std::isfinite(bpm) ? std::clamp(bpm, dsp::kMinBpm, dsp::kMaxBpm) : dsp::kDefaultBpm;
+    metronome_.setBpm(safeBpm);
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    tempoGrid_.setBpm(safeBpm);
+}
+
+double AudioEngine::bpm() const noexcept { return metronome_.bpm(); }
+
+void AudioEngine::setTimeSignature(int numerator, int denominator) {
+    dsp::TimeSignature signature{};
+    signature.numerator = static_cast<std::uint32_t>(std::clamp(numerator, 1, 16));
+    signature.denominator = static_cast<std::uint32_t>(std::clamp(denominator, 1, 16));
+    metronome_.setTimeSignature(signature);
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    tempoGrid_.setTimeSignature(signature);
+}
+
+void AudioEngine::setMetronomeGain(float gain) noexcept { metronome_.setGain(gain); }
+
+void AudioEngine::setMasterGainDb(float gainDb) noexcept {
+    const float safeGainDb = std::clamp(gainDb, -60.0F, kMaxMasterGainDb);
+    masterGainLinear_.store(std::pow(10.0F, safeGainDb / 20.0F), std::memory_order_relaxed);
+}
+
+std::int64_t AudioEngine::playheadFrames() const noexcept {
+    return playheadFrames_.load(std::memory_order_relaxed);
+}
+
+std::int64_t AudioEngine::recordedFrames() const noexcept {
+    return recordedFrames_.load(std::memory_order_relaxed);
+}
+
+std::array<std::int32_t, 3> AudioEngine::barBeatTick() const {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    const dsp::BarBeatTick position =
+        tempoGrid_.frameToBarBeatTick(playheadFrames_.load(std::memory_order_relaxed));
+    return {static_cast<std::int32_t>(position.bar), position.beat, position.tick};
+}
+
+std::array<float, 2> AudioEngine::masterPeaks() const noexcept {
+    return {masterPeakLeft_.load(std::memory_order_relaxed),
+            masterPeakRight_.load(std::memory_order_relaxed)};
+}
+
+bool AudioEngine::isTransportActive() const noexcept {
+    return isPlaying_.load(std::memory_order_acquire);
+}
+
+bool AudioEngine::hasOutputStreamError() const noexcept {
+    return outputStreamError_.load(std::memory_order_acquire);
 }
 
 } // namespace daw

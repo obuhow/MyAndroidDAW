@@ -6,6 +6,45 @@ enum class InputSource(val nativeValue: Int, val label: String) {
     STEREO_IN_1_2(2, "Stereo 1-2"),
 }
 
+/**
+ * Oboe capture profiles of the M1 diagnostics harness.
+ *
+ * Profiles P4-P7 select the Android input source (`oboe::InputPreset`) and are the
+ * documented presets of ADR-004; P6 (`VoiceRecognition`) is the default for HyperOS.
+ */
+enum class CaptureProfile(val nativeValue: Int, val label: String, val shortLabel: String) {
+    NATIVE_PCM(0, "P0 · Native PCM", "P0"),
+    NATIVE_PCM_FAST(1, "P1 · Native PCM+Fast", "P1"),
+    OPENSL_ES(2, "P2 · OpenSL ES", "P2"),
+    LEGACY(3, "P3 · Legacy A/B", "P3"),
+    UNPROCESSED(4, "P4 · Unprocessed", "P4"),
+    CAMCORDER(5, "P5 · Camcorder", "P5"),
+    VOICE_RECOGNITION(6, "P6 · VoiceRecognition", "P6"),
+    VOICE_PERFORMANCE(7, "P7 · VoicePerformance", "P7"),
+    ;
+
+    companion object {
+        /** Input presets P4-P7 (ADR-004). */
+        val inputPresets: List<CaptureProfile> = listOf(
+            UNPROCESSED,
+            CAMCORDER,
+            VOICE_RECOGNITION,
+            VOICE_PERFORMANCE,
+        )
+
+        /** Legacy A/B profiles of the M1 harness. */
+        val advancedProfiles: List<CaptureProfile> = listOf(
+            NATIVE_PCM,
+            NATIVE_PCM_FAST,
+            OPENSL_ES,
+            LEGACY,
+        )
+
+        /** ADR-004: P6 VoiceRecognition is the default preset. */
+        val default: CaptureProfile = VOICE_RECOGNITION
+    }
+}
+
 object AudioEngineBridge {
     init {
         System.loadLibrary("daw_engine")
@@ -24,6 +63,25 @@ object AudioEngineBridge {
     external fun nativeStopRecording(handle: Long)
     external fun nativeStartPlayback(handle: Long, filePath: String): Boolean
     external fun nativeStopPlayback(handle: Long)
+
+    // Spec 004: studio transport (metronome + playhead work without a recorded take).
+    external fun nativeStartTransport(handle: Long): Boolean
+    external fun nativeStopTransport(handle: Long)
+    external fun nativeRewindTransport(handle: Long)
+    external fun nativeSetMetronomeEnabled(handle: Long, enabled: Boolean)
+    external fun nativeIsMetronomeEnabled(handle: Long): Boolean
+    external fun nativeSetBpm(handle: Long, bpm: Double)
+    external fun nativeGetBpm(handle: Long): Double
+    external fun nativeSetTimeSignature(handle: Long, numerator: Int, denominator: Int)
+    external fun nativeSetMetronomeGain(handle: Long, gain: Float)
+    external fun nativeSetMasterGainDb(handle: Long, gainDb: Float)
+    external fun nativeGetPlayheadFrames(handle: Long): Long
+    external fun nativeGetBarBeatTick(handle: Long): IntArray
+    external fun nativeGetMasterPeaks(handle: Long): FloatArray
+    external fun nativeIsTransportActive(handle: Long): Boolean
+    external fun nativeHasOutputStreamError(handle: Long): Boolean
+    external fun nativeGetRecordedFrames(handle: Long): Long
+
     external fun nativeGetRawInputPeakLeft(handle: Long): Float
     external fun nativeGetRawInputPeakRight(handle: Long): Float
     external fun nativeGetRoutedPeak(handle: Long): Float

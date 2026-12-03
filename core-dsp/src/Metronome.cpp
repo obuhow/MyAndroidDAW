@@ -30,6 +30,7 @@ double sanitizeBpm(double bpm) noexcept {
 TimeSignature sanitizeTimeSignature(TimeSignature sig) noexcept {
     sig.numerator = std::clamp(sig.numerator, 1U, 16U);
     switch (sig.denominator) {
+    case 1:
     case 2:
     case 4:
     case 8:

@@ -30,10 +30,13 @@ import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 
 /**
- * Top Transport Bar (docs/UI_DESIGN.md, section 3): one 56 dp bar for both studio screens.
+ * Top Transport Bar (docs/UI_DESIGN.md, section 3): one 64 dp bar for both studio screens.
  *
  * Left: USB status pill. Centre: transport, Bar.Beat.Tick counter, BPM and metronome.
- * Right: Timeline / Mixer segment switch.
+ * Right: the project manager and the Timeline / Mixer segment switch.
+ *
+ * The transport buttons are deliberately large (52 x 44 dp, 20 sp glyph, 10 dp of free
+ * space between them): they are the controls that are used with a finger on a tablet.
  */
 @Composable
 fun TopTransportBar(
@@ -53,13 +56,14 @@ fun TopTransportBar(
     onMetronomeToggle: (Boolean) -> Unit,
     onTabSelected: (StudioTab) -> Unit,
     onUsbStatusClick: () -> Unit,
+    onProjectsClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
         color = StudioColors.Surface,
         modifier = modifier
             .fillMaxWidth()
-            .height(56.dp),
+            .height(64.dp),
     ) {
         Row(
             modifier = Modifier
@@ -75,26 +79,26 @@ fun TopTransportBar(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                StudioToolButton(
+                StudioTransportButton(
                     label = "⏮",
                     testTag = "transport_rewind",
                     onClick = onRewind,
                 )
-                StudioToolButton(
+                StudioTransportButton(
                     label = "▶",
                     testTag = "transport_play",
                     onClick = onPlay,
                     active = transportActive && !recordingActive,
                 )
-                StudioToolButton(
+                StudioTransportButton(
                     // Neutral stop: the red accent is reserved for Rec (docs/UI_DESIGN.md, 2.4).
                     label = "■",
                     testTag = "transport_stop",
                     onClick = onStop,
                 )
-                StudioToolButton(
+                StudioTransportButton(
                     label = "●",
                     testTag = "transport_record",
                     onClick = onRecord,
@@ -105,18 +109,18 @@ fun TopTransportBar(
                 Text(
                     text = position.format(),
                     style = StudioText.Mono,
-                    modifier = Modifier.padding(horizontal = 6.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
                 Surface(
                     color = if (metronomeEnabled) StudioColors.TextPrimary else StudioColors.SurfaceElevated,
-                    shape = RoundedCornerShape(4.dp),
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
-                        .height(32.dp)
+                        .height(44.dp)
                         .testTag("transport_metronome")
                         .clickable { onMetronomeToggle(!metronomeEnabled) },
                 ) {
                     Box(
-                        modifier = Modifier.padding(horizontal = 10.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -128,14 +132,14 @@ fun TopTransportBar(
                 }
                 Surface(
                     color = StudioColors.SurfaceElevated,
-                    shape = RoundedCornerShape(4.dp),
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
-                        .height(32.dp)
+                        .height(44.dp)
                         .testTag("transport_bpm")
                         .clickable(onClick = onBpmClick),
                 ) {
                     Box(
-                        modifier = Modifier.padding(horizontal = 10.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -147,12 +151,23 @@ fun TopTransportBar(
                 }
             }
 
-            StudioSegmentedSwitch(
-                options = StudioTab.entries.map { it.label },
-                testTags = listOf("tab_timeline", "tab_mixer"),
-                selectedIndex = StudioTab.entries.indexOf(selectedTab),
-                onSelect = { index -> onTabSelected(StudioTab.entries[index]) },
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                StudioToolButton(
+                    label = "Projects",
+                    testTag = "projects_button",
+                    onClick = onProjectsClick,
+                    modifier = Modifier.height(44.dp),
+                )
+                StudioSegmentedSwitch(
+                    options = StudioTab.entries.map { it.label },
+                    testTags = listOf("tab_timeline", "tab_mixer"),
+                    selectedIndex = StudioTab.entries.indexOf(selectedTab),
+                    onSelect = { index -> onTabSelected(StudioTab.entries[index]) },
+                )
+            }
         }
     }
 }
@@ -201,7 +216,7 @@ private fun UsbStatusPill(
                 color = StudioColors.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 170.dp),
+                modifier = Modifier.widthIn(max = 140.dp),
             )
             Text(
                 text = if (status.sampleRate > 0) {

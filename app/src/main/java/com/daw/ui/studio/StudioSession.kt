@@ -20,6 +20,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -86,6 +88,15 @@ private class LivePeakAccumulator(private val maxSamples: Int = 4096) {
 class StudioSession(context: Context) {
     private val appContext = context.applicationContext
     private val engineLock = Any()
+
+    /**
+     * Serialises the engine commands.
+     *
+     * The mutex is fair (FIFO), so a structural clip change (split, delete) is applied
+     * before the geometry update that follows it - the clip indices of the UI and of the
+     * engine stay in sync.
+     */
+    private val commandMutex = Mutex()
 
     val engineHandle: Long = AudioEngineBridge.nativeCreate()
 
@@ -228,53 +239,109 @@ class StudioSession(context: Context) {
     /** Prepares every UI track clip and mixes into the native engine before transport. */
     suspend fun syncTracks(tracks: List<TrackUi>, clips: List<ClipUi>) =
         withContext(Dispatchers.IO) {
-            synchronized(engineLock) {
-                tracks.forEach { track ->
-                    val clip = clips.firstOrNull { it.trackId == track.id }
-                    AudioEngineBridge.nativeSetTrackClip(
-                        engineHandle,
-                        track.id - 1,
-                        clip?.wavPath,
-                        clip?.startFrame ?: 0L,
-                        clip?.trimStartFrames ?: 0L,
-                        clip?.lengthFrames ?: 0L,
-                    )
-                    AudioEngineBridge.nativeSetTrackMixParams(
-                        engineHandle,
-                        track.id - 1,
-                        dbToLinearGain(track.gainDb),
-                        track.pan,
-                        track.muted,
-                        track.solo,
+            commandMutex.withLock {
+                synchronized(engineLock) {
+                    tracks.forEach { track ->
+                        val engineIndex = track.id - 1
+                        if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
+                            return@forEach
+                        }
+                        syncTrackClipsLocked(engineIndex, clips.filter { it.trackId == track.id })
+                        AudioEngineBridge.nativeSetTrackMixParams(
+                            engineHandle,
+                            engineIndex,
+                            dbToLinearGain(track.gainDb),
+                            track.pan,
+                            track.muted,
+                            track.solo,
+                        )
+                    }
+                    for (index in tracks.size until MAX_TRACKS) {
+                        AudioEngineBridge.nativeClearTrackClips(engineHandle, index)
+                    }
+                }
+            }
+        }
+
+    /**
+     * Replaces the clip list of one track (split, delete, a new take).
+     *
+     * The WAV files are decoded by the engine on the control thread; a missing file only
+     * leaves the clip silent, it never crashes the app.
+     */
+    suspend fun syncTrackClips(trackId: Int, clips: List<ClipUi>): Boolean =
+        withContext(Dispatchers.IO) {
+            val engineIndex = trackId - 1
+            if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
+                return@withContext false
+            }
+            commandMutex.withLock {
+                synchronized(engineLock) {
+                    syncTrackClipsLocked(
+                        engineIndex,
+                        clips.filter { it.trackId == trackId },
                     )
                 }
-                for (index in tracks.size until MAX_TRACKS) {
-                    AudioEngineBridge.nativeSetTrackClip(
+            }
+            true
+        }
+
+    /**
+     * Publishes the new geometry of one clip (Move / Trim).
+     *
+     * The native side updates the position atomically, so the change is audible while
+     * the transport is running and no WAV file is read again. The clip is addressed by
+     * its id, so a reordering of the timeline cannot move the audio to another clip.
+     */
+    suspend fun updateTrackClipGeometry(trackId: Int, clip: ClipUi): Boolean =
+        withContext(Dispatchers.IO) {
+            val engineIndex = trackId - 1
+            if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
+                return@withContext false
+            }
+            commandMutex.withLock {
+                synchronized(engineLock) {
+                    AudioEngineBridge.nativeUpdateTrackClip(
                         engineHandle,
-                        index,
-                        null,
-                        0L,
-                        0L,
-                        0L,
+                        engineIndex,
+                        clip.id.toLong(),
+                        clip.startFrame,
+                        clip.trimStartFrames,
+                        clip.lengthFrames,
                     )
                 }
             }
         }
 
-    /** Loads or clears one track clip after a take has been recorded. */
-    suspend fun syncTrackClip(trackId: Int, clip: ClipUi?): Boolean =
-        withContext(Dispatchers.IO) {
-            synchronized(engineLock) {
-                AudioEngineBridge.nativeSetTrackClip(
-                    engineHandle,
-                    trackId - 1,
-                    clip?.wavPath,
-                    clip?.startFrame ?: 0L,
-                    clip?.trimStartFrames ?: 0L,
-                    clip?.lengthFrames ?: 0L,
-                )
+    /** Recomputes the peak envelope of a clip source file (background dispatcher). */
+    suspend fun loadClipPeaks(clip: ClipUi): List<Float> = withContext(Dispatchers.IO) {
+        val path = clip.wavPath ?: return@withContext emptyList()
+        WaveformPeaks.compute(File(path))
+    }
+
+    private fun syncTrackClipsLocked(engineIndex: Int, clipList: List<ClipUi>) {
+        AudioEngineBridge.nativeClearTrackClips(engineHandle, engineIndex)
+        var missing = 0
+        clipList.forEach { clip ->
+            val loaded = AudioEngineBridge.nativeAddTrackClip(
+                engineHandle,
+                engineIndex,
+                clip.id.toLong(),
+                clip.wavPath.orEmpty(),
+                clip.startFrame,
+                clip.trimStartFrames,
+                clip.lengthFrames,
+            )
+            if (!loaded) {
+                missing++
             }
         }
+        if (missing > 0) {
+            // A WAV file that is not on the disk anymore does not crash the app: the clip
+            // stays in the project, but it does not produce any sound.
+            status = "$missing WAV file(s) are missing: the affected clips stay silent"
+        }
+    }
 
     /** Play: starts the transport with all prepared track clips and the metronome. */
     suspend fun startTransport() = withContext(Dispatchers.IO) {
@@ -447,37 +514,53 @@ class StudioSession(context: Context) {
     /**
      * Renders the full mix to a temporary WAV on the IO dispatcher, then publishes it into
      * `Downloads/MyAndroidDAW/` through MediaStore (no storage permission on Android 10+).
+     *
+     * Every clip of the timeline is exported with its own trim (`trimStartFrames` and
+     * `lengthFrames`), so the export matches exactly what the timeline plays.
      */
     suspend fun exportMix(
         tracks: List<TrackUi>,
         clips: List<ClipUi>,
         formatId: Int,
     ): WavExportResult = withContext(Dispatchers.IO) {
-        val exportTracks = tracks.mapNotNull { track ->
-            val clip = clips.firstOrNull { it.trackId == track.id && !it.wavPath.isNullOrBlank() }
-                ?: return@mapNotNull null
-            val path = clip.wavPath ?: return@mapNotNull null
+        val trackById = tracks.associateBy { it.id }
+        val exportClips = clips.filter { clip ->
+            val path = clip.wavPath
+            if (path.isNullOrBlank()) {
+                return@filter false
+            }
             val file = File(path)
-            if (!file.isFile || file.length() <= 44L) return@mapNotNull null
-            track to clip
+            file.isFile && file.length() > 44L
         }
-        if (exportTracks.isEmpty()) {
+        if (exportClips.isEmpty()) {
             return@withContext WavExportResult(
                 ok = false,
                 error = "Record at least one clip before exporting",
             )
         }
 
-        val wavPaths = Array(exportTracks.size) { exportTracks[it].second.wavPath.orEmpty() }
-        val startFrames = LongArray(exportTracks.size) {
-            exportTracks[it].second.startFrame.coerceAtLeast(0L)
+        val wavPaths = Array(exportClips.size) { exportClips[it].wavPath.orEmpty() }
+        val startFrames = LongArray(exportClips.size) {
+            exportClips[it].startFrame.coerceAtLeast(0L)
         }
-        val gains = FloatArray(exportTracks.size) {
-            dbToLinearGain(exportTracks[it].first.gainDb)
+        val trimStartFrames = LongArray(exportClips.size) {
+            exportClips[it].trimStartFrames.coerceAtLeast(0L)
         }
-        val pans = FloatArray(exportTracks.size) { exportTracks[it].first.pan }
-        val muted = BooleanArray(exportTracks.size) { exportTracks[it].first.muted }
-        val solo = BooleanArray(exportTracks.size) { exportTracks[it].first.solo }
+        val lengthFrames = LongArray(exportClips.size) {
+            exportClips[it].lengthFrames.coerceAtLeast(0L)
+        }
+        val gains = FloatArray(exportClips.size) {
+            dbToLinearGain(trackById[exportClips[it].trackId]?.gainDb ?: 0f)
+        }
+        val pans = FloatArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.pan ?: 0f
+        }
+        val muted = BooleanArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.muted ?: false
+        }
+        val solo = BooleanArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.solo ?: false
+        }
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
         val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
@@ -487,6 +570,8 @@ class StudioSession(context: Context) {
                     engineHandle,
                     wavPaths,
                     startFrames,
+                    trimStartFrames,
+                    lengthFrames,
                     gains,
                     pans,
                     muted,

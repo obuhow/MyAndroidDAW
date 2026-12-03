@@ -5,8 +5,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -21,9 +25,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.daw.ui.studio.ProjectSummary
 import com.daw.ui.studio.TimeSignatureUi
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** BPM / tap tempo / time signature dialog of the Top Transport Bar. */
 @Composable
@@ -140,6 +148,197 @@ fun BpmDialog(
 enum class WavExportFormat(val label: String, val nativeValue: Int) {
     PCM24("24-bit PCM", 0),
     FLOAT32("32-bit Float", 1),
+}
+
+/**
+ * Project manager of the Top Transport Bar (Spec 006).
+ *
+ * The list shows every saved project with its name, its date and its number of tracks.
+ * A project can be opened, renamed, saved under a new name or deleted; "New Project"
+ * starts an empty session.
+ */
+@Composable
+fun ProjectsDialog(
+    projects: List<ProjectSummary>,
+    currentProjectId: String,
+    currentName: String,
+    onNewProject: () -> Unit,
+    onSaveAs: (String) -> Unit,
+    onRename: (String, String) -> Unit,
+    onOpen: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var renamingId by remember { mutableStateOf<String?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var saveAsText by remember { mutableStateOf("") }
+    var showSaveAs by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioColors.SurfaceElevated,
+        title = {
+            Text(
+                text = "Projects",
+                style = StudioText.Mono,
+                color = StudioColors.TextPrimary,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (showSaveAs) {
+                    OutlinedTextField(
+                        value = saveAsText,
+                        onValueChange = { saveAsText = it },
+                        label = { Text("Project name", style = StudioText.MonoSmall) },
+                        singleLine = true,
+                        modifier = Modifier.testTag("project_name_field"),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                val name = saveAsText.trim().ifBlank { currentName }
+                                onSaveAs(name)
+                                showSaveAs = false
+                                saveAsText = ""
+                            },
+                            modifier = Modifier.testTag("project_save_as_confirm"),
+                        ) {
+                            Text("Save As", style = StudioText.MonoSmall)
+                        }
+                        TextButton(
+                            onClick = {
+                                showSaveAs = false
+                                saveAsText = ""
+                            },
+                            modifier = Modifier.testTag("project_save_as_cancel"),
+                        ) {
+                            Text("Cancel", style = StudioText.MonoSmall)
+                        }
+                    }
+                }
+
+                if (projects.isEmpty()) {
+                    Text(
+                        text = "No saved projects yet.",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    projects.forEach { project ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = if (project.projectId == currentProjectId) {
+                                    "● ${project.name}"
+                                } else {
+                                    project.name
+                                },
+                                style = StudioText.Mono,
+                                color = StudioColors.TextPrimary,
+                            )
+                            Text(
+                                text = "${formatProjectDate(project.updatedAt)} · " +
+                                    "${project.trackCount} tracks",
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.TextMuted,
+                            )
+                            if (renamingId == project.projectId) {
+                                OutlinedTextField(
+                                    value = renameText,
+                                    onValueChange = { renameText = it },
+                                    singleLine = true,
+                                    modifier = Modifier.testTag("project_rename_field"),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            val name = renameText.trim()
+                                            if (name.isNotBlank()) {
+                                                onRename(project.projectId, name)
+                                            }
+                                            renamingId = null
+                                        },
+                                        modifier = Modifier.testTag("project_rename_confirm"),
+                                    ) {
+                                        Text("OK", style = StudioText.MonoSmall)
+                                    }
+                                    TextButton(
+                                        onClick = { renamingId = null },
+                                        modifier = Modifier.testTag("project_rename_cancel"),
+                                    ) {
+                                        Text("Cancel", style = StudioText.MonoSmall)
+                                    }
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = { onOpen(project.projectId) },
+                                        modifier = Modifier.testTag("project_open"),
+                                    ) {
+                                        Text("Open", style = StudioText.MonoSmall)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            renamingId = project.projectId
+                                            renameText = project.name
+                                        },
+                                        modifier = Modifier.testTag("project_rename"),
+                                    ) {
+                                        Text("Rename", style = StudioText.MonoSmall)
+                                    }
+                                    TextButton(
+                                        onClick = { onDelete(project.projectId) },
+                                        modifier = Modifier.testTag("project_delete"),
+                                    ) {
+                                        Text("Delete", style = StudioText.MonoSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onNewProject, modifier = Modifier.testTag("project_new")) {
+                Text("New Project", style = StudioText.MonoSmall)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = {
+                        showSaveAs = true
+                        saveAsText = currentName
+                    },
+                    modifier = Modifier.testTag("project_save_as"),
+                ) {
+                    Text("Save As", style = StudioText.MonoSmall)
+                }
+                TextButton(onClick = onDismiss, modifier = Modifier.testTag("project_close")) {
+                    Text("Close", style = StudioText.MonoSmall)
+                }
+            }
+        },
+    )
+}
+
+private fun formatProjectDate(timestamp: Long): String {
+    if (timestamp <= 0L) return "unknown date"
+    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(timestamp))
 }
 
 /** Export WAV dialog of the mixer master section. */

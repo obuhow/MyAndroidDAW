@@ -16,6 +16,12 @@ struct MixdownTrackSpec {
     // then starts reading the WAV file from its first sample. Defaults to zero, so existing
     // callers keep the previous behaviour.
     std::size_t startFrame = 0;
+    // Non-destructive trim (Spec 006): the first frame of the WAV file that belongs to
+    // this clip. The frames before it are skipped, the file itself stays untouched.
+    std::size_t trimStartFrames = 0;
+    // Length of the played fragment in frames. Zero means "until the end of the file".
+    // Together with trimStartFrames this realises the timeline trim handles.
+    std::size_t lengthFrames = 0;
 };
 
 struct MixdownResult {

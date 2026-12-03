@@ -85,15 +85,33 @@ object AudioEngineBridge {
     external fun nativeHasOutputStreamError(handle: Long): Boolean
     external fun nativeGetRecordedFrames(handle: Long): Long
 
-    // Spec 005: multitrack clips, realtime mix and offline export.
-    external fun nativeSetTrackClip(
+    // Spec 005/006: multitrack clips, realtime mix and offline export.
+    // A track holds up to 16 clips. The WAV files are decoded on the control thread, the
+    // realtime callback only reads the published PCM.
+    external fun nativeClearTrackClips(handle: Long, trackIndex: Int)
+
+    /** Returns false when the WAV file is missing (the clip slot stays silent). */
+    external fun nativeAddTrackClip(
         handle: Long,
         trackIndex: Int,
-        filePath: String?,
+        clipId: Long,
+        filePath: String,
         startFrame: Long,
         trimStartFrames: Long,
         lengthFrames: Long,
     ): Boolean
+
+    /** Live Move / Trim of an existing clip (no file I/O). */
+    external fun nativeUpdateTrackClip(
+        handle: Long,
+        trackIndex: Int,
+        clipId: Long,
+        startFrame: Long,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ): Boolean
+
+    external fun nativeRemoveTrackClip(handle: Long, trackIndex: Int, clipId: Long): Boolean
 
     external fun nativeSetTrackMixParams(
         handle: Long,
@@ -109,6 +127,8 @@ object AudioEngineBridge {
         handle: Long,
         wavPaths: Array<String>,
         startFrames: LongArray,
+        trimStartFrames: LongArray,
+        lengthFrames: LongArray,
         gains: FloatArray,
         pans: FloatArray,
         muted: BooleanArray,

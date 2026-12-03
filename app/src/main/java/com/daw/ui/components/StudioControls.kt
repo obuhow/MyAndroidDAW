@@ -70,6 +70,43 @@ fun StudioToolButton(
     }
 }
 
+/**
+ * Transport button of the Top Transport Bar (Spec 006).
+ *
+ * The transport is touched most often and with a wet finger, so its buttons are bigger
+ * than the other tool buttons: at least 48 x 44 dp with a 20 sp glyph and 10 dp of free
+ * space around them, so a mistyped tap cannot start a recording by accident.
+ */
+@Composable
+fun StudioTransportButton(
+    label: String,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    accent: Color = StudioColors.TextPrimary,
+) {
+    val background = if (active) accent else StudioColors.SurfaceElevated
+    val foreground = when {
+        !enabled -> StudioColors.TextMuted
+        active -> StudioColors.Canvas
+        else -> StudioColors.TextPrimary
+    }
+    Surface(
+        color = background,
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier
+            .size(width = 52.dp, height = 44.dp)
+            .testTag(testTag)
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(label, style = StudioText.Transport, color = foreground)
+        }
+    }
+}
+
 /** Two-state segment switch (Timeline / Mixer). */
 @Composable
 fun StudioSegmentedSwitch(
@@ -157,6 +194,9 @@ fun StudioLevelMeter(
  * touch-slop threshold every change is consumed, which keeps the surrounding
  * `horizontalScroll` (and the sibling tap detector) from stealing the gesture mid-drag.
  * A double tap (which never crosses the slop threshold) still resets the fader.
+ *
+ * [onDragStart] and [onDragEnd] bracket the whole gesture, so the undo history gets one
+ * step per fader move instead of one step per pixel.
  */
 @Composable
 fun StudioVerticalFader(
@@ -165,10 +205,14 @@ fun StudioVerticalFader(
     onReset: () -> Unit,
     modifier: Modifier = Modifier,
     testTag: String? = null,
+    onDragStart: () -> Unit = {},
+    onDragEnd: () -> Unit = {},
 ) {
     var extentPx by remember { mutableIntStateOf(0) }
     val currentOnChange by rememberUpdatedState(onPositionChange)
     val currentOnReset by rememberUpdatedState(onReset)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
 
     Box(
         modifier = modifier
@@ -190,6 +234,7 @@ fun StudioVerticalFader(
                             val moved = change.position - down.position
                             if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
                                 dragging = true
+                                currentOnDragStart()
                             }
                         }
                         if (dragging) {
@@ -197,6 +242,9 @@ fun StudioVerticalFader(
                             currentOnChange((1f - (change.position.y / extent)).coerceIn(0f, 1f))
                             change.consume()
                         }
+                    }
+                    if (dragging) {
+                        currentOnDragEnd()
                     }
                 }
             }
@@ -238,10 +286,14 @@ fun StudioHorizontalFader(
     onReset: () -> Unit,
     modifier: Modifier = Modifier,
     testTag: String? = null,
+    onDragStart: () -> Unit = {},
+    onDragEnd: () -> Unit = {},
 ) {
     var extentPx by remember { mutableIntStateOf(0) }
     val currentOnChange by rememberUpdatedState(onPositionChange)
     val currentOnReset by rememberUpdatedState(onReset)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
 
     Box(
         modifier = modifier
@@ -263,6 +315,7 @@ fun StudioHorizontalFader(
                             val moved = change.position - down.position
                             if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
                                 dragging = true
+                                currentOnDragStart()
                             }
                         }
                         if (dragging) {
@@ -270,6 +323,9 @@ fun StudioHorizontalFader(
                             currentOnChange((change.position.x / extent).coerceIn(0f, 1f))
                             change.consume()
                         }
+                    }
+                    if (dragging) {
+                        currentOnDragEnd()
                     }
                 }
             }

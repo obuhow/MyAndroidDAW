@@ -1,0 +1,267 @@
+package com.daw.ui.studio
+
+import android.content.Context
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** A project file on disk. */
+data class ProjectFile(
+    val projectId: String,
+    val name: String,
+    val updatedAt: Long,
+    val snapshot: ProjectSnapshot,
+)
+
+/** Row of the project manager list. */
+data class ProjectSummary(
+    val projectId: String,
+    val name: String,
+    val updatedAt: Long,
+    val trackCount: Int,
+)
+
+/**
+ * Project persistence (Spec 006).
+ *
+ * The projects live in `filesDir/projects/<projectId>/project.json` and are written with
+ * the platform JSON parser (`org.json`), so the app does not need an extra dependency.
+ * A project file is written atomically: the JSON goes to a temporary file that is
+ * renamed afterwards, so a crash in the middle of a save cannot destroy the project.
+ */
+class ProjectStore(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val rootDir = File(appContext.filesDir, "projects")
+    private val preferences =
+        appContext.getSharedPreferences("daw_projects", Context.MODE_PRIVATE)
+
+    /**
+     * Serialises the writes.
+     *
+     * The autosave is triggered from several places at once (the end of a gesture, a
+     * mute toggle, `onPause` and `onStop`), and two concurrent writes of the same
+     * project would destroy each other's file.
+     */
+    private val writeLock = Any()
+
+    /** New unique id of a project. */
+    fun newProjectId(): String = UUID.randomUUID().toString()
+
+    /** Id of the project that was open last (null on a fresh install). */
+    fun lastProjectId(): String? = preferences.getString(KEY_LAST_PROJECT, null)
+
+    /** Remembers the project that has to be restored on the next start. */
+    fun setLastProjectId(projectId: String) {
+        preferences.edit().putString(KEY_LAST_PROJECT, projectId).apply()
+    }
+
+    /** All saved projects, newest first. */
+    fun list(): List<ProjectSummary> {
+        val directories = rootDir.listFiles { file -> file.isDirectory } ?: return emptyList()
+        return directories.mapNotNull { directory ->
+            val file = File(directory, PROJECT_FILE_NAME)
+            if (!file.isFile) {
+                return@mapNotNull null
+            }
+            runCatching { parseSummary(file) }.getOrNull()
+        }.sortedByDescending { it.updatedAt }
+    }
+
+    /** Reads a project; a broken or missing file returns null instead of throwing. */
+    fun load(projectId: String): ProjectFile? {
+        val file = File(File(rootDir, projectId), PROJECT_FILE_NAME)
+        if (!file.isFile) return null
+        return runCatching { parseProject(file) }.getOrNull()
+    }
+
+    /** Writes a project; returns false when the file could not be stored. */
+    fun save(
+        projectId: String,
+        name: String,
+        snapshot: ProjectSnapshot,
+        updatedAt: Long = System.currentTimeMillis(),
+    ): Boolean = synchronized(writeLock) {
+        val directory = File(rootDir, projectId)
+        if (!directory.isDirectory && !directory.mkdirs()) {
+            return@synchronized false
+        }
+        val target = File(directory, PROJECT_FILE_NAME)
+        // Every write uses its own temporary file, so two writes can never mix up their
+        // content.
+        val temporary = File(directory, "$PROJECT_FILE_NAME.${System.nanoTime()}.tmp")
+        try {
+            temporary.writeText(serialize(projectId, name, updatedAt, snapshot).toString())
+            moveReplacing(temporary, target)
+            true
+        } catch (error: Exception) {
+            temporary.delete()
+            false
+        }
+    }
+
+    /**
+     * Moves [source] onto [target] and replaces an existing file.
+     *
+     * The atomic move is a rename inside the same directory: the project file is never
+     * half written, and the previous version stays readable until the rename succeeds.
+     */
+    private fun moveReplacing(source: File, target: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (atomicError: Exception) {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    /** Removes a project and its directory. */
+    fun delete(projectId: String) {
+        val directory = File(rootDir, projectId)
+        directory.listFiles()?.forEach { it.delete() }
+        directory.delete()
+        if (lastProjectId() == projectId) {
+            setLastProjectId("")
+        }
+    }
+
+    private fun parseSummary(file: File): ProjectSummary {
+        val json = JSONObject(file.readText())
+        val tracks = json.optJSONArray("tracks") ?: JSONArray()
+        return ProjectSummary(
+            projectId = json.optString("projectId", file.parentFile?.name.orEmpty()),
+            name = json.optString("name", "Untitled"),
+            updatedAt = json.optLong("updatedAt", 0L),
+            trackCount = tracks.length(),
+        )
+    }
+
+    private fun parseProject(file: File): ProjectFile {
+        val json = JSONObject(file.readText())
+        val tracksJson = json.optJSONArray("tracks") ?: JSONArray()
+        val tracks = ArrayList<TrackUi>(tracksJson.length())
+        val clips = ArrayList<ClipUi>()
+        // The clip ids must be unique over the whole project: the timeline addresses the
+        // clips by id, so a per track fallback would break the editing commands.
+        var fallbackClipId = 0
+        for (trackIndex in 0 until tracksJson.length()) {
+            val trackJson = tracksJson.optJSONObject(trackIndex) ?: continue
+            val trackId = trackJson.optInt("id", trackIndex + 1)
+            tracks.add(
+                TrackUi(
+                    id = trackId,
+                    name = trackJson.optString("name", "Track $trackId"),
+                    input = parseInput(trackJson.optString("inputSource", "")),
+                    armed = trackJson.optBoolean("armed", false),
+                    muted = trackJson.optBoolean("muted", false),
+                    solo = trackJson.optBoolean("solo", false),
+                    gainDb = trackJson.optDouble("gain", 0.0).toFloat(),
+                    pan = trackJson.optDouble("pan", 0.0).toFloat(),
+                ),
+            )
+            val clipsJson = trackJson.optJSONArray("clips") ?: JSONArray()
+            for (clipIndex in 0 until clipsJson.length()) {
+                val clipJson = clipsJson.optJSONObject(clipIndex) ?: continue
+                fallbackClipId += 1
+                val clipId = clipJson.optInt("id", fallbackClipId)
+                clips.add(
+                    ClipUi(
+                        id = clipId,
+                        trackId = trackId,
+                        name = clipJson.optString("name", "Clip ${clipIndex + 1}"),
+                        startFrame = clipJson.optLong("startFrame", 0L),
+                        lengthFrames = clipJson.optLong("lengthFrames", 0L),
+                        wavPath = clipJson.optString("wavPath", "").ifBlank { null },
+                        trimStartFrames = clipJson.optLong("trimStartFrames", 0L),
+                        totalFrames = clipJson.optLong("totalFrames", 0L),
+                    ),
+                )
+            }
+        }
+        val signature = json.optJSONObject("timeSignature")
+        return ProjectFile(
+            projectId = json.optString("projectId", file.parentFile?.name.orEmpty()),
+            name = json.optString("name", "Untitled"),
+            updatedAt = json.optLong("updatedAt", 0L),
+            snapshot = ProjectSnapshot(
+                tracks = tracks,
+                clips = clips,
+                bpm = json.optDouble("bpm", 120.0),
+                timeSignature = TimeSignatureUi(
+                    numerator = signature?.optInt("numerator", 4) ?: 4,
+                    denominator = signature?.optInt("denominator", 4) ?: 4,
+                ),
+                masterGainDb = json.optDouble("masterGain", 0.0).toFloat(),
+            ),
+        )
+    }
+
+    private fun serialize(
+        projectId: String,
+        name: String,
+        updatedAt: Long,
+        snapshot: ProjectSnapshot,
+    ): JSONObject {
+        val json = JSONObject()
+        json.put("schemaVersion", SCHEMA_VERSION)
+        json.put("projectId", projectId)
+        json.put("name", name)
+        json.put("updatedAt", updatedAt)
+        json.put("bpm", snapshot.bpm)
+        json.put(
+            "timeSignature",
+            JSONObject()
+                .put("numerator", snapshot.timeSignature.numerator)
+                .put("denominator", snapshot.timeSignature.denominator),
+        )
+        // The master gain is stored in dB, exactly like the fader of the mixer.
+        json.put("masterGain", snapshot.masterGainDb.toDouble())
+
+        val tracksJson = JSONArray()
+        snapshot.tracks.forEach { track ->
+            val trackJson = JSONObject()
+            trackJson.put("id", track.id)
+            trackJson.put("name", track.name)
+            trackJson.put("inputSource", track.input.name)
+            trackJson.put("gain", track.gainDb.toDouble())
+            trackJson.put("pan", track.pan.toDouble())
+            trackJson.put("muted", track.muted)
+            trackJson.put("solo", track.solo)
+            trackJson.put("armed", track.armed)
+
+            val clipsJson = JSONArray()
+            snapshot.clips.filter { it.trackId == track.id }.forEach { clip ->
+                clipsJson.put(
+                    JSONObject()
+                        .put("id", clip.id)
+                        .put("name", clip.name)
+                        .put("wavPath", clip.wavPath.orEmpty())
+                        .put("startFrame", clip.startFrame)
+                        .put("trimStartFrames", clip.trimStartFrames)
+                        .put("lengthFrames", clip.lengthFrames)
+                        .put("totalFrames", clip.totalFrames),
+                )
+            }
+            trackJson.put("clips", clipsJson)
+            tracksJson.put(trackJson)
+        }
+        json.put("tracks", tracksJson)
+        return json
+    }
+
+    private fun parseInput(name: String): TrackInput =
+        TrackInput.entries.firstOrNull { it.name == name } ?: TrackInput.IN_1
+
+    private companion object {
+        const val SCHEMA_VERSION = 1
+        const val PROJECT_FILE_NAME = "project.json"
+        const val KEY_LAST_PROJECT = "last_project_id"
+    }
+}

@@ -393,9 +393,9 @@ void AudioEngine::stopRecordingLocked() {
 
 bool AudioEngine::startPlaybackLocked(const std::string &filePath) {
     // Legacy single-take entry point: load it as the first timeline track. The studio UI
-    // drives the mixer through setTrackClip() and startTransport() instead.
-    clearTrackClipLocked(0);
-    if (!filePath.empty() && !loadTrackClipLocked(0, filePath, 0, 0, 0)) {
+    // drives the mixer through addTrackClip() and startTransport() instead.
+    clearTrackClipsLocked(0);
+    if (!filePath.empty() && !addTrackClipLocked(0, 0, filePath, 0, 0, 0)) {
         return false;
     }
     return startTransportLocked();
@@ -409,6 +409,9 @@ void AudioEngine::stopPlaybackLocked() {
     for (auto &peak : trackPeak_) {
         peak.store(0.0F, std::memory_order_relaxed);
     }
+    // The output stream is closed: no callback reads the clip payloads any more, so the
+    // retired ones can be released.
+    reapRetiredPayloadsLocked();
 }
 
 bool AudioEngine::startTransport() {
@@ -450,8 +453,10 @@ bool AudioEngine::startTransportLocked() {
     }
 
     bool anyLoaded = false;
-    for (const auto &clip : trackClips_) {
-        anyLoaded = anyLoaded || clip.loaded;
+    for (const auto &slots : trackClips_) {
+        for (const auto &slot : slots) {
+            anyLoaded = anyLoaded || (slot.owner != nullptr);
+        }
     }
     playbackActive_.store(anyLoaded, std::memory_order_release);
     return true;
@@ -515,101 +520,221 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
 
 std::int32_t AudioEngine::loadedTrackSampleRateLocked() const noexcept {
     std::uint32_t sampleRate = 0;
-    for (const auto &clip : trackClips_) {
-        if (!clip.loaded) {
-            continue;
-        }
-        if (sampleRate == 0) {
-            sampleRate = clip.sampleRate;
-        } else if (clip.sampleRate != sampleRate) {
-            return 0;
+    for (const auto &slots : trackClips_) {
+        for (const auto &slot : slots) {
+            if (!slot.owner) {
+                continue;
+            }
+            const std::uint32_t clipRate = slot.owner->sampleRate;
+            if (sampleRate == 0) {
+                sampleRate = clipRate;
+            } else if (clipRate != sampleRate) {
+                return 0;
+            }
         }
     }
     return sampleRate == 0 ? kDefaultOutputSampleRate : static_cast<std::int32_t>(sampleRate);
 }
 
-void AudioEngine::clearTrackClipLocked(std::int32_t trackIndex) noexcept {
+void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
         return;
     }
-    auto &clip = trackClips_[static_cast<std::size_t>(trackIndex)];
-    clip.samples.clear();
-    clip.wavPath.clear();
-    clip.sampleRate = 0;
-    clip.channels = 0;
-    clip.totalFrames = 0;
-    clip.startFrame = 0;
-    clip.trimStartFrames = 0;
-    clip.lengthFrames = 0;
-    clip.loaded = false;
+    auto &slots = trackClips_[static_cast<std::size_t>(trackIndex)];
+    for (auto &slot : slots) {
+        if (slot.owner) {
+            // Stop the audio thread from picking the payload up before it is retired.
+            slot.payload.store(nullptr, std::memory_order_seq_cst);
+            retiredPayloads_.push_back(std::move(slot.owner));
+        }
+        slot.startFrame.store(0, std::memory_order_relaxed);
+        slot.trimStartFrames.store(0, std::memory_order_relaxed);
+        slot.lengthFrames.store(0, std::memory_order_relaxed);
+        slot.clipId = 0;
+    }
     trackPeak_[static_cast<std::size_t>(trackIndex)].store(0.0F, std::memory_order_relaxed);
+    reapRetiredPayloadsLocked();
 }
 
-bool AudioEngine::loadTrackClipLocked(std::int32_t trackIndex, const std::string &wavPath,
-                                      std::int64_t startFrame, std::int64_t trimStartFrames,
-                                      std::int64_t lengthFrames) {
-    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks) ||
-        wavPath.empty() || isPlaying_.load(std::memory_order_acquire) ||
-        recordingActive_.load(std::memory_order_acquire)) {
-        return false;
+void AudioEngine::publishClipSlotLocked(TrackClipSlot &slot,
+                                        std::shared_ptr<const ClipPayload> payload,
+                                        std::int64_t startFrame, std::int64_t trimStartFrames,
+                                        std::int64_t lengthFrames) {
+    // The payload pointer is cleared first: from that moment on the audio thread cannot
+    // reach the retired payload any more. The geometry is published before the payload,
+    // so the callback never sees a payload with a stale geometry.
+    slot.payload.store(nullptr, std::memory_order_seq_cst);
+    if (slot.owner) {
+        retiredPayloads_.push_back(std::move(slot.owner));
+    }
+
+    std::int64_t trim = std::max<std::int64_t>(0, trimStartFrames);
+    std::int64_t length = std::max<std::int64_t>(0, lengthFrames);
+    if (payload) {
+        const std::int64_t total = static_cast<std::int64_t>(payload->totalFrames);
+        trim = std::min(trim, total);
+        if (length <= 0) {
+            length = total - trim;
+        }
+        length = std::min(length, total - trim);
+    } else {
+        length = 0;
+    }
+
+    slot.startFrame.store(std::max<std::int64_t>(0, startFrame), std::memory_order_relaxed);
+    slot.trimStartFrames.store(trim, std::memory_order_relaxed);
+    slot.lengthFrames.store(length, std::memory_order_relaxed);
+
+    slot.owner = std::move(payload);
+    slot.payload.store(slot.owner.get(), std::memory_order_seq_cst);
+}
+
+std::shared_ptr<const AudioEngine::ClipPayload>
+AudioEngine::loadClipPayloadLocked(const std::string &wavPath) {
+    if (wavPath.empty()) {
+        return {};
+    }
+
+    // A split clip reuses the PCM of its source file: the cache turns the second half
+    // into a metadata-only operation (no disk access, no second copy of the audio).
+    for (const auto &entry : payloadCache_) {
+        if (entry.first == wavPath) {
+            return entry.second;
+        }
     }
 
     dsp::WavReader reader;
     if (!reader.open(wavPath) || (reader.channels() != 1 && reader.channels() != 2) ||
         reader.sampleRate() == 0 || reader.totalFrames() == 0) {
-        return false;
+        return {};
     }
 
     const std::size_t channels = reader.channels();
     const std::size_t totalFrames = reader.totalFrames();
-    const std::uint32_t sampleRate = reader.sampleRate();
-    std::vector<float> samples(totalFrames * channels);
-    const std::size_t framesRead = reader.readFrames(samples.data(), totalFrames);
+    auto payload = std::make_shared<ClipPayload>();
+    payload->sampleRate = reader.sampleRate();
+    payload->channels = static_cast<std::uint16_t>(channels);
+    payload->totalFrames = totalFrames;
+    payload->samples.resize(totalFrames * channels);
+    const std::size_t framesRead = reader.readFrames(payload->samples.data(), totalFrames);
     reader.close();
     if (framesRead != totalFrames) {
-        return false;
+        return {};
     }
 
-    const std::size_t trim = static_cast<std::size_t>(std::max<std::int64_t>(0, trimStartFrames));
-    if (trim >= totalFrames) {
-        return false;
+    payloadCache_.emplace_back(wavPath, payload);
+    payloadCacheBytes_ += payload->byteSize();
+    while (payloadCache_.size() > 1 && payloadCacheBytes_ > kPayloadCacheBytes) {
+        payloadCacheBytes_ -= payloadCache_.front().second->byteSize();
+        payloadCache_.erase(payloadCache_.begin());
     }
-    const std::size_t available = totalFrames - trim;
-    const std::size_t requested =
-        lengthFrames > 0 ? static_cast<std::size_t>(lengthFrames) : available;
-    const std::size_t length = std::min(requested, available);
-
-    auto &clip = trackClips_[static_cast<std::size_t>(trackIndex)];
-    clip.samples = std::move(samples);
-    clip.wavPath = wavPath;
-    clip.sampleRate = sampleRate;
-    clip.channels = static_cast<std::uint16_t>(channels);
-    clip.totalFrames = totalFrames;
-    clip.startFrame = static_cast<std::size_t>(std::max<std::int64_t>(0, startFrame));
-    clip.trimStartFrames = trim;
-    clip.lengthFrames = length;
-    clip.loaded = length > 0;
-    return clip.loaded;
+    return payload;
 }
 
-bool AudioEngine::setTrackClip(std::int32_t trackIndex, const std::string &wavPath,
-                               std::int64_t startFrame, std::int64_t trimStartFrames,
-                               std::int64_t lengthFrames) {
-    std::lock_guard<std::mutex> lock(controlMutex_);
-    if (isPlaying_.load(std::memory_order_acquire) ||
-        recordingActive_.load(std::memory_order_acquire)) {
-        return false;
+void AudioEngine::reapRetiredPayloadsLocked() noexcept {
+    // The payloads are freed only while no callback reads them. A callback announces
+    // itself with audioReaders_, so a non-zero counter means "keep the payload alive".
+    if (audioReaders_.load(std::memory_order_seq_cst) != 0) {
+        return;
     }
-    if (wavPath.empty()) {
-        clearTrackClipLocked(trackIndex);
-        return true;
-    }
-    return loadTrackClipLocked(trackIndex, wavPath, startFrame, trimStartFrames, lengthFrames);
+    retiredPayloads_.clear();
 }
 
-void AudioEngine::clearTrackClip(std::int32_t trackIndex) {
+bool AudioEngine::addTrackClipLocked(std::int32_t trackIndex, std::int64_t clipId,
+                                     const std::string &wavPath, std::int64_t startFrame,
+                                     std::int64_t trimStartFrames, std::int64_t lengthFrames) {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return false;
+    }
+    auto &slots = trackClips_[static_cast<std::size_t>(trackIndex)];
+
+    // A clip id that is already loaded keeps its slot, so a clip never changes its
+    // identity when the timeline is re-synchronised.
+    std::size_t freeIndex = slots.size();
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+        if (slots[index].owner && slots[index].clipId == clipId) {
+            freeIndex = index;
+            break;
+        }
+        if (!slots[index].owner && freeIndex == slots.size()) {
+            freeIndex = index;
+        }
+    }
+    if (freeIndex == slots.size()) {
+        return false;
+    }
+
+    // The WAV is decoded here, on the control thread - never inside the audio callback.
+    auto payload = loadClipPayloadLocked(wavPath);
+    publishClipSlotLocked(slots[freeIndex], payload, startFrame, trimStartFrames, lengthFrames);
+    slots[freeIndex].clipId = clipId;
+    reapRetiredPayloadsLocked();
+    return payload != nullptr;
+}
+
+void AudioEngine::clearTrackClips(std::int32_t trackIndex) {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    clearTrackClipLocked(trackIndex);
+    clearTrackClipsLocked(trackIndex);
+}
+
+bool AudioEngine::addTrackClip(std::int32_t trackIndex, std::int64_t clipId,
+                               const std::string &wavPath, std::int64_t startFrame,
+                               std::int64_t trimStartFrames, std::int64_t lengthFrames) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return addTrackClipLocked(trackIndex, clipId, wavPath, startFrame, trimStartFrames,
+                              lengthFrames);
+}
+
+AudioEngine::TrackClipSlot *AudioEngine::findClipSlotLocked(std::int32_t trackIndex,
+                                                            std::int64_t clipId) noexcept {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return nullptr;
+    }
+    auto &slots = trackClips_[static_cast<std::size_t>(trackIndex)];
+    for (auto &slot : slots) {
+        if (slot.owner && slot.clipId == clipId) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+bool AudioEngine::updateTrackClip(std::int32_t trackIndex, std::int64_t clipId,
+                                  std::int64_t startFrame, std::int64_t trimStartFrames,
+                                  std::int64_t lengthFrames) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    auto *slot = findClipSlotLocked(trackIndex, clipId);
+    if (slot == nullptr) {
+        return false;
+    }
+
+    const std::int64_t total = static_cast<std::int64_t>(slot->owner->totalFrames);
+    std::int64_t trim = std::clamp<std::int64_t>(trimStartFrames, 0, total);
+    std::int64_t length = lengthFrames > 0 ? lengthFrames : (total - trim);
+    length = std::clamp<std::int64_t>(length, 0, total - trim);
+
+    // Live Move / Trim: the geometry is atomic, so the audio thread picks the new
+    // position up without restarting the transport.
+    slot->startFrame.store(std::max<std::int64_t>(0, startFrame), std::memory_order_relaxed);
+    slot->trimStartFrames.store(trim, std::memory_order_relaxed);
+    slot->lengthFrames.store(length, std::memory_order_relaxed);
+    return true;
+}
+
+bool AudioEngine::removeTrackClip(std::int32_t trackIndex, std::int64_t clipId) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    auto *slot = findClipSlotLocked(trackIndex, clipId);
+    if (slot == nullptr) {
+        return false;
+    }
+    slot->payload.store(nullptr, std::memory_order_seq_cst);
+    retiredPayloads_.push_back(std::move(slot->owner));
+    slot->clipId = 0;
+    slot->startFrame.store(0, std::memory_order_relaxed);
+    slot->trimStartFrames.store(0, std::memory_order_relaxed);
+    slot->lengthFrames.store(0, std::memory_order_relaxed);
+    reapRetiredPayloadsLocked();
+    return true;
 }
 
 void AudioEngine::setTrackMixParams(std::int32_t trackIndex, float gain, float pan, bool muted,
@@ -863,6 +988,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
     std::int64_t currentPlayhead = playheadFrames_.load(std::memory_order_relaxed);
     std::size_t offset = 0;
+    // The audio thread announces that it reads the clip payloads. The counter and the
+    // payload pointers use seq_cst, so the control thread either sees a running callback
+    // (and keeps the retired payload alive) or the callback sees the cleared slot pointer
+    // (and never touches the freed payload).
+    audioReaders_.fetch_add(1, std::memory_order_seq_cst);
     while (offset < totalFrames) {
         const std::size_t chunkFrames = std::min(kMaxCallbackFrames, totalFrames - offset);
         float *chunkOutput = output + offset * 2;
@@ -873,37 +1003,78 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             if (recording && static_cast<std::int32_t>(track) == recordingTrack) {
                 continue;
             }
-            const auto &clip = trackClips_[track];
-            if (!clip.loaded || clip.channels == 0 || clip.lengthFrames == 0) {
-                continue;
-            }
+            const auto &slots = trackClips_[track];
 
-            const auto clipStart = static_cast<std::int64_t>(clip.startFrame);
-            const auto clipEnd = clipStart + static_cast<std::int64_t>(clip.lengthFrames);
-            if (clipEnd <= currentPlayhead || clipStart >= blockEnd) {
+            // Cheap pre-scan: a track without an overlapping clip is not mixed at all.
+            bool hasOverlap = false;
+            for (const auto &slot : slots) {
+                if (slot.payload.load(std::memory_order_seq_cst) == nullptr) {
+                    continue;
+                }
+                const std::int64_t clipStart = slot.startFrame.load(std::memory_order_relaxed);
+                const std::int64_t clipLength = slot.lengthFrames.load(std::memory_order_relaxed);
+                if (clipLength <= 0) {
+                    continue;
+                }
+                if (clipStart + clipLength <= currentPlayhead || clipStart >= blockEnd) {
+                    continue;
+                }
+                hasOverlap = true;
+                break;
+            }
+            if (!hasOverlap) {
                 continue;
             }
 
             auto &scratch = trackScratch_[track];
             std::fill_n(scratch.data(), chunkFrames * 2, 0.0F);
 
-            const std::int64_t overlapStart = std::max(currentPlayhead, clipStart);
-            const std::int64_t overlapEnd = std::min(blockEnd, clipEnd);
-            const std::size_t destFrame = static_cast<std::size_t>(overlapStart - currentPlayhead);
-            const std::size_t sourceFrame =
-                clip.trimStartFrames + static_cast<std::size_t>(overlapStart - clipStart);
-            const std::size_t framesToCopy = static_cast<std::size_t>(overlapEnd - overlapStart);
-
-            if (clip.channels == 1) {
-                for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
-                    scratch[(destFrame + frame) * 2] = clip.samples[sourceFrame + frame];
-                    scratch[(destFrame + frame) * 2 + 1] = clip.samples[sourceFrame + frame];
+            // Every clip of the track is summed into the same stereo scratch buffer.
+            for (const auto &slot : slots) {
+                const ClipPayload *payload = slot.payload.load(std::memory_order_seq_cst);
+                if (payload == nullptr || payload->channels == 0) {
+                    continue;
                 }
-            } else {
-                for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
-                    scratch[(destFrame + frame) * 2] = clip.samples[(sourceFrame + frame) * 2];
-                    scratch[(destFrame + frame) * 2 + 1] =
-                        clip.samples[(sourceFrame + frame) * 2 + 1];
+                const std::int64_t clipStart = slot.startFrame.load(std::memory_order_relaxed);
+                const std::int64_t clipLength = slot.lengthFrames.load(std::memory_order_relaxed);
+                if (clipLength <= 0) {
+                    continue;
+                }
+                const std::int64_t clipEnd = clipStart + clipLength;
+                if (clipEnd <= currentPlayhead || clipStart >= blockEnd) {
+                    continue;
+                }
+
+                const std::int64_t trim = slot.trimStartFrames.load(std::memory_order_relaxed);
+                const std::int64_t overlapStart = std::max(currentPlayhead, clipStart);
+                const std::int64_t overlapEnd = std::min(blockEnd, clipEnd);
+                const std::size_t destFrame =
+                    static_cast<std::size_t>(overlapStart - currentPlayhead);
+                const std::size_t sourceFrame =
+                    static_cast<std::size_t>(trim + (overlapStart - clipStart));
+                if (sourceFrame >= payload->totalFrames) {
+                    continue;
+                }
+                const std::size_t framesToCopy =
+                    std::min(static_cast<std::size_t>(overlapEnd - overlapStart),
+                             payload->totalFrames - sourceFrame);
+                if (framesToCopy == 0) {
+                    continue;
+                }
+
+                if (payload->channels == 1) {
+                    for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
+                        const float sample = payload->samples[sourceFrame + frame];
+                        scratch[(destFrame + frame) * 2] += sample;
+                        scratch[(destFrame + frame) * 2 + 1] += sample;
+                    }
+                } else {
+                    for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
+                        scratch[(destFrame + frame) * 2] +=
+                            payload->samples[(sourceFrame + frame) * 2];
+                        scratch[(destFrame + frame) * 2 + 1] +=
+                            payload->samples[(sourceFrame + frame) * 2 + 1];
+                    }
                 }
             }
 
@@ -916,19 +1087,13 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             if (trackIsAudible(params, anySolo) && params.gain > 0.0F) {
                 const auto [panLeft, panRight] = panGains(params.pan);
                 float trackPeak = peaks[track];
-                if (clip.channels == 1) {
-                    for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
-                        const float sample = scratch[frame * 2];
-                        trackPeak = std::max(trackPeak, std::abs(sample) * params.gain * panLeft);
-                        trackPeak = std::max(trackPeak, std::abs(sample) * params.gain * panRight);
-                    }
-                } else {
-                    for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
-                        trackPeak = std::max(trackPeak,
-                                             std::abs(scratch[frame * 2]) * params.gain * panLeft);
-                        trackPeak = std::max(trackPeak, std::abs(scratch[frame * 2 + 1]) *
-                                                            params.gain * panRight);
-                    }
+                // The scratch buffer is always stereo-interleaved (mono clips were
+                // duplicated into L/R above), so the peak meter reads L and R separately.
+                for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
+                    trackPeak =
+                        std::max(trackPeak, std::abs(scratch[frame * 2]) * params.gain * panLeft);
+                    trackPeak = std::max(trackPeak,
+                                         std::abs(scratch[frame * 2 + 1]) * params.gain * panRight);
                 }
                 peaks[track] = trackPeak;
             }
@@ -976,6 +1141,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     }
     masterPeakLeft_.store(peakLeft, std::memory_order_relaxed);
     masterPeakRight_.store(peakRight, std::memory_order_relaxed);
+
+    // 6. The audio thread does not read the clip payloads any more: the control thread
+    //    may free the retired ones now.
+    audioReaders_.fetch_sub(1, std::memory_order_seq_cst);
     return oboe::DataCallbackResult::Continue;
 }
 

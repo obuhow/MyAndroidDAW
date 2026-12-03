@@ -37,6 +37,9 @@ private const val StripWidthDp = 112
 /**
  * Mixer screen (docs/UI_DESIGN.md, section 5): horizontally scrollable channel strips and
  * the pinned master section on the right.
+ *
+ * [onMixEditStart] and [onMixEditEnd] bracket a continuous fader or pan drag, so the
+ * undo history records one step per gesture instead of one step per pixel.
  */
 @Composable
 fun MixerScreen(
@@ -46,6 +49,8 @@ fun MixerScreen(
     masterGainDb: Float,
     onMasterGainChange: (Float) -> Unit,
     onExportWav: () -> Unit,
+    onMixEditStart: () -> Unit = {},
+    onMixEditEnd: () -> Unit = {},
     onTrackInputChange: (Int, TrackInput) -> Unit,
     onToggleArm: (Int) -> Unit,
     onToggleMute: (Int) -> Unit,
@@ -71,6 +76,8 @@ fun MixerScreen(
                     onToggleSolo = { onToggleSolo(track.id) },
                     onGainChange = { onTrackGainChange(track.id, it) },
                     onPanChange = { onTrackPanChange(track.id, it) },
+                    onMixEditStart = onMixEditStart,
+                    onMixEditEnd = onMixEditEnd,
                 )
             }
         }
@@ -81,6 +88,8 @@ fun MixerScreen(
             gainDb = masterGainDb,
             onGainChange = onMasterGainChange,
             onExportWav = onExportWav,
+            onMixEditStart = onMixEditStart,
+            onMixEditEnd = onMixEditEnd,
         )
     }
 }
@@ -94,6 +103,8 @@ private fun ChannelStrip(
     onToggleSolo: () -> Unit,
     onGainChange: (Float) -> Unit,
     onPanChange: (Float) -> Unit,
+    onMixEditStart: () -> Unit,
+    onMixEditEnd: () -> Unit,
 ) {
     Surface(
         color = StudioColors.Surface,
@@ -130,6 +141,8 @@ private fun ChannelStrip(
                     .fillMaxWidth()
                     .height(24.dp),
                 testTag = "mixer_pan_${track.id}",
+                onDragStart = onMixEditStart,
+                onDragEnd = onMixEditEnd,
             )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -171,6 +184,8 @@ private fun ChannelStrip(
                         .weight(1f)
                         .fillMaxHeight(),
                     testTag = "mixer_fader_${track.id}",
+                    onDragStart = onMixEditStart,
+                    onDragEnd = onMixEditEnd,
                 )
                 StudioLevelMeter(
                     level = track.level,
@@ -197,6 +212,8 @@ private fun MasterSection(
     gainDb: Float,
     onGainChange: (Float) -> Unit,
     onExportWav: () -> Unit,
+    onMixEditStart: () -> Unit,
+    onMixEditEnd: () -> Unit,
 ) {
     Surface(
         color = StudioColors.Surface,
@@ -255,6 +272,8 @@ private fun MasterSection(
                         .width(28.dp)
                         .fillMaxHeight(),
                     testTag = "master_fader",
+                    onDragStart = onMixEditStart,
+                    onDragEnd = onMixEditEnd,
                 )
             }
             Text(

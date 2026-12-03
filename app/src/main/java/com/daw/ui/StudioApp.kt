@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,34 +37,54 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daw.BuildConfig
 import com.daw.audio.InputSource
 import com.daw.ui.components.BpmDialog
 import com.daw.ui.components.DiagnosticsSheet
 import com.daw.ui.components.ExportWavDialog
+import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
 import com.daw.ui.screens.MixerScreen
 import com.daw.ui.screens.TimelineScreen
 import com.daw.ui.studio.ClipUi
 import com.daw.ui.studio.MAX_TRACKS
+import com.daw.ui.studio.ProjectSnapshot
+import com.daw.ui.studio.ProjectStore
+import com.daw.ui.studio.ProjectSummary
 import com.daw.ui.studio.StudioSession
 import com.daw.ui.studio.StudioTab
 import com.daw.ui.studio.TrackInput
 import com.daw.ui.studio.TrackUi
+import com.daw.ui.studio.UndoRedoManager
 import com.daw.ui.studio.UsbStatusUi
 import com.daw.ui.studio.parseStreamTelemetry
-import com.daw.ui.studio.slicePeaks
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import java.util.Locale
 import kotlin.math.log10
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Autosave request of the studio shell. */
+private data class ProjectSaveRequest(
+    val projectId: String,
+    val name: String,
+    val snapshot: ProjectSnapshot,
+)
 
 /**
  * Studio shell of the app: the Top Transport Bar, the Timeline / Mixer screens and the
  * Audio & USB Diagnostics sheet (docs/UI_DESIGN.md).
+ *
+ * Spec 006 adds the timeline editing (Move, Trim, Split, pinch to zoom), the undo
+ * history and the JSON project files to the shell.
  */
 @Composable
 fun StudioApp() {
@@ -71,6 +92,8 @@ fun StudioApp() {
     val scope = rememberCoroutineScope()
     val session = remember { StudioSession(context) }
     val snapshot = session.snapshot
+    val projectStore = remember { ProjectStore(context) }
+    val undoRedo = remember { UndoRedoManager<ProjectSnapshot>(UndoRedoManager.DEFAULT_MAX_STEPS) }
 
     var selectedTab by remember { mutableStateOf(StudioTab.TIMELINE) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
@@ -80,11 +103,33 @@ fun StudioApp() {
     var exportResultText by remember { mutableStateOf<String?>(null) }
     var snapEnabled by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<Int?>(null) }
-    var nextClipId by remember { mutableIntStateOf(1) }
+    var zoomDpPerBeat by remember { mutableFloatStateOf(24f) }
     var tracks by remember {
         mutableStateOf(listOf(TrackUi(id = 1, name = "Track 1", armed = true)))
     }
     var clips by remember { mutableStateOf(emptyList<ClipUi>()) }
+    // Bumped after every history change, so the Undo / Redo buttons follow the stack.
+    var historyState by remember { mutableIntStateOf(0) }
+    val canUndo = remember(historyState) { undoRedo.canUndo }
+    val canRedo = remember(historyState) { undoRedo.canRedo }
+    var projectId by remember { mutableStateOf(projectStore.newProjectId()) }
+    var projectName by remember { mutableStateOf("Untitled") }
+    var projectsDialogOpen by remember { mutableStateOf(false) }
+    var projectList by remember { mutableStateOf(emptyList<ProjectSummary>()) }
+    var pendingTempoSnapshot by remember { mutableStateOf<ProjectSnapshot?>(null) }
+    val saveRequests = remember { Channel<ProjectSaveRequest>(Channel.CONFLATED) }
+
+    // The autosave writer: the requests are processed one by one on the IO dispatcher.
+    LaunchedEffect(saveRequests) {
+        for (request in saveRequests) {
+            withContext(Dispatchers.IO) {
+                projectStore.save(request.projectId, request.name, request.snapshot)
+                projectStore.setLastProjectId(request.projectId)
+            }
+        }
+    }
+
+    val nextClipId = (clips.maxOfOrNull { it.id } ?: 0) + 1
 
     var hasPermission by remember {
         mutableStateOf(
@@ -138,6 +183,123 @@ fun StudioApp() {
         }
     }
 
+    // --- Project helpers ---------------------------------------------------------------
+
+    /** Immutable snapshot of the whole project (undo history and JSON files). */
+    fun currentSnapshot(): ProjectSnapshot = ProjectSnapshot(
+        tracks = tracks,
+        clips = clips,
+        bpm = session.bpm,
+        timeSignature = session.timeSignature,
+        masterGainDb = session.masterGainDb,
+    )
+
+    /** Records the state before an action, so the action can be undone. */
+    fun pushUndoStep() {
+        undoRedo.push(currentSnapshot())
+        historyState += 1
+    }
+
+    /** Writes the project to its JSON file (background dispatcher). */
+    fun persistProject() {
+        // The request channel is conflated: only the newest snapshot is written, and the
+        // writes happen one after another, so a slow save can never overwrite a newer
+        // state with an older one.
+        saveRequests.trySend(
+            ProjectSaveRequest(projectId, projectName, currentSnapshot()),
+        )
+    }
+
+    /** Applies a snapshot from the undo history to the UI and to the engine. */
+    fun applySnapshot(state: ProjectSnapshot) {
+        tracks = state.tracks
+        clips = state.clips
+        session.updateBpm(state.bpm)
+        session.updateTimeSignature(
+            state.timeSignature.numerator,
+            state.timeSignature.denominator,
+        )
+        session.updateMasterGainDb(state.masterGainDb)
+        scope.launch { session.syncTracks(state.tracks, state.clips) }
+    }
+
+    fun undo() {
+        val restored = undoRedo.undo(currentSnapshot()) ?: return
+        historyState += 1
+        applySnapshot(restored)
+        persistProject()
+        session.updateStatus("Undo")
+    }
+
+    fun redo() {
+        val restored = undoRedo.redo(currentSnapshot()) ?: return
+        historyState += 1
+        applySnapshot(restored)
+        persistProject()
+        session.updateStatus("Redo")
+    }
+
+    /** Refreshes the list of the saved projects. */
+    fun refreshProjectList() {
+        scope.launch(Dispatchers.IO) {
+            projectList = projectStore.list()
+        }
+    }
+
+    /** Opens a saved project and restores its clips into the engine. */
+    fun openProject(id: String) {
+        scope.launch {
+            val file = withContext(Dispatchers.IO) { projectStore.load(id) }
+            if (file == null) {
+                session.updateStatus("The project file could not be read")
+                return@launch
+            }
+            projectId = file.projectId
+            projectName = file.name
+            tracks = file.snapshot.tracks.ifEmpty {
+                listOf(TrackUi(id = 1, name = "Track 1", armed = true))
+            }
+            clips = file.snapshot.clips
+            undoRedo.clear()
+            historyState += 1
+            selectedClipId = null
+            session.updateBpm(file.snapshot.bpm)
+            session.updateTimeSignature(
+                file.snapshot.timeSignature.numerator,
+                file.snapshot.timeSignature.denominator,
+            )
+            session.updateMasterGainDb(file.snapshot.masterGainDb)
+            // The waveform envelopes are recalculated on the IO dispatcher.
+            val peaks = withContext(Dispatchers.IO) {
+                file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
+            }
+            clips = clips.map { clip -> clip.copy(waveformPeaks = peaks[clip.id].orEmpty()) }
+            session.syncTracks(tracks, clips)
+            projectStore.setLastProjectId(projectId)
+            session.updateStatus("Project opened: ${file.name}")
+            projectsDialogOpen = false
+        }
+    }
+
+    // Cold start: the last active project is restored automatically.
+    LaunchedEffect(Unit) {
+        val lastId = projectStore.lastProjectId()
+        if (lastId.isNullOrBlank()) return@LaunchedEffect
+        openProject(lastId)
+    }
+
+    // The current project is saved when the app goes to the background.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_PAUSE) {
+                persistProject()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // Keep the live waveform on the armed track while recording, finalize the clip with
     // the exact WAV envelope when the take stops, and drop the clip of a failed take.
     LaunchedEffect(
@@ -164,13 +326,14 @@ fun StudioApp() {
         }
         val existing = clips.firstOrNull { it.wavPath == take.wavPath }
         if (existing == null) {
-            // A fresh take replaces the previous clip of the same track.
+            // A fresh take replaces the previous clips of the same track.
             clips = clips.filterNot { it.trackId == take.trackId } + ClipUi(
-                id = nextClipId++,
+                id = nextClipId,
                 trackId = take.trackId,
                 name = "Take · Track ${take.trackId}",
                 startFrame = take.startFrame,
                 lengthFrames = length,
+                totalFrames = length,
                 waveformPeaks = peaks,
                 wavPath = take.wavPath,
             )
@@ -179,6 +342,7 @@ fun StudioApp() {
                 if (clip.wavPath == take.wavPath) {
                     clip.copy(
                         lengthFrames = length,
+                        totalFrames = length,
                         waveformPeaks = peaks.ifEmpty { clip.waveformPeaks },
                     )
                 } else {
@@ -206,8 +370,89 @@ fun StudioApp() {
             session.updateStatus("Track limit reached: $MAX_TRACKS tracks")
             return
         }
+        pushUndoStep()
         val nextId = (tracks.maxOfOrNull { it.id } ?: 0) + 1
         tracks = tracks + TrackUi(id = nextId, name = "Track $nextId")
+        persistProject()
+    }
+
+    /** Live Move / Trim of a clip: one undo step for the whole gesture. */
+    fun applyClipGeometry(
+        clipId: Int,
+        startFrame: Long,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ) {
+        val current = clips.firstOrNull { it.id == clipId } ?: return
+        if (current.startFrame == startFrame &&
+            current.trimStartFrames == trimStartFrames &&
+            current.lengthFrames == lengthFrames
+        ) {
+            return
+        }
+        pushUndoStep()
+        val updated = current.copy(
+            startFrame = startFrame,
+            trimStartFrames = trimStartFrames,
+            lengthFrames = lengthFrames,
+        )
+        clips = clips.map { if (it.id == clipId) updated else it }
+        scope.launch {
+            session.updateTrackClipGeometry(updated.trackId, updated)
+        }
+        persistProject()
+    }
+
+    /** Splits the selected clip at the playhead. */
+    fun splitSelectedClip() {
+        val clip = clips.firstOrNull { it.id == selectedClipId }
+        val playhead = snapshot.playheadFrames
+        if (clip == null) {
+            session.updateStatus("Select a clip before splitting")
+            return
+        }
+        if (playhead <= clip.startFrame || playhead >= clip.startFrame + clip.lengthFrames) {
+            session.updateStatus("Split needs the playhead inside the selected clip")
+            return
+        }
+        pushUndoStep()
+        val leftFrames = playhead - clip.startFrame
+        val rightFrames = clip.lengthFrames - leftFrames
+        val left = clip.copy(lengthFrames = leftFrames)
+        val right = clip.copy(
+            id = nextClipId,
+            startFrame = playhead,
+            lengthFrames = rightFrames,
+            trimStartFrames = clip.trimStartFrames + leftFrames,
+        )
+        val index = clips.indexOfFirst { it.id == clip.id }
+        val updated = clips.toMutableList()
+        updated[index] = left
+        updated.add(index + 1, right)
+        clips = updated
+        selectedClipId = right.id
+        scope.launch {
+            session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+        }
+        persistProject()
+        session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
+    }
+
+    /** Deletes the selected clip. */
+    fun deleteSelectedClip() {
+        val clip = clips.firstOrNull { it.id == selectedClipId }
+        if (clip == null) {
+            session.updateStatus("Select a clip before deleting")
+            return
+        }
+        pushUndoStep()
+        clips = clips.filterNot { it.id == clip.id }
+        selectedClipId = null
+        scope.launch {
+            session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+        }
+        persistProject()
+        session.updateStatus("Clip deleted")
     }
 
     val usbStatus = remember(snapshot, session.availableInputs, session.selectedDeviceId) {
@@ -266,21 +511,27 @@ fun StudioApp() {
                                     it.wavPath == finished.wavPath
                                 }?.copy(
                                     lengthFrames = finished.lengthFrames,
+                                    totalFrames = finished.lengthFrames,
                                     waveformPeaks = session.takeWaveformPeaks,
                                 ) ?: ClipUi(
-                                    id = nextClipId++,
+                                    id = nextClipId,
                                     trackId = finished.trackId,
                                     name = "Take · Track ${finished.trackId}",
                                     startFrame = finished.startFrame,
                                     lengthFrames = finished.lengthFrames,
+                                    totalFrames = finished.lengthFrames,
                                     waveformPeaks = session.takeWaveformPeaks,
                                     wavPath = finished.wavPath,
                                 )
                                 clips = clips.filterNot {
                                     it.trackId == finished.trackId
                                 } + clip
-                                session.syncTrackClip(finished.trackId, clip)
+                                session.syncTrackClips(
+                                    finished.trackId,
+                                    clips.filter { it.trackId == finished.trackId },
+                                )
                                 selectedClipId = clip.id
+                                persistProject()
                             }
                         } else {
                             // Radio Arm: exactly one target. If the user cleared every
@@ -295,6 +546,7 @@ fun StudioApp() {
                                 it.copy(armed = it.id == target.id)
                             }
                             selectedClipId = null
+                            pushUndoStep()
                             session.syncTracks(tracks, clips)
                             session.startRecording(
                                 target.id,
@@ -304,10 +556,19 @@ fun StudioApp() {
                         }
                     }
                 },
-                onBpmClick = { bpmDialogOpen = true },
+                onBpmClick = {
+                    // The tempo dialog is one continuous gesture: the snapshot is taken
+                    // when it opens and becomes an undo step when it closes.
+                    pendingTempoSnapshot = currentSnapshot()
+                    bpmDialogOpen = true
+                },
                 onMetronomeToggle = { session.updateMetronomeEnabled(it) },
                 onTabSelected = { selectedTab = it },
                 onUsbStatusClick = { diagnosticsOpen = true },
+                onProjectsClick = {
+                    refreshProjectList()
+                    projectsDialogOpen = true
+                },
             )
 
             Box(
@@ -325,64 +586,42 @@ fun StudioApp() {
                         sampleRate = usbStatus.sampleRate,
                         timeSignature = session.timeSignature,
                         snapEnabled = snapEnabled,
+                        zoomDpPerBeat = zoomDpPerBeat,
+                        canUndo = canUndo,
+                        canRedo = canRedo,
                         onToggleSnap = { snapEnabled = !snapEnabled },
-                        onSplit = {
-                            val clip = clips.firstOrNull { it.id == selectedClipId }
-                            val playhead = snapshot.playheadFrames
-                            if (clip == null) {
-                                session.updateStatus("Select a clip before splitting")
-                            } else if (playhead <= clip.startFrame ||
-                                playhead >= clip.startFrame + clip.lengthFrames
-                            ) {
-                                session.updateStatus(
-                                    "Split needs the playhead inside the selected clip",
-                                )
-                            } else {
-                                val totalFrames = clip.lengthFrames
-                                val leftFrames = playhead - clip.startFrame
-                                val rightFrames = totalFrames - leftFrames
-                                val leftRatio = leftFrames.toFloat() / totalFrames.toFloat()
-                                // Both halves keep the peaks of their own part of the take.
-                                val left = clip.copy(
-                                    lengthFrames = leftFrames,
-                                    waveformPeaks = clip.waveformPeaks.slicePeaks(0f, leftRatio),
-                                )
-                                val right = clip.copy(
-                                    id = nextClipId++,
-                                    startFrame = playhead,
-                                    lengthFrames = rightFrames,
-                                    waveformPeaks = clip.waveformPeaks.slicePeaks(leftRatio, 1f),
-                                    trimStartFrames = clip.trimStartFrames + leftFrames,
-                                )
-                                clips = clips.filterNot { it.id == clip.id } + left + right
-                                selectedClipId = right.id
-                                session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
-                            }
-                        },
-                        onDelete = {
-                            val clip = clips.firstOrNull { it.id == selectedClipId }
-                            if (clip == null) {
-                                session.updateStatus("Select a clip before deleting")
-                            } else {
-                                clips = clips.filterNot { it.id == clip.id }
-                                selectedClipId = null
-                                session.updateStatus("Clip deleted")
-                            }
-                        },
+                        onSplit = { splitSelectedClip() },
+                        onDelete = { deleteSelectedClip() },
+                        onUndo = { undo() },
+                        onRedo = { redo() },
                         onSelectClip = { selectedClipId = it },
+                        onClipGeometryChanged = { clipId, start, trim, length ->
+                            applyClipGeometry(clipId, start, trim, length)
+                        },
+                        onZoomChange = { zoomDpPerBeat = it },
                         onAddTrack = { addTrack() },
                         onTrackInputChange = { trackId, input ->
+                            pushUndoStep()
                             updateTrack(trackId) { it.copy(input = input) }
                             if (trackId == tracks.firstOrNull { it.armed }?.id) {
                                 session.selectedSource = input.toInputSource()
                             }
+                            persistProject()
                         },
-                        onToggleArm = { trackId -> selectArmedTrack(trackId) },
+                        onToggleArm = { trackId ->
+                            pushUndoStep()
+                            selectArmedTrack(trackId)
+                            persistProject()
+                        },
                         onToggleMute = { trackId ->
+                            pushUndoStep()
                             updateTrack(trackId) { it.copy(muted = !it.muted) }
+                            persistProject()
                         },
                         onToggleSolo = { trackId ->
+                            pushUndoStep()
                             updateTrack(trackId) { it.copy(solo = !it.solo) }
+                            persistProject()
                         },
                     )
 
@@ -396,18 +635,30 @@ fun StudioApp() {
                             exportResultText = null
                             exportDialogOpen = true
                         },
+                        onMixEditStart = { pushUndoStep() },
+                        onMixEditEnd = { persistProject() },
                         onTrackInputChange = { trackId, input ->
+                            pushUndoStep()
                             updateTrack(trackId) { it.copy(input = input) }
                             if (trackId == tracks.firstOrNull { it.armed }?.id) {
                                 session.selectedSource = input.toInputSource()
                             }
+                            persistProject()
                         },
-                        onToggleArm = { trackId -> selectArmedTrack(trackId) },
+                        onToggleArm = { trackId ->
+                            pushUndoStep()
+                            selectArmedTrack(trackId)
+                            persistProject()
+                        },
                         onToggleMute = { trackId ->
+                            pushUndoStep()
                             updateTrack(trackId) { it.copy(muted = !it.muted) }
+                            persistProject()
                         },
                         onToggleSolo = { trackId ->
+                            pushUndoStep()
                             updateTrack(trackId) { it.copy(solo = !it.solo) }
+                            persistProject()
                         },
                         onTrackGainChange = { trackId, db ->
                             updateTrack(trackId) { it.copy(gainDb = db) }
@@ -488,7 +739,78 @@ fun StudioApp() {
             onTimeSignatureChange = { numerator, denominator ->
                 session.updateTimeSignature(numerator, denominator)
             },
-            onDismiss = { bpmDialogOpen = false },
+            onDismiss = {
+                val pending = pendingTempoSnapshot
+                pendingTempoSnapshot = null
+                bpmDialogOpen = false
+                if (pending != null &&
+                    (pending.bpm != session.bpm || pending.timeSignature != session.timeSignature)
+                ) {
+                    undoRedo.push(pending)
+                    historyState += 1
+                    persistProject()
+                    session.updateStatus("Tempo changed")
+                }
+            },
+        )
+    }
+
+    if (projectsDialogOpen) {
+        ProjectsDialog(
+            projects = projectList,
+            currentProjectId = projectId,
+            currentName = projectName,
+            onNewProject = {
+                undoRedo.clear()
+                historyState += 1
+                projectId = projectStore.newProjectId()
+                projectName = "Untitled"
+                tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
+                clips = emptyList()
+                selectedClipId = null
+                scope.launch { session.syncTracks(tracks, clips) }
+                persistProject()
+                refreshProjectList()
+                projectsDialogOpen = false
+                session.updateStatus("New project")
+            },
+            onSaveAs = { name ->
+                projectId = projectStore.newProjectId()
+                projectName = name
+                persistProject()
+                refreshProjectList()
+                projectsDialogOpen = false
+                session.updateStatus("Project saved as \"$name\"")
+            },
+            onRename = { id, name ->
+                scope.launch(Dispatchers.IO) {
+                    val file = projectStore.load(id) ?: return@launch
+                    projectStore.save(id, name, file.snapshot, file.updatedAt)
+                }
+                if (id == projectId) {
+                    projectName = name
+                }
+                refreshProjectList()
+            },
+            onOpen = { id -> openProject(id) },
+            onDelete = { id ->
+                scope.launch(Dispatchers.IO) { projectStore.delete(id) }
+                if (id == projectId) {
+                    // The open project is gone: the session continues in a new project,
+                    // otherwise the next autosave would recreate the deleted one.
+                    undoRedo.clear()
+                    historyState += 1
+                    projectId = projectStore.newProjectId()
+                    projectName = "Untitled"
+                    tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
+                    clips = emptyList()
+                    selectedClipId = null
+                    scope.launch { session.syncTracks(tracks, clips) }
+                    session.updateStatus("Project deleted")
+                }
+                refreshProjectList()
+            },
+            onDismiss = { projectsDialogOpen = false },
         )
     }
 

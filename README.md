@@ -54,6 +54,16 @@ flowchart LR
 - [ ] Smart Reverb: Abbey Road Trick (HPF/LPF на wet), Pre-delay, Ducking Reverb
 - [ ] Author Style Presets: составной JSON (Dynamic EQ + Unmasking + Smart Reverb)
 
+### M5: Adaptive Acoustics & Voice-Driven Arrangement
+
+- [ ] **M5: Adaptive Acoustics & Voice-Driven Arrangement** — [инженерная спецификация](docs/M5_ADAPTIVE_ACOUSTICS.md)
+- [ ] VoiceMasterMicroTuner: обратный автотюн, `Fusion ↔ Friction`, Just Intonation
+- [ ] TimbralMirror: комплементарный тембр по регистру вокала (Chest ↔ Falsetto)
+- [ ] SympatheticResonator: «живая дека» из 4–8 резонаторов на активные ноты, октавы и квинты
+- [ ] BreathGrooveAndGlue: inverse sidechain, BPM/вибрато-модуляция и нелинейная склейка с 2× oversampling
+- [ ] GhostHarmony: призрачная терция/секста на -24…-30 дБ для аранжировки и развития слуха
+- [ ] M5 Studio Panel и составной JSON-пресет schema v5
+
 ## Запуск тестов `core-dsp` локально
 
 Модуль `core-dsp` не требует Android SDK — достаточно CMake 3.22+ и компилятора с поддержкой C++20:
@@ -75,6 +85,7 @@ ctest --test-dir build --output-on-failure
 - [Test Run #002 — Targeted Retest BUG-001](docs/qa/runs/test-run-m1-002.md)
 - [Changelog](CHANGELOG.md)
 - [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
+- [M5 Adaptive Acoustics Specification](docs/M5_ADAPTIVE_ACOUSTICS.md)
 - [Spec 003 — Sample-Accurate Metronome & BPM Grid](docs/specs/003-metronome-bpm-grid.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)

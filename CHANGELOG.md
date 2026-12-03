@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- **app/ — реалтайм-интеграция FX (Spec 008):** `dsp::ChannelEq` (16 дорожек) и `dsp::MasterLimiter` подключены к живому `AudioEngine` через lock-free атомики; цепочка `onAudioReady`: клипы дорожек → поканальный EQ → `mixBlock` → мастер-лимитер (до метронома) → метроном/кламп. `reset()` фильтров выполняется безопасно на аудиопотоке по флагу `fxResetRequested_` при остановке, Rewind и перемотке.
+- **app/ — Mixer FX UI:** кнопка **EQ** в каждом канальном стрипе и модальная шторка **ChannelEqSheet** (тумблер On/Off, Reset, живой график АЧХ по 64 точкам из настоящего `dsp::ChannelEq::magnitudeDbAt` через JNI, HPF + Low/Mid/High слайдеры); кнопка **Lim** и шкала **GR** (янтарная, 0..−12 dB сверху вниз) в Master-секции с диалогом **MasterLimiterDialog** (Ceiling / Release / Reset).
+- **app/ — Undo/Redo и персистентность FX:** слайдеры EQ/лимитера фиксируют один шаг истории по завершении жеста (`onDragEnd`), тумблеры и Reset — сразу; EQ хранится в каждой дорожке и `masterLimiter` в корне `project.json`; старые проекты M2 без этих полей загружаются с выключенными эффектами.
+- **app/ — экспорт WAV 1-в-1:** `exportMixToWav` передаёт EQ каждого клипа (наследуется от дорожки) и параметры лимитера в `dsp::OfflineMixdown`, поэтому экспорт звучит идентично живому воспроизведению.
+
+### Changed
+
+- GR-метр доступен через поллинг `getMasterGainReductionDb()` вместе с остальной телеметрией (~30 Гц, вне audio callback).
+
 ## [0.2.0-m2] - 2026-12-03
 
 Итоги этапа **M2 (Timeline & Rhythm)** — Specs 003–006. Финальная приёмка: [Test Run #003](docs/qa/runs/test-run-m2-003.md) — 9/9 PASS, регрессий M1 нет.

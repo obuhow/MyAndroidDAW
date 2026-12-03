@@ -137,6 +137,42 @@ object AudioEngineBridge {
     )
 
     external fun nativeGetTrackPeaks(handle: Long, count: Int): FloatArray
+
+    // Spec 008: real-time channel EQ and master limiter (lock-free atomics in the engine).
+    external fun nativeSetTrackEqParams(
+        handle: Long,
+        trackIndex: Int,
+        enabled: Boolean,
+        hpfEnabled: Boolean,
+        hpfFreqHz: Float,
+        lowGainDb: Float,
+        midGainDb: Float,
+        midFreqHz: Float,
+        highGainDb: Float,
+    )
+
+    external fun nativeSetMasterLimiterParams(handle: Long, enabled: Boolean, ceilingDb: Float, releaseMs: Float)
+
+    /** Maximum limiter gain reduction of the last block in dB (`<= 0f`, `0f` when off). */
+    external fun nativeGetMasterGainReductionDb(handle: Long): Float
+
+    /**
+     * Exact analytic magnitude response of a [com.daw.ui.studio.ChannelEqUi] configuration
+     * in dB, computed by the real `dsp::ChannelEq::magnitudeDbAt` (the RBJ biquad math is
+     * never duplicated in Kotlin). Called on the UI/background thread only.
+     */
+    external fun nativeSampleChannelEqCurve(
+        sampleRate: Double,
+        enabled: Boolean,
+        hpfEnabled: Boolean,
+        hpfFreqHz: Float,
+        lowGainDb: Float,
+        midGainDb: Float,
+        midFreqHz: Float,
+        highGainDb: Float,
+        freqsHz: DoubleArray,
+    ): FloatArray
+
     external fun nativeExportMixToWav(
         handle: Long,
         wavPaths: Array<String>,
@@ -150,6 +186,16 @@ object AudioEngineBridge {
         masterGain: Float,
         outputWavPath: String,
         formatId: Int,
+        eqEnabled: BooleanArray?,
+        eqHpfEnabled: BooleanArray?,
+        eqHpfFreqHz: FloatArray?,
+        eqLowGainDb: FloatArray?,
+        eqMidGainDb: FloatArray?,
+        eqMidFreqHz: FloatArray?,
+        eqHighGainDb: FloatArray?,
+        limiterEnabled: Boolean,
+        limiterCeilingDb: Float,
+        limiterReleaseMs: Float,
     ): String
 
     external fun nativeGetRawInputPeakLeft(handle: Long): Float

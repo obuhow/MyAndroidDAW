@@ -10,11 +10,14 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "dsp/ChannelEq.h"
 #include "dsp/InputRouter.h"
+#include "dsp/MasterLimiter.h"
 #include "dsp/Metronome.h"
 #include "dsp/Mixer.h"
 #include "dsp/RingBuffer.h"
@@ -28,6 +31,8 @@ static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
               "Realtime xrun/duplication counters must use lock-free atomics");
 static_assert(std::atomic<std::int64_t>::is_always_lock_free,
               "Realtime transport playhead must use lock-free 64-bit atomics");
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "Realtime FX enable flags must use lock-free bool atomics");
 
 class AudioEngine final : public oboe::AudioStreamDataCallback,
                           public oboe::AudioStreamErrorCallback {
@@ -70,6 +75,24 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                            bool solo) noexcept;
     void setMasterGain(float gain) noexcept;
     [[nodiscard]] std::array<float, dsp::kMaxTracks> trackPeaks() const noexcept;
+
+    // --- Spec 008: real-time channel EQ and master limiter ----------------------------
+    // Every FX parameter crosses the thread boundary through a lock-free atomic with
+    // relaxed ordering; the audio callback reads them once per block and hands them to
+    // dsp::ChannelEq / dsp::MasterLimiter, which recompute coefficients only when a
+    // value actually changed. Setters are called on the control thread only.
+    void setTrackEqParams(std::int32_t trackIndex, const dsp::ChannelEqParams &params) noexcept;
+    void setMasterLimiterParams(const dsp::MasterLimiterParams &params) noexcept;
+    [[nodiscard]] float masterGainReductionDb() const noexcept;
+    // Requests a filter/limiter state reset on the next audio block (lock-free; used
+    // by rewind and seek so no resonant filter tail survives the jump).
+    void requestFxReset() noexcept;
+
+    // Exact analytic magnitude response of a ChannelEq configuration in dB (Spec 008).
+    // Runs on the UI/background thread only, never inside the audio callback.
+    [[nodiscard]] static std::vector<float> sampleChannelEqCurve(double sampleRate,
+                                                                 const dsp::ChannelEqParams &params,
+                                                                 std::span<const double> freqsHz);
 
     // --- Spec 004: studio transport -------------------------------------------------
     // Starts the output stream even when no WAV take exists yet, so the metronome and
@@ -274,6 +297,26 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<bool>, dsp::kMaxTracks> trackMuted_{};
     std::array<std::atomic<bool>, dsp::kMaxTracks> trackSolo_{};
     std::array<std::atomic<float>, dsp::kMaxTracks> trackPeak_{};
+
+    // Spec 008: real-time channel EQ and master limiter. The DSP objects live only on
+    // the audio thread (they are touched by setParams()/process...()/reset() there);
+    // the parameters are exchanged with the control thread through lock-free atomics.
+    // fxResetRequested_ is set by stopTransport()/rewind/seek and consumed at the next
+    // block boundary, so a seek never leaves a filter tail behind.
+    std::array<dsp::ChannelEq, dsp::kMaxTracks> trackEq_{};
+    std::array<std::atomic<bool>, dsp::kMaxTracks> eqEnabled_{};
+    std::array<std::atomic<bool>, dsp::kMaxTracks> eqHpfEnabled_{};
+    std::array<std::atomic<float>, dsp::kMaxTracks> eqHpfFreqHz_{};
+    std::array<std::atomic<float>, dsp::kMaxTracks> eqLowGainDb_{};
+    std::array<std::atomic<float>, dsp::kMaxTracks> eqMidGainDb_{};
+    std::array<std::atomic<float>, dsp::kMaxTracks> eqMidFreqHz_{};
+    std::array<std::atomic<float>, dsp::kMaxTracks> eqHighGainDb_{};
+    dsp::MasterLimiter masterLimiter_;
+    std::atomic<bool> limiterEnabled_{false};
+    std::atomic<float> limiterCeilingDb_{-0.3F};
+    std::atomic<float> limiterReleaseMs_{80.0F};
+    std::atomic<float> masterGainReductionDb_{0.0F};
+    std::atomic<bool> fxResetRequested_{false};
 
     dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;
     bool allowDuplicatedCapture_ = false;

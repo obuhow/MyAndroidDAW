@@ -5,6 +5,46 @@ import kotlin.math.pow
 /** Mirrors `dsp::kMaxTracks`; the native engine has exactly this many mixer slots. */
 const val MAX_TRACKS = 16
 
+/**
+ * Per-channel EQ state (Spec 008), mirrored 1:1 from `dsp::ChannelEqParams`.
+ *
+ * The defaults describe a complete bypass, exactly like the native `dsp::ChannelEqParams`:
+ * legacy M2 projects that carry no `eq` object load with these values and sound unchanged.
+ */
+data class ChannelEqUi(
+    val enabled: Boolean = false,
+    val hpfEnabled: Boolean = false,
+    val hpfFreqHz: Float = 80f,
+    val lowGainDb: Float = 0f,
+    val midGainDb: Float = 0f,
+    val midFreqHz: Float = 1000f,
+    val highGainDb: Float = 0f,
+)
+
+/** Master limiter state (Spec 008), mirrored 1:1 from `dsp::MasterLimiterParams`. */
+data class MasterLimiterUi(
+    val enabled: Boolean = false,
+    val ceilingDb: Float = -0.3f,
+    val releaseMs: Float = 80f,
+) {
+    companion object {
+        /** Factory defaults of the limiter (used by the Reset button). */
+        val Default = MasterLimiterUi()
+    }
+}
+
+/** Defaults of a channel EQ (used by the Reset button and legacy project loading). */
+val DefaultChannelEq = ChannelEqUi()
+
+/**
+ * Log-spaced frequency grid of the EQ response curve: 64 points from 20 Hz to exactly
+ * 20 kHz (`20 Hz * 1000^(i/63)`), sampled through the native `dsp::ChannelEq`.
+ */
+val EQ_CURVE_FREQS_HZ: DoubleArray = DoubleArray(64) { index ->
+    val t = index.toDouble() / 63.0
+    20.0 * 1000.0.pow(t)
+}
+
 /** The two studio screens of the Top Transport Bar segment switch. */
 enum class StudioTab(val label: String) {
     TIMELINE("Timeline"),
@@ -32,6 +72,7 @@ data class TrackUi(
     val gainDb: Float = 0f,
     val pan: Float = 0f,
     val level: Float = 0f,
+    val eq: ChannelEqUi = ChannelEqUi(),
 )
 
 data class ClipUi(
@@ -109,6 +150,7 @@ data class ProjectSnapshot(
     val bpm: Double,
     val timeSignature: TimeSignatureUi,
     val masterGainDb: Float,
+    val masterLimiter: MasterLimiterUi = MasterLimiterUi(),
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */
@@ -149,6 +191,7 @@ data class EngineSnapshot(
     val trackPeaks: List<Float> = emptyList(),
     val bpm: Double = 120.0,
     val metronomeEnabled: Boolean = false,
+    val masterGainReductionDb: Float = 0f,
 ) {
     val hasOpenStream: Boolean
         get() = streamDiagnostics.isNotBlank() && streamDiagnostics != "Input stream not opened"

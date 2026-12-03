@@ -48,6 +48,18 @@ void DynamicBiquadEQ::prepare(std::int32_t maxBlockFrames) noexcept {
     prepare(static_cast<std::int32_t>(sampleRate_), maxBlockFrames);
 }
 
+void DynamicBiquadEQ::prepare(double sampleRate, std::int32_t maxBlockFrames) noexcept {
+    setSampleRate(sampleRate);
+    if (maxBlockFrames <= 0) {
+        maxBlockFrames = 256;
+    }
+    tempBuffer_.assign(
+        static_cast<std::size_t>(maxBlockFrames) * static_cast<std::size_t>(maxChannels_), 0.0f);
+    for (std::size_t i = 0; i < numBands_; ++i) {
+        configureBand(i);
+    }
+}
+
 void DynamicBiquadEQ::prepare(std::int32_t sampleRate, std::int32_t maxBlockFrames) noexcept {
     setSampleRate(sampleRate);
     if (maxBlockFrames <= 0) {

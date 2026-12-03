@@ -41,6 +41,9 @@ class FftAnalyzer {
 
     std::size_t fftSize() const noexcept { return static_cast<std::size_t>(cfg_.fftSize); }
     std::size_t numBins() const noexcept { return static_cast<std::size_t>(cfg_.fftSize) / 2 + 1; }
+    std::int32_t sampleRate() const noexcept { return cfg_.sampleRate; }
+    std::int32_t hopSize() const noexcept { return cfg_.hopSize; }
+    WindowType window() const noexcept { return cfg_.window; }
 
     // Processes the whole input and returns an LTAS magnitude spectrum in dB.
     // The result has numBins() entries and is floored at -120 dB.

@@ -37,6 +37,7 @@ class DynamicBiquadEQ final {
 
     void prepare(std::int32_t maxBlockFrames) noexcept;
     void prepare(std::int32_t sampleRate, std::int32_t maxBlockFrames) noexcept;
+    void prepare(double sampleRate, std::int32_t maxBlockFrames) noexcept;
     void reset() noexcept;
 
     void setSampleRate(std::int32_t sampleRate) noexcept;

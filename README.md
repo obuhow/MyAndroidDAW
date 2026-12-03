@@ -44,7 +44,7 @@ flowchart LR
 - [x] История **Undo / Redo** (до 10 шагов) с ресинхронизацией `AudioEngine`
 - [x] Сохранение и загрузка проектов (JSON + WAV) с автосохранением и автозагрузкой последнего проекта
 
-### M3: DSP Effects (в работе)
+### M3: DSP Effects (завершён, v0.3.0-m3) — 123 юнит-тестов core-dsp
 
 - [x] `BiquadFilter` (RBJ, DF2T, моно/стерео), `ChannelEq` (HPF + 3 полосы) и `MasterLimiter` в `core-dsp` — [Spec 007](docs/specs/007-channel-eq-master-limiter.md)
 - [x] Обратно совместимое подключение EQ и Limiter в `OfflineMixdown` (экспорт WAV)
@@ -104,6 +104,7 @@ ctest --test-dir build --output-on-failure
 - [HIL checklist — приёмка на Xiaomi Pad 7 + Scarlett Solo](docs/HIL_CHECKLIST.md)
 - [Test Run #002 — Targeted Retest BUG-001](docs/qa/runs/test-run-m1-002.md)
 - [Test Run #003 — M2 Functional & HIL Acceptance](docs/qa/runs/test-run-m2-003.md)
+- [Test Run #004 — M3 Functional & HIL Acceptance](docs/qa/runs/test-run-m3-004.md)
 - [Changelog](CHANGELOG.md)
 - [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
 - [M5 Adaptive Acoustics Specification](docs/M5_ADAPTIVE_ACOUSTICS.md)

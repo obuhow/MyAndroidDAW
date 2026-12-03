@@ -3,9 +3,9 @@ package com.daw.ui.components
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,7 +20,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import com.daw.ui.studio.TrackInput
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
+import kotlin.math.hypot
 
 /** Flat text button used across the transport bar, the timeline and the mixer. */
 @Composable
@@ -149,8 +149,14 @@ fun StudioLevelMeter(
 /**
  * Vertical fader of the mixer strips.
  *
- * The drag detector is registered before the double-tap detector: the tap detector
- * consumes the pointer down event, so it must not run first.
+ * The drag handler computes the target position directly from the finger coordinate -
+ * never from a delta accumulated against a stale captured value - so the handle tracks
+ * the finger 1:1 for the whole gesture. The handler lives in `pointerInput(Unit)` and
+ * reads the callbacks through `rememberUpdatedState`, so the ~30 Hz telemetry
+ * recomposition and every value change leave the active drag running. Once past the
+ * touch-slop threshold every change is consumed, which keeps the surrounding
+ * `horizontalScroll` (and the sibling tap detector) from stealing the gesture mid-drag.
+ * A double tap (which never crosses the slop threshold) still resets the fader.
  */
 @Composable
 fun StudioVerticalFader(
@@ -161,8 +167,6 @@ fun StudioVerticalFader(
     testTag: String? = null,
 ) {
     var extentPx by remember { mutableIntStateOf(0) }
-    var dragOrigin by remember { mutableFloatStateOf(0f) }
-    val currentPosition by rememberUpdatedState(position)
     val currentOnChange by rememberUpdatedState(onPositionChange)
     val currentOnReset by rememberUpdatedState(onReset)
 
@@ -173,14 +177,28 @@ fun StudioVerticalFader(
                 if (testTag != null) Modifier.testTag(testTag) else Modifier,
             )
             .pointerInput(Unit) {
-                detectVerticalDragGestures(
-                    onDragStart = { dragOrigin = currentPosition },
-                    onVerticalDrag = { change, dragAmount ->
-                        change.consume()
-                        val extent = extentPx.coerceAtLeast(1)
-                        currentOnChange((dragOrigin - dragAmount / extent).coerceIn(0f, 1f))
-                    },
-                )
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var dragging = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            break
+                        }
+                        if (!dragging) {
+                            val moved = change.position - down.position
+                            if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
+                                dragging = true
+                            }
+                        }
+                        if (dragging) {
+                            val extent = extentPx.coerceAtLeast(1)
+                            currentOnChange((1f - (change.position.y / extent)).coerceIn(0f, 1f))
+                            change.consume()
+                        }
+                    }
+                }
             }
             .pointerInput(Unit) {
                 detectTapGestures(onDoubleTap = { currentOnReset() })
@@ -206,7 +224,13 @@ fun StudioVerticalFader(
     }
 }
 
-/** Horizontal fader (Pan); double tap resets it to the centre. */
+/**
+ * Horizontal fader (Pan); double tap resets it to the centre.
+ *
+ * Same gesture contract as [StudioVerticalFader]: the value comes straight from the
+ * finger X coordinate, the handler survives recomposition, and consumed changes keep
+ * the mixer's `horizontalScroll` from intercepting the drag.
+ */
 @Composable
 fun StudioHorizontalFader(
     position: Float,
@@ -216,8 +240,6 @@ fun StudioHorizontalFader(
     testTag: String? = null,
 ) {
     var extentPx by remember { mutableIntStateOf(0) }
-    var dragOrigin by remember { mutableFloatStateOf(0f) }
-    val currentPosition by rememberUpdatedState(position)
     val currentOnChange by rememberUpdatedState(onPositionChange)
     val currentOnReset by rememberUpdatedState(onReset)
 
@@ -228,14 +250,28 @@ fun StudioHorizontalFader(
                 if (testTag != null) Modifier.testTag(testTag) else Modifier,
             )
             .pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                    onDragStart = { dragOrigin = currentPosition },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        val extent = extentPx.coerceAtLeast(1)
-                        currentOnChange((dragOrigin + dragAmount / extent).coerceIn(0f, 1f))
-                    },
-                )
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var dragging = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            break
+                        }
+                        if (!dragging) {
+                            val moved = change.position - down.position
+                            if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
+                                dragging = true
+                            }
+                        }
+                        if (dragging) {
+                            val extent = extentPx.coerceAtLeast(1)
+                            currentOnChange((change.position.x / extent).coerceIn(0f, 1f))
+                            change.consume()
+                        }
+                    }
+                }
             }
             .pointerInput(Unit) {
                 detectTapGestures(onDoubleTap = { currentOnReset() })

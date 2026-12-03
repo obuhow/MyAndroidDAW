@@ -11,6 +11,8 @@
 #include <limits>
 #include <utility>
 
+#include <android/log.h>
+
 #include "dsp/WavFile.h"
 
 namespace daw {
@@ -476,6 +478,26 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
         return false;
     }
     const auto actualSampleRate = outputStream_->getSampleRate();
+    const std::int32_t actualChannels = outputStream_->getChannelCount();
+    const oboe::AudioFormat actualFormat = outputStream_->getFormat();
+    const std::int32_t actualFramesPerBurst = outputStream_->getFramesPerBurst();
+    __android_log_print(
+        ANDROID_LOG_INFO, "DAW",
+        "Output stream: rate=%d channels=%d format=%s framesPerBurst=%d (requested rate=%d)",
+        actualSampleRate, actualChannels, audioFormatName(actualFormat), actualFramesPerBurst,
+        sampleRate);
+    if (actualSampleRate != sampleRate || actualChannels != 2 ||
+        actualFormat != oboe::AudioFormat::Float) {
+        // Oboe converts between the callback contract (float/stereo) and the device, but
+        // a mismatch is always worth seeing in logcat when chasing playback artefacts.
+        __android_log_print(ANDROID_LOG_WARN, "DAW",
+                            "Output stream differs from the requested transport format");
+    }
+    // Keep a safety margin of two bursts so HyperOS scheduler jitter cannot drain the
+    // queue between callbacks: a starving stream underruns into constant crackle.
+    if (actualFramesPerBurst > 0) {
+        static_cast<void>(outputStream_->setBufferSizeInFrames(2 * actualFramesPerBurst));
+    }
     const double preparedRate = actualSampleRate > 0
                                     ? static_cast<double>(actualSampleRate)
                                     : static_cast<double>(kDefaultOutputSampleRate);
@@ -706,6 +728,10 @@ oboe::Result AudioEngine::openOutputStream(std::int32_t sampleRate) {
     builder.setDirection(oboe::Direction::Output)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
         ->setFormat(oboe::AudioFormat::Float)
+        // The realtime callback only produces float samples. If the device path cannot
+        // provide float natively, let Oboe convert (e.g. I16) in its own flowgraph
+        // instead of failing to open - or worse, handing the callback a foreign format.
+        ->setFormatConversionAllowed(true)
         ->setChannelCount(2)
         ->setSampleRate(sampleRate)
         ->setDataCallback(this)
@@ -800,6 +826,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     }
     auto *output = static_cast<float *>(audioData);
     if (stream->getFormat() != oboe::AudioFormat::Float || stream->getChannelCount() != 2) {
+        // Never leave the requested buffer undecided: an untouched callback buffer would
+        // replay stale memory as noise. Zero bit patterns are silence in every PCM
+        // format, so zero-filling is valid even for a non-float stream.
+        const std::size_t frames = static_cast<std::size_t>(numFrames);
+        std::fill_n(output, frames * 2, 0.0F);
         return oboe::DataCallbackResult::Continue;
     }
     const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
@@ -902,7 +933,13 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 peaks[track] = trackPeak;
             }
 
-            views[activeTracks] = dsp::TrackBufferView{scratch.data(), clip.channels, chunkFrames};
+            // The scratch buffer is always stereo-interleaved (mono clips were duplicated
+            // into L/R above), so the mixer view must always declare 2 channels. A mono
+            // view over the interleaved scratch made dsp::Mixer read L/R pairs as a flat
+            // mono sample array: every mono take played back as half-rate duplicated
+            // samples (heavy crackle), while the offline mixdown stayed clean because it
+            // feeds the mixer real mono buffers.
+            views[activeTracks] = dsp::TrackBufferView{scratch.data(), 2, chunkFrames};
             mixParams[activeTracks] = params;
             ++activeTracks;
         }
@@ -913,6 +950,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
         // 3. Sample-accurate metronome click, generated on the exact transport frames.
         metronome_.mixIntoStereo(chunkOutput, chunkFrames, currentPlayhead);
+
+        // 3a. Hard safety before the DAC: the summed mix (tracks + click + master gain)
+        // can exceed the nominal float range and Oboe/HAL clips it hard into crackle.
+        for (std::size_t sample = 0; sample < chunkFrames * 2; ++sample) {
+            chunkOutput[sample] = std::clamp(chunkOutput[sample], -1.0F, 1.0F);
+        }
 
         currentPlayhead += static_cast<std::int64_t>(chunkFrames);
         offset += chunkFrames;

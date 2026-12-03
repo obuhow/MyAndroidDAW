@@ -35,7 +35,28 @@ data class ClipUi(
     val name: String,
     val startFrame: Long,
     val lengthFrames: Long,
+    /**
+     * Peak envelope of the clip in the `0f..1f` range.
+     *
+     * The values are prepared outside the UI thread (live envelope while recording, exact
+     * bins read from the recorded WAV afterwards), the canvas only draws them.
+     */
+    val waveformPeaks: List<Float> = emptyList(),
 )
+
+/**
+ * Cuts a part out of a peak envelope, keeping the envelope of the given frame range.
+ *
+ * Used by Split: the left and the right half of a clip keep the peaks of their own part
+ * of the take instead of showing the envelope of the whole take.
+ */
+fun List<Float>.slicePeaks(fromFraction: Float, toFraction: Float): List<Float> {
+    if (isEmpty()) return emptyList()
+    val from = (fromFraction.coerceIn(0f, 1f) * size).toInt().coerceIn(0, size)
+    val to = (toFraction.coerceIn(0f, 1f) * size).toInt().coerceIn(from, size)
+    if (to <= from) return listOf(this[from.coerceAtMost(size - 1)])
+    return subList(from, to).toList()
+}
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */
 data class BarBeatTickUi(val bar: Int = 1, val beat: Int = 1, val tick: Int = 0) {
@@ -77,6 +98,22 @@ data class UsbStatusUi(
     val sampleRate: Int = 0,
     val latencyMs: Float = 0f,
 )
+
+/**
+ * Shortens the Android product name for the transport pill.
+ *
+ * HyperOS reports USB inputs as `USB-Audio - Scarlett Solo USB`; the transport bar only
+ * has room for the meaningful part of the name.
+ */
+fun compactDeviceName(name: String): String {
+    val trimmed = name.trim()
+    val usbAudioPrefix = "USB-Audio - "
+    return if (trimmed.startsWith(usbAudioPrefix)) {
+        trimmed.removePrefix(usbAudioPrefix).trim().ifEmpty { trimmed }
+    } else {
+        trimmed
+    }
+}
 
 /** Parses the flat Oboe diagnostics string into labelled telemetry rows. */
 fun parseStreamTelemetry(raw: String): Map<String, String> {

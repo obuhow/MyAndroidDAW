@@ -89,7 +89,7 @@ fun BpmDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    listOf(4 to 4, 3 to 4, 6 to 8).forEach { (numerator, denominator) ->
+                    listOf(4 to 4, 1 to 1, 3 to 4, 6 to 8).forEach { (numerator, denominator) ->
                         val label = "$numerator/$denominator"
                         val selected = timeSignature.numerator == numerator &&
                             timeSignature.denominator == denominator

@@ -70,11 +70,34 @@ TEST(TempoGridTest, ClampsBpmAndTimeSignature) {
     grid.setBpm(-std::numeric_limits<double>::infinity());
     EXPECT_DOUBLE_EQ(grid.bpm(), dsp::kMinBpm);
 
-    for (const std::uint32_t denominator : {2U, 4U, 8U, 16U}) {
+    for (const std::uint32_t denominator : {1U, 2U, 4U, 8U, 16U}) {
         grid.setTimeSignature({7, denominator});
         EXPECT_EQ(grid.timeSignature().numerator, 7U);
         EXPECT_EQ(grid.timeSignature().denominator, denominator);
     }
+}
+
+TEST(TempoGridTest, SupportsWholeNoteTimeSignature) {
+    dsp::TempoGrid grid(48000.0, 120.0, {1, 1});
+    EXPECT_EQ(grid.timeSignature().numerator, 1U);
+    EXPECT_EQ(grid.timeSignature().denominator, 1U);
+
+    // A 1/1 beat is a whole note: four quarter notes long.
+    EXPECT_NEAR(grid.framesPerBeat(), 96'000.0, 1e-9);
+    EXPECT_NEAR(grid.framesPerBar(), 96'000.0, 1e-9);
+
+    expectPosition(grid.frameToBarBeatTick(0), 1, 1, 0);
+    expectPosition(grid.frameToBarBeatTick(47'999), 1, 1, 480);
+    expectPosition(grid.frameToBarBeatTick(96'000), 2, 1, 0);
+
+    EXPECT_EQ(grid.barBeatTickToFrame({1, 1, 0}), 0);
+    EXPECT_EQ(grid.barBeatTickToFrame({2, 1, 0}), 96'000);
+
+    grid.setTimeSignature({4, 1});
+    EXPECT_EQ(grid.timeSignature().denominator, 1U);
+    EXPECT_NEAR(grid.framesPerBar(), 4.0 * 96'000.0, 1e-9);
+    expectPosition(grid.frameToBarBeatTick(96'000), 1, 2, 0);
+    expectPosition(grid.frameToBarBeatTick(384'000), 2, 1, 0);
 }
 
 TEST(TempoGridTest, SetSampleRateUpdatesDurationsAndRejectsInvalidValues) {
@@ -108,8 +131,9 @@ TEST(TempoGridTest, ConvertsFrameZeroNegativeFramesAndBeatBoundaries) {
 }
 
 TEST(TempoGridTest, BarBeatTickRoundTripCoversBarsBeatsAndTicks) {
-    constexpr std::array<dsp::TimeSignature, 3> signatures{
-        dsp::TimeSignature{4, 4}, dsp::TimeSignature{3, 4}, dsp::TimeSignature{6, 8}};
+    constexpr std::array<dsp::TimeSignature, 4> signatures{
+        dsp::TimeSignature{4, 4}, dsp::TimeSignature{3, 4}, dsp::TimeSignature{6, 8},
+        dsp::TimeSignature{1, 1}};
     constexpr std::array<std::int32_t, 5> ticks{0, 1, 239, 480, 959};
 
     for (const double sampleRate : {48000.0, 44100.0}) {

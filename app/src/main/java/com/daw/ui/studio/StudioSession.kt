@@ -16,6 +16,60 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
+ * Live peak envelope of the take that is being recorded.
+ *
+ * The routed peak is polled at 30-60 Hz outside the audio callback. Every sample is bound
+ * to the frame it was captured at, so the envelope can be binned over the recorded range.
+ */
+private class LivePeakAccumulator(private val maxSamples: Int = 4096) {
+    private val frames = mutableListOf<Long>()
+    private val peaks = mutableListOf<Float>()
+
+    fun reset() {
+        frames.clear()
+        peaks.clear()
+    }
+
+    fun add(frame: Long, peak: Float) {
+        frames += frame
+        peaks += peak.coerceIn(0f, 1f)
+        if (frames.size > maxSamples) {
+            compress()
+        }
+    }
+
+    /** Bins the collected peaks over [totalFrames] frames. */
+    fun envelope(totalFrames: Long, bins: Int): List<Float> {
+        val result = FloatArray(bins)
+        if (totalFrames <= 0L || bins <= 0) return result.toList()
+        for (index in frames.indices) {
+            val bin = ((frames[index] * bins) / totalFrames).toInt().coerceIn(0, bins - 1)
+            if (peaks[index] > result[bin]) {
+                result[bin] = peaks[index]
+            }
+        }
+        return result.toList()
+    }
+
+    /** Halves the sample count by keeping the louder sample of every pair. */
+    private fun compress() {
+        var write = 0
+        var read = 0
+        while (read + 1 < frames.size) {
+            val louder = if (peaks[read] >= peaks[read + 1]) read else read + 1
+            frames[write] = frames[louder]
+            peaks[write] = peaks[louder]
+            write++
+            read += 2
+        }
+        while (frames.size > write) {
+            frames.removeAt(frames.size - 1)
+            peaks.removeAt(peaks.size - 1)
+        }
+    }
+}
+
+/**
  * Owns the native audio engine and the studio session state.
  *
  * Every JNI call is serialised through [engineLock]; the control calls that open or close
@@ -55,6 +109,25 @@ class StudioSession(context: Context) {
     var autoSelectUsbInput by mutableStateOf(true)
     var allowDuplicatedCapture by mutableStateOf(false)
     var availableInputs by mutableStateOf(emptyList<AudioDeviceInfo>())
+
+    /**
+     * Live peak envelope of the take being recorded.
+     *
+     * The values are polled outside the audio callback and bound to the captured frames.
+     */
+    var liveRecordingPeaks by mutableStateOf(emptyList<Float>())
+        private set
+
+    /**
+     * Exact peak envelope of the finished take.
+     *
+     * Calculated from the recorded WAV file on a background dispatcher once the capture
+     * has stopped.
+     */
+    var takeWaveformPeaks by mutableStateOf(emptyList<Float>())
+        private set
+
+    private val livePeaks = LivePeakAccumulator()
 
     val takePath: String =
         File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "take_latest.wav")
@@ -118,6 +191,14 @@ class StudioSession(context: Context) {
         snapshot = next
         bpm = next.bpm
         metronomeEnabled = next.metronomeEnabled
+        if (next.recordingActive) {
+            // The routed peak of the polled block is bound to the frame it was captured at.
+            livePeaks.add(next.recordedFrames, next.routedPeak)
+            liveRecordingPeaks = livePeaks.envelope(
+                next.recordedFrames,
+                WaveformPeaks.DefaultBinCount,
+            )
+        }
     }
 
     /** Play: starts the transport with the recorded take when there is one. */
@@ -154,6 +235,9 @@ class StudioSession(context: Context) {
 
     /** Record: opens the selected input with the selected preset and writes the take WAV. */
     suspend fun startRecording(): Boolean = withContext(Dispatchers.IO) {
+        livePeaks.reset()
+        liveRecordingPeaks = emptyList()
+        takeWaveformPeaks = emptyList()
         val started = synchronized(engineLock) {
             AudioEngineBridge.nativeStartRecording(
                 engineHandle,
@@ -180,10 +264,14 @@ class StudioSession(context: Context) {
             AudioEngineBridge.nativeStopRecording(engineHandle)
             AudioEngineBridge.nativeGetRecordingError(engineHandle)
         }
-        status = if (error.isBlank()) {
-            "Recording saved: take_latest.wav"
+        if (error.isBlank()) {
+            // The disk worker closes the WAV before the engine returns, so the exact peak
+            // envelope can be calculated here - on the IO dispatcher, never in the audio
+            // thread.
+            takeWaveformPeaks = WaveformPeaks.compute(File(takePath))
+            status = "Recording saved: take_latest.wav"
         } else {
-            error
+            status = error
         }
     }
 

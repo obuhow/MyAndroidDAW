@@ -30,6 +30,12 @@ object StudioColors {
     val Mute = Color(0xFF4C8DF6)
     val Waveform = Color(0xFFC4C9D4)
     val Selection = Color(0xFF8AB4F8)
+
+    /** Status dot of the USB pill: the input stream is open and routed. */
+    val StatusConnected = Color(0xFF30D158)
+
+    /** Status dot of the USB pill: no input stream, the device has to be reconnected. */
+    val StatusWarning = Color(0xFFFF9F0A)
 }
 
 private val StudioColorScheme = darkColorScheme(

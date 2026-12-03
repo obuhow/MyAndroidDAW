@@ -12,10 +12,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,10 +51,14 @@ import com.daw.ui.studio.TrackInput
 import com.daw.ui.studio.TrackUi
 import com.daw.ui.studio.UsbStatusUi
 import com.daw.ui.studio.parseStreamTelemetry
+import com.daw.ui.studio.slicePeaks
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/** Id of the clip that holds the recorded take. */
+private const val TakeClipId = 1
 
 /**
  * Studio shell of the app: the Top Transport Bar, the Timeline / Mixer screens and the
@@ -70,6 +77,7 @@ fun StudioApp() {
     var exportDialogOpen by remember { mutableStateOf(false) }
     var snapEnabled by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<Int?>(null) }
+    var takeEdited by remember { mutableStateOf(false) }
     var tracks by remember {
         mutableStateOf(listOf(TrackUi(id = 1, name = "Track 1")))
     }
@@ -127,21 +135,62 @@ fun StudioApp() {
         }
     }
 
-    // The recorded take becomes a clip on Track 1.
-    LaunchedEffect(snapshot.recordedFrames, snapshot.recordingActive) {
-        if (snapshot.recordingActive || clips.size > 1) return@LaunchedEffect
-        clips = if (snapshot.recordedFrames > 0) {
-            listOf(
-                ClipUi(
-                    id = 1,
-                    trackId = 1,
-                    name = "Take 1",
-                    startFrame = 0,
-                    lengthFrames = snapshot.recordedFrames,
-                ),
-            )
+    // The recorded take becomes a clip on Track 1: the live envelope while the capture
+    // runs, the exact bins of the WAV file once the take is finished.
+    LaunchedEffect(snapshot.recordingActive, snapshot.recordedFrames) {
+        if (snapshot.recordingActive) {
+            if (clips.none { it.id == TakeClipId }) {
+                clips = listOf(
+                    ClipUi(
+                        id = TakeClipId,
+                        trackId = 1,
+                        name = "Take 1",
+                        startFrame = 0,
+                        lengthFrames = snapshot.recordedFrames.coerceAtLeast(1L),
+                    ),
+                )
+            }
+        } else if (snapshot.recordedFrames > 0L) {
+            // The take is final: the clip covers the whole recording. A take that was
+            // split or deleted by the user is never overwritten.
+            if (!takeEdited) {
+                clips = clips.map { clip ->
+                    if (clip.id == TakeClipId) {
+                        clip.copy(lengthFrames = snapshot.recordedFrames)
+                    } else {
+                        clip
+                    }
+                }
+            }
         } else {
-            emptyList()
+            clips = clips.filterNot { it.id == TakeClipId }
+        }
+    }
+
+    // The waveform envelope of the take: the polled routed peak while recording, the exact
+    // peak bins read from the WAV file after the capture.
+    LaunchedEffect(
+        session.liveRecordingPeaks,
+        session.takeWaveformPeaks,
+        snapshot.recordedFrames,
+        takeEdited,
+    ) {
+        if (takeEdited) return@LaunchedEffect
+        val peaks = session.takeWaveformPeaks.ifEmpty { session.liveRecordingPeaks }
+        if (peaks.isEmpty()) return@LaunchedEffect
+        clips = clips.map { clip ->
+            if (clip.id == TakeClipId) {
+                clip.copy(
+                    waveformPeaks = peaks,
+                    lengthFrames = if (snapshot.recordingActive) {
+                        snapshot.recordedFrames.coerceAtLeast(1L)
+                    } else {
+                        clip.lengthFrames
+                    },
+                )
+            } else {
+                clip
+            }
         }
     }
 
@@ -167,7 +216,13 @@ fun StudioApp() {
         modifier = Modifier.fillMaxSize(),
         color = StudioColors.Canvas,
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        // The window draws edge to edge: the safe drawing insets keep the transport bar
+        // below the status bar and the status line above the gesture navigation bar.
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
             TopTransportBar(
                 usbStatus = usbStatus,
                 transportActive = snapshot.transportActive,
@@ -185,6 +240,10 @@ fun StudioApp() {
                         if (snapshot.recordingActive) {
                             session.stopRecording()
                         } else {
+                            // A new take replaces the previous one.
+                            takeEdited = false
+                            selectedClipId = null
+                            clips = emptyList()
                             session.startRecording()
                         }
                     }
@@ -208,6 +267,7 @@ fun StudioApp() {
                         playheadFrames = snapshot.playheadFrames,
                         bpm = session.bpm,
                         sampleRate = usbStatus.sampleRate,
+                        timeSignature = session.timeSignature,
                         snapEnabled = snapEnabled,
                         onToggleSnap = { snapEnabled = !snapEnabled },
                         onSplit = {
@@ -222,14 +282,24 @@ fun StudioApp() {
                                     "Split needs the playhead inside the selected clip",
                                 )
                             } else {
-                                val left = clip.copy(lengthFrames = playhead - clip.startFrame)
+                                val totalFrames = clip.lengthFrames
+                                val leftFrames = playhead - clip.startFrame
+                                val rightFrames = totalFrames - leftFrames
+                                val leftRatio = leftFrames.toFloat() / totalFrames.toFloat()
+                                // Both halves keep the peaks of their own part of the take.
+                                val left = clip.copy(
+                                    lengthFrames = leftFrames,
+                                    waveformPeaks = clip.waveformPeaks.slicePeaks(0f, leftRatio),
+                                )
                                 val right = clip.copy(
                                     id = clip.id + 1,
                                     startFrame = playhead,
-                                    lengthFrames = clip.startFrame + clip.lengthFrames - playhead,
+                                    lengthFrames = rightFrames,
+                                    waveformPeaks = clip.waveformPeaks.slicePeaks(leftRatio, 1f),
                                 )
                                 clips = clips.filterNot { it.id == clip.id } + left + right
                                 selectedClipId = right.id
+                                if (clip.id == TakeClipId) takeEdited = true
                                 session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
                             }
                         },
@@ -240,6 +310,7 @@ fun StudioApp() {
                             } else {
                                 clips = clips.filterNot { it.id == clip.id }
                                 selectedClipId = null
+                                if (clip.id == TakeClipId) takeEdited = true
                                 session.updateStatus("Clip deleted")
                             }
                         },

@@ -212,6 +212,27 @@ TEST(MetronomeTest, StrongBeatHasDistinctAccentInThreeFour) {
     }
 }
 
+TEST(MetronomeTest, SupportsWholeNoteTimeSignature) {
+    dsp::Metronome metronome;
+    metronome.setTimeSignature({1, 1});
+    EXPECT_EQ(metronome.timeSignature().numerator, 1U);
+    EXPECT_EQ(metronome.timeSignature().denominator, 1U);
+
+    // A 1/1 beat is a whole note, so the click repeats once per whole note.
+    metronome.prepare(48000.0);
+    metronome.setBpm(120.0);
+    metronome.setTimeSignature({1, 1});
+    metronome.setGain(1.0F);
+    metronome.setEnabled(true);
+
+    const auto onsets = collectClickOnsets(metronome, 200'000, 511);
+    constexpr std::array<std::int64_t, 3> expectedOnsets{0, 96'000, 192'000};
+    ASSERT_EQ(onsets.size(), expectedOnsets.size());
+    for (std::size_t index = 0; index < expectedOnsets.size(); ++index) {
+        EXPECT_EQ(onsets[index], expectedOnsets[index]) << "click=" << index;
+    }
+}
+
 TEST(MetronomeTest, OutputIsFiniteStereoAdditiveAndBoundedByGain) {
     constexpr float gain = 0.8F;
     dsp::Metronome metronome;

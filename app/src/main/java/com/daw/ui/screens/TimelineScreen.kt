@@ -1,5 +1,7 @@
 package com.daw.ui.screens
 
+import android.graphics.Paint
+import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -27,29 +29,51 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.daw.ui.components.StudioInputMenu
 import com.daw.ui.components.StudioLevelMeter
 import com.daw.ui.components.StudioStateButton
 import com.daw.ui.components.StudioToolButton
 import com.daw.ui.studio.ClipUi
+import com.daw.ui.studio.TimeSignatureUi
 import com.daw.ui.studio.TrackInput
 import com.daw.ui.studio.TrackUi
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
-import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.sin
 
-private val BarWidth = 96.dp
+/** Width of one tempo grid beat (the unit of `TempoGrid::framesPerBeat`). */
+private val BeatWidth = 24.dp
+
+/** Separate strip for the edit buttons: they must not cover the bar ruler. */
+private val EditBarHeight = 32.dp
+
+/** Height of the bar ruler above the timeline canvas. */
+private val RulerHeight = 36.dp
+
 private val TrackRowHeight = 72.dp
 
+private val TrackHeaderWidth = 190.dp
+
+/** Distance between the bar line and the bar number in the ruler. */
+private val BarNumberOffset = 4.dp
+
+/** Font size of the bar numbers in the ruler. */
+private val RulerTextSize = 11.sp
+
 /**
- * Timeline screen (docs/UI_DESIGN.md, section 4): track headers on the left, the edit and
- * ruler bar on top and the timeline canvas with the moving playhead.
+ * Timeline screen (docs/UI_DESIGN.md, section 4): track headers on the left, the edit bar,
+ * the bar ruler and the timeline canvas with the moving playhead.
+ *
+ * The ruler and the canvas share the same tempo grid, the same `x = 0` origin and the same
+ * scroll state, so a bar line of the ruler always sits above the bar line of the canvas.
  */
 @Composable
 fun TimelineScreen(
@@ -59,6 +83,7 @@ fun TimelineScreen(
     playheadFrames: Long,
     bpm: Double,
     sampleRate: Int,
+    timeSignature: TimeSignatureUi,
     snapEnabled: Boolean,
     onToggleSnap: () -> Unit,
     onSplit: () -> Unit,
@@ -75,13 +100,30 @@ fun TimelineScreen(
     val scrollState = rememberScrollState()
     val safeBpm = if (bpm > 1.0) bpm else 120.0
     val safeSampleRate = if (sampleRate > 0) sampleRate else 48000
-    val framesPerBeat = safeSampleRate * 60.0 / safeBpm
-    val currentBar = (playheadFrames / (framesPerBeat * 4.0)).toInt() + 1
+
+    // The tempo grid of the timeline follows the active time signature: one division per
+    // beat of `TempoGrid`, one bar per `numerator` beats.
+    val beatsPerBar = timeSignature.numerator.coerceAtLeast(1)
+    val denominator = timeSignature.denominator.coerceIn(1, 16)
+    val framesPerBeat = safeSampleRate * 60.0 / safeBpm * (4.0 / denominator)
+    val framesPerBar = framesPerBeat * beatsPerBar
+
+    val currentBar = (playheadFrames / framesPerBar).toInt() + 1
     val barCount = max(8, currentBar + 4)
-    val pixelsPerBar = with(density) { BarWidth.toPx() }
-    val pixelsPerBeat = pixelsPerBar / 4.0
+    val pixelsPerBeat = with(density) { BeatWidth.toPx() }
+    val pixelsPerBar = pixelsPerBeat * beatsPerBar
     val trackHeightPx = with(density) { TrackRowHeight.toPx() }
-    val canvasWidth = with(density) { (pixelsPerBar * barCount).toDp() }
+    val canvasWidthPx = pixelsPerBar * barCount
+    val canvasWidth = with(density) { canvasWidthPx.toDp() }
+    val rulerPaint = remember(density) {
+        Paint().apply {
+            isAntiAlias = true
+            color = StudioColors.TextMuted.toArgb()
+            textSize = with(density) { RulerTextSize.toPx() }
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.LEFT
+        }
+    }
 
     // The frame -> pixel mapping is shared by the canvas and the tap hit test.
     fun frameToX(frame: Long): Float =
@@ -98,10 +140,12 @@ fun TimelineScreen(
         )
 
         Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            // Edit bar: Snap / Split / Del live in their own strip, the whole width above
+            // the canvas stays free for the bar ruler.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .height(EditBarHeight)
                     .background(StudioColors.Surface),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -128,26 +172,29 @@ fun TimelineScreen(
                         onClick = onDelete,
                     )
                 }
-                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    Row(
-                        modifier = Modifier
-                            .horizontalScroll(scrollState)
-                            .fillMaxHeight(),
-                    ) {
-                        repeat(barCount) { index ->
-                            Box(
-                                modifier = Modifier.width(BarWidth),
-                                contentAlignment = Alignment.CenterStart,
-                            ) {
-                                Text(
-                                    text = "${index + 1}",
-                                    style = StudioText.MonoSmall,
-                                    color = StudioColors.TextMuted,
-                                )
-                            }
-                        }
-                    }
-                }
+            }
+
+            // Bar ruler: the same tempo grid as the canvas, the bar numbers sit right
+            // behind the bar line they belong to.
+            Canvas(
+                modifier = Modifier
+                    .horizontalScroll(scrollState)
+                    .width(canvasWidth)
+                    .height(RulerHeight)
+                    .background(StudioColors.Surface),
+            ) {
+                drawTempoGrid(
+                    beatsPerBar = beatsPerBar,
+                    barCount = barCount,
+                    pixelsPerBeat = pixelsPerBeat,
+                    height = size.height,
+                )
+                drawBarNumbers(
+                    barCount = barCount,
+                    pixelsPerBar = pixelsPerBar,
+                    offset = BarNumberOffset.toPx(),
+                    paint = rulerPaint,
+                )
             }
 
             Box(
@@ -179,17 +226,12 @@ fun TimelineScreen(
                     val rowHeight = trackHeightPx
 
                     // Beat grid and bar lines.
-                    val totalBeats = barCount * 4
-                    for (beat in 0..totalBeats) {
-                        val x = (beat * (pixelsPerBar / 4.0)).toFloat()
-                        val isBar = beat % 4 == 0
-                        drawLine(
-                            color = if (isBar) StudioColors.BarLine else StudioColors.Border,
-                            start = Offset(x, 0f),
-                            end = Offset(x, height),
-                            strokeWidth = 1f,
-                        )
-                    }
+                    drawTempoGrid(
+                        beatsPerBar = beatsPerBar,
+                        barCount = barCount,
+                        pixelsPerBeat = pixelsPerBeat,
+                        height = height,
+                    )
 
                     // Track lanes.
                     tracks.forEachIndexed { index, _ ->
@@ -203,7 +245,7 @@ fun TimelineScreen(
                         }
                     }
 
-                    // Clips with a deterministic waveform preview.
+                    // Clips with the peak envelope of the recorded audio.
                     clips.forEach { clip ->
                         val row = tracks.indexOfFirst { it.id == clip.trackId }
                         if (row < 0) return@forEach
@@ -232,6 +274,7 @@ fun TimelineScreen(
                             top = top + 6f,
                             width = (clipWidth - 8f).coerceAtLeast(1f),
                             height = (bottom - top - 12f).coerceAtLeast(1f),
+                            peaks = clip.waveformPeaks,
                         )
                     }
 
@@ -268,19 +311,29 @@ private fun TrackHeaders(
     Surface(
         color = StudioColors.Surface,
         modifier = Modifier
-            .width(190.dp)
+            .width(TrackHeaderWidth)
             .fillMaxHeight(),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            StudioToolButton(
-                label = "+ Add",
-                testTag = "timeline_add_track",
-                onClick = onAddTrack,
+        Column(modifier = Modifier.fillMaxSize()) {
+            // "+ Add" sits next to the edit bar, the band below keeps the track lanes
+            // aligned with the lanes of the timeline canvas.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(EditBarHeight)
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                StudioToolButton(
+                    label = "+ Add",
+                    testTag = "timeline_add_track",
+                    onClick = onAddTrack,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(RulerHeight),
             )
             tracks.forEach { track ->
                 Surface(
@@ -345,27 +398,95 @@ private fun TrackHeaders(
     }
 }
 
-/** Deterministic waveform preview: the UI never reads PCM (docs/ARCHITECTURE.md, 1.1). */
+/**
+ * Beat grid and bar lines of the tempo grid.
+ *
+ * The ruler and the timeline canvas call this helper, so both use the same `x = 0` origin
+ * and the same bar positions.
+ */
+private fun DrawScope.drawTempoGrid(
+    beatsPerBar: Int,
+    barCount: Int,
+    pixelsPerBeat: Float,
+    height: Float,
+) {
+    val totalBeats = barCount * beatsPerBar
+    for (beat in 0..totalBeats) {
+        val x = beat * pixelsPerBeat
+        val isBar = beat % beatsPerBar == 0
+        drawLine(
+            color = if (isBar) StudioColors.BarLine else StudioColors.Border,
+            start = Offset(x, 0f),
+            end = Offset(x, height),
+            strokeWidth = if (isBar) 2f else 1f,
+        )
+    }
+}
+
+/** Bar numbers of the ruler, drawn right behind the bar line they belong to. */
+private fun DrawScope.drawBarNumbers(
+    barCount: Int,
+    pixelsPerBar: Float,
+    offset: Float,
+    paint: Paint,
+) {
+    val baseline = offset - paint.fontMetrics.ascent
+
+    drawIntoCanvas { canvas ->
+        val native = canvas.nativeCanvas
+        for (bar in 0 until barCount) {
+            native.drawText("${bar + 1}", bar * pixelsPerBar + offset, baseline, paint)
+        }
+    }
+}
+
+/**
+ * Draws the peak envelope of a clip.
+ *
+ * The envelope is prepared outside the canvas (live peak meter while recording, exact
+ * bins read from the WAV afterwards). A silent clip is a flat line in the middle.
+ */
 private fun DrawScope.drawClipWaveform(
     left: Float,
     top: Float,
     width: Float,
     height: Float,
+    peaks: List<Float>,
 ) {
+    if (peaks.isEmpty()) return
+
     val center = top + height / 2f
     val amplitude = height / 2f
-    var x = left
-    var step = 0
-    while (x < left + width) {
-        val phase = step * 0.35f
-        val value = sin(phase) * 0.5f + sin(phase * 0.37f) * 0.3f + sin(phase * 1.7f) * 0.2f
-        val barHeight = (abs(value) * amplitude).coerceAtLeast(1f)
-        drawRect(
+    val loudest = peaks.max()
+    if (loudest < 0.001f) {
+        // Silence: a flat line in the middle of the clip.
+        drawLine(
             color = StudioColors.Waveform,
-            topLeft = Offset(x, center - barHeight),
-            size = Size(1.5f, barHeight * 2f),
+            start = Offset(left, center),
+            end = Offset(left + width, center),
+            strokeWidth = 1f,
         )
-        x += 3f
-        step += 1
+        return
+    }
+
+    val binWidth = width / peaks.size
+    peaks.forEachIndexed { index, peak ->
+        val binAmplitude = peak.coerceIn(0f, 1f) * amplitude
+        val x = left + (index + 0.5f) * binWidth
+        if (binAmplitude < 0.001f) {
+            drawLine(
+                color = StudioColors.Waveform,
+                start = Offset(x - binWidth / 2f, center),
+                end = Offset(x + binWidth / 2f, center),
+                strokeWidth = 1f,
+            )
+        } else {
+            drawLine(
+                color = StudioColors.Waveform,
+                start = Offset(x, center - binAmplitude),
+                end = Offset(x, center + binAmplitude),
+                strokeWidth = binWidth.coerceAtLeast(1f),
+            )
+        }
     }
 }

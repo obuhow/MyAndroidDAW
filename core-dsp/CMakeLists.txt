@@ -14,6 +14,8 @@ add_library(core_dsp STATIC
     src/ChannelEq.cpp
     src/MasterLimiter.cpp
     src/StereoReverb.cpp
+    src/FftAnalyzer.cpp
+    src/DynamicBiquadEQ.cpp
     src/OverdubEngine.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
@@ -48,6 +50,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/ChannelEqTest.cpp
         tests/MasterLimiterTest.cpp
         tests/StereoReverbTest.cpp
+        tests/FftAnalyzerTest.cpp
+        tests/DynamicBiquadEQTest.cpp
         tests/OverdubEngineTest.cpp
     )
     target_link_libraries(core_dsp_tests

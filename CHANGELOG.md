@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **core-dsp:** `FftAnalyzer` (итеративный Radix-2 Cooley-Tukey FFT, окна Hann/Blackman-Harris, когерентная нормализация, LTAS в dB с полом -120, zero-padding, `detectProblemZones`) и `DynamicBiquadEQ` (per-band band-pass envelope detector + peaking EQ, RT-safe) — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md).
+- **core-dsp:** `BiquadType::BandPass` (RBJ) в `BiquadFilter`.
+- **tests:** `FftAnalyzerTest`, `DynamicBiquadEQTest`; всего 132 юнит-теста core-dsp (Release `-Werror`, ASan+UBSan, TSan).
+
 ## [0.3.0-m3] - 2026-12-03
 
 Итоги этапа **M3 (DSP Effects)** — Specs 007–009. Финальная приёмка: [Test Run #004](docs/qa/runs/test-run-m3-004.md) — 7/7 PASS, регрессий M1/M2 нет.

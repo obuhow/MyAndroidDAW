@@ -104,6 +104,16 @@ void BiquadFilter::configure(BiquadType type, double sampleRate, double freqHz, 
         a2 = (amp + 1.0) - (amp - 1.0) * cosOmega - twoSqrtAmpAlpha;
         break;
     }
+    case BiquadType::BandPass: {
+        const double alpha = sinOmega / (2.0 * q);
+        b0 = alpha;
+        b1 = 0.0;
+        b2 = -alpha;
+        a0 = 1.0 + alpha;
+        a1 = -2.0 * cosOmega;
+        a2 = 1.0 - alpha;
+        break;
+    }
     case BiquadType::Bypass:
         break;
     }
@@ -197,8 +207,7 @@ void BiquadFilter::processMonoInPlace(float *mono, std::size_t numFrames) noexce
 }
 
 double BiquadFilter::magnitudeAt(double freqHz, double sampleRate) const noexcept {
-    if (!std::isfinite(freqHz) || !std::isfinite(sampleRate) || freqHz <= 0.0 ||
-        sampleRate <= 0.0) {
+    if (!std::isfinite(freqHz) || !std::isfinite(sampleRate) || freqHz < 0.0 || sampleRate <= 0.0) {
         return 1.0;
     }
 
@@ -216,8 +225,11 @@ double BiquadFilter::magnitudeAt(double freqHz, double sampleRate) const noexcep
 
     const double numMagnitude = numReal * numReal + numImag * numImag;
     const double denMagnitude = denReal * denReal + denImag * denImag;
-    if (denMagnitude <= 0.0) {
-        return 1.0;
+    if (denMagnitude <= 1e-30) {
+        // A zero denominator with a zero numerator is a true zero (e.g. DC
+        // stop of a high-pass or band-pass section); otherwise fall back to
+        // the neutral gain to avoid a bogus infinite response.
+        return (numMagnitude <= 1e-30) ? 0.0 : 1.0;
     }
 
     return std::sqrt(numMagnitude / denMagnitude);

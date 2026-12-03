@@ -5,6 +5,9 @@ import kotlin.math.pow
 /** Mirrors `dsp::kMaxTracks`; the native engine has exactly this many mixer slots. */
 const val MAX_TRACKS = 16
 
+/** Maximum number of clips on one track: recording refuses to start beyond this. */
+const val MAX_CLIPS_PER_TRACK = 16
+
 /**
  * Per-channel EQ state (Spec 008), mirrored 1:1 from `dsp::ChannelEqParams`.
  *

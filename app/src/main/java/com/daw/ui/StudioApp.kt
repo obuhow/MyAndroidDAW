@@ -58,6 +58,7 @@ import com.daw.ui.studio.BringFrameIntoViewRequest
 import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.ClipUi
 import com.daw.ui.studio.EQ_CURVE_FREQS_HZ
+import com.daw.ui.studio.MAX_CLIPS_PER_TRACK
 import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.ProjectSnapshot
@@ -325,6 +326,8 @@ fun StudioApp() {
 
     // Keep the live waveform on the armed track while recording, finalize the clip with
     // the exact WAV envelope when the take stops, and drop the clip of a failed take.
+    // The update addresses the live clip by its wavPath: the other clips of the track
+    // (earlier takes) are never touched.
     LaunchedEffect(
         snapshot.recordingActive,
         snapshot.recordedFrames,
@@ -335,6 +338,7 @@ fun StudioApp() {
         session.takeWaveformPeaks,
     ) {
         session.failedTake?.let { failed ->
+            // A failed take drops only its own clip; the other clips of the track stay.
             clips = clips.filterNot { it.wavPath == failed.wavPath }
             return@LaunchedEffect
         }
@@ -347,10 +351,14 @@ fun StudioApp() {
             take.lengthFrames > 0L -> take.lengthFrames
             else -> 1L
         }
+        // The live clip is addressed by its wavPath: the update touches only the clip
+        // of the running take, the other clips of the track keep their geometry and
+        // waves.
         val existing = clips.firstOrNull { it.wavPath == take.wavPath }
-        if (existing == null) {
-            // A fresh take replaces the previous clips of the same track.
-            clips = clips.filterNot { it.trackId == take.trackId } + ClipUi(
+        clips = if (existing == null) {
+            // A new take is appended to the track: the previously recorded clips of the
+            // same track are preserved (multi-take overdub on one lane).
+            clips + ClipUi(
                 id = nextClipId,
                 trackId = take.trackId,
                 name = "Take · Track ${take.trackId}",
@@ -361,7 +369,7 @@ fun StudioApp() {
                 wavPath = take.wavPath,
             )
         } else {
-            clips = clips.map { clip ->
+            clips.map { clip ->
                 if (clip.wavPath == take.wavPath) {
                     clip.copy(
                         lengthFrames = length,
@@ -568,9 +576,11 @@ fun StudioApp() {
                                     waveformPeaks = session.takeWaveformPeaks,
                                     wavPath = finished.wavPath,
                                 )
-                                clips = clips.filterNot {
-                                    it.trackId == finished.trackId
-                                } + clip
+                                // The new take is finalized: the undo step pushed at
+                                // record start already covers the whole take (Undo
+                                // removes exactly this clip, Redo restores it), and the
+                                // save persists every clip with its own wavPath.
+                                clips = clips + clip
                                 session.syncTrackClips(
                                     finished.trackId,
                                     clips.filter { it.trackId == finished.trackId },
@@ -589,6 +599,16 @@ fun StudioApp() {
                             }
                             tracks = tracks.map {
                                 it.copy(armed = it.id == target.id)
+                            }
+                            // Clip limit: a new take appends a clip, so recording must
+                            // not start when the lane already holds the maximum.
+                            val trackClipCount = clips.count { it.trackId == target.id }
+                            if (trackClipCount >= MAX_CLIPS_PER_TRACK) {
+                                session.updateStatus(
+                                    "Track ${target.id} is full: $MAX_CLIPS_PER_TRACK clips" +
+                                        " — delete a clip before recording again",
+                                )
+                                return@launch
                             }
                             selectedClipId = null
                             pushUndoStep()

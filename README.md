@@ -25,7 +25,7 @@ flowchart LR
 
 ## Прогресс (Milestones)
 
-### M1: Audio Core (в работе)
+### M1: Audio Core (завершён, v0.1.0-m1)
 
 - [x] Lock-free `SpscRingBuffer` (проверен под TSan)
 - [x] `InputRouter` для разделения входов Focusrite (Mono In 1, Mono In 2, Stereo)
@@ -34,7 +34,7 @@ flowchart LR
 - [x] `OfflineMixdown` — экспорт сырого микса из WAV-дорожек в стерео WAV (Pcm24 / Float32)
 - [x] Android-модуль `app/` (Compose UI + JNI + Google Oboe) и компенсация задержки
 
-### M2: Timeline & Rhythm
+### M2: Timeline & Rhythm (завершён, v0.2.0-m2)
 
 - [x] Сэмпл-точный метроном в C++ и сетка BPM
 - [x] Многодорожечная запись (overdub) на вооружённую дорожку, реальный `dsp::Mixer` и поканальные Peak Meters
@@ -98,6 +98,7 @@ ctest --test-dir build --output-on-failure
 - [Онлайн-отчёт тестов (Allure Report)](https://obuhow.github.io/MyAndroidDAW/)
 - [HIL checklist — приёмка на Xiaomi Pad 7 + Scarlett Solo](docs/HIL_CHECKLIST.md)
 - [Test Run #002 — Targeted Retest BUG-001](docs/qa/runs/test-run-m1-002.md)
+- [Test Run #003 — M2 Functional & HIL Acceptance](docs/qa/runs/test-run-m2-003.md)
 - [Changelog](CHANGELOG.md)
 - [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
 - [M5 Adaptive Acoustics Specification](docs/M5_ADAPTIVE_ACOUSTICS.md)

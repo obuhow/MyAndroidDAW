@@ -6,20 +6,26 @@
 
 ## [Unreleased]
 
+## [0.3.0-m3] - 2026-12-03
+
+Итоги этапа **M3 (DSP Effects)** — Specs 007–009. Финальная приёмка: [Test Run #004](docs/qa/runs/test-run-m3-004.md) — 7/7 PASS, регрессий M1/M2 нет.
+
 ### Added
 
-- **core-dsp — стерео-реверб send bus (Spec 009):** `dsp::StereoReverb` — алгоритмический Freeverb (8 comb + 4 allpass на канал, стерео-разнос, ширина/демпфирование/room size), 100 % wet-процессор для параллельной send-шины; экспорт хвоста реверба в WAV (+3 с кап, порог −72 dBFS).
-- **app/ — живой send bus (Spec 009):** пост-фейдерная посылка каждой дорожки (`trackReverbSend_`, lock-free атомики) в сумме с `mixBlock`; wet-return умножается на мастер-гейн до лимитера — экспорт `OfflineMixdown` звучит 1-в-1 с живым микшером.
-- **app/ — Mixer UI (Spec 009):** слайдер **Rev** в каждом канальном стрипе (0–100 %, двойной тап — сброс) и кнопка **Rev** в Master-секции с диалогом **MasterReverbDialog** (тумблер Enabled, пресеты Vocal Plate / Small Room / Hall, Room / Damping / Width / Return, Reset).
-- **app/ — Undo/Redo и персистентность реверба (Spec 009):** посылки и параметры реверба фиксируют один шаг истории по завершении жеста, хранятся в `project.json` (`reverbSend` в дорожках, `masterReverb` в корне); старые проекты без этих полей загружаются с выключенным ревербом.
-- **app/ — реалтайм-интеграция FX (Spec 008):** `dsp::ChannelEq` (16 дорожек) и `dsp::MasterLimiter` подключены к живому `AudioEngine` через lock-free атомики; цепочка `onAudioReady`: клипы дорожек → поканальный EQ → `mixBlock` → мастер-лимитер (до метронома) → метроном/кламп. `reset()` фильтров выполняется безопасно на аудиопотоке по флагу `fxResetRequested_` при остановке, Rewind и перемотке.
-- **app/ — Mixer FX UI:** кнопка **EQ** в каждом канальном стрипе и модальная шторка **ChannelEqSheet** (тумблер On/Off, Reset, живой график АЧХ по 64 точкам из настоящего `dsp::ChannelEq::magnitudeDbAt` через JNI, HPF + Low/Mid/High слайдеры); кнопка **Lim** и шкала **GR** (янтарная, 0..−12 dB сверху вниз) в Master-секции с диалогом **MasterLimiterDialog** (Ceiling / Release / Reset).
-- **app/ — Undo/Redo и персистентность FX:** слайдеры EQ/лимитера фиксируют один шаг истории по завершении жеста (`onDragEnd`), тумблеры и Reset — сразу; EQ хранится в каждой дорожке и `masterLimiter` в корне `project.json`; старые проекты M2 без этих полей загружаются с выключенными эффектами.
-- **app/ — экспорт WAV 1-в-1:** `exportMixToWav` передаёт EQ каждого клипа (наследуется от дорожки) и параметры лимитера в `dsp::OfflineMixdown`, поэтому экспорт звучит идентично живому воспроизведению.
+- **core-dsp:** `BiquadFilter` (RBJ, DF2T, защита от денормалов), поканальный `ChannelEq` (HPF + 3-band + `magnitudeDbAt`), zero-latency стерео-линкованный `MasterLimiter` (`lastGainReductionDb`), алгоритмический `StereoReverb` (Freeverb, 8 comb + 4 allpass/канал) и полная поддержка цепочки FX + хвоста реверберации в `OfflineMixdown` (123/123 юнит-тестов под Release `-Werror`, ASan+UBSan и TSan).
+- **app/ — lock-free интеграция FX (Specs 007–009):** `ChannelEq`, StereoReverb Send Bus и `MasterLimiter` подключены к `AudioEngine::onAudioReady` через lock-free атомики; новые JNI-контракты; цепочка клипы дорожек → поканальный EQ → `mixBlock` → мастер-лимитер (до метронома) → метроном/кламп; безопасный `reset()` фильтров по флагу `fxResetRequested_`.
+- **app/ — Mixer FX UI (Specs 007–009):** `ChannelEqSheet` с живой кривой АЧХ, `MasterLimiterDialog` + шкала GR, слайдеры **Rev** и `MasterReverbDialog` с пресетами Vocal Plate / Small Room / Hall.
+- **app/ — персистентность и Undo/Redo FX:** сохранение EQ, `reverbSend`, `MasterLimiter` и `MasterReverb` в `project.json` с обратной совместимостью M2 и участие в Undo/Redo (1 шаг на жест).
+- **app/ — экспорт WAV 1-в-1:** `OfflineMixdown` применяет поканальный `ChannelEq`, шину `StereoReverb` (с плавным затуханием хвоста) и `MasterLimiter`.
+- **QA:** протокол приёмки [docs/qa/runs/test-run-m3-004.md](docs/qa/runs/test-run-m3-004.md).
 
 ### Changed
 
 - GR-метр доступен через поллинг `getMasterGainReductionDb()` вместе с остальной телеметрией (~30 Гц, вне audio callback).
+
+### Fixed
+
+- Устранено удаление ранее записанных клипов при дозаписи новых дублей на той же дорожке (фикс `12c5f2f`); добавлена явная проверка лимита 16 клипов на дорожку.
 
 ## [0.2.0-m2] - 2026-12-03
 

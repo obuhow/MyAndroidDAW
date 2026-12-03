@@ -4,7 +4,7 @@
 
 namespace dsp {
 
-enum class BiquadType { Bypass, HighPass, LowShelf, Peaking, HighShelf, BandPass };
+enum class BiquadType { Bypass, HighPass, LowPass, LowShelf, Peaking, HighShelf, BandPass };
 
 // Single biquad section (RBJ Audio EQ Cookbook coefficients) in Direct Form II
 // Transposed topology. Keeps independent filter states for the left/right stereo

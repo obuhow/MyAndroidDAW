@@ -17,6 +17,8 @@ add_library(core_dsp STATIC
     src/FftAnalyzer.cpp
     src/DynamicBiquadEQ.cpp
     src/OverdubEngine.cpp
+    src/SidechainUnmasker.cpp
+    src/SmartReverb.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -53,6 +55,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/FftAnalyzerTest.cpp
         tests/DynamicBiquadEQTest.cpp
         tests/OverdubEngineTest.cpp
+        tests/SidechainUnmaskerTest.cpp
+        tests/SmartReverbTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

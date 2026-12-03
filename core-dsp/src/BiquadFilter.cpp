@@ -67,6 +67,16 @@ void BiquadFilter::configure(BiquadType type, double sampleRate, double freqHz, 
         a2 = 1.0 - alpha;
         break;
     }
+    case BiquadType::LowPass: {
+        const double alpha = sinOmega / (2.0 * q);
+        b0 = (1.0 - cosOmega) / 2.0;
+        b1 = 1.0 - cosOmega;
+        b2 = (1.0 - cosOmega) / 2.0;
+        a0 = 1.0 + alpha;
+        a1 = -2.0 * cosOmega;
+        a2 = 1.0 - alpha;
+        break;
+    }
     case BiquadType::Peaking: {
         const double alpha = sinOmega / (2.0 * q);
         const double amp = std::pow(10.0, gainDb / 40.0);

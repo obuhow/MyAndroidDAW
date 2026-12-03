@@ -1,0 +1,75 @@
+#pragma once
+
+#include "dsp/BiquadFilter.h"
+#include "dsp/StereoReverb.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace dsp {
+
+struct SmartReverbParams {
+    bool enabled = false;
+
+    bool wetEqEnabled = true;
+    float wetHpfFreqHz = 500.0f;
+    float wetLpfFreqHz = 6000.0f;
+
+    float preDelayMs = 25.0f;
+
+    bool duckingEnabled = true;
+    float duckThresholdDb = -20.0f;
+    float duckRatio = 3.0f;
+    float duckAttackMs = 5.0f;
+    float duckReleaseMs = 150.0f;
+    float duckMaxReductionDb = -12.0f;
+
+    ReverbParams reverb{};
+};
+
+class SmartReverb {
+  public:
+    static constexpr float kMaxPreDelayMs = 100.0f;
+
+    SmartReverb() = default;
+
+    void prepare(double sampleRate);
+    void reset() noexcept;
+
+    void setParams(const SmartReverbParams &params) noexcept;
+    const SmartReverbParams &params() const noexcept { return params_; }
+
+    void processWetStereoInPlace(const float *dryKeyStereo, float *wetStereoInOut,
+                                 std::size_t numFrames) noexcept;
+
+    float lastDuckReductionDb() const noexcept { return lastDuckReductionDb_; }
+
+  private:
+    void clampParams() noexcept;
+    float envelopeStep(float env, float level, float attackCoeff,
+                       float releaseCoeff) const noexcept;
+
+    SmartReverbParams params_{};
+    double sampleRate_ = 48000.0;
+    bool prepared_ = false;
+
+    // pre-delay ring buffer
+    std::vector<float> preDelayL_;
+    std::vector<float> preDelayR_;
+    std::size_t preDelaySize_ = 0;
+    std::size_t preDelayWrite_ = 0;
+    std::size_t preDelaySamples_ = 0;
+
+    StereoReverb reverb_{};
+
+    BiquadFilter wetHpf_{};
+    BiquadFilter wetLpf_{};
+
+    float duckEnvelope_ = 0.0f;
+    float duckAttackCoeff_ = 0.0f;
+    float duckReleaseCoeff_ = 0.0f;
+    float lastDuckReductionDb_ = 0.0f;
+};
+
+} // namespace dsp

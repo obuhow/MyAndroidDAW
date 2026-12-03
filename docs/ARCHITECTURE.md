@@ -70,6 +70,29 @@ Audio callbacks входа и выхода могут обслуживаться
 5. Если SPSC capture buffer заполнен, callback не ждёт: фиксирует overrun атомиком и продолжает; запись помечается как содержащая gap/error. Если playback buffer пуст, выход заполняется нулями и увеличивается underrun counter.
 6. Queue capacity определяется вне callback по sample rate, размеру блока и допустимому времени отставания; при конфигурации проверяется, что используемые индексы-атомики lock-free для ABI. Counters читаются control/UI thread.
 
+### 2.3 Cross-Track Modulation Bus (M5)
+
+M5 связывает вокальную дорожку с дорожкой синтезатора и мастер-шиной, не нарушая real-time contract:
+
+```text
+Vocal playback ──▶ analysis tap (pre-M5) ──▶ PitchTracker / FftAnalyzer (worker)
+                                                    │
+                                                    ▼
+                                        ModulationFrame @ hop 512
+                                                    │
+                                      SpscRingBuffer<ModulationFrame>
+                                                    │
+Oboe output callback ──▶ M5Chain::process(vocal, synth, master, control)
+```
+
+- **`ModulationFrame`** — фиксированная POD-запись без указателей: `VocalTone` (f0, MIDI, cents, confidence, frameIndex), `TimbralFeatures` (register, brightness, breathiness), огибающая вокала, `ActiveNote[8]`, BPM/beat phase и флаги валидности. Запись trivially copyable и передаётся через `SpscRingBuffer` без аллокаций.
+- **Analysis worker** (не audio callback) запускает M4 `PitchTracker`/`FftAnalyzer` на копии вокального сигнала и публикует кадры с hop 512 @ 48 кГц (≈10.7 мс). FFT остаётся фоновым, как в M4.
+- **Audio thread** в начале блока вычитывает доступные кадры, оставляет самый свежий и проверяет возраст по `frameIndex`: свежий — использовать, устаревший — плавно снижать confidence/веса, старше 250 мс — нейтральные значения. Ожидания новых кадров и блокировок нет.
+- **Один аудио-тик:** `M5Chain::process()` получает `const ModulationFrame&` и обрабатывает все дорожки в фиксированном порядке: `TimbralMirror` → `VoiceMasterMicroTuner` → `SympatheticResonator` (vocal return в synth) → `BreathGrooveAndGlue::processSynth` → `GhostHarmony` (vocal return в master) → `BreathGrooveAndGlue::processGlue` (master).
+- **Без обратных связей:** вокальный analysis tap берётся до M5; выходы резонатора и ghost-гармонии не возвращаются в вокальный вход. Модули не мутируют общий кадр, каждый имеет собственное предвыделенное состояние.
+- **Задержка:** `VoiceMasterMicroTuner` сообщает latency дробной линии (≈20 мс), glue — group delay half-band (≈0.7 мс). `M5Chain::latencySamples()` возвращает максимум по параллельным путям, playback и offline render применяют одинаковый PDC.
+- **Параметры:** конфиги M5 рассчитываются на control thread и публикуются snapshot'ом; audio thread применяет их на границе блока или плавно интерполирует. `process()` не содержит allocation, mutex, I/O, JNI и неограниченных циклов.
+
 ## 3. Lock-free SPSC обмен
 
 Для каждой направленной пары producer→consumer выделяется отдельный single-producer/single-consumer ring buffer с фиксированной ёмкостью (обычно power-of-two). Индексы/данные не требуют динамического роста.
@@ -187,6 +210,40 @@ UI хранит пользовательскую поправку в милли�
 #### 6.5.6 SmartReverb — Современная реверберация с Ducking
 - Расширяет M3 FDN Reverb: Abbey Road Trick (HPF 400–600 Гц, LPF 5–8 кГц на wet), Pre-delay 15–40 мс, Ducking Reverb (sidechain от dry вокала → gain reduction на wet хвосте).
 - Все параметры в составе Author Style Preset JSON.
+
+### 6.6 M5 Modules (планируемые)
+
+M5 использует выходы M4 `PitchTracker` и `FftAnalyzer` через `ModulationFrame`/SPSC-шину (см. §2.3) и добавляет пять модулей в `core-dsp`. Все они не зависят от Android SDK, не аллоцируют и не блокируют в `process()`.
+
+#### 6.6.1 VoiceMasterMicroTuner — обратный автотюн и Fusion ↔ Friction
+- Оценка устойчивого тонального центра вокала: медианный фильтр по `PitchTracker::Result` (9–15 кадров), confidence/RMS-гейт, slew-rate limiter, note-change hold и deadband; вибрато и портаменто не утаскивают центр.
+- Микро-сдвиг синтезатора `±50 ¢` двухголовой дробной линией задержки с кубической интерполяцией Эрмита, equal-power crossfade и transient hold (без FFT-размытия атак пианино).
+- `fusionFrictionCents = 0` — точное слияние; `+6…+12 ¢` — управляемые биения. Опциональный Just Intonation: `TrackGlobal` для смешанной аудиодорожки, `NoteEvent` для понотной настройки (квинта `3/2`, терции `5/4`/`6/5`, сексты `5/3`/`8/5`).
+- Задержка базовой линии ≈20 мс сообщается через `latencySamples()` и компенсируется PDC.
+
+#### 6.6.2 TimbralMirror — регистровое зеркало тембра
+- Из M4-фич вокала (`f0`, spectral centroid, HNR/spectral flatness) строятся `register01`, `brightness01`, `breathiness01`.
+- Комплементарный EQ синтезатора: фальцет → low shelf +3 дБ и air +2.5 дБ; грудной низ → lower-mid cut до -3.5 дБ и articulation +2 дБ.
+- Параметры сглаживаются 10–20 мс, коэффициенты интерполируются, включение/байпас — crossfade; кликов при модуляции нет.
+- `process()` работает только с готовыми коэффициентами/состоянием, без пересчёта FFT.
+
+#### 6.6.3 SympatheticResonator — «живая дека»
+- Предвыделенный банк 4–8 высокодобротных резонаторов (modal biquad; опционально Karplus–Strong) с Q 80–300, настроенных на `ActiveNote[]`, их октавы и квинты.
+- Возбуждается вокальным сигналом (pre-M5 tap); wet суммируется в шину синтезатора на -18 дБ, без обратной связи в вокал.
+- Перестройка с crossfade, note-off damping, DC blocker и wet limiter; максимум голосов фиксирован, latency = 0.
+- Если активных нот нет, банк плавно затухает; fallback-настройка из фонового FFT не выполняется в audio thread.
+
+#### 6.6.4 BreathGrooveAndGlue — пульсация и нелинейная склейка
+- **Inverse Sidechain:** огибающая вокала мягко управляет громкостью (0…-2.5 дБ) и срезом фильтра синтезатора; глубина ограничена, чтобы не было pumping.
+- **Binaural / Harmonic Tremolo:** L/R модуляция с фазой 0/90/180°, синхронизация с BPM или частотой вибрато; опциональная micro-detune ≤4 ¢ через дробную задержку.
+- **Shared Non-Linear Glue:** асимметричная `tanh`-кривая с bias на сумме вокала и клавиш, half-band 2× oversampling (63 taps), DC blocker и soft limit; latency сообщается и компенсируется.
+- `processSynth()` и `processGlue()` — real-time safe, без allocation/mutex.
+
+#### 6.6.5 GhostHarmony — призрачная гармония
+- Сопоставляет `bassMidiNote` клавиш и текущую ноту вокала; выбирает терцию/сексту по консонансу с басом, диатонике (если тональность известна), диапазону и гистерезису.
+- Генерирует phase-continuous additive voice на частоте интервала (ET или точные JI-отношения), с мягким LPF 2.5–4 кГц и гейтом на тянущихся нотах (≥150 мс).
+- Уровень -24…-30 дБ; на быстрых пассажах, низком confidence и хроматических конфликтах без тональности гейт закрыт.
+- `process()` не аллоцирует, latency = 0.
 
 ### 6.1 Parametric EQ
 

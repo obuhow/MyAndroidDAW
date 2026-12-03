@@ -46,13 +46,26 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     bool startPlayback(const std::string &filePath);
     void stopPlayback();
 
-    // --- Spec 005: multi-track session ------------------------------------------------
-    // Loads (or clears) a track clip. This call performs the WAV file I/O and is only
-    // accepted while the transport is stopped; the realtime callback only reads the
-    // prepared PCM buffer. startFrame/trimStartFrames/lengthFrames are in frames.
-    bool setTrackClip(std::int32_t trackIndex, const std::string &wavPath, std::int64_t startFrame,
-                      std::int64_t trimStartFrames, std::int64_t lengthFrames);
-    void clearTrackClip(std::int32_t trackIndex);
+    // --- Spec 005/006: multi-track session --------------------------------------------
+    // A track holds up to kMaxClipsPerTrack clips. Every clip is prepared here, on the
+    // control thread: the WAV file I/O happens in addTrackClip(), never in the realtime
+    // callback, which only reads the published PCM snapshot.
+    //
+    // clearTrackClips() drops every clip of a track, addTrackClip() appends one and
+    // returns false when the WAV file is missing (the slot is still created, so the clip
+    // list of the UI and of the engine stay aligned - the clip is simply silent).
+    // updateTrackClip() moves the clip on the timeline and trims it; it publishes the new
+    // geometry atomically, so it also works while the transport is running.
+    //
+    // The clips are addressed by their id (the id of the project model), not by their
+    // position: a reordering of the timeline cannot move the audio to another clip.
+    void clearTrackClips(std::int32_t trackIndex);
+    bool addTrackClip(std::int32_t trackIndex, std::int64_t clipId, const std::string &wavPath,
+                      std::int64_t startFrame, std::int64_t trimStartFrames,
+                      std::int64_t lengthFrames);
+    bool updateTrackClip(std::int32_t trackIndex, std::int64_t clipId, std::int64_t startFrame,
+                         std::int64_t trimStartFrames, std::int64_t lengthFrames);
+    bool removeTrackClip(std::int32_t trackIndex, std::int64_t clipId);
     void setTrackMixParams(std::int32_t trackIndex, float gain, float pan, bool muted,
                            bool solo) noexcept;
     void setMasterGain(float gain) noexcept;
@@ -64,6 +77,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     bool startTransport();
     void stopTransport();
     void rewindTransport();
+    // Spec 006: lock-free transport seek. The playhead is published through the
+    // lock-free atomic, so the audio callback (and the metronome click scheduler,
+    // which is driven by the same transport frames) continues from the new position
+    // on the next block, even while the transport is running.
+    void setPlayheadFrames(std::int64_t frame) noexcept;
+    // Converts a 1-based Bar.Beat.Tick position into transport frames with the
+    // same dsp::TempoGrid the timeline uses, so the manual input matches the grid.
+    [[nodiscard]] std::int64_t barBeatTickToFrame(int bar, int beat, int tick) const;
     void setMetronomeEnabled(bool enabled) noexcept;
     [[nodiscard]] bool isMetronomeEnabled() const noexcept;
     void setBpm(double bpm);
@@ -105,20 +126,47 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     static constexpr std::uint64_t kDuplicatedBlocksToFail = 8U;
     static constexpr std::int32_t kDefaultOutputSampleRate = 48000;
     static constexpr float kMaxMasterGainDb = 12.0F;
+    // Spec 006: one track holds up to 16 clips (split takes, repeated overdubs).
+    static constexpr std::size_t kMaxClipsPerTrack = 16;
+    // Budget of the control-thread WAV cache. The cache lets a split clip reuse the PCM
+    // of its source file instead of reading the file again.
+    static constexpr std::size_t kPayloadCacheBytes = 64U * 1024U * 1024U;
 
-    // Fully prepared clip of one track. The control thread fills it before the transport
-    // starts; the audio callback only reads it through a TrackBufferView.
-    struct TrackClip {
+    // Immutable PCM payload of one clip.
+    //
+    // The control thread fills it (file I/O) and never touches it again; the realtime
+    // callback only reads the samples. A payload is freed after the slot stopped
+    // publishing it and no callback reads it any more.
+    struct ClipPayload {
         std::vector<float> samples;
-        std::string wavPath;
         std::uint32_t sampleRate = 0;
         std::uint16_t channels = 0;
         std::size_t totalFrames = 0;
-        std::size_t startFrame = 0;
-        std::size_t trimStartFrames = 0;
-        std::size_t lengthFrames = 0;
-        bool loaded = false;
+
+        [[nodiscard]] std::size_t byteSize() const noexcept {
+            return samples.size() * sizeof(float);
+        }
     };
+
+    // One clip slot of a track.
+    //
+    // The geometry is atomic, so Move and Trim can be published while the transport is
+    // running. The payload pointer is atomic as well: the control thread may retire a
+    // payload while the audio callback still reads it, so the payload is only freed once
+    // the audio thread stopped referencing it.
+    struct TrackClipSlot {
+        // Control-thread ownership of the published payload.
+        std::shared_ptr<const ClipPayload> owner;
+        // Id of the clip in the project model; the control thread only.
+        std::int64_t clipId = 0;
+        // Audio-thread view: atomics only.
+        std::atomic<const ClipPayload *> payload{nullptr};
+        std::atomic<std::int64_t> startFrame{0};
+        std::atomic<std::int64_t> trimStartFrames{0};
+        std::atomic<std::int64_t> lengthFrames{0};
+    };
+
+    using TrackClipSlots = std::array<TrackClipSlot, kMaxClipsPerTrack>;
 
     bool startRecordingLocked(const std::string &filePath, dsp::InputSource source,
                               std::int32_t inputDeviceId, std::int32_t captureProfile,
@@ -134,10 +182,19 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void stopTransportLocked();
     void rewindTransportLocked();
     bool openTransportOutputLocked(std::int32_t sampleRate);
-    bool loadTrackClipLocked(std::int32_t trackIndex, const std::string &wavPath,
-                             std::int64_t startFrame, std::int64_t trimStartFrames,
-                             std::int64_t lengthFrames);
-    void clearTrackClipLocked(std::int32_t trackIndex) noexcept;
+    bool addTrackClipLocked(std::int32_t trackIndex, std::int64_t clipId,
+                            const std::string &wavPath, std::int64_t startFrame,
+                            std::int64_t trimStartFrames, std::int64_t lengthFrames);
+    // Not noexcept: the retire list can allocate (std::bad_alloc) while a payload is
+    // moved into it.
+    void clearTrackClipsLocked(std::int32_t trackIndex);
+    void publishClipSlotLocked(TrackClipSlot &slot, std::shared_ptr<const ClipPayload> payload,
+                               std::int64_t startFrame, std::int64_t trimStartFrames,
+                               std::int64_t lengthFrames);
+    std::shared_ptr<const ClipPayload> loadClipPayloadLocked(const std::string &wavPath);
+    void reapRetiredPayloadsLocked() noexcept;
+    [[nodiscard]] TrackClipSlot *findClipSlotLocked(std::int32_t trackIndex,
+                                                    std::int64_t clipId) noexcept;
     [[nodiscard]] std::int32_t loadedTrackSampleRateLocked() const noexcept;
 
     void publishWorkerResult(bool succeeded) noexcept;
@@ -199,8 +256,19 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::int32_t> recordingTrackIndex_{0};
 
     // Track clips are prepared by the control thread and read by the audio callback.
-    // Modification is only allowed while the transport is stopped.
-    std::array<TrackClip, dsp::kMaxTracks> trackClips_{};
+    // The geometry is atomic (live Move / Trim), the PCM payload is published through an
+    // atomic pointer and is retired through retiredPayloads_.
+    std::array<TrackClipSlots, dsp::kMaxTracks> trackClips_{};
+    // Payloads that the audio thread may still read. They are freed as soon as no
+    // callback holds a reference any more.
+    std::vector<std::shared_ptr<const ClipPayload>> retiredPayloads_;
+    // Control-thread cache of the WAV files that are already decoded, so a split clip can
+    // reuse the PCM of its source file without touching the disk again.
+    std::vector<std::pair<std::string, std::shared_ptr<const ClipPayload>>> payloadCache_;
+    std::size_t payloadCacheBytes_ = 0;
+    // Number of callbacks that currently read the clip payloads. The control thread only
+    // frees a retired payload while this counter is zero.
+    std::atomic<std::uint32_t> audioReaders_{0};
     std::array<std::atomic<float>, dsp::kMaxTracks> trackGain_{};
     std::array<std::atomic<float>, dsp::kMaxTracks> trackPan_{};
     std::array<std::atomic<bool>, dsp::kMaxTracks> trackMuted_{};

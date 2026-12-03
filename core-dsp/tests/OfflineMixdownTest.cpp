@@ -389,6 +389,91 @@ TEST(OfflineMixdownTest, InvalidMasterGainReturnsError) {
     EXPECT_FALSE(result.error.empty());
 }
 
+TEST(OfflineMixdownTest, TrimStartAndLengthSelectTheFragment) {
+    TemporaryWavFile track1;
+    TemporaryWavFile output;
+
+    writeMonoWav(track1.path(), 48000, {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f},
+                 dsp::WavFormat::Float32);
+
+    std::vector<dsp::MixdownTrackSpec> tracks = {
+        {track1.pathString(), {1.0f, 0.0f, false, false}, 0, 2, 3},
+    };
+
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+
+    EXPECT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 3U);
+
+    auto outputSamples = readWavAllFrames(output.path());
+    ASSERT_EQ(outputSamples.size(), 6U);
+
+    const float centerGain = std::cos(3.14159265358979323846f / 4.0f);
+    const std::vector<float> expected = {
+        0.3f * centerGain, 0.3f * centerGain, 0.4f * centerGain,
+        0.4f * centerGain, 0.5f * centerGain, 0.5f * centerGain,
+    };
+    assertFramesNear(expected, outputSamples);
+}
+
+TEST(OfflineMixdownTest, TrimStartAndLengthAreClampedToTheFile) {
+    TemporaryWavFile track1;
+    TemporaryWavFile output;
+
+    writeMonoWav(track1.path(), 48000, {0.25f, -0.25f}, dsp::WavFormat::Float32);
+
+    std::vector<dsp::MixdownTrackSpec> tracks = {
+        {track1.pathString(), {1.0f, 0.0f, false, false}, 0, 1, 100},
+    };
+
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+
+    EXPECT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 1U);
+
+    auto outputSamples = readWavAllFrames(output.path());
+    ASSERT_EQ(outputSamples.size(), 2U);
+
+    const float centerGain = std::cos(3.14159265358979323846f / 4.0f);
+    EXPECT_NEAR(outputSamples[0], -0.25f * centerGain, 1e-4f);
+    EXPECT_NEAR(outputSamples[1], -0.25f * centerGain, 1e-4f);
+}
+
+TEST(OfflineMixdownTest, SplitFragmentsOfOneFileAreMixedOnTheTimeline) {
+    TemporaryWavFile track1;
+    TemporaryWavFile output;
+
+    writeMonoWav(track1.path(), 48000, {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f},
+                 dsp::WavFormat::Float32);
+
+    // The two halves of a split clip: the same source file, different trim and timeline
+    // offset.
+    std::vector<dsp::MixdownTrackSpec> tracks = {
+        {track1.pathString(), {1.0f, 0.0f, false, false}, 0, 0, 4},
+        {track1.pathString(), {1.0f, 0.0f, false, false}, 4, 4, 4},
+    };
+
+    auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 2);
+
+    EXPECT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 8U);
+
+    auto outputSamples = readWavAllFrames(output.path());
+    ASSERT_EQ(outputSamples.size(), 16U);
+
+    const float centerGain = std::cos(3.14159265358979323846f / 4.0f);
+    const std::vector<float> expected = {
+        0.1f * centerGain, 0.1f * centerGain, 0.2f * centerGain, 0.2f * centerGain,
+        0.3f * centerGain, 0.3f * centerGain, 0.4f * centerGain, 0.4f * centerGain,
+        0.5f * centerGain, 0.5f * centerGain, 0.6f * centerGain, 0.6f * centerGain,
+        0.7f * centerGain, 0.7f * centerGain, 0.8f * centerGain, 0.8f * centerGain,
+    };
+    assertFramesNear(expected, outputSamples);
+}
+
 TEST(OfflineMixdownTest, AllTracksEmptyReturnsError) {
     TemporaryWavFile track1;
     TemporaryWavFile track2;

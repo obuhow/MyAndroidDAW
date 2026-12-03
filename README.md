@@ -39,8 +39,10 @@ flowchart LR
 - [x] Сэмпл-точный метроном в C++ и сетка BPM
 - [x] Многодорожечная запись (overdub) на вооружённую дорожку, реальный `dsp::Mixer` и поканальные Peak Meters
 - [x] Экспорт микса в WAV (24-bit PCM / 32-bit Float) в `Downloads/MyAndroidDAW/`
-- [ ] Отображение волн, перемещение и обрезка клипов на Compose Canvas
-- [ ] Сохранение и загрузка проектов (JSON + WAV)
+- [x] Отображение волн, перемещение и обрезка клипов на Compose Canvas
+- [x] Монтаж на таймлайне: **Move + Snap**, неразрушающий **Trim**, **Split** по playhead, **Pinch-to-Zoom**, до 16 клипов на дорожку
+- [x] История **Undo / Redo** (до 10 шагов) с ресинхронизацией `AudioEngine`
+- [x] Сохранение и загрузка проектов (JSON + WAV) с автосохранением и автозагрузкой последнего проекта
 
 ### M3: Mixing & Presets
 
@@ -103,6 +105,7 @@ ctest --test-dir build --output-on-failure
 - [Spec 003 — Sample-Accurate Metronome & BPM Grid](docs/specs/003-metronome-bpm-grid.md)
 - [Spec 004 — Studio UI Shell & Real-Time Metronome](docs/specs/004-studio-ui-metronome.md)
 - [Spec 005 — Multi-Track Recording, Real-Time Mixer & WAV Export](docs/specs/005-multitrack-mixer-export.md)
+- [Spec 006 — Timeline Editing, Undo/Redo, Project Save/Load & Transport Ergonomics](docs/specs/006-timeline-editing-project-save.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)
 

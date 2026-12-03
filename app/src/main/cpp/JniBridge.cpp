@@ -132,6 +132,21 @@ Java_com_daw_audio_AudioEngineBridge_nativeRewindTransport(JNIEnv *, jobject, jl
         engine->rewindTransport();
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetPlayheadFrames(
+    JNIEnv *, jobject, jlong handle, jlong frame) {
+    if (auto *engine = fromHandle(handle))
+        engine->setPlayheadFrames(static_cast<std::int64_t>(frame));
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeBarBeatTickToFrame(
+    JNIEnv *, jobject, jlong handle, jint bar, jint beat, jint tick) {
+    if (auto *engine = fromHandle(handle)) {
+        return static_cast<jlong>(engine->barBeatTickToFrame(
+            static_cast<int>(bar), static_cast<int>(beat), static_cast<int>(tick)));
+    }
+    return 0;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMetronomeEnabled(
     JNIEnv *, jobject, jlong handle, jboolean enabled) {
     if (auto *engine = fromHandle(handle))
@@ -331,21 +346,26 @@ Java_com_daw_audio_AudioEngineBridge_nativeSetManualLatencyOffsetMs(JNIEnv *, jo
         engine->setManualLatencyOffsetMs(offsetMs);
 }
 
-// --- Spec 005: multitrack clips, realtime mix and offline export ---------------------
+// --- Spec 005/006: multitrack clips, realtime mix and offline export -----------------
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackClip(
-    JNIEnv *env, jobject, jlong handle, jint trackIndex, jstring filePath, jlong startFrame,
-    jlong trimStartFrames, jlong lengthFrames) {
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeClearTrackClips(
+    JNIEnv *, jobject, jlong handle, jint trackIndex) {
+    if (auto *engine = fromHandle(handle))
+        engine->clearTrackClips(static_cast<std::int32_t>(trackIndex));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeAddTrackClip(
+    JNIEnv *env, jobject, jlong handle, jint trackIndex, jlong clipId, jstring filePath,
+    jlong startFrame, jlong trimStartFrames, jlong lengthFrames) {
     auto *engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
     try {
         const std::string path = copyString(env, filePath);
-        if (path.empty()) {
-            engine->clearTrackClip(static_cast<std::int32_t>(trackIndex));
-            return JNI_TRUE;
-        }
-        return engine->setTrackClip(static_cast<std::int32_t>(trackIndex), path,
+        // The WAV file is decoded on the control thread, never inside the audio callback.
+        // A missing file leaves the clip slot empty (silent) instead of crashing.
+        return engine->addTrackClip(static_cast<std::int32_t>(trackIndex),
+                                    static_cast<std::int64_t>(clipId), path,
                                     static_cast<std::int64_t>(startFrame),
                                     static_cast<std::int64_t>(trimStartFrames),
                                     static_cast<std::int64_t>(lengthFrames))
@@ -354,6 +374,31 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
     } catch (...) {
         return JNI_FALSE;
     }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeUpdateTrackClip(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jlong clipId, jlong startFrame,
+    jlong trimStartFrames, jlong lengthFrames) {
+    auto *engine = fromHandle(handle);
+    if (engine == nullptr)
+        return JNI_FALSE;
+    return engine->updateTrackClip(
+               static_cast<std::int32_t>(trackIndex), static_cast<std::int64_t>(clipId),
+               static_cast<std::int64_t>(startFrame), static_cast<std::int64_t>(trimStartFrames),
+               static_cast<std::int64_t>(lengthFrames))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRemoveTrackClip(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jlong clipId) {
+    auto *engine = fromHandle(handle);
+    if (engine == nullptr)
+        return JNI_FALSE;
+    return engine->removeTrackClip(static_cast<std::int32_t>(trackIndex),
+                                   static_cast<std::int64_t>(clipId))
+               ? JNI_TRUE
+               : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackMixParams(
@@ -386,15 +431,17 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_na
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeExportMixToWav(
-    JNIEnv *env, jobject, jlong, jobjectArray wavPaths, jlongArray startFrames, jfloatArray gains,
-    jfloatArray pans, jbooleanArray muted, jbooleanArray solo, jfloat masterGain,
-    jstring outputWavPath, jint formatId) {
+    JNIEnv *env, jobject, jlong, jobjectArray wavPaths, jlongArray startFrames,
+    jlongArray trimStartFrames, jlongArray lengthFrames, jfloatArray gains, jfloatArray pans,
+    jbooleanArray muted, jbooleanArray solo, jfloat masterGain, jstring outputWavPath,
+    jint formatId) {
     const auto jniError = [env](const std::string &message) {
         return env->NewStringUTF(("ERROR|" + message).c_str());
     };
 
-    if (wavPaths == nullptr || startFrames == nullptr || gains == nullptr || pans == nullptr ||
-        muted == nullptr || solo == nullptr || outputWavPath == nullptr) {
+    if (wavPaths == nullptr || startFrames == nullptr || trimStartFrames == nullptr ||
+        lengthFrames == nullptr || gains == nullptr || pans == nullptr || muted == nullptr ||
+        solo == nullptr || outputWavPath == nullptr) {
         return jniError("Missing export arguments");
     }
     if (formatId != 0 && formatId != 1) {
@@ -403,18 +450,24 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
 
     const jsize count = env->GetArrayLength(wavPaths);
     if (count <= 0 || env->GetArrayLength(startFrames) != count ||
-        env->GetArrayLength(gains) != count || env->GetArrayLength(pans) != count ||
-        env->GetArrayLength(muted) != count || env->GetArrayLength(solo) != count) {
+        env->GetArrayLength(trimStartFrames) != count ||
+        env->GetArrayLength(lengthFrames) != count || env->GetArrayLength(gains) != count ||
+        env->GetArrayLength(pans) != count || env->GetArrayLength(muted) != count ||
+        env->GetArrayLength(solo) != count) {
         return jniError("Export arrays must have the same non-zero length");
     }
 
     try {
         std::vector<jlong> starts(static_cast<std::size_t>(count));
+        std::vector<jlong> trims(static_cast<std::size_t>(count));
+        std::vector<jlong> lengths(static_cast<std::size_t>(count));
         std::vector<jfloat> gainValues(static_cast<std::size_t>(count));
         std::vector<jfloat> panValues(static_cast<std::size_t>(count));
         std::vector<jboolean> mutedValues(static_cast<std::size_t>(count));
         std::vector<jboolean> soloValues(static_cast<std::size_t>(count));
         env->GetLongArrayRegion(startFrames, 0, count, starts.data());
+        env->GetLongArrayRegion(trimStartFrames, 0, count, trims.data());
+        env->GetLongArrayRegion(lengthFrames, 0, count, lengths.data());
         env->GetFloatArrayRegion(gains, 0, count, gainValues.data());
         env->GetFloatArrayRegion(pans, 0, count, panValues.data());
         env->GetBooleanArrayRegion(muted, 0, count, mutedValues.data());
@@ -433,14 +486,19 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                 return jniError("An export track has an empty WAV path");
             }
 
+            const auto slot = static_cast<std::size_t>(index);
             dsp::MixdownTrackSpec spec;
             spec.wavPath = std::move(path);
-            spec.params.gain = gainValues[static_cast<std::size_t>(index)];
-            spec.params.pan = panValues[static_cast<std::size_t>(index)];
-            spec.params.muted = mutedValues[static_cast<std::size_t>(index)] == JNI_TRUE;
-            spec.params.solo = soloValues[static_cast<std::size_t>(index)] == JNI_TRUE;
-            spec.startFrame = static_cast<std::size_t>(std::max<std::int64_t>(
-                0, static_cast<std::int64_t>(starts[static_cast<std::size_t>(index)])));
+            spec.params.gain = gainValues[slot];
+            spec.params.pan = panValues[slot];
+            spec.params.muted = mutedValues[slot] == JNI_TRUE;
+            spec.params.solo = soloValues[slot] == JNI_TRUE;
+            spec.startFrame = static_cast<std::size_t>(
+                std::max<std::int64_t>(0, static_cast<std::int64_t>(starts[slot])));
+            spec.trimStartFrames = static_cast<std::size_t>(
+                std::max<std::int64_t>(0, static_cast<std::int64_t>(trims[slot])));
+            spec.lengthFrames = static_cast<std::size_t>(
+                std::max<std::int64_t>(0, static_cast<std::int64_t>(lengths[slot])));
             specs.push_back(std::move(spec));
         }
 

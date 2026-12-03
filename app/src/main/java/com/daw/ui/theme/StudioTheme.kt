@@ -92,6 +92,13 @@ object StudioText {
         fontWeight = FontWeight.Medium,
         color = StudioColors.TextPrimary,
     )
+
+    /** Glyph of the transport buttons: big enough to hit with a finger. */
+    val Transport = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = 20.sp,
+        color = StudioColors.TextPrimary,
+    )
 }
 
 @Composable

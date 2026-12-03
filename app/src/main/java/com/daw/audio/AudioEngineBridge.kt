@@ -70,6 +70,20 @@ object AudioEngineBridge {
     external fun nativeStartTransport(handle: Long): Boolean
     external fun nativeStopTransport(handle: Long)
     external fun nativeRewindTransport(handle: Long)
+
+    /**
+     * Spec 006: lock-free transport seek. The playhead jumps to [frame] (clamped to
+     * `>= 0`) even while the transport is running; the audio callback and the
+     * metronome continue from the new position on the next block.
+     */
+    external fun nativeSetPlayheadFrames(handle: Long, frame: Long)
+
+    /**
+     * Converts a 1-based `Bar.Beat.Tick` position into transport frames through the
+     * engine's own `dsp::TempoGrid`, so the manual input matches the tempo grid of
+     * the timeline exactly (same rounding as `core-dsp`).
+     */
+    external fun nativeBarBeatTickToFrame(handle: Long, bar: Int, beat: Int, tick: Int): Long
     external fun nativeSetMetronomeEnabled(handle: Long, enabled: Boolean)
     external fun nativeIsMetronomeEnabled(handle: Long): Boolean
     external fun nativeSetBpm(handle: Long, bpm: Double)
@@ -85,15 +99,33 @@ object AudioEngineBridge {
     external fun nativeHasOutputStreamError(handle: Long): Boolean
     external fun nativeGetRecordedFrames(handle: Long): Long
 
-    // Spec 005: multitrack clips, realtime mix and offline export.
-    external fun nativeSetTrackClip(
+    // Spec 005/006: multitrack clips, realtime mix and offline export.
+    // A track holds up to 16 clips. The WAV files are decoded on the control thread, the
+    // realtime callback only reads the published PCM.
+    external fun nativeClearTrackClips(handle: Long, trackIndex: Int)
+
+    /** Returns false when the WAV file is missing (the clip slot stays silent). */
+    external fun nativeAddTrackClip(
         handle: Long,
         trackIndex: Int,
-        filePath: String?,
+        clipId: Long,
+        filePath: String,
         startFrame: Long,
         trimStartFrames: Long,
         lengthFrames: Long,
     ): Boolean
+
+    /** Live Move / Trim of an existing clip (no file I/O). */
+    external fun nativeUpdateTrackClip(
+        handle: Long,
+        trackIndex: Int,
+        clipId: Long,
+        startFrame: Long,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ): Boolean
+
+    external fun nativeRemoveTrackClip(handle: Long, trackIndex: Int, clipId: Long): Boolean
 
     external fun nativeSetTrackMixParams(
         handle: Long,
@@ -109,6 +141,8 @@ object AudioEngineBridge {
         handle: Long,
         wavPaths: Array<String>,
         startFrames: LongArray,
+        trimStartFrames: LongArray,
+        lengthFrames: LongArray,
         gains: FloatArray,
         pans: FloatArray,
         muted: BooleanArray,

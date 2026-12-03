@@ -41,16 +41,20 @@ data class ClipUi(
     val startFrame: Long,
     val lengthFrames: Long,
     /**
-     * Peak envelope of the clip in the `0f..1f` range.
+     * Peak envelope of the **source file** of the clip in the `0f..1f` range.
      *
      * The values are prepared outside the UI thread (live envelope while recording, exact
-     * bins read from the recorded WAV afterwards), the canvas only draws them.
+     * bins read from the recorded WAV afterwards), the canvas only draws them. The
+     * envelope covers the whole file, so a trim or a split only changes the drawn range
+     * (see [peakBinRange]) and never stretches the waveform.
      */
     val waveformPeaks: List<Float> = emptyList(),
     /** WAV file of the clip; exported and loaded by the native mixer. */
     val wavPath: String? = null,
-    /** Offset into [wavPath] where this clip starts (used by Split). */
+    /** Offset into [wavPath] where this clip starts (used by Split and by Trim). */
     val trimStartFrames: Long = 0,
+    /** Frames of [wavPath]. The right trim handle cannot go past this limit. */
+    val totalFrames: Long = 0,
 )
 
 /** Recording take produced by the native capture worker and placed on a timeline track. */
@@ -72,23 +76,54 @@ data class WavExportResult(
 )
 
 /**
- * Cuts a part out of a peak envelope, keeping the envelope of the given frame range.
+ * Bins of the peak envelope that belong to the played fragment of a clip.
  *
- * Used by Split: the left and the right half of a clip keep the peaks of their own part
- * of the take instead of showing the envelope of the whole take.
+ * The envelope covers the whole source file, so the trim of a clip is drawn by cutting
+ * the bin range: the waveform is never stretched to the width of the clip.
  */
-fun List<Float>.slicePeaks(fromFraction: Float, toFraction: Float): List<Float> {
-    if (isEmpty()) return emptyList()
-    val from = (fromFraction.coerceIn(0f, 1f) * size).toInt().coerceIn(0, size)
-    val to = (toFraction.coerceIn(0f, 1f) * size).toInt().coerceIn(from, size)
-    if (to <= from) return listOf(this[from.coerceAtMost(size - 1)])
-    return subList(from, to).toList()
+fun peakBinRange(
+    peaks: List<Float>,
+    trimStartFrames: Long,
+    lengthFrames: Long,
+    totalFrames: Long,
+): IntRange {
+    if (peaks.isEmpty() || lengthFrames <= 0L) return 0 until 0
+    val size = peaks.size
+    if (totalFrames <= 0L) return 0 until size
+    val from = ((trimStartFrames.toDouble() / totalFrames) * size).toInt().coerceIn(0, size - 1)
+    val to = (((trimStartFrames + lengthFrames).toDouble() / totalFrames) * size)
+        .toInt()
+        .coerceIn(from + 1, size)
+    return from until to
 }
+
+/**
+ * Immutable snapshot of the project state.
+ *
+ * The undo history and the JSON project files share this model: a snapshot carries
+ * everything that has to survive an Undo / Redo or a restart of the app.
+ */
+data class ProjectSnapshot(
+    val tracks: List<TrackUi>,
+    val clips: List<ClipUi>,
+    val bpm: Double,
+    val timeSignature: TimeSignatureUi,
+    val masterGainDb: Float,
+)
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */
 data class BarBeatTickUi(val bar: Int = 1, val beat: Int = 1, val tick: Int = 0) {
     fun format(): String = "%03d.%d.%03d".format(bar, beat, tick)
 }
+
+/**
+ * One-shot request to bring a transport frame into the visible area of the timeline
+ * (Spec 006 manual position input).
+ *
+ * [requestId] separates consecutive requests with the same frame: jumping to the
+ * same Bar.Beat.Tick twice must scroll/verify every time, not just on the first.
+ */
+data class BringFrameIntoViewRequest(val frame: Long, val requestId: Int)
 
 /** Immutable snapshot of the native engine, polled at 30-60 Hz outside the audio callback. */
 data class EngineSnapshot(

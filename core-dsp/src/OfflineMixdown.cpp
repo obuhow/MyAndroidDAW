@@ -16,7 +16,8 @@ struct TrackReader {
     WavReader reader;
     TrackMixParams params;
     std::size_t startFrame = 0;
-    std::size_t totalFrames = 0;
+    // Frames of the trimmed region that are still to be read.
+    std::size_t remainingFrames = 0;
     bool exhausted = false;
 };
 
@@ -66,17 +67,28 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             return result;
         }
 
-        tr->totalFrames = tr->reader.totalFrames();
+        // Non-destructive trim: skip the frames before the clip and stop after the
+        // requested length. The source file itself is never modified.
+        const std::size_t fileFrames = tr->reader.totalFrames();
+        const std::size_t trim = std::min(spec.trimStartFrames, fileFrames);
+        if (trim > 0 && !tr->reader.seekFrame(trim)) {
+            result.error = "Failed to seek to trim offset in file: " + spec.wavPath;
+            return result;
+        }
+        const std::size_t available = fileFrames - trim;
+        tr->remainingFrames =
+            spec.lengthFrames > 0 ? std::min(spec.lengthFrames, available) : available;
+
         readers.push_back(std::move(tr));
     }
 
     std::size_t maxFrames = 0;
     for (const auto &tr : readers) {
-        if (tr->totalFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
+        if (tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
             result.error = "Track start frame is out of range";
             return result;
         }
-        maxFrames = std::max(maxFrames, tr->startFrame + tr->totalFrames);
+        maxFrames = std::max(maxFrames, tr->startFrame + tr->remainingFrames);
     }
 
     if (maxFrames == 0) {
@@ -99,6 +111,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     std::vector<std::vector<float>> trackBuffers;
     trackBuffers.resize(readers.size());
 
+    std::vector<TrackMixParams> mixParams;
+    mixParams.reserve(readers.size());
+
     std::vector<float> outputBuffer(2 * blockSize);
 
     float peakLinear = 0.0f;
@@ -107,6 +122,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     std::size_t framesProcessed = 0;
     while (framesProcessed < maxFrames) {
         const std::size_t framesThisBlock = std::min(blockSize, maxFrames - framesProcessed);
+
+        mixParams.clear();
+        mixParams.reserve(readers.size());
 
         for (std::size_t i = 0; i < readers.size(); ++i) {
             auto &tr = readers[i];
@@ -118,17 +136,19 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             if (bufferSize > buffer.size()) {
                 buffer.resize(bufferSize);
             }
-            // Silence before the track start frame and after its end.
+            // Silence before the track start frame, after its end and behind the trim.
             std::fill_n(buffer.data(), bufferSize, 0.0f);
 
             const std::size_t blockEnd = framesProcessed + framesThisBlock;
             if (!tr->exhausted && blockEnd > tr->startFrame) {
                 const std::size_t destFrame =
                     framesProcessed >= tr->startFrame ? 0 : tr->startFrame - framesProcessed;
-                const std::size_t framesWanted = framesThisBlock - destFrame;
+                const std::size_t framesWanted =
+                    std::min(framesThisBlock - destFrame, tr->remainingFrames);
                 if (framesWanted > 0) {
                     const std::size_t framesRead =
                         tr->reader.readFrames(buffer.data() + destFrame * channels, framesWanted);
+                    tr->remainingFrames -= framesRead;
                     if (framesRead < framesWanted) {
                         tr->exhausted = true;
                     }
@@ -138,11 +158,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             view.data = buffer.data();
             view.channels = tr->reader.channels();
             view.numFrames = framesThisBlock;
-        }
 
-        std::vector<TrackMixParams> mixParams;
-        mixParams.reserve(readers.size());
-        for (const auto &tr : readers) {
             mixParams.push_back(tr->params);
         }
 

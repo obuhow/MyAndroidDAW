@@ -5,8 +5,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -20,10 +25,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.daw.ui.studio.BarBeatTickUi
+import com.daw.ui.studio.ProjectSummary
 import com.daw.ui.studio.TimeSignatureUi
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Ticks per beat of `dsp::TempoGrid` (`dsp::kTicksPerBeat`); the tick field is 0..959. */
+private const val TicksPerBeat = 960
 
 /** BPM / tap tempo / time signature dialog of the Top Transport Bar. */
 @Composable
@@ -140,6 +154,339 @@ fun BpmDialog(
 enum class WavExportFormat(val label: String, val nativeValue: Int) {
     PCM24("24-bit PCM", 0),
     FLOAT32("32-bit Float", 1),
+}
+
+/**
+ * Project manager of the Top Transport Bar (Spec 006).
+ *
+ * The list shows every saved project with its name, its date and its number of tracks.
+ * A project can be opened, renamed, saved under a new name or deleted; "New Project"
+ * starts an empty session.
+ */
+@Composable
+fun ProjectsDialog(
+    projects: List<ProjectSummary>,
+    currentProjectId: String,
+    currentName: String,
+    onNewProject: () -> Unit,
+    onSaveAs: (String) -> Unit,
+    onRename: (String, String) -> Unit,
+    onOpen: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var renamingId by remember { mutableStateOf<String?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var saveAsText by remember { mutableStateOf("") }
+    var showSaveAs by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioColors.SurfaceElevated,
+        title = {
+            Text(
+                text = "Projects",
+                style = StudioText.Mono,
+                color = StudioColors.TextPrimary,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (showSaveAs) {
+                    OutlinedTextField(
+                        value = saveAsText,
+                        onValueChange = { saveAsText = it },
+                        label = { Text("Project name", style = StudioText.MonoSmall) },
+                        singleLine = true,
+                        modifier = Modifier.testTag("project_name_field"),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                val name = saveAsText.trim().ifBlank { currentName }
+                                onSaveAs(name)
+                                showSaveAs = false
+                                saveAsText = ""
+                            },
+                            modifier = Modifier.testTag("project_save_as_confirm"),
+                        ) {
+                            Text("Save As", style = StudioText.MonoSmall)
+                        }
+                        TextButton(
+                            onClick = {
+                                showSaveAs = false
+                                saveAsText = ""
+                            },
+                            modifier = Modifier.testTag("project_save_as_cancel"),
+                        ) {
+                            Text("Cancel", style = StudioText.MonoSmall)
+                        }
+                    }
+                }
+
+                if (projects.isEmpty()) {
+                    Text(
+                        text = "No saved projects yet.",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    projects.forEach { project ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = if (project.projectId == currentProjectId) {
+                                    "● ${project.name}"
+                                } else {
+                                    project.name
+                                },
+                                style = StudioText.Mono,
+                                color = StudioColors.TextPrimary,
+                            )
+                            Text(
+                                text = "${formatProjectDate(project.updatedAt)} · " +
+                                    "${project.trackCount} tracks",
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.TextMuted,
+                            )
+                            if (renamingId == project.projectId) {
+                                OutlinedTextField(
+                                    value = renameText,
+                                    onValueChange = { renameText = it },
+                                    singleLine = true,
+                                    modifier = Modifier.testTag("project_rename_field"),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            val name = renameText.trim()
+                                            if (name.isNotBlank()) {
+                                                onRename(project.projectId, name)
+                                            }
+                                            renamingId = null
+                                        },
+                                        modifier = Modifier.testTag("project_rename_confirm"),
+                                    ) {
+                                        Text("OK", style = StudioText.MonoSmall)
+                                    }
+                                    TextButton(
+                                        onClick = { renamingId = null },
+                                        modifier = Modifier.testTag("project_rename_cancel"),
+                                    ) {
+                                        Text("Cancel", style = StudioText.MonoSmall)
+                                    }
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = { onOpen(project.projectId) },
+                                        modifier = Modifier.testTag("project_open"),
+                                    ) {
+                                        Text("Open", style = StudioText.MonoSmall)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            renamingId = project.projectId
+                                            renameText = project.name
+                                        },
+                                        modifier = Modifier.testTag("project_rename"),
+                                    ) {
+                                        Text("Rename", style = StudioText.MonoSmall)
+                                    }
+                                    TextButton(
+                                        onClick = { onDelete(project.projectId) },
+                                        modifier = Modifier.testTag("project_delete"),
+                                    ) {
+                                        Text("Delete", style = StudioText.MonoSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onNewProject, modifier = Modifier.testTag("project_new")) {
+                Text("New Project", style = StudioText.MonoSmall)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = {
+                        showSaveAs = true
+                        saveAsText = currentName
+                    },
+                    modifier = Modifier.testTag("project_save_as"),
+                ) {
+                    Text("Save As", style = StudioText.MonoSmall)
+                }
+                TextButton(onClick = onDismiss, modifier = Modifier.testTag("project_close")) {
+                    Text("Close", style = StudioText.MonoSmall)
+                }
+            }
+        },
+    )
+}
+
+private fun formatProjectDate(timestamp: Long): String {
+    if (timestamp <= 0L) return "unknown date"
+    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(timestamp))
+}
+
+/**
+ * Manual `Bar.Beat.Tick` entry of the Top Transport Bar (Spec 006).
+ *
+ * Bar >= 1, Beat `1..numerator`, Tick `0..959`, typed on a numeric keyboard. The quick
+ * buttons shift whole bars; `Go` hands the position to the caller, which converts it
+ * to frames through the engine's own `dsp::TempoGrid::barBeatTickToFrame`, so the jump
+ * lands exactly on the grid position the timeline displays.
+ */
+@Composable
+fun JumpToPositionDialog(
+    position: BarBeatTickUi,
+    timeSignature: TimeSignatureUi,
+    onGo: (bar: Int, beat: Int, tick: Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val maxBeat = timeSignature.numerator.coerceAtLeast(1)
+    var barText by remember { mutableStateOf(position.bar.coerceAtLeast(1).toString()) }
+    var beatText by remember { mutableStateOf(position.beat.coerceIn(1, maxBeat).toString()) }
+    var tickText by remember { mutableStateOf(position.tick.coerceIn(0, TicksPerBeat - 1).toString()) }
+
+    val bar = barText.toIntOrNull()
+    val beat = beatText.toIntOrNull()
+    val tick = tickText.toIntOrNull()
+    val valid = bar != null && bar >= 1 &&
+        beat != null && beat in 1..maxBeat &&
+        tick != null && tick in 0 until TicksPerBeat
+
+    /** Writes the shifted position back into the fields (clamped to the valid range). */
+    fun applyPosition(barValue: Int, beatValue: Int, tickValue: Int) {
+        barText = barValue.coerceAtLeast(1).toString()
+        beatText = beatValue.coerceIn(1, maxBeat).toString()
+        tickText = tickValue.coerceIn(0, TicksPerBeat - 1).toString()
+    }
+
+    fun currentBar(): Int = bar?.coerceAtLeast(1) ?: position.bar
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioColors.SurfaceElevated,
+        title = {
+            Text(
+                text = "Jump to Position",
+                style = StudioText.Mono,
+                color = StudioColors.TextPrimary,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    JumpPositionField(
+                        label = "Bar",
+                        value = barText,
+                        onValueChange = { barText = it },
+                        testTag = "jump_bar_field",
+                        modifier = Modifier.weight(1f),
+                    )
+                    JumpPositionField(
+                        label = "Beat",
+                        value = beatText,
+                        onValueChange = { beatText = it },
+                        testTag = "jump_beat_field",
+                        modifier = Modifier.weight(1f),
+                    )
+                    JumpPositionField(
+                        label = "Tick",
+                        value = tickText,
+                        onValueChange = { tickText = it },
+                        testTag = "jump_tick_field",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StudioToolButton(
+                        label = "1.1.00",
+                        testTag = "jump_reset",
+                        onClick = { applyPosition(1, 1, 0) },
+                    )
+                    StudioToolButton(
+                        label = "-1 Bar",
+                        testTag = "jump_minus_bar",
+                        onClick = { applyPosition(currentBar() - 1, beat ?: 1, tick ?: 0) },
+                    )
+                    StudioToolButton(
+                        label = "+1 Bar",
+                        testTag = "jump_plus_bar",
+                        onClick = { applyPosition(currentBar() + 1, beat ?: 1, tick ?: 0) },
+                    )
+                }
+                if (!valid) {
+                    Text(
+                        text = "Bar >= 1 · Beat 1..$maxBeat · Tick 0..${TicksPerBeat - 1}",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = valid,
+                onClick = { onGo(bar!!, beat!!, tick!!) },
+                modifier = Modifier.testTag("jump_go"),
+            ) {
+                Text("Go", style = StudioText.MonoSmall)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("jump_cancel")) {
+                Text("Cancel", style = StudioText.MonoSmall)
+            }
+        },
+    )
+}
+
+/** One numeric Bar / Beat / Tick field of the jump dialog. */
+@Composable
+private fun JumpPositionField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { raw ->
+            // Digits only: the fields never accept a sign or another locale's digits.
+            onValueChange(raw.filter(Char::isDigit).take(3))
+        },
+        label = { Text(label, style = StudioText.MonoSmall) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = modifier.testTag(testTag),
+    )
 }
 
 /** Export WAV dialog of the mixer master section. */

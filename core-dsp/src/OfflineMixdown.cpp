@@ -15,6 +15,10 @@ namespace {
 struct TrackReader {
     WavReader reader;
     TrackMixParams params;
+    // Per-track channel EQ (Spec 007). Owned here so its filter state persists
+    // across blocks. Allocated before the block loop, never inside it.
+    ChannelEq eq;
+    bool eqActive = false;
     std::size_t startFrame = 0;
     // Frames of the trimmed region that are still to be read.
     std::size_t remainingFrames = 0;
@@ -25,7 +29,8 @@ struct TrackReader {
 
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
-                             float masterGain, std::size_t blockSize) {
+                             float masterGain, std::size_t blockSize,
+                             const MasterLimiterParams &masterLimiter) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -67,6 +72,15 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             return result;
         }
 
+        // Spec 007: prepare the per-track channel EQ once, before the block
+        // loop. The filter state then persists across blocks and the block
+        // loop performs no allocation.
+        tr->eqActive = spec.eq.enabled;
+        if (tr->eqActive) {
+            tr->eq.prepare(tr->reader.sampleRate());
+            tr->eq.setParams(spec.eq);
+        }
+
         // Non-destructive trim: skip the frames before the clip and stop after the
         // requested length. The source file itself is never modified.
         const std::size_t fileFrames = tr->reader.totalFrames();
@@ -104,6 +118,15 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     Mixer mixer;
     mixer.setMasterGain(masterGain);
+
+    // Spec 007: the master limiter runs after the mixer, before the peak is
+    // measured and the block is written out. Prepared once before the loop.
+    MasterLimiter limiter;
+    const bool limiterActive = masterLimiter.enabled;
+    if (limiterActive) {
+        limiter.prepare(commonSampleRate);
+        limiter.setParams(masterLimiter);
+    }
 
     std::vector<TrackBufferView> trackViews;
     trackViews.resize(readers.size());
@@ -155,6 +178,17 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                 }
             }
 
+            // Spec 007: the channel EQ runs per track before the mixer, so the
+            // mono path never touches the panorama and the stereo path keeps
+            // its image. Mono buffers use the dedicated mono path.
+            if (tr->eqActive) {
+                if (tr->reader.channels() == 1) {
+                    tr->eq.processMonoInPlace(buffer.data(), framesThisBlock);
+                } else if (tr->reader.channels() == 2) {
+                    tr->eq.processStereoInPlace(buffer.data(), framesThisBlock);
+                }
+            }
+
             view.data = buffer.data();
             view.channels = tr->reader.channels();
             view.numFrames = framesThisBlock;
@@ -163,6 +197,10 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         }
 
         mixer.mixBlock(trackViews, mixParams, outputBuffer.data(), framesThisBlock);
+
+        if (limiterActive) {
+            limiter.processStereoInPlace(outputBuffer.data(), framesThisBlock);
+        }
 
         for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {
             const float absVal = std::abs(outputBuffer[i]);

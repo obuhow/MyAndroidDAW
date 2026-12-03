@@ -44,10 +44,13 @@ flowchart LR
 - [x] История **Undo / Redo** (до 10 шагов) с ресинхронизацией `AudioEngine`
 - [x] Сохранение и загрузка проектов (JSON + WAV) с автосохранением и автозагрузкой последнего проекта
 
-### M3: Mixing & Presets
+### M3: DSP Effects (в работе)
 
-- [ ] Свои C++ DSP-эффекты: Parametric EQ, Compressor, Reverb, мастер-Limiter
-- [ ] График АЧХ, JSON-пресеты и оффлайн-миксдаун
+- [x] `BiquadFilter` (RBJ, DF2T, моно/стерео), `ChannelEq` (HPF + 3 полосы) и `MasterLimiter` в `core-dsp` — [Spec 007](docs/specs/007-channel-eq-master-limiter.md)
+- [x] Обратно совместимое подключение EQ и Limiter в `OfflineMixdown` (экспорт WAV)
+- [ ] Подключение EQ/Limiter в живой микшер и индикатор GR (Spec 008)
+- [ ] Parametric EQ, Compressor, Reverb
+- [ ] График АЧХ в UI, JSON-пресеты и оффлайн-миксдаун с эффектами
 
 ### M4: Smart Mixing, Vocal Assistant & Overdubbing
 
@@ -107,6 +110,7 @@ ctest --test-dir build --output-on-failure
 - [Spec 004 — Studio UI Shell & Real-Time Metronome](docs/specs/004-studio-ui-metronome.md)
 - [Spec 005 — Multi-Track Recording, Real-Time Mixer & WAV Export](docs/specs/005-multitrack-mixer-export.md)
 - [Spec 006 — Timeline Editing, Undo/Redo, Project Save/Load & Transport Ergonomics](docs/specs/006-timeline-editing-project-save.md)
+- [Spec 007 — Channel EQ (HPF + 3-Band) & Master Limiter](docs/specs/007-channel-eq-master-limiter.md)
 - [Архитектурные решения (ADR)](docs/adr/)
 - [Правила для AI-агентов](AGENTS.md)
 

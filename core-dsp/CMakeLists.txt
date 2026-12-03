@@ -10,6 +10,9 @@ add_library(core_dsp STATIC
     src/OfflineMixdown.cpp
     src/TempoGrid.cpp
     src/Metronome.cpp
+    src/BiquadFilter.cpp
+    src/ChannelEq.cpp
+    src/MasterLimiter.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -40,6 +43,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/OfflineMixdownTest.cpp
         tests/TempoGridTest.cpp
         tests/MetronomeTest.cpp
+        tests/ChannelEqTest.cpp
+        tests/MasterLimiterTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

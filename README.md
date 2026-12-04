@@ -84,6 +84,20 @@ flowchart LR
 - [ ] ModulationMatrix: до 16 слотов `Source → Target` с глубиной, кривой, slew rate и clamp
 - [ ] M6 Studio Panel и единый JSON-пресет schema v6 (совместим с M3–M5)
 
+### M7: Proximity & Texture Layer
+
+- [ ] **M7: Proximity & Texture Layer** — [инженерная спецификация](docs/M7_PROXIMITY_TEXTURE.md)
+- [ ] NearFieldFilter: near-field модель (distance/azimuth/proximity/air/width, опциональный binaural lite) как измеримый параметр близости
+- [ ] DistanceWidthMeter: ширина стереообраза, ILD, спектральный наклон → индекс близости 0…1
+- [ ] NearFieldAutomation: медленный parallax distance/azimuth (0.05–0.2 Гц, BPM-sync)
+- [ ] RoughnessTuning: кривые диссонанса Sethares → микро-подстройка ±50 ¢
+- [ ] VocalAutoLevel: мягкий auto-gain ±3–6 dB по огибающей
+- [ ] GrainTexture: гранулятор (Clouds-референс), Hann-окна, bounded voices
+- [ ] GhostPad: Paulstretch-слой −30…−24 дБ с гейтом по огибающей
+- [ ] SympatheticResonator+: per-voice structure/brightness/damping, ADAA drive, IR-настройка
+- [ ] GhostHarmonyV2: implied harmony на Витерби (горизонт 2–4 кадра)
+- [ ] M7 Studio Panel «Near-field» и JSON-пресет с блоками `nearField`/`texture`
+
 ## Запуск тестов `core-dsp` локально
 
 Модуль `core-dsp` не требует Android SDK — достаточно CMake 3.22+ и компилятора с поддержкой C++20:
@@ -109,6 +123,7 @@ ctest --test-dir build --output-on-failure
 - [M4 Smart Mixing Specification](docs/M4_SMART_MIXING.md)
 - [M5 Adaptive Acoustics Specification](docs/M5_ADAPTIVE_ACOUSTICS.md)
 - [M6 Voice-to-Control Specification](docs/M6_VOICE_TO_CONTROL.md)
+- [M7 Proximity & Texture Specification](docs/M7_PROXIMITY_TEXTURE.md)
 - [Spec 003 — Sample-Accurate Metronome & BPM Grid](docs/specs/003-metronome-bpm-grid.md)
 - [Spec 004 — Studio UI Shell & Real-Time Metronome](docs/specs/004-studio-ui-metronome.md)
 - [Spec 005 — Multi-Track Recording, Real-Time Mixer & WAV Export](docs/specs/005-multitrack-mixer-export.md)

@@ -306,6 +306,40 @@ M6 использует выходы M4 `PitchTracker`/`FftAnalyzer` и инте
 - Слоты суммируются в нормированное значение цели, затем slew limiter и жёсткий clamp в `min/max` цели; между control tick'ами — линейный ramp. NaN/Inf guard и счётчик `nonFiniteCount`.
 - Конфигурация: одиночные изменения — `SpscRingBuffer<ModulationCommand, 32>` (один producer/consumer), массовая загрузка — double-buffered snapshot с atomic index/revision. Переполнение очереди не блокирует audio thread.
 
+### 6.8 M7 Modules (планируемые)
+
+M7 добавляет слой близости и текстуры поверх M5/M6: near-field модель, измеритель ширины, автоматизация parallax, roughness tuning, auto-level, гранулятор, Paulstretch-слой, расширение резонатора, Viterbi-гармония. Все модули живут в `core-dsp`, не зависят от Android SDK/Oboe/JNI и подчиняются RT-контракту. Latency = 0, кроме `NearFieldFilter` в режиме binaural lite (`latencySamples() → PDC`).
+
+#### 6.8.1 NearFieldFilter — near-field фильтр
+- Stereo insert/send: low shelf proximity, high shelf/LPF air absorption, раздельные L/R гейны по azimuth, опциональный binaural lite на `FractionalDelayLine` с кубической интерполяцией Эрмита.
+- Параметры: `distanceCm`, `azimuthDeg`, `proximityMaxDb`, `airMaxDb`, `widthMaxDb`, `binauralLite`, `maxItDelayMs`, `smoothingMs`; конфиг snapshot с control thread.
+- Фильтры TDF-II, one-pole smoothing 10–20 мс, пересчёт коэффициентов на control-границе (16–32 сэмпла) с интерполяцией; bypass crossfade 10–20 мс.
+- Публикует `currentDistanceCm()`, `currentIldDb()`; цель `nearFieldDistance` добавляется в `ModulationMatrix`.
+
+#### 6.8.2 DistanceWidthMeter — измеритель ширины/близости
+- Метрики: межканальная корреляция, ILD, спектральный наклон → индекс близости 0…1; обновление 30 Гц из snapshot; bounded arithmetic, публикация атомиками.
+
+#### 6.8.3 NearFieldAutomation — parallax
+- Медленные кривые/LFO на `distanceCm`/`azimuthDeg` (0.05–0.2 Гц или BPM-sync с M2 `TempoGrid`); непрерывная фаза при смене rate, переход 100 мс.
+
+#### 6.8.4 RoughnessTuning — кривые диссонанса
+- Офлайн (Python): LTAS клавиш → кривая диссонанса → таблица микро-подстройки в центах. RT: lookup + clamp ±50 ¢, сглаживание 100 мс (тот же механизм, что Δ_JI M5 §2.1.5).
+
+#### 6.8.5 VocalAutoLevel
+- Envelope follower → gain ±3–6 dB, attack/release, без изменения тишины; для стабильного уровня анализа M4/M6 и сведения.
+
+#### 6.8.6 GrainTexture
+- Предзагруженный буфер призвуков (загрузка вне RT); параметры `density`, `sizeMs`, `pitchSemi`, `position`, `spread`, `freeze`, `feedback`, `texture01`; планировщик зёрен с jitter, Hann-окна, кубическая интерполяция Эрмита; фиксированный максимум зёрен; уровни −24…−30 дБ и гейт по огибающей.
+
+#### 6.8.7 GhostPad
+- Офлайн Paulstretch → WAV-ассеты; RT sample player: −30…−24 дБ, медленный attack, LPF 2.5–4 кГц + HPF, гейт по огибающей с `minSustainMs = 150`; latency 0.
+
+#### 6.8.8 SympatheticResonator+
+- Расширение M5 §2.3: per-voice `structure`/`brightness`/`damping`, мягкий нелинейный возбудитель (drive/ADAA), опциональная настройка банка из IR (Voice Lab → JSON). API не ломается.
+
+#### 6.8.9 GhostHarmonyV2
+- Замена жадного score M5 §2.5.2 на DP/Витерби по горизонту 2–4 кадра со стоимостью перехода; кандидаты и правила отбора из M5 §2.5.2.
+
 ### 6.1 Parametric EQ
 
 - Каскад biquad sections; базовая реализация фильтров использует Transposed Direct Form II (TDF-II).

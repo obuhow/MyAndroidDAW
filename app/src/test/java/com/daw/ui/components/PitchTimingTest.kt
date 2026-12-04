@@ -29,11 +29,14 @@ class PitchTimingTest {
     }
 
     @Test
-    fun trimStartIsAddedToTheSampleOffset() {
+    fun trimIsNotAddedToTheSampleOffset() {
+        // The native slice already starts at the trim, so a frame's project position is
+        // clipStart + frameIndex; adding the trim again shifts the curve ahead of the
+        // audio by the whole pre-roll.
         val trimmed = timeline.copy(trimStartFrame = 48_000L) // 1 s pre-roll
 
-        assertEquals(11.56, trimmed.secondsOf(122_880), 1e-9)
-        assertEquals(BarBeat(bar = 6, beat = 4), trimmed.barBeatOf(122_880))
+        assertEquals(10.56, trimmed.secondsOf(122_880), 1e-9)
+        assertEquals(BarBeat(bar = 6, beat = 2), trimmed.barBeatOf(122_880))
     }
 
     @Test

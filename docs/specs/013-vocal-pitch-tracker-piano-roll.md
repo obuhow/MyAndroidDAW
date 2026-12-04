@@ -61,13 +61,16 @@ canvas — `pitch_roll_canvas`.
 
 ### 4.2 Тайминг
 
-Все позиции (линейка, сетка, inspector, playhead, авто-скролл) считаются через
-`PitchTimeline`: `clipStartFrame + trimStartFrame + frameIndex`.
+Все позиции (линейка, сетка, inspector, playhead, авто-скролл) считаются в кадрах
+проекта через `PitchTimeline`: `clipStartFrame + frameIndex`. Нативный срез уже
+начинается с `trimStartFrames`, поэтому trim повторно не прибавляется
+(`PitchGeometry.clipOriginFrame`); playhead — `snapshot.playheadFrames`, как на
+Timeline.
 
 Важно: нативный `frameIndex` — это **смещение в сэмплах** внутри обрезанного
 среза (`i * hopSize` в `PitchTracker::processOffline`), а не порядковый номер
 кадра. Поэтому `hopSize` не умножается повторно: иначе кривая уезжает вправо,
-а конец тактовой линейки раздувается в сотни раз. `trimStartFrame` обязателен —
+а конец тактовой линейки раздувается в сотни раз. `trimStartFrames` передаётся только в `PitchClipRequest` (срез) —
 без него линейка и inspector сдвигаются на весь обрезанный пре-ролл. Единицы:
 `framesPerBeat = sampleRate * 60 / bpm`, `framesPerBar = framesPerBeat *
 beatsPerBar`; bar/beat 1-based. При 120 BPM 4/4 такт 2 начинается на 2.0 s.

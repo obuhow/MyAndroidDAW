@@ -55,6 +55,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -84,6 +85,7 @@ private const val MIN_ROW_DP = 20f
 private const val MAX_ROW_DP = 96f
 private const val MIN_VISIBLE_SECONDS = 1f
 private const val INSPECTOR_HEIGHT_DP = 54f
+private const val HEADER_MAX_DP = 96f
 private const val PINCH_AXIS_THRESHOLD = 0.08f
 
 private val InTuneColor = Color(0xFF30D158)
@@ -233,7 +235,9 @@ fun PitchRollSheet(
             beatsPerBar = beatsPerBar,
         )
     }
-    val originFrame = clipStartFrame + trimStartFrames
+    // P1: the trim is already consumed by the analyser slice (source = trim +
+    // (playhead - clipStart)), so x = 0 is the clip's timeline position.
+    val originFrame = PitchGeometry.clipOriginFrame(clipStartFrame, trimStartFrames)
     val isMpm = algoLabel == "MPM"
 
     // O3: the drawn curve uses every voiced frame, so the confidence filter can no
@@ -243,6 +247,7 @@ fun PitchRollSheet(
         frames.filter { it.voiced && it.midiNote in 0..127 }.sortedBy { it.frameIndex }
     }
     val summary = remember(frames, isMpm) { summarizePitch(confidentPitchFrames(frames, isMpm)) }
+    val meanAbsCents = remember(frames, isMpm) { meanAbsDeviationCents(frames, isMpm) }
     val rawVoicedCount = remember(frames) { frames.count { it.voiced } }
     // N1: robust vertical range around the median (2 %/98 % percentiles, ±3 padding).
     val robustRange = remember(voicedFrames) { robustPitchRange(voicedFrames) }
@@ -273,7 +278,16 @@ fun PitchRollSheet(
     var selectedFrame by remember { mutableStateOf<PitchFrame?>(null) }
     var pinnedFrame by remember { mutableStateOf<PitchFrame?>(null) }
     var userInteracting by remember { mutableStateOf(false) }
-    val inspectorFrame = pinnedFrame ?: selectedFrame
+    // P4: the inspector shows the pinned frame, else the tapped one, else the frame under
+    // the playhead, so the characteristics are filled whenever a frame exists there.
+    val playheadFrame = remember(voicedFrames, playheadFrames, originFrame, effectiveSr, playheadInClip) {
+        if (!playheadInClip || voicedFrames.isEmpty()) null else {
+            val offset = (playheadFrames - originFrame).coerceAtLeast(0L)
+            voicedFrames.minByOrNull { abs(it.frameIndex - offset) }
+        }
+    }
+    val inspectorFrame = pinnedFrame ?: selectedFrame ?: playheadFrame
+    val inspectorPinned = pinnedFrame != null
 
     LaunchedEffect(highlightedMidi) {
         if (highlightedMidi != null) {
@@ -322,6 +336,11 @@ fun PitchRollSheet(
             val centerNote = (clipMinNote + clipMaxNote) / 2f
             scrollY = ((maxNote - centerNote + 0.5f) * rowPx - vpHeight / 2f)
                 .coerceIn(0f, maxScrollYFor(rowHeightDp))
+            if (playheadInClip) {
+                scrollX = PitchGeometry.followScrollX(
+                    playheadContentX, 0f, vpWidth, maxScrollXFor(pxPerSecond),
+                )
+            }
         }
     }
 
@@ -412,6 +431,18 @@ fun PitchRollSheet(
     }
 
     if (BuildConfig.DEBUG) {
+        // P7: one line per clip and algorithm — total / voiced / above the gate.
+        LaunchedEffect(frames, wavPath, algoLabel) {
+            val threshold = confidenceThresholdFor(isMpm)
+            val voiced = frames.count { it.voiced && it.midiNote in 0..127 }
+            val confident = frames.count { it.voiced && it.midiNote in 0..127 && it.confidence >= threshold }
+            Log.d(
+                "PitchRollStats",
+                "clip=${wavPath.orEmpty().substringAfterLast('/')} algo=$algoLabel " +
+                    "frames=${frames.size} voiced=$voiced confident=$confident " +
+                    "(>=${threshold}) meanAbs=${"%.1f".format(Locale.US, meanAbsCents)}¢",
+            )
+        }
         LaunchedEffect(frames, pxPerSample, rowHeightPx, viewportSize, algoLabel) {
             val visible = PitchGeometry.visibleFrameRange(scrollX, vpWidth, pxPerSample)
             val firstVoiced = voicedFrames.firstOrNull()
@@ -459,13 +490,20 @@ fun PitchRollSheet(
     val playheadOnScreenX = PitchGeometry.screenX(playheadContentX, scrollX)
     val playheadInClip = playheadFrames in originFrame..(originFrame + durationFrames)
 
-    LaunchedEffect(isPlaying, playheadFrames, pxPerSecond, vpWidth) {
+    // P1: the playhead is framed when the sheet opens (or the result arrives) and is
+    // followed while the transport runs. A stopped transport outside the clip never
+    // moves the window; the user's gesture always wins.
+    LaunchedEffect(packed, vpWidth, playheadInClip, isPlaying) {
+        if (userInteracting || vpWidth <= 1f || !playheadInClip) return@LaunchedEffect
+        val limit = maxScrollXFor(pxPerSecond)
+        val next = PitchGeometry.followScrollX(playheadContentX, scrollX, vpWidth, limit)
+        if (next != scrollX) scrollX = next
+    }
+    LaunchedEffect(playheadFrames, pxPerSecond) {
         if (!isPlaying || userInteracting || vpWidth <= 1f) return@LaunchedEffect
-        val left = vpWidth * 0.3f
-        val right = vpWidth * 0.7f
-        if (playheadContentX < scrollX + left || playheadContentX > scrollX + right) {
-            scrollX = (playheadContentX - left).coerceIn(0f, maxScrollXFor(pxPerSecond))
-        }
+        val limit = maxScrollXFor(pxPerSecond)
+        val next = PitchGeometry.followScrollX(playheadContentX, scrollX, vpWidth, limit)
+        if (next != scrollX) scrollX = next
     }
 
     val canvasGesture = Modifier.pointerInput(Unit) {
@@ -613,45 +651,86 @@ fun PitchRollSheet(
 
     Surface(color = StudioColors.Canvas, modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize().background(StudioColors.Canvas)) {
-            // D1/D4/H1 + O1: a fixed header of two constant-height rows. The control
-            // panel (MPM/YIN, Play, −, +, close) lives in its own row and never
-            // depends on the summary text height, so it can never be pushed into or
-            // over the bar ruler; the summary text is compact and never overlays.
+            // P2: a fixed header of at most two rows, never taller than 96 dp. Row 1 is
+            // the hit-rate figure with the clip range and the mean deviation; row 2 holds
+            // the legend and the controls (algorithm, Play, −, +, close).
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = HEADER_MAX_DP.dp)
                     .background(StudioColors.SurfaceElevated)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.Center,
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Text(
+                        text = when {
+                            error != null -> "Err"
+                            loading -> "…"
+                            summary.hasData -> "$inTunePct%"
+                            else -> "—"
+                        },
+                        color = when {
+                            error != null -> OffColor
+                            summary.hasData -> percentColor(inTunePct)
+                            else -> StudioColors.TextMuted
+                        },
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier.testTag("pitch_intune_percent"),
+                    )
+                    Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = clipName,
-                            color = StudioColors.TextMuted,
-                            fontSize = 13.sp,
+                            text = "$clipName · " + if (summary.hasData) {
+                                "Range ${midiToNoteName(clipMinNote)} – ${midiToNoteName(clipMaxNote)}"
+                            } else {
+                                "Range —"
+                            },
+                            color = StudioColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        when {
-                            error != null -> Text(
-                                text = "Analysis error",
-                                color = OffColor,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                            )
-                            loading -> Text(
-                                // M4: the loading state is explicit while the job runs.
-                                text = "Analyzing clip…",
-                                color = StudioColors.TextMuted,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                            )
-                        }
+                        Text(
+                            text = if (error != null) {
+                                "Analysis error"
+                            } else if (loading) {
+                                "Analyzing clip…"
+                            } else if (summary.hasData) {
+                                meanDeviationText(meanAbsCents)
+                            } else {
+                                "No data"
+                            },
+                            color = if (error != null) OffColor else StudioColors.TextMuted,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        LegendItem(InTuneColor, "±15¢", Modifier.testTag("pitch_legend_in_tune"))
+                        LegendItem(SlightlyOffColor, "±35¢", Modifier.testTag("pitch_legend_slightly"))
+                        LegendItem(OffColor, ">35¢", Modifier.testTag("pitch_legend_off"))
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AlgoToggle(isMpm = isMpm, onAlgoToggle = onAlgoToggle)
@@ -674,53 +753,6 @@ fun PitchRollSheet(
                             onClick = { applyTimeZoom(1.25f, zoomAnchor(playheadOnScreenX, vpWidth)) },
                         )
                         HeaderButton(text = "X", testTag = "pitch_close", onClick = onClose)
-                    }
-                }
-                Row(
-                    // Content-sized with a minimum: a fixed height clips the two text
-                    // lines into the ruler when the system font scale is enlarged.
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (summary.hasData) "$inTunePct%" else "No data",
-                        color = if (summary.hasData) percentColor(inTunePct) else StudioColors.TextMuted,
-                        fontSize = if (summary.hasData) 24.sp else 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = if (summary.hasData) {
-                                "In-Tune · Range ${midiToNoteName(clipMinNote)} – " +
-                                    midiToNoteName(clipMaxNote)
-                            } else {
-                                "In-Tune · Range —"
-                            },
-                            color = StudioColors.TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                        )
-                        Text(
-                            text = if (summary.hasData) {
-                                meanDeviationText(summary)
-                            } else {
-                                "No data"
-                            },
-                            color = StudioColors.TextMuted,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                        )
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LegendItem(InTuneColor, "±15¢")
-                        LegendItem(SlightlyOffColor, "±35¢")
-                        LegendItem(OffColor, ">35¢")
                     }
                 }
             }
@@ -990,9 +1022,11 @@ fun PitchRollSheet(
             InspectorBar(
                 frame = inspectorFrame,
                 timeline = timeline,
-                pinned = pinnedFrame != null,
+                pinned = inspectorPinned,
                 summary = summary,
                 inTunePct = inTunePct,
+                meanAbsCents = meanAbsCents,
+                sampleRate = effectiveSr,
                 clipMinNote = clipMinNote,
                 clipMaxNote = clipMaxNote,
                 startBar = startBarBeat,
@@ -1010,10 +1044,11 @@ private fun zoomAnchor(playheadX: Float, viewportWidth: Float): Float =
     if (playheadX in 0f..viewportWidth) playheadX else viewportWidth / 2f
 
 @Composable
-private fun LegendItem(color: Color, label: String) {
+private fun LegendItem(color: Color, label: String, modifier: Modifier = Modifier) {
     Row(
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Box(modifier = Modifier.size(12.dp).background(color, CircleShape))
         Text(text = label, color = StudioColors.TextMuted, fontSize = 12.sp)
@@ -1031,8 +1066,8 @@ private fun AlgoToggle(isMpm: Boolean, onAlgoToggle: () -> Unit) {
             Text(
                 text = "MPM (Vocal)",
                 color = if (isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                fontSize = 14.sp,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                fontSize = 13.sp,
                 fontWeight = if (isMpm) FontWeight.Bold else FontWeight.Normal,
             )
         }
@@ -1044,8 +1079,8 @@ private fun AlgoToggle(isMpm: Boolean, onAlgoToggle: () -> Unit) {
             Text(
                 text = "YIN (Clean)",
                 color = if (!isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                fontSize = 14.sp,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                fontSize = 13.sp,
                 fontWeight = if (!isMpm) FontWeight.Bold else FontWeight.Normal,
             )
         }
@@ -1060,7 +1095,6 @@ private fun HeaderButton(
     enabled: Boolean = true,
     active: Boolean = false,
 ) {
-    val minSize = 40.dp
     Surface(
         onClick = { if (enabled) onClick() },
         enabled = enabled,
@@ -1079,7 +1113,7 @@ private fun HeaderButton(
                 enabled -> StudioColors.TextPrimary
                 else -> StudioColors.TextMuted.copy(alpha = 0.5f)
             },
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             fontSize = 15.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
         )
@@ -1093,6 +1127,8 @@ private fun InspectorBar(
     pinned: Boolean,
     summary: PitchSummary,
     inTunePct: Int,
+    meanAbsCents: Float,
+    sampleRate: Int,
     clipMinNote: Int,
     clipMaxNote: Int,
     startBar: BarBeat,
@@ -1114,10 +1150,9 @@ private fun InspectorBar(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = if (summary.hasData) {
-                        // O4: signed mean deviation in the characteristics panel too.
                         "In-Tune $inTunePct% · Range ${midiToNoteName(clipMinNote)} – " +
-                            "${midiToNoteName(clipMaxNote)} · Mean " +
-                            "%+.0f¢".format(Locale.US, summary.meanCents)
+                            "${midiToNoteName(clipMaxNote)} · Mean |dev| " +
+                            "%.0f¢".format(Locale.US, meanAbsCents)
                     } else {
                         "In-Tune — · Range — · Mean —¢"
                     },
@@ -1164,17 +1199,16 @@ private fun InspectorBar(
                         Text(
                             text = "PINNED",
                             color = Accent,
-                            fontSize = 12.sp,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                         )
                     }
                 }
                 Text(
                     text = "${"%.1f".format(Locale.US, frame.freqHz)} Hz · " +
-                        "${"%.0f".format(Locale.US, frame.confidence * 100)}% · " +
+                        "${"%.0f".format(Locale.US, frame.confidence * 100)}% conf · " +
                         "Bar ${barBeat.bar}.${barBeat.beat} · " +
-                        "${"%.2f".format(Locale.US, timeline.secondsOf(frame.frameIndex))} s · " +
-                        bars,
+                        "${"%.2f".format(Locale.US, frame.frameIndex / sampleRate.coerceAtLeast(1).toDouble())} s in clip",
                     color = StudioColors.TextMuted,
                     fontSize = 14.sp,
                     fontFamily = FontFamily.Monospace,
@@ -1188,25 +1222,20 @@ private fun InspectorBar(
                 modifier = Modifier.testTag("pitch_inspector_close"),
             ) {
                 Text(
-                    text = "×",
+                    text = "Clear",
                     color = StudioColors.TextPrimary,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    fontSize = 18.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    fontSize = 14.sp,
                 )
             }
         }
     }
 }
 
-// O4: signed mean deviation — the direction matters, so sharp/flat are named.
-private fun meanDeviationText(summary: PitchSummary): String {
-    val mean = summary.meanCents
-    return when {
-        abs(mean) < 0.5f -> "mean |deviation| 0¢"
-        mean > 0f -> "+${"%.0f".format(Locale.US, mean)}¢ (sharp)"
-        else -> "−${"%.0f".format(Locale.US, abs(mean))}¢ (flat)"
-    }
-}
+// P3: one label for both algorithms — mean absolute deviation over the frames that
+// pass the algorithm's confidence gate, so +20¢ and −20¢ average to 20¢, not 0.
+private fun meanDeviationText(meanAbsCents: Float): String =
+    "mean |deviation| ${"%.0f".format(Locale.US, meanAbsCents)}¢"
 
 // I2: ruler uses the same PitchGeometry helpers as the grid — single source of scale.
 @Composable

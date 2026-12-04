@@ -133,6 +133,39 @@ object PitchGeometry {
     // ── Playhead (J3) ────────────────────────────────────────────────────────────
 
     /**
+     * Project frame where the clip's x = 0 sits: the timeline position of the clip.
+     *
+     * `trimStartFrames` is already consumed by the native analyser (the slice starts at
+     * the trim), so it must not be added a second time; the engine's playback mapping
+     * `source = trim + (playhead - clipStart)` puts the first audible sample of the
+     * clip at `clipStartFrame`.
+     */
+    fun clipOriginFrame(clipStartFrame: Long, trimStartFrames: Long): Long =
+        clipStartFrame.coerceAtLeast(0L)
+
+    /**
+     * Scroll offset that keeps the playhead visible while the transport runs or when
+     * the sheet opens. Returns the current [scrollX] unchanged when the playhead is
+     * already inside the "follow" band, so a stopped transport never moves the view.
+     */
+    fun followScrollX(
+        playheadContentX: Float,
+        scrollX: Float,
+        viewportWidthPx: Float,
+        maxScrollX: Float,
+        bandFraction: Float = 0.3f,
+    ): Float {
+        if (viewportWidthPx <= 0f) return scrollX
+        val band = (viewportWidthPx * bandFraction.coerceIn(0.05f, 0.5f)).coerceAtLeast(1f)
+        val limit = maxScrollX.coerceAtLeast(0f)
+        return when {
+            playheadContentX < scrollX + band -> (playheadContentX - band).coerceIn(0f, limit)
+            playheadContentX > scrollX + viewportWidthPx - band -> (playheadContentX + band - viewportWidthPx).coerceIn(0f, limit)
+            else -> scrollX
+        }
+    }
+
+    /**
      * Content-x of the playhead inside the clip.
      * Returns a value even when the transport is before or after the clip (J3).
      */
@@ -141,7 +174,7 @@ object PitchGeometry {
         originFrame: Long,
         sampleRate: Int,
         pxPerSecond: Float,
-    ): Float = ((playheadFrames - originFrame).coerceAtLeast(0L) / sampleRate.toFloat()) * pxPerSecond
+    ): Float = ((playheadFrames - originFrame) / sampleRate.toFloat()) * pxPerSecond
 
     /**
      * Reverse map a content-x position back to a transport frame (relative to project

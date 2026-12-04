@@ -109,4 +109,36 @@ class PitchSummaryTest {
         assertEquals(57, range.first)
         assertEquals(70, range.last)
     }
+
+    // ── P3: mean absolute deviation ────────────────────────────────────────────
+
+    @Test
+    fun oppositeDeviationsDoNotCancelToZero() {
+        val frames = listOf(
+            frame(0, 60, 20f, 0.9f),
+            frame(1, 60, -20f, 0.9f),
+        )
+
+        assertEquals(20f, meanAbsDeviationCents(frames, isMpm = true), 1e-3f)
+        assertEquals(20f, meanAbsDeviationCents(frames, isMpm = false), 1e-3f)
+    }
+
+    @Test
+    fun meanDeviationUsesOnlyFramesAboveTheAlgorithmGate() {
+        val frames = listOf(
+            frame(0, 60, 10f, 0.9f), // both algorithms
+            frame(1, 60, 30f, 0.7f), // YIN only
+            frame(2, 60, 90f, 0.5f), // neither
+            frame(3, 60, 90f, 0.95f, voiced = false), // never
+        )
+
+        assertEquals(10f, meanAbsDeviationCents(frames, isMpm = true), 1e-3f)
+        assertEquals(20f, meanAbsDeviationCents(frames, isMpm = false), 1e-3f)
+    }
+
+    @Test
+    fun meanDeviationIsZeroWithoutConfidentFrames() {
+        assertEquals(0f, meanAbsDeviationCents(listOf(frame(0, 60, 40f, 0.3f)), isMpm = true), 1e-3f)
+        assertEquals(0f, meanAbsDeviationCents(emptyList(), isMpm = false), 1e-3f)
+    }
 }

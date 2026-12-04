@@ -96,3 +96,17 @@ fun summarizePitch(frames: List<PitchFrame>): PitchSummary {
         meanCents = meanSigned.toFloat(),
     )
 }
+
+/**
+ * Mean absolute deviation in cents (P3), the single figure shown for both algorithms.
+ *
+ * Only voiced frames inside `0..127` with a confidence at or above the algorithm's gate
+ * take part. The absolute value is averaged, so a frame at +20¢ and a frame at −20¢ give
+ * 20¢ — the signed mean would cancel them to 0¢ and hide the drift. Returns 0 for no
+ * confident frames.
+ */
+fun meanAbsDeviationCents(frames: List<PitchFrame>, isMpm: Boolean): Float {
+    val confident = confidentPitchFrames(frames, isMpm)
+    if (confident.isEmpty()) return 0f
+    return (confident.sumOf { abs(it.cents).toDouble() } / confident.size).toFloat()
+}

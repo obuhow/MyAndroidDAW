@@ -102,4 +102,49 @@ class PitchGeometryTest {
         val frame = PitchGeometry.contentXToFrame(-100f, 10_000L, sampleRate, 100f)
         assertTrue("frame should be < origin, got $frame", frame < 10_000L)
     }
+
+    // ── P1: playhead follow ────────────────────────────────────────────────────
+
+    @Test
+    fun playheadAtBar3Beat2IsInsideTheWindowAfterFollowScroll() {
+        // 120 BPM, 4/4: bar 3 beat 2 = 4.5 beats = 2.25 s = 108 000 frames at 48 kHz.
+        val playheadFrames = 2_250L * 48
+        val originFrame = 0L
+        val viewport = 1_000f
+        val pxPerSecond = 100f // 10 s window
+        val contentX = PitchGeometry.playheadContentX(playheadFrames, originFrame, sampleRate, pxPerSecond)
+
+        // The window was left at the clip start (0..10 s); the playhead is at 2.25 s.
+        val scrolled = PitchGeometry.followScrollX(contentX, scrollX = 0f, viewport, maxScrollX = 0f)
+        assertEquals(0f, scrolled, 1e-3f) // already visible → no jump
+
+        // Zoomed in: 2 s window scrolled to the clip start — the playhead at 2.25 s
+        // would be off-screen, so the window moves and x lands inside the viewport.
+        val zoomedPps = 500f
+        val zoomedContentX = PitchGeometry.playheadContentX(playheadFrames, originFrame, sampleRate, zoomedPps)
+        val maxScrollX = 8_000f
+        val zoomedScroll = PitchGeometry.followScrollX(zoomedContentX, 0f, viewport, maxScrollX)
+        val x = PitchGeometry.screenX(zoomedContentX, zoomedScroll)
+        assertTrue("playhead x must be inside the window, got $x", x in 0f..viewport)
+        assertEquals(200f, x, 1e-2f)
+    }
+
+    @Test
+    fun followScrollKeepsAStoppedTransportOutsideTheClipStill() {
+        // The playhead before the clip gives a negative content-x: followScrollX itself
+        // would scroll, so the caller must gate on "playhead inside clip". Verify the
+        // gate helper exists and that an already visible playhead never moves the view.
+        assertEquals(0L, PitchGeometry.clipOriginFrame(0L, 96_000L))
+        val still = PitchGeometry.followScrollX(400f, scrollX = 100f, 1_000f, maxScrollX = 5_000f)
+        assertEquals(100f, still, 1e-3f)
+    }
+
+    @Test
+    fun trimIsNotAddedTwiceToTheClipOrigin() {
+        // x = 0 must be the clip's timeline position: the analyser slice already
+        // starts at the trim, and the engine maps source = trim + (playhead - clipStart).
+        assertEquals(384_000L, PitchGeometry.clipOriginFrame(384_000L, 96_000L))
+        val x = PitchGeometry.playheadContentX(384_000L + 48_000L, 384_000L, sampleRate, 100f)
+        assertEquals(100f, x, 1e-3f)
+    }
 }

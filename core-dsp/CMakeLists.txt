@@ -6,6 +6,8 @@ option(CORE_DSP_BUILD_TESTS "Build core-dsp unit tests" OFF)
 
 add_library(core_dsp STATIC
     src/WavFile.cpp
+    src/Resampler.cpp
+    src/WavImporter.cpp
     src/Mixer.cpp
     src/OfflineMixdown.cpp
     src/TempoGrid.cpp
@@ -46,6 +48,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/RingBufferTest.cpp
         tests/InputRouterTest.cpp
         tests/WavFileTest.cpp
+        tests/ResamplerTest.cpp
+        tests/WavImporterTest.cpp
         tests/MixerTest.cpp
         tests/OfflineMixdownTest.cpp
         tests/TempoGridTest.cpp

@@ -20,6 +20,8 @@ constexpr std::uint64_t kRiffHeaderBytes = 44;
 constexpr std::uint64_t kMaximumRiffSize = std::numeric_limits<std::uint32_t>::max();
 constexpr std::int32_t kPcm24Minimum = -8'388'608;
 constexpr std::int32_t kPcm24Maximum = 8'388'607;
+constexpr std::int16_t kPcm16Minimum = -32768;
+constexpr std::int16_t kPcm16Maximum = 32767;
 
 static_assert(sizeof(float) == sizeof(std::uint32_t));
 static_assert(std::numeric_limits<float>::is_iec559,
@@ -61,6 +63,8 @@ bool HasFourCc(const std::uint8_t *bytes, const char (&fourCc)[5]) noexcept {
 
 std::uint16_t BitsPerSampleFor(WavFormat format) noexcept {
     switch (format) {
+    case WavFormat::Pcm16:
+        return 16;
     case WavFormat::Pcm24:
         return 24;
     case WavFormat::Float32:
@@ -71,6 +75,8 @@ std::uint16_t BitsPerSampleFor(WavFormat format) noexcept {
 
 std::uint16_t AudioFormatCode(WavFormat format) noexcept {
     switch (format) {
+    case WavFormat::Pcm16:
+        return 1;
     case WavFormat::Pcm24:
         return 1;
     case WavFormat::Float32:
@@ -81,6 +87,8 @@ std::uint16_t AudioFormatCode(WavFormat format) noexcept {
 
 std::uint8_t BytesPerSample(WavFormat format) noexcept {
     switch (format) {
+    case WavFormat::Pcm16:
+        return 2;
     case WavFormat::Pcm24:
         return 3;
     case WavFormat::Float32:
@@ -112,6 +120,21 @@ std::int32_t QuantizePcm24(float sample) noexcept {
     return static_cast<std::int32_t>(std::llround(static_cast<double>(sample) * scale));
 }
 
+std::int16_t QuantizePcm16(float sample) noexcept {
+    if (std::isnan(sample)) {
+        sample = 0.0F;
+    }
+    sample = std::clamp(sample, -1.0F, 1.0F);
+    const long long value = std::llround(static_cast<double>(sample) * 32768.0);
+    if (value < kPcm16Minimum) {
+        return kPcm16Minimum;
+    }
+    if (value > kPcm16Maximum) {
+        return kPcm16Maximum;
+    }
+    return static_cast<std::int16_t>(value);
+}
+
 float DecodePcm24(const std::uint8_t *bytes) noexcept {
     const std::uint32_t raw = static_cast<std::uint32_t>(bytes[0]) |
                               (static_cast<std::uint32_t>(bytes[1]) << 8U) |
@@ -121,6 +144,11 @@ float DecodePcm24(const std::uint8_t *bytes) noexcept {
         value -= 0x1000000;
     }
     return static_cast<float>(value) / 8'388'608.0F;
+}
+
+float DecodePcm16(const std::uint8_t *bytes) noexcept {
+    const std::int16_t value = static_cast<std::int16_t>(ReadU16Le(bytes));
+    return static_cast<float>(value) / 32768.0F;
 }
 
 bool WriteU32Le(std::ostream &output, std::uint32_t value) {
@@ -240,7 +268,10 @@ bool WavWriter::writeFrames(const float *interleavedData, std::size_t numFrames)
     for (std::size_t sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
         const float sample = interleavedData[sampleIndex];
         std::uint8_t *destination = encoded.data() + sampleIndex * bytesPerSample;
-        if (format_ == WavFormat::Pcm24) {
+        if (format_ == WavFormat::Pcm16) {
+            const std::uint16_t value = static_cast<std::uint16_t>(QuantizePcm16(sample));
+            StoreU16Le(destination, value);
+        } else if (format_ == WavFormat::Pcm24) {
             const std::uint32_t value =
                 static_cast<std::uint32_t>(QuantizePcm24(sample)) & 0x00FFFFFFU;
             destination[0] = static_cast<std::uint8_t>(value & 0xFFU);
@@ -392,7 +423,9 @@ bool WavReader::open(const std::filesystem::path &path) {
             const std::uint16_t bitsPerSample = ReadU16Le(formatChunk.data() + 14);
 
             WavFormat format;
-            if (audioFormat == 1 && bitsPerSample == 24) {
+            if (audioFormat == 1 && bitsPerSample == 16) {
+                format = WavFormat::Pcm16;
+            } else if (audioFormat == 1 && bitsPerSample == 24) {
                 format = WavFormat::Pcm24;
             } else if (audioFormat == 3 && bitsPerSample == 32) {
                 format = WavFormat::Float32;
@@ -524,7 +557,9 @@ std::size_t WavReader::readFrames(float *interleavedDest, std::size_t maxFrames)
     for (std::size_t sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
         const std::uint8_t *sampleBytes = encoded.data() + sampleIndex * bytesPerSample;
         float sample = 0.0F;
-        if (format_ == WavFormat::Pcm24) {
+        if (format_ == WavFormat::Pcm16) {
+            sample = DecodePcm16(sampleBytes);
+        } else if (format_ == WavFormat::Pcm24) {
             sample = DecodePcm24(sampleBytes);
         } else {
             sample = std::bit_cast<float>(ReadU32Le(sampleBytes));

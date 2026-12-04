@@ -32,7 +32,60 @@ nativeAnalyzeClipPitch(wavPath, trimStartFrames, lengthFrames, algo): FloatArray
 nativePlayReferenceTone(freqHz, durationMs) -> AudioEngine::playReferenceTone (lock-free sine, fade-in/out 10ms).
 
 ## 4. Compose UI
-PitchRollSheet.kt, кнопка Pitch (clip_pitch_button), переключатель MPM|YIN (pitch_algo_toggle), canvas (pitch_roll_canvas), safeDrawing, тап по ноте -> reference tone, долгое нажатие -> inspector.
+
+`PitchRollSheet.kt` открывается кнопкой Pitch (`clip_pitch_button`) для выделенного
+клипа с WAV, использует `safeDrawing`; переключатель MPM|YIN — `pitch_algo_toggle`;
+canvas — `pitch_roll_canvas`.
+
+### 4.1 Раскладка
+
+- Фиксированная шапка вне прокрутки: название тейка (12 sp), `In-Tune` 32–40 sp с
+  подписью 12 sp и диапазоном нот/тактов клипа, легенда `±15¢` / `±35¢` / `>35¢`
+  (квадраты >= 12 dp, подписи 12 sp, шаг >= 12 dp). Кнопки Play/Stop, `-`/`+` и X
+  находятся в шапке.
+- Левая колонка нот ровно **56 dp**: полоска клавиш 20 dp + ярлыки 36 dp; высота
+  строки по умолчанию **36 dp**, диапазон **20–96 dp**.
+- Тактовая линейка **28–32 dp**; canvas занимает всё оставшееся место, ширина —
+  экран; горизонтальный скролл общий с линейкой, вертикальный — только внутри
+  canvas.
+- Inspector снизу: высота >= **48 dp** (фактически 54 dp), данные >= 14 sp.
+  Долгое нажатие закрепляет inspector (PINNED), тап показывает без закрепления,
+  без выделения выводится подсказка.
+
+### 4.2 Тайминг
+
+Все позиции (линейка, сетка, inspector, playhead, авто-скролл) считаются через
+`PitchTimeline`: `clipStartFrame + trimStartFrame + frameIndex * hopSize`.
+`trimStartFrame` обязателен — без него линейка и inspector сдвигаются на весь
+обрезанный пре-ролл. Единицы: `framesPerBeat = sampleRate * 60 / bpm`,
+`framesPerBar = framesPerBeat * beatsPerBar`; bar/beat 1-based.
+
+### 4.3 Жесты и зум
+
+- Один `Modifier.pointerInput(Unit)`:
+  - один палец — тап (reference tone + выбор кадра), долгое нажатие (pin),
+    прокрутка по независимым осям;
+  - два пальца — pinch: горизонтальный жест меняет time zoom, вертикальный —
+    высоту строк; порог 8 % накапливается отдельно по каждой оси, изменения
+    потребляются, прокрутка и долгое нажатие на время pinch отключены;
+  - двойной тап сбрасывает зум/скролл к fit.
+- Стартовый time zoom — fit по длине клипа, но не уже **1 s**; зум кнопками
+  масштабируется вокруг playhead (или центра), `-` заблокирована на минимуме.
+- `secondsVisible`, `scrollX`, `scrollY`, `rowHeightDp` сохраняются через
+  `rememberSaveable`.
+- Playhead синхронизирован с транспортом; авто-скролл не срабатывает, пока
+  пользователь жестикулирует.
+- Кривая интонации строится из заранее рассчитанных `Path` (без JNI и аллокаций
+  в draw), толщина 3 dp.
+
+### 4.4 Фоновый анализ
+
+Анализ и чтение WAV выполняются только на `Dispatchers.IO`; `engineLock` не
+удерживается во время анализа. Debug-сборка проверяет это через
+`assertNotOnMainThread()` и StrictMode. Задача анализа отменяется при закрытии
+шторки/смене клипа, результаты кэшируются по `wavPath|trim|length|algo`
+(см. [BUG-002](../qa/bugs/BUG-002-pitch-analysis-anr.md)).
 
 ## 5. Сборка/доки
-CMake guards. clang-format. Доки обновлены.
+CMake guards. clang-format. Доки обновлены. `:app:testDebugUnitTest` содержит
+`PitchTimingTest` (120 BPM, 4/4, клип с bar 5.1, кадр 2.58 s).

@@ -81,7 +81,9 @@ import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import java.util.Locale
 import kotlin.math.log10
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -146,6 +148,46 @@ fun StudioApp() {
     var pitchPacked by remember { mutableStateOf<FloatArray?>(null) }
     var pitchLoading by remember { mutableStateOf(false) }
     var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
+    var pitchAnalysisJob by remember { mutableStateOf<Job?>(null) }
+    val pitchCache = remember { mutableMapOf<String, FloatArray>() }
+
+    fun pitchCacheKey(clip: ClipUi, algo: Int): String =
+        "${clip.wavPath.orEmpty()}|${clip.trimStartFrames}|${clip.lengthFrames}|$algo"
+
+    fun loadPitchAnalysis(clip: ClipUi, algo: Int) {
+        val key = pitchCacheKey(clip, algo)
+        pitchCache[key]?.let { cached ->
+            pitchPacked = cached
+            pitchLoading = false
+            return
+        }
+        pitchAnalysisJob?.cancel()
+        pitchLoading = true
+        pitchPacked = null
+        pitchAnalysisJob = scope.launch {
+            try {
+                val result = session.analyzeClipPitch(
+                    clip.wavPath!!,
+                    clip.trimStartFrames,
+                    clip.lengthFrames,
+                    algo,
+                )
+                pitchCache[key] = result
+                pitchPacked = result
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                pitchLoading = false
+            }
+        }
+    }
+
+    DisposableEffect(pitchSheetOpen, selectedClipId) {
+        onDispose {
+            pitchAnalysisJob?.cancel()
+            pitchAnalysisJob = null
+        }
+    }
 
     // The autosave writer: the requests are processed one by one on the IO dispatcher.
     LaunchedEffect(saveRequests) {
@@ -697,16 +739,7 @@ fun StudioApp() {
                             val clip = clips.firstOrNull { it.id == selectedClipId }
                             if (clip != null && !clip.wavPath.isNullOrBlank()) {
                                 pitchSheetOpen = true
-                                pitchLoading = true
-                                scope.launch {
-                                    pitchPacked = session.analyzeClipPitch(
-                                        clip.wavPath!!,
-                                        clip.trimStartFrames,
-                                        clip.lengthFrames,
-                                        pitchAlgo,
-                                    )
-                                    pitchLoading = false
-                                }
+                                loadPitchAnalysis(clip, pitchAlgo)
                             }
                         },
                         onRedo = { redo() },
@@ -1083,16 +1116,7 @@ fun StudioApp() {
                     pitchAlgo = if (pitchAlgo == 1) 0 else 1
                     val c = clips.firstOrNull { it.id == selectedClipId }
                     if (c != null && !c.wavPath.isNullOrBlank()) {
-                        pitchLoading = true
-                        scope.launch {
-                            pitchPacked = session.analyzeClipPitch(
-                                c.wavPath!!,
-                                c.trimStartFrames,
-                                c.lengthFrames,
-                                pitchAlgo,
-                            )
-                            pitchLoading = false
-                        }
+                        loadPitchAnalysis(c, pitchAlgo)
                     }
                 },
                 onClose = {
@@ -1107,6 +1131,7 @@ fun StudioApp() {
                 bpm = session.bpm.toFloat(),
                 beatsPerBar = session.timeSignature.numerator,
                 clipStartFrame = clip?.startFrame ?: 0L,
+                trimStartFrames = clip?.trimStartFrames ?: 0L,
                 sampleRate = usbStatus.sampleRate,
                 isPlaying = snapshot.transportActive,
                 playheadFrames = snapshot.playheadFrames,

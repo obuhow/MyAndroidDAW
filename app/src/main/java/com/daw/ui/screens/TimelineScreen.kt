@@ -411,10 +411,14 @@ fun TimelineScreen(
                             testTag = "clip_delete",
                             onClick = onDelete,
                         )
+                        val pitchEnabled = selectedClipId != null && clips.any {
+                            it.id == selectedClipId && !it.wavPath.isNullOrBlank()
+                        }
                         StudioToolButton(
                             label = "Pitch",
                             testTag = "clip_pitch_button",
                             onClick = onPitch,
+                            enabled = pitchEnabled,
                         )
                         StudioToolButton(
                             label = "↶",

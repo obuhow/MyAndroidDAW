@@ -623,14 +623,14 @@ fun PitchRollSheet(
                     .padding(horizontal = 12.dp),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = clipName,
                             color = StudioColors.TextMuted,
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             maxLines = 1,
                         )
                         when {
@@ -650,7 +650,7 @@ fun PitchRollSheet(
                         }
                     }
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AlgoToggle(isMpm = isMpm, onAlgoToggle = onAlgoToggle)
@@ -1022,27 +1022,27 @@ private fun AlgoToggle(isMpm: Boolean, onAlgoToggle: () -> Unit) {
     Row(modifier = Modifier.testTag("pitch_algo_toggle")) {
         Surface(
             onClick = { if (!isMpm) onAlgoToggle() },
-            shape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp),
+            shape = RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp),
             color = if (isMpm) Accent else Color(0xFF252830),
         ) {
             Text(
-                text = "MPM (Vocal)",
+                text = "MPM",
                 color = if (isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                fontSize = 14.sp,
                 fontWeight = if (isMpm) FontWeight.Bold else FontWeight.Normal,
             )
         }
         Surface(
             onClick = { if (isMpm) onAlgoToggle() },
-            shape = RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp),
+            shape = RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp),
             color = if (!isMpm) Accent else Color(0xFF252830),
         ) {
             Text(
-                text = "YIN (Clean)",
+                text = "YIN",
                 color = if (!isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                fontSize = 14.sp,
                 fontWeight = if (!isMpm) FontWeight.Bold else FontWeight.Normal,
             )
         }
@@ -1057,10 +1057,11 @@ private fun HeaderButton(
     enabled: Boolean = true,
     active: Boolean = false,
 ) {
+    val minSize = 40.dp
     Surface(
         onClick = { if (enabled) onClick() },
         enabled = enabled,
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         color = when {
             active -> Accent
             enabled -> StudioColors.Surface
@@ -1075,8 +1076,8 @@ private fun HeaderButton(
                 enabled -> StudioColors.TextPrimary
                 else -> StudioColors.TextMuted.copy(alpha = 0.5f)
             },
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            fontSize = 15.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
         )
     }

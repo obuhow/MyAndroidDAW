@@ -288,6 +288,13 @@ fun PitchRollSheet(
     }
     val inspectorFrame = pinnedFrame ?: selectedFrame ?: playheadFrame
     val inspectorPinned = pinnedFrame != null
+    // J3: playhead position from shared helper — same scale as ruler/grid/curve.
+    val playheadContentX = PitchGeometry.playheadContentX(
+        playheadFrames, originFrame, effectiveSr, pxPerSecond,
+    )
+    val playheadOnScreenX = PitchGeometry.screenX(playheadContentX, scrollX)
+    val playheadInClip = playheadFrames in originFrame..(originFrame + durationFrames)
+
 
     LaunchedEffect(highlightedMidi) {
         if (highlightedMidi != null) {
@@ -482,13 +489,6 @@ fun PitchRollSheet(
             )
         }
     }
-
-    // J3: playhead position from shared helper — same scale as ruler/grid/curve.
-    val playheadContentX = PitchGeometry.playheadContentX(
-        playheadFrames, originFrame, effectiveSr, pxPerSecond,
-    )
-    val playheadOnScreenX = PitchGeometry.screenX(playheadContentX, scrollX)
-    val playheadInClip = playheadFrames in originFrame..(originFrame + durationFrames)
 
     // P1: the playhead is framed when the sheet opens (or the result arrives) and is
     // followed while the transport runs. A stopped transport outside the clip never

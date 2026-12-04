@@ -45,6 +45,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daw.BuildConfig
 import com.daw.audio.InputSource
+import android.util.Log
 import com.daw.ui.components.BpmDialog
 import com.daw.ui.components.ChannelEqSheet
 import com.daw.ui.components.DiagnosticsSheet
@@ -56,6 +57,8 @@ import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
+import com.daw.ui.components.confidentPitchFrames
+import com.daw.ui.components.unpackPitch
 import com.daw.ui.screens.MixerScreen
 import com.daw.ui.screens.TimelineScreen
 import com.daw.ui.studio.BarBeatTickUi
@@ -174,6 +177,33 @@ fun StudioApp() {
                 )
                 pitchCache[key] = result
                 pitchPacked = result
+                if (BuildConfig.DEBUG) {
+                    // G3: switching the algorithm must recompute from that algorithm's
+                    // own result. If one algorithm sees a voice and the other sees none,
+                    // that is a core-dsp defect, not a UI one: log it loudly and keep the
+                    // core untouched.
+                    val otherAlgo = if (algo == 1) 0 else 1
+                    val other = pitchCache[pitchCacheKey(clip, otherAlgo)]
+                    if (other != null) {
+                        val currentVoiced = confidentPitchFrames(
+                            unpackPitch(result).third,
+                            algo == 1,
+                        ).size
+                        val otherVoiced = confidentPitchFrames(
+                            unpackPitch(other).third,
+                            otherAlgo == 1,
+                        ).size
+                        val mpmEmpty = if (algo == 1) currentVoiced == 0 else otherVoiced == 0
+                        val yinVoiced = if (algo == 1) otherVoiced else currentVoiced
+                        if (mpmEmpty && yinVoiced > 0) {
+                            Log.e(
+                                "PitchRoll",
+                                "MPM returned no confident frames while YIN found " +
+                                    "$yinVoiced frames (${clip.wavPath}); possible core-dsp defect",
+                            )
+                        }
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } finally {
@@ -1132,6 +1162,8 @@ fun StudioApp() {
                 beatsPerBar = session.timeSignature.numerator,
                 clipStartFrame = clip?.startFrame ?: 0L,
                 trimStartFrames = clip?.trimStartFrames ?: 0L,
+                clipLengthFrames = clip?.lengthFrames ?: 0L,
+                wavPath = clip?.wavPath,
                 sampleRate = usbStatus.sampleRate,
                 isPlaying = snapshot.transportActive,
                 playheadFrames = snapshot.playheadFrames,

@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.daw.ui.components.StudioIcons
 import com.daw.ui.components.StudioInputMenu
 import com.daw.ui.components.StudioLevelMeter
 import com.daw.ui.components.StudioStateButton
@@ -421,16 +422,18 @@ fun TimelineScreen(
                             enabled = pitchEnabled,
                         )
                         StudioToolButton(
-                            label = "↶",
+                            label = "Undo",
                             testTag = "edit_undo",
                             onClick = onUndo,
                             enabled = canUndo,
+                            icon = StudioIcons.Undo,
                         )
                         StudioToolButton(
-                            label = "↷",
+                            label = "Redo",
                             testTag = "edit_redo",
                             onClick = onRedo,
                             enabled = canRedo,
+                            icon = StudioIcons.Redo,
                         )
                     }
                 }

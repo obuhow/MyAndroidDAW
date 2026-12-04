@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
@@ -49,6 +51,7 @@ fun StudioToolButton(
     active: Boolean = false,
     enabled: Boolean = true,
     accent: Color = StudioColors.TextPrimary,
+    icon: ImageVector? = null,
 ) {
     val background = if (active) accent else StudioColors.SurfaceElevated
     val foreground = when {
@@ -65,7 +68,16 @@ fun StudioToolButton(
             .clickable(enabled = enabled, onClick = onClick),
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Text(label, style = StudioText.Mono, color = foreground)
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = foreground,
+                    modifier = Modifier.size(18.dp),
+                )
+            } else {
+                Text(label, style = StudioText.Mono, color = foreground)
+            }
         }
     }
 }

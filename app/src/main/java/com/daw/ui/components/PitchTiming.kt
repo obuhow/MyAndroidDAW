@@ -5,9 +5,13 @@ import kotlin.math.floor
 /**
  * Maps a packed pitch frame onto the project timeline.
  *
- * A pitch frame is stored relative to the *trimmed* start of the clip, so its absolute
- * position is `clipStartFrame + trimStartFrame + frameIndex * hopSize`. Forgetting the
- * trim offset shifts the ruler and the inspector by the whole trimmed pre-roll.
+ * The native analyser already stores `frameIndex` as a **sample offset** inside the
+ * trimmed slice (`i * hopSize`), not as an ordinal frame number. The absolute position is
+ * therefore `clipStartFrame + trimStartFrame + frameIndex`; multiplying by `hopSize` here
+ * again would shift the curve and the bar labels by a factor of 512.
+ *
+ * [hopSize] is kept for callers that need the frame spacing (for example the gap limit of
+ * the drawn curve), but it is not part of the position calculation.
  */
 data class PitchTimeline(
     val clipStartFrame: Long,
@@ -18,7 +22,6 @@ data class PitchTimeline(
     val beatsPerBar: Int,
 ) {
     private val safeSr: Int = sampleRate.coerceAtLeast(1)
-    private val safeHop: Int = hopSize.coerceAtLeast(1)
     private val safeBeatsPerBar: Int = beatsPerBar.coerceAtLeast(1)
     private val safeBpm: Double = if (bpm > 1.0) bpm else 120.0
 
@@ -26,7 +29,7 @@ data class PitchTimeline(
     val framesPerBar: Double = framesPerBeat * safeBeatsPerBar
 
     /** Frames elapsed inside the audible (trimmed) clip. */
-    fun clipFrameOf(frameIndex: Long): Long = trimStartFrame + frameIndex.coerceAtLeast(0L) * safeHop
+    fun clipFrameOf(frameIndex: Long): Long = trimStartFrame + frameIndex.coerceAtLeast(0L)
 
     /** Absolute project frame of a pitch frame. */
     fun absoluteFrameOf(frameIndex: Long): Long = clipStartFrame + clipFrameOf(frameIndex)

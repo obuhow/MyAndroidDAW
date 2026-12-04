@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -112,6 +114,11 @@ private data class ClipDragState(
     val trimStartFrames: Long,
     val lengthFrames: Long,
     val totalFrames: Long,
+    // Spec 013.1 (D2): the Move gesture also carries a vertical component that
+    // retargets the track. `downY` anchors the finger, `targetTrackId` follows it.
+    val downY: Float = 0f,
+    val originTrackId: Int = 0,
+    val targetTrackId: Int = 0,
 )
 
 /** Live geometry of the dragged clip, drawn while the finger is down. */
@@ -120,6 +127,9 @@ private data class ClipPreview(
     val startFrame: Long,
     val trimStartFrames: Long,
     val lengthFrames: Long,
+    // Spec 013.1 (D2): the lane the ghost is drawn on (differs from the clip's
+    // own track while the finger is over another lane).
+    val targetTrackId: Int,
 )
 
 /**
@@ -153,6 +163,10 @@ fun TimelineScreen(
     onDelete: () -> Unit,
     onImportWav: () -> Unit = {},
     onPitch: () -> Unit = {},
+    // Spec 013.1 (D2): a Move drag with a vertical component commits through this
+    // callback: only `targetTrackId` (and the horizontal geometry as before) change,
+    // the WAV path and the pitch data of the clip never do.
+    onMoveClipToTrack: (clipId: Int, targetTrackId: Int, startFrame: Long, trimStartFrames: Long, lengthFrames: Long) -> Unit = { _, _, _, _, _ -> },
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSelectClip: (Int?) -> Unit,
@@ -209,6 +223,7 @@ fun TimelineScreen(
     val currentZoom by rememberUpdatedState(beatWidth)
     val currentOnSelectClip by rememberUpdatedState(onSelectClip)
     val currentOnGeometryChanged by rememberUpdatedState(onClipGeometryChanged)
+    val currentOnMoveClipToTrack by rememberUpdatedState(onMoveClipToTrack)
     val currentOnSeekToFrame by rememberUpdatedState(onSeekToFrame)
     val currentOnZoomChange by rememberUpdatedState(onZoomChange)
 
@@ -284,8 +299,14 @@ fun TimelineScreen(
         }
     }
 
-    /** New geometry of the dragged clip for the current finger position. */
-    fun updatePreview(deltaX: Float) {
+    /**
+     * New geometry of the dragged clip for the current finger position.
+     *
+     * Spec 013.1 (D2): the Move mode maps the vertical delta onto the track lanes —
+     * `downY + deltaY` picks the target row, a finger above the first lane or below
+     * the last one snaps the preview back onto the source lane (D3 reset).
+     */
+    fun updatePreview(deltaX: Float, deltaY: Float = 0f) {
         val active = drag ?: return
         val deltaFrames = (deltaX / currentPixelsPerFrame).roundToLong()
         val minimumLength = (safeSampleRate * MinimumClipSeconds).toLong()
@@ -295,7 +316,18 @@ fun TimelineScreen(
                 if (currentSnapEnabled) {
                     start = snapFrame(start)
                 }
-                ClipPreview(active.clipId, start, active.trimStartFrames, active.lengthFrames)
+                var target = active.originTrackId
+                val rawRow = ((active.downY + deltaY) / trackHeightPx).toInt()
+                if (rawRow in currentTracks.indices) {
+                    target = currentTracks[rawRow].id
+                }
+                ClipPreview(
+                    clipId = active.clipId,
+                    startFrame = start,
+                    trimStartFrames = active.trimStartFrames,
+                    lengthFrames = active.lengthFrames,
+                    targetTrackId = target,
+                )
             }
 
             ClipDragMode.TrimLeft -> {
@@ -315,6 +347,7 @@ fun TimelineScreen(
                     startFrame = active.startFrame + delta,
                     trimStartFrames = active.trimStartFrames + delta,
                     lengthFrames = active.lengthFrames - delta,
+                    targetTrackId = active.originTrackId,
                 )
             }
 
@@ -330,7 +363,13 @@ fun TimelineScreen(
                     length = snapFrame(active.startFrame + length) - active.startFrame
                 }
                 length = length.coerceIn(minimumLength, maximumLength)
-                ClipPreview(active.clipId, active.startFrame, active.trimStartFrames, length)
+                ClipPreview(
+                    clipId = active.clipId,
+                    startFrame = active.startFrame,
+                    trimStartFrames = active.trimStartFrames,
+                    lengthFrames = length,
+                    targetTrackId = active.originTrackId,
+                )
             }
         }
     }
@@ -428,6 +467,47 @@ fun TimelineScreen(
                             onClick = onPitch,
                             enabled = pitchEnabled,
                         )
+                        // Spec 013.1 (D6): the fallback way to move a clip between
+                        // tracks — a menu on the selected clip, accessible and testable.
+                        var moveMenuOpen by remember { mutableStateOf(false) }
+                        Box {
+                            StudioToolButton(
+                                label = "Move",
+                                testTag = "clip_move_to_track_menu",
+                                onClick = { moveMenuOpen = true },
+                                enabled = selectedClipId != null,
+                            )
+                            DropdownMenu(
+                                expanded = moveMenuOpen,
+                                onDismissRequest = { moveMenuOpen = false },
+                            ) {
+                                tracks.forEach { track ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = track.name,
+                                                style = StudioText.MonoSmall,
+                                                color = StudioColors.TextPrimary,
+                                            )
+                                        },
+                                        onClick = {
+                                            moveMenuOpen = false
+                                            val clipId = selectedClipId ?: return@DropdownMenuItem
+                                            val clip = clips.firstOrNull { it.id == clipId }
+                                                ?: return@DropdownMenuItem
+                                            onMoveClipToTrack(
+                                                clip.id,
+                                                track.id,
+                                                clip.startFrame,
+                                                clip.trimStartFrames,
+                                                clip.lengthFrames,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("clip_move_target_${track.id}"),
+                                    )
+                                }
+                            }
+                        }
                         StudioToolButton(
                             label = "Undo",
                             testTag = "edit_undo",
@@ -571,24 +651,46 @@ fun TimelineScreen(
                                                 trimStartFrames = clip.trimStartFrames,
                                                 lengthFrames = clip.lengthFrames,
                                                 totalFrames = clip.totalFrames,
+                                                downY = down.position.y,
+                                                originTrackId = clip.trackId,
+                                                targetTrackId = clip.trackId,
                                             )
                                         }
 
                                         if (drag != null) {
-                                            updatePreview(change.position.x - down.position.x)
+                                            updatePreview(
+                                                change.position.x - down.position.x,
+                                                change.position.y - down.position.y,
+                                            )
                                             change.consume()
                                         }
                                     }
 
                                     // The gesture is over: the preview becomes the real
-                                    // geometry, one undo step for the whole gesture.
+                                    // geometry, one undo step for the whole gesture. A Move
+                                    // with a vertical component commits through the track
+                                    // move callback (Spec 013.1), a horizontal-only move
+                                    // keeps the legacy geometry path.
                                     preview?.let { committed ->
-                                        currentOnGeometryChanged(
-                                            committed.clipId,
-                                            committed.startFrame,
-                                            committed.trimStartFrames,
-                                            committed.lengthFrames,
-                                        )
+                                        val activeDrag = drag
+                                        val moved = activeDrag != null &&
+                                            committed.targetTrackId != activeDrag.originTrackId
+                                        if (moved) {
+                                            currentOnMoveClipToTrack(
+                                                committed.clipId,
+                                                committed.targetTrackId,
+                                                committed.startFrame,
+                                                committed.trimStartFrames,
+                                                committed.lengthFrames,
+                                            )
+                                        } else {
+                                            currentOnGeometryChanged(
+                                                committed.clipId,
+                                                committed.startFrame,
+                                                committed.trimStartFrames,
+                                                committed.lengthFrames,
+                                            )
+                                        }
                                     }
                                     preview = null
                                     drag = null
@@ -627,19 +729,28 @@ fun TimelineScreen(
                             }
                         }
 
-                        // Clips with the peak envelope of the recorded audio.
-                        clips.forEach { clip ->
-                            val row = tracks.indexOfFirst { it.id == clip.trackId }
-                            if (row < 0) return@forEach
-                            val live = preview?.takeIf { it.clipId == clip.id }
-                            val clipStart = live?.startFrame ?: clip.startFrame
-                            val clipLength = live?.lengthFrames ?: clip.lengthFrames
-                            val clipTrim = live?.trimStartFrames ?: clip.trimStartFrames
+                        // Spec 013.1 (D4): a clip body drawn with a global alpha, so the
+                        // dimmed source (0.3) and the ghost on the target lane (0.5) keep
+                        // their waveform.
+                        fun drawClipBody(
+                            clip: ClipUi,
+                            row: Int,
+                            startFrame: Long,
+                            trimStartFrames: Long,
+                            lengthFrames: Long,
+                            alpha: Float,
+                        ) {
                             val top = row * rowHeight + 6f
                             val bottom = top + rowHeight - 12f
-                            val start = frameToX(clipStart)
-                            val end = frameToX(clipStart + clipLength)
+                            val start = frameToX(startFrame)
+                            val end = frameToX(startFrame + lengthFrames)
                             val clipWidth = (end - start).coerceAtLeast(24f)
+                            drawIntoCanvas { canvas ->
+                                canvas.nativeCanvas.saveLayerAlpha(
+                                    null,
+                                    (alpha * 255f).roundToInt().coerceIn(0, 255),
+                                )
+                            }
                             drawRoundRect(
                                 color = StudioColors.SurfaceElevated,
                                 topLeft = Offset(start, top),
@@ -663,11 +774,71 @@ fun TimelineScreen(
                                 peaks = clip.waveformPeaks,
                                 binRange = peakBinRange(
                                     clip.waveformPeaks,
-                                    clipTrim,
-                                    clipLength,
+                                    trimStartFrames,
+                                    lengthFrames,
                                     clip.totalFrames,
                                 ),
                             )
+                            drawIntoCanvas { canvas -> canvas.nativeCanvas.restore() }
+                        }
+
+                        // Spec 013.1 (D4): highlight of the target lane while a clip is
+                        // dragged across tracks (#8AB4F8 at 15% alpha).
+                        val movingPreview = preview?.takeIf { live ->
+                            live.targetTrackId !=
+                                clips.firstOrNull { it.id == live.clipId }?.trackId
+                        }
+                        if (movingPreview != null) {
+                            val targetRow = tracks.indexOfFirst { it.id == movingPreview.targetTrackId }
+                            if (targetRow >= 0) {
+                                drawRect(
+                                    color = StudioColors.Selection.copy(alpha = 0.15f),
+                                    topLeft = Offset(0f, targetRow * rowHeight),
+                                    size = Size(width, rowHeight),
+                                )
+                            }
+                        }
+
+                        // Clips with the peak envelope of the recorded audio.
+                        clips.forEach { clip ->
+                            val row = tracks.indexOfFirst { it.id == clip.trackId }
+                            if (row < 0) return@forEach
+                            val live = preview?.takeIf { it.clipId == clip.id }
+                            val ghosting =
+                                live != null && live.targetTrackId != clip.trackId
+                            if (ghosting) {
+                                // Dimmed source at its lane...
+                                drawClipBody(
+                                    clip = clip,
+                                    row = row,
+                                    startFrame = live.startFrame,
+                                    trimStartFrames = live.trimStartFrames,
+                                    lengthFrames = live.lengthFrames,
+                                    alpha = 0.3f,
+                                )
+                                // ...and the ghost on the target lane.
+                                val targetRow =
+                                    tracks.indexOfFirst { it.id == live.targetTrackId }
+                                if (targetRow >= 0) {
+                                    drawClipBody(
+                                        clip = clip,
+                                        row = targetRow,
+                                        startFrame = live.startFrame,
+                                        trimStartFrames = live.trimStartFrames,
+                                        lengthFrames = live.lengthFrames,
+                                        alpha = 0.5f,
+                                    )
+                                }
+                            } else {
+                                drawClipBody(
+                                    clip = clip,
+                                    row = row,
+                                    startFrame = live?.startFrame ?: clip.startFrame,
+                                    trimStartFrames = live?.trimStartFrames ?: clip.trimStartFrames,
+                                    lengthFrames = live?.lengthFrames ?: clip.lengthFrames,
+                                    alpha = 1f,
+                                )
+                            }
                         }
 
                         // Trim handles of the selected clip.
@@ -746,6 +917,43 @@ fun TimelineScreen(
                                     }
                                     .size(TrimHandleGrab, TrackRowHeight)
                                     .testTag("clip_trim_right"),
+                            )
+                        }
+                    }
+
+                    // Spec 013.1 (D9): findable source/target markers while a clip is
+                    // dragged across tracks (non-interactive overlays over the canvas).
+                    val crossPreview = preview?.takeIf { live ->
+                        live.targetTrackId != clips.firstOrNull { it.id == live.clipId }?.trackId
+                    }
+                    if (crossPreview != null) {
+                        val sourceRow =
+                            tracks.indexOfFirst { it.id == clips.firstOrNull { c -> c.id == crossPreview.clipId }?.trackId }
+                        val targetRow = tracks.indexOfFirst { it.id == crossPreview.targetTrackId }
+                        if (sourceRow >= 0) {
+                            val clipWidth =
+                                (frameToX(crossPreview.startFrame + crossPreview.lengthFrames) -
+                                    frameToX(crossPreview.startFrame)).coerceAtLeast(24f)
+                            Box(
+                                modifier = Modifier
+                                    .offset {
+                                        IntOffset(
+                                            (frameToX(crossPreview.startFrame) - scrollState.value)
+                                                .roundToInt(),
+                                            (sourceRow * trackHeightPx).roundToInt(),
+                                        )
+                                    }
+                                    .size(with(density) { clipWidth.toDp() }, TrackRowHeight)
+                                    .testTag("clip_drag_source"),
+                            )
+                        }
+                        if (targetRow >= 0) {
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(0, (targetRow * trackHeightPx).roundToInt()) }
+                                    .fillMaxWidth()
+                                    .height(TrackRowHeight)
+                                    .testTag("clip_drag_target_${crossPreview.targetTrackId}"),
                             )
                         }
                     }

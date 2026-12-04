@@ -64,9 +64,11 @@ import com.daw.ui.screens.TimelineScreen
 import com.daw.ui.studio.BarBeatTickUi
 import com.daw.ui.studio.BringFrameIntoViewRequest
 import com.daw.ui.studio.ChannelEqUi
+import com.daw.ui.studio.ClipTrackMoveStatus
 import com.daw.ui.studio.ClipUi
 import com.daw.ui.studio.EQ_CURVE_FREQS_HZ
 import com.daw.ui.studio.MAX_CLIPS_PER_TRACK
+import com.daw.ui.studio.evaluateClipTrackMove
 import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
@@ -553,6 +555,55 @@ fun StudioApp() {
         persistProject()
     }
 
+    /**
+     * Spec 013.1 (D1–D5): moves a clip onto another track — one undo step on release,
+     * the geometry/wavPath/pitch data stay attached to the clip. A full target lane
+     * (D3, 16 clips) and the lane that is currently recording refuse the move; a drop
+     * back onto the source lane does nothing (no undo step).
+     */
+    fun moveClipToTrack(
+        clipId: Int,
+        targetTrackId: Int,
+        startFrame: Long,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ) {
+        val clip = clips.firstOrNull { it.id == clipId } ?: return
+        val recordingTrackId = if (snapshot.recordingActive) session.pendingTake?.trackId else null
+        when (evaluateClipTrackMove(clips, clipId, targetTrackId, recordingTrackId)) {
+            ClipTrackMoveStatus.OK -> Unit
+            ClipTrackMoveStatus.SAME_TRACK, ClipTrackMoveStatus.NOT_FOUND -> return
+            ClipTrackMoveStatus.TARGET_FULL -> {
+                session.updateStatus(
+                    "Дорожка $targetTrackId заполнена: $MAX_CLIPS_PER_TRACK клипов",
+                )
+                return
+            }
+            ClipTrackMoveStatus.RECORDING_TARGET -> {
+                session.updateStatus("Дорожка $targetTrackId сейчас записывается")
+                return
+            }
+        }
+        pushUndoStep()
+        val moved = clip.copy(
+            trackId = targetTrackId,
+            startFrame = startFrame.coerceAtLeast(0L),
+            trimStartFrames = trimStartFrames.coerceAtLeast(0L),
+            lengthFrames = lengthFrames,
+        )
+        val sourceTrackClips = clips.filter { it.trackId == clip.trackId && it.id != clipId }
+        val targetTrackClips = clips.filter { it.trackId == targetTrackId } + moved
+        clips = clips.map { if (it.id == clipId) moved else it }
+        selectedClipId = clipId
+        // D7: both affected lanes resync with the engine outside the audio callback.
+        scope.launch {
+            session.syncTrackClips(clip.trackId, sourceTrackClips)
+            session.syncTrackClips(targetTrackId, targetTrackClips)
+        }
+        persistProject()
+        session.updateStatus("Клип перенесён на дорожку $targetTrackId")
+    }
+
     /** Splits the selected clip at the playhead. */
     fun splitSelectedClip() {
         val clip = clips.firstOrNull { it.id == selectedClipId }
@@ -781,6 +832,9 @@ fun StudioApp() {
                         onSelectClip = { selectedClipId = it },
                         onClipGeometryChanged = { clipId, start, trim, length ->
                             applyClipGeometry(clipId, start, trim, length)
+                        },
+                        onMoveClipToTrack = { clipId, targetTrackId, start, trim, length ->
+                            moveClipToTrack(clipId, targetTrackId, start, trim, length)
                         },
                         onSeekToFrame = { frame ->
                             // Ruler scrubbing: the native seek is lock-free, so the

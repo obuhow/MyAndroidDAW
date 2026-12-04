@@ -1085,7 +1085,7 @@ fun StudioApp() {
             onClose = { pitchSheetOpen = false },
             onReferenceTone = { midi ->
                 session.playReferenceTone(
-                    440f * kotlin.math.pow(2f, (midi - 69) / 12f),
+                    (440.0 * Math.pow(2.0, (midi - 69) / 12.0)).toFloat(),
                 )
             },
         )

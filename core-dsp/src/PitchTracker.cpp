@@ -8,10 +8,6 @@
 
 namespace dsp {
 
-namespace {
-constexpr float kTwoPi = 6.28318530717958647692f;
-}
-
 PitchTracker::PitchTracker(const Config &cfg) : cfg_(cfg) {
     if (cfg_.frameSize < 2)
         cfg_.frameSize = 2;

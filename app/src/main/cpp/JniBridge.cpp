@@ -34,6 +34,8 @@ std::string copyString(JNIEnv *env, jstring value) {
     env->ReleaseStringUTFChars(value, utf);
     return result;
 }
+} // namespace
+
 // --- Spec 013: reference tone + clip pitch analysis ----------------------------
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativePlayReferenceTone(
     JNIEnv *, jobject, jlong handle, jfloat freqHz, jint durationMs) {

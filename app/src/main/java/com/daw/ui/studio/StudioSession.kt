@@ -258,7 +258,6 @@ class StudioSession(context: Context) {
         autoLatencyAvailable = next.autoLatencyAvailable
         autoLatencyOffsetFrames = next.autoLatencyOffsetFrames
         totalLatencyOffsetFrames = next.totalLatencyOffsetFrames
-    }
         if (next.recordingActive) {
             // The routed peak of the polled block is bound to the frame it was captured at.
             livePeaks.add(next.recordedFrames, next.routedPeak)

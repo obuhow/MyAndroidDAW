@@ -1351,7 +1351,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         const std::int32_t sampleRate = srVal > 0 ? srVal : kDefaultOutputSampleRate;
         const std::int32_t total = refToneTotalFrames_.load(std::memory_order_relaxed);
         const std::int32_t done = total - remaining;
-        const float fadeSamples = static_cast<float>(sampleRate) * 0.010F; // 10 ms
         // use actual sample rate
         const float sr = static_cast<float>(sampleRate);
         const float fade = (sr * 0.010F > 0.0F) ? (sr * 0.010F) : 480.0F;

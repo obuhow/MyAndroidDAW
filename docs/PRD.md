@@ -84,6 +84,20 @@
 - **FR-M6-05 M6 panel:** показывать на планшете в альбомной ориентации три живых индикатора (нота дрона с удержанием, шкала гласной, гейт дыхания) и компактную таблицу матрицы; акценты — только для активных функциональных состояний.
 - **FR-M6-06 Preset compatibility:** сохранять конфигурацию M6 внутри единого JSON-пресета стиля (schema v6) с миграцией из v3–v5; пресеты M3–M5 читаются без потери данных.
 
+### 5.6 M7 — Proximity & Texture Layer
+
+- **FR-M7-01 Near-field filter:** приближение источника моделируется измеримым near-field фильтром (`distanceCm`, `azimuthDeg`, proximity/air/width, опциональный binaural lite) с полками TDF-II, one-pole smoothing 10–20 мс и `latencySamples()` → PDC при binaural lite; bypass бит-прозрачен.
+- **FR-M7-02 Distance/width meter:** измерять ширину стереообраза (межканальная корреляция), ILD и спектральный наклон → индекс близости 0…1; обновление 30 Гц из snapshot.
+- **FR-M7-03 Near-field automation:** медленный parallax на `distanceCm`/`azimuthDeg` (0.05–0.2 Гц или BPM-sync) с непрерывной фазой и переходом 100 мс.
+- **FR-M7-04 Roughness tuning:** офлайн-кривые диссонанса Sethares из LTAS клавиш → таблица микро-подстройки; RT lookup + clamp ±50 ¢, сглаживание 100 мс.
+- **FR-M7-05 Vocal auto level:** мягкий auto-gain ±3–6 dB по огибающей, attack/release, без подъёма тишины.
+- **FR-M7-06 Grain texture:** гранулятор с предзагруженным буфером, Hann-окнами, кубической интерполяцией и bounded voices; уровни −24…−30 дБ и гейт по огибающей.
+- **FR-M7-07 Ghost pad:** Paulstretch-слой −30…−24 дБ, LPF 2.5–4 кГц + HPF, гейт по огибающей с `minSustainMs = 150`.
+- **FR-M7-08 Sympathetic resonator+:** расширение M5 резонатора per-voice structure/brightness/damping, ADAA drive и опциональная IR-настройка.
+- **FR-M7-09 Ghost harmony V2:** implied harmony на Витерби с горизонтом 2–4 кадра и стоимостью перехода.
+- **FR-M7-10 Voice Lab:** офлайн Python-инструменты L-1…L-5 для калибровки и ассетов; вне `core-dsp`.
+- **FR-M7-11 Preset/UI:** блоки `nearField` и `texture` в JSON-пресете; панель «Near-field» рядом с панорамером, `testTag`-и, диагностика.
+
 ## 6. Нефункциональные требования
 
 ### 6.1 Real-time audio safety
@@ -167,6 +181,24 @@
 - **M6 Studio Panel & Preset:** три живых индикатора и компактная таблица матрицы; конфигурация сохраняется в едином JSON-пресете schema v6 с миграцией из v3–v5.
 
 **DoD M6 (кратко):** все четыре модуля реализованы в `core-dsp` (чистый C++20, без Android SDK) и переиспользуют выходы M4; в `process()` нет аллокаций, мьютексов, I/O, JNI и исключений; GoogleTest, ASan/UBSan/TSan и AI Real-Time Audio Gate зелёные; на Xiaomi Pad 7 при одновременной работе M4 + M5 + M6 (48 кГц / 256 frames, 30 минут) — 0 xruns; пресет v6 сохраняется/загружается и совместим с M3–M5.
+
+### M7 — Proximity & Texture Layer
+
+Подробная инженерная спецификация: [docs/M7_PROXIMITY_TEXTURE.md](M7_PROXIMITY_TEXTURE.md).
+
+**Ключевые возможности M7:**
+- **NearFieldFilter:** near-field модель (distance/azimuth/proximity/air/width, опциональный binaural lite) делает шёпот/призвуки «у уха»; latency только при binaural lite.
+- **DistanceWidthMeter:** ширина стереообраза, ILD, спектральный наклон → индекс близости 0…1; обновление 30 Гц.
+- **NearFieldAutomation:** медленный parallax distance/azimuth для ASMR-движения «ухо к уху».
+- **RoughnessTuning:** кривые диссонанса Sethares → микро-подстройка ±50 ¢.
+- **VocalAutoLevel:** мягкий auto-gain ±3–6 dB по огибающей.
+- **GrainTexture:** гранулятор (Clouds-референс) с Hann-окнами и bounded voices; уровни −24…−30 дБ.
+- **GhostPad:** Paulstretch-слой −30…−24 дБ с гейтом по огибающей.
+- **SympatheticResonator+:** расширение «живой деки» per-voice параметрами и ADAA drive.
+- **GhostHarmonyV2:** implied harmony на Витерби (горизонт 2–4 кадра).
+- **Voice Lab:** офлайн Python-инструменты L-1…L-5 для калибровки и ассетов.
+
+**DoD M7 (кратко):** все модули M7 в `core-dsp` (чистый C++20, без Android SDK) с `-Werror`; `process()` без аллокаций/мьютексов/I/O/JNI; ASan/UBSan/TSan зелёные; на Xiaomi Pad 7 при M4+M5+M6+M7 (48 кГц / 256 frames, 30 минут) — 0 xruns, CPU headroom ≥ 30%; offline render совпадает с real-time; пресет с блоками `nearField`/`texture` сохраняется/загружается и мигрирует со старых версий.
 
 ### M2 — Timeline & Rhythm
 

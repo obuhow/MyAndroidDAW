@@ -20,8 +20,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Surface
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,12 +46,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daw.BuildConfig
 import com.daw.audio.InputSource
 import com.daw.ui.components.BpmDialog
+import com.daw.ui.components.PitchAnalysisLoader
+import com.daw.ui.components.PitchAnalysisState
+import com.daw.ui.components.PitchClipRequest
 import com.daw.ui.components.ChannelEqSheet
 import com.daw.ui.components.DiagnosticsSheet
 import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.MasterLimiterDialog
 import com.daw.ui.components.MasterReverbDialog
+import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
@@ -138,6 +145,24 @@ fun StudioApp() {
     var limiterDialogOpen by remember { mutableStateOf(false) }
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
+    var pitchSheetOpen by remember { mutableStateOf(false) }
+    var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
+    // Spec 013 (M2): the loader owns the whole analysis lifecycle — one run per
+    // open, successful results cached, explicit cancel on close. It is a plain
+    // object outside Compose state, so recomposition of the dialog can no longer
+    // dispose a freshly launched job (the first-open "нет данных" defect, M1).
+    val pitchLoader = remember {
+        PitchAnalysisLoader(analyzer = { request, algo ->
+            session.analyzeClipPitch(
+                request.wavPath,
+                request.trimStartFrames,
+                request.lengthFrames,
+                algo,
+            )
+        })
+    }
+    val pitchState by pitchLoader.state.collectAsState()
+    val pitchError = (pitchState as? PitchAnalysisState.Error)?.message
 
     // The autosave writer: the requests are processed one by one on the IO dispatcher.
     LaunchedEffect(saveRequests) {
@@ -685,6 +710,20 @@ fun StudioApp() {
                         onSplit = { splitSelectedClip() },
                         onDelete = { deleteSelectedClip() },
                         onUndo = { undo() },
+                        onPitch = {
+                            val clip = clips.firstOrNull { it.id == selectedClipId }
+                            if (clip != null && !clip.wavPath.isNullOrBlank()) {
+                                pitchSheetOpen = true
+                                pitchLoader.load(
+                                    PitchClipRequest(
+                                        wavPath = clip.wavPath!!,
+                                        trimStartFrames = clip.trimStartFrames,
+                                        lengthFrames = clip.lengthFrames,
+                                    ),
+                                    pitchAlgo,
+                                )
+                            }
+                        },
                         onRedo = { redo() },
                         onSelectClip = { selectedClipId = it },
                         onClipGeometryChanged = { clipId, start, trim, length ->
@@ -1038,15 +1077,83 @@ fun StudioApp() {
         )
     }
 
-    if (reverbDialogOpen) {
-        MasterReverbDialog(
-            reverb = session.masterReverb,
-            onReverbChange = { updateMasterReverb(it) },
-            onEditStart = { pushUndoStep() },
-            onEditEnd = { persistProject() },
-            onCommit = { commitMasterReverb(it) },
-            onDismiss = { reverbDialogOpen = false },
-        )
+    if (pitchSheetOpen) {
+        val clip = clips.firstOrNull { it.id == selectedClipId }
+        // P5: the dialog window does not report the system bars on its own, so the
+        // activity's safe-drawing insets are consumed by the sheet and the inspector
+        // stays above the gesture navigation bar.
+        val safeInsets = WindowInsets.safeDrawing
+        Dialog(
+            onDismissRequest = {
+                // Spec 013 (M2): explicit cancel on dismiss — no DisposableEffect that
+                // can race with a just-launched analysis.
+                pitchLoader.cancel()
+                pitchSheetOpen = false
+            },
+            properties = DialogProperties(
+                dismissOnBackPress = true,
+                dismissOnClickOutside = false,
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            PitchRollSheet(
+                modifier = Modifier.fillMaxSize().windowInsetsPadding(safeInsets),
+                clipName = clip?.let { "Take · Track ${it.trackId}" } ?: "Take · Track 1",
+                packed = (pitchState as? PitchAnalysisState.Ready)?.packed,
+                loading = pitchState is PitchAnalysisState.Loading,
+                error = pitchError,
+                onRetryAnalysis = { pitchLoader.retry() },
+                algoLabel = if (pitchAlgo == 1) "MPM" else "YIN",
+                onAlgoToggle = {
+                    pitchAlgo = if (pitchAlgo == 1) 0 else 1
+                    val c = clips.firstOrNull { it.id == selectedClipId }
+                    if (c != null && !c.wavPath.isNullOrBlank()) {
+                        pitchLoader.load(
+                            PitchClipRequest(
+                                wavPath = c.wavPath!!,
+                                trimStartFrames = c.trimStartFrames,
+                                lengthFrames = c.lengthFrames,
+                            ),
+                            pitchAlgo,
+                        )
+                    }
+                },
+                onClose = {
+                    pitchLoader.cancel()
+                    if (snapshot.transportActive) {
+                        scope.launch { session.stopTransport() }
+                    }
+                    pitchSheetOpen = false
+                },
+                onReferenceTone = { freqHz ->
+                    session.playReferenceTone(freqHz)
+                },
+                bpm = session.bpm.toFloat(),
+                beatsPerBar = session.timeSignature.numerator,
+                clipStartFrame = clip?.startFrame ?: 0L,
+                trimStartFrames = clip?.trimStartFrames ?: 0L,
+                clipLengthFrames = clip?.lengthFrames ?: 0L,
+                wavPath = clip?.wavPath,
+                sampleRate = usbStatus.sampleRate,
+                isPlaying = snapshot.transportActive,
+                playheadFrames = snapshot.playheadFrames,
+                onTogglePlayClip = { startFrame ->
+                    scope.launch {
+                        if (snapshot.transportActive) {
+                            session.stopTransport()
+                        } else {
+                            session.syncTracks(tracks, clips)
+                            session.seekToFrame(startFrame)
+                            session.startTransport()
+                        }
+                    }
+                },
+                onSeekToFrame = { frame ->
+                    scope.launch { session.seekToFrame(frame) }
+                },
+            )
+        }
     }
 }
 

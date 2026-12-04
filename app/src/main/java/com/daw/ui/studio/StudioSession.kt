@@ -5,12 +5,14 @@ import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Environment
+import android.os.Looper
 import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.daw.BuildConfig
 import com.daw.audio.AudioEngineBridge
 import com.daw.audio.CaptureProfile
 import com.daw.audio.InputSource
@@ -353,6 +355,7 @@ class StudioSession(context: Context) {
 
     /** Recomputes the peak envelope of a clip source file (background dispatcher). */
     suspend fun loadClipPeaks(clip: ClipUi): List<Float> = withContext(Dispatchers.IO) {
+        assertNotOnMainThread()
         val path = clip.wavPath ?: return@withContext emptyList()
         WaveformPeaks.compute(File(path))
     }
@@ -707,7 +710,26 @@ class StudioSession(context: Context) {
         }
     }
 
-    fun totalLatencyOffsetFramesValue(): Long = totalLatencyOffsetFrames
+    /** Plays a reference sine tone (lock-free). */
+    fun playReferenceTone(freqHz: Float, durationMs: Int = 450) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativePlayReferenceTone(engineHandle, freqHz, durationMs)
+        }
+    }
+
+    /** Analyzes a clip's pitch on Dispatchers.IO. Returns packed result. */
+    suspend fun analyzeClipPitch(
+        wavPath: String,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+        algo: Int,
+    ): FloatArray = withContext(Dispatchers.IO) {
+        assertNotOnMainThread()
+        // The native analyzer only opens/reads the WAV; it never touches the engine.
+        // Keep it outside `engineLock` so a long analysis cannot block UI calls such as
+        // playReferenceTone() that do need the lock.
+        AudioEngineBridge.nativeAnalyzeClipPitch(wavPath, trimStartFrames, lengthFrames, algo)
+    }
 
     fun computeClipStartFrame(engineFrameAtRecordStart: Long): Long {
         return synchronized(engineLock) {
@@ -913,5 +935,14 @@ class StudioSession(context: Context) {
             throw error
         }
         return "Downloads/MyAndroidDAW/$fileName"
+    }
+}
+
+/** Debug-only guard: pitch analysis and file reading must never run on the main thread. */
+internal fun assertNotOnMainThread() {
+    if (BuildConfig.DEBUG) {
+        check(Looper.getMainLooper().thread !== Thread.currentThread()) {
+            "Blocking analysis/file reading must not run on the main thread"
+        }
     }
 }

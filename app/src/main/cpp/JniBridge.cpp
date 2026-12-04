@@ -1,6 +1,8 @@
 #include "AudioEngine.h"
 
 #include "dsp/OfflineMixdown.h"
+#include "dsp/PitchTracker.h"
+#include "dsp/WavFile.h"
 
 #include <jni.h>
 
@@ -33,6 +35,92 @@ std::string copyString(JNIEnv *env, jstring value) {
     return result;
 }
 } // namespace
+
+// --- Spec 013: reference tone + clip pitch analysis ----------------------------
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativePlayReferenceTone(
+    JNIEnv *, jobject, jlong handle, jfloat freqHz, jint durationMs) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->playReferenceTone(freqHz, durationMs);
+    }
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeAnalyzeClipPitch(JNIEnv *env, jobject, jstring wavPath,
+                                                            jlong trimStartFrames,
+                                                            jlong lengthFrames, jint algo) {
+    if (wavPath == nullptr)
+        return nullptr;
+    const std::string path = copyString(env, wavPath);
+    if (path.empty())
+        return nullptr;
+
+    dsp::WavReader reader;
+    if (!reader.open(path))
+        return nullptr;
+    const std::uint32_t sr = reader.sampleRate();
+    const std::uint16_t ch = reader.channels();
+    const std::size_t total = reader.totalFrames();
+    if (sr == 0 || total == 0) {
+        reader.close();
+        return nullptr;
+    }
+    // read whole file into mono float buffer
+    std::vector<float> interleaved(total * ch);
+    std::size_t read = reader.readFrames(interleaved.data(), total);
+    reader.close();
+    if (read != total)
+        return nullptr;
+
+    std::vector<float> mono(total);
+    if (ch == 1) {
+        for (std::size_t i = 0; i < total; ++i)
+            mono[i] = interleaved[i];
+    } else {
+        for (std::size_t i = 0; i < total; ++i) {
+            mono[i] = 0.5f * (interleaved[i * ch] + interleaved[i * ch + 1]);
+        }
+    }
+
+    // slice
+    std::int64_t start = trimStartFrames;
+    std::int64_t len = lengthFrames;
+    if (len <= 0)
+        len = static_cast<std::int64_t>(total) - start;
+    if (start < 0)
+        start = 0;
+    if (start + len > static_cast<std::int64_t>(total))
+        len = static_cast<std::int64_t>(total) - start;
+    if (len <= 0)
+        return nullptr;
+
+    dsp::PitchTracker::Config cfg;
+    cfg.sampleRate = static_cast<std::int32_t>(sr);
+    cfg.algo = (algo == 0) ? dsp::PitchTracker::Algorithm::YIN : dsp::PitchTracker::Algorithm::MPM;
+    dsp::PitchTracker pt(cfg);
+    std::vector<dsp::PitchTracker::Result> results = pt.processOffline(mono.data() + start, len);
+
+    // pack: [sampleRate, hopSize, count, (frameIndex, voiced, freq, midi, cents, conf)*count]
+    const std::size_t count = results.size();
+    const std::size_t totalFloats = 3 + count * 6;
+    jfloatArray arr = env->NewFloatArray(static_cast<jsize>(totalFloats));
+    if (arr == nullptr)
+        return nullptr;
+    std::vector<float> packed(totalFloats);
+    packed[0] = static_cast<float>(sr);
+    packed[1] = static_cast<float>(cfg.hopSize);
+    packed[2] = static_cast<float>(count);
+    std::size_t idx = 3;
+    for (const auto &r : results) {
+        packed[idx++] = static_cast<float>(r.frameIndex);
+        packed[idx++] = r.voiced ? 1.0f : 0.0f;
+        packed[idx++] = r.freqHz;
+        packed[idx++] = static_cast<float>(r.midiNote);
+        packed[idx++] = r.centsDeviation;
+        packed[idx++] = r.confidence;
+    }
+    env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(totalFloats), packed.data());
+    return arr;
+}
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCreate(JNIEnv *,
                                                                                      jobject) {

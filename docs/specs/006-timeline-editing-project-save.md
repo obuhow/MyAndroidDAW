@@ -79,7 +79,7 @@
 * Фиксация шагов:
   * Дискретные действия (`Record` завершён, `Split`, `Delete`, `Add Track`, `Mute/Solo/Arm`, смена `BPM`/размера) пишут 1 шаг.
   * Непрерывные жесты (`Move`, `Trim`, перетаскивание фейдера/Pan) фиксируют **1 шаг по завершении жеста**.
-* В `Edit Bar` (`TimelineScreen`) добавлены кнопки **`↶ Undo`** (`testTag = "edit_undo"`) и **`↷ Redo`** (`testTag = "edit_redo"`) с визуальной индикацией доступности (disabled, когда стек пуст).
+* В `Edit Bar` (`TimelineScreen`) добавлены кнопки **Undo** (`testTag = "edit_undo"`) и **Redo** (`testTag = "edit_redo"`) с векторными иконками (`StudioIcons`) вместо текстовых глифов `↶`/`↷`, которые на части прошивок отображались как tofu, и с визуальной индикацией доступности (disabled, когда стек пуст).
 
 ## 7. Сохранение и загрузка проектов (JSON)
 * Формат: `project.json` (через встроенный `org.json.JSONObject` — без лишних Gradle-зависимостей) в `filesDir/projects/<projectId>/project.json`.

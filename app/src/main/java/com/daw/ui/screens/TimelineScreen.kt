@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.daw.ui.components.StudioIcons
 import com.daw.ui.components.StudioInputMenu
 import com.daw.ui.components.StudioLevelMeter
 import com.daw.ui.components.StudioStateButton
@@ -150,6 +151,7 @@ fun TimelineScreen(
     onToggleSnap: () -> Unit,
     onSplit: () -> Unit,
     onDelete: () -> Unit,
+    onPitch: () -> Unit = {},
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSelectClip: (Int?) -> Unit,
@@ -410,17 +412,28 @@ fun TimelineScreen(
                             testTag = "clip_delete",
                             onClick = onDelete,
                         )
+                        val pitchEnabled = selectedClipId != null && clips.any {
+                            it.id == selectedClipId && !it.wavPath.isNullOrBlank()
+                        }
                         StudioToolButton(
-                            label = "↶",
+                            label = "Pitch",
+                            testTag = "clip_pitch_button",
+                            onClick = onPitch,
+                            enabled = pitchEnabled,
+                        )
+                        StudioToolButton(
+                            label = "Undo",
                             testTag = "edit_undo",
                             onClick = onUndo,
                             enabled = canUndo,
+                            icon = StudioIcons.Undo,
                         )
                         StudioToolButton(
-                            label = "↷",
+                            label = "Redo",
                             testTag = "edit_redo",
                             onClick = onRedo,
                             enabled = canRedo,
+                            icon = StudioIcons.Redo,
                         )
                     }
                 }
@@ -461,12 +474,16 @@ fun TimelineScreen(
                         barCount = totalBars,
                         pixelsPerBeat = pixelsPerBeat,
                         height = size.height,
+                        visibleFromX = scrollState.value.toFloat(),
+                        visibleToX = scrollState.value.toFloat() + size.width,
                     )
                     drawBarNumbers(
                         barCount = totalBars,
                         pixelsPerBar = pixelsPerBar,
                         offset = BarNumberOffset.toPx(),
                         paint = rulerPaint,
+                        visibleFromX = scrollState.value.toFloat(),
+                        visibleToX = scrollState.value.toFloat() + size.width,
                     )
                     // Visible playhead head on the ruler: a small triangle that tops the
                     // vertical playhead line of the canvas and reads as the grab target.
@@ -587,6 +604,8 @@ fun TimelineScreen(
                             barCount = totalBars,
                             pixelsPerBeat = pixelsPerBeat,
                             height = height,
+                            visibleFromX = scrollState.value.toFloat(),
+                            visibleToX = scrollState.value.toFloat() + width,
                         )
 
                         // Track lanes.
@@ -833,16 +852,34 @@ private fun TrackHeaders(
  *
  * The ruler and the timeline canvas call this helper, so both use the same `x = 0` origin
  * and the same bar positions.
+ *
+ * `visibleFromX` / `visibleToX` are the content-coordinate window of the scrolled canvas:
+ * beats outside it are skipped, so a long project never issues thousands of off-screen
+ * draw calls per frame (a composition-time ANR at pathological zoom values).
  */
 private fun DrawScope.drawTempoGrid(
     beatsPerBar: Int,
     barCount: Int,
     pixelsPerBeat: Float,
     height: Float,
+    visibleFromX: Float = 0f,
+    visibleToX: Float = Float.POSITIVE_INFINITY,
 ) {
+    if (beatsPerBar < 1 || barCount < 0 || !pixelsPerBeat.isFinite() || pixelsPerBeat <= 0f) return
     val totalBeats = barCount * beatsPerBar
-    for (beat in 0..totalBeats) {
+    val firstBeat = if (visibleToX.isInfinite()) {
+        0
+    } else {
+        (visibleFromX / pixelsPerBeat).toInt().coerceIn(0, totalBeats)
+    }
+    val lastBeat = if (visibleToX.isInfinite()) {
+        totalBeats
+    } else {
+        ceil(visibleToX / pixelsPerBeat).toInt().coerceIn(firstBeat, totalBeats)
+    }
+    for (beat in firstBeat..lastBeat) {
         val x = beat * pixelsPerBeat
+        if (x < visibleFromX - pixelsPerBeat || x > visibleToX + pixelsPerBeat) continue
         val isBar = beat % beatsPerBar == 0
         drawLine(
             color = if (isBar) StudioColors.BarLine else StudioColors.Border,
@@ -853,18 +890,32 @@ private fun DrawScope.drawTempoGrid(
     }
 }
 
-/** Bar numbers of the ruler, drawn right behind the bar line they belong to. */
+/** Bar numbers of the ruler, drawn right behind the bar line they belong to.
+ *  Only bars whose line falls inside `[visibleFromX, visibleToX]` are drawn. */
 private fun DrawScope.drawBarNumbers(
     barCount: Int,
     pixelsPerBar: Float,
     offset: Float,
     paint: Paint,
+    visibleFromX: Float = 0f,
+    visibleToX: Float = Float.POSITIVE_INFINITY,
 ) {
+    if (barCount < 0 || !pixelsPerBar.isFinite() || pixelsPerBar <= 0f) return
     val baseline = offset - paint.fontMetrics.ascent
 
     drawIntoCanvas { canvas ->
         val native = canvas.nativeCanvas
-        for (bar in 0 until barCount) {
+        val firstBar = if (visibleToX.isInfinite()) {
+            0
+        } else {
+            ((visibleFromX - offset) / pixelsPerBar).toInt().coerceIn(0, barCount - 1).coerceAtLeast(0)
+        }
+        val lastBar = if (visibleToX.isInfinite()) {
+            barCount - 1
+        } else {
+            ((visibleToX - offset) / pixelsPerBar).toInt().coerceIn(firstBar, barCount - 1)
+        }
+        for (bar in firstBar..lastBar) {
             native.drawText("${bar + 1}", bar * pixelsPerBar + offset, baseline, paint)
         }
     }

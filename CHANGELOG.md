@@ -1,4 +1,5 @@
 # Changelog
+- Spec 013: Vocal Pitch Tracker (MPM/YIN) + Piano Roll UI.
 
 Все значимые изменения проекта фиксируются в этом файле.
 

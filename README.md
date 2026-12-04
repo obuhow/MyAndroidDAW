@@ -61,7 +61,7 @@ flowchart LR
 - [x] Spectral Analysis: Radix-2 FFT (2048/4096), LTAS, детекция проблемных зон вокала — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md)
 - [x] Dynamic EQ: Biquad + envelope detector для частотно-селективной компрессии — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md)
 - [ ] Vocal–Synth Unmasking: Static Carve + Sidechain Dynamic EQ режимы
-- [ ] Vocal Pitch Tracker: YIN/MPM → MIDI + cents, Piano Roll визуализация в Compose
+- [x] Vocal Pitch Tracker: YIN/MPM → MIDI + cents, Piano Roll визуализация в Compose — [Spec 013](docs/specs/013-vocal-pitch-tracker-piano-roll.md)
 - [ ] Smart Reverb: Abbey Road Trick (HPF/LPF на wet), Pre-delay, Ducking Reverb
 - [ ] Author Style Presets: составной JSON (Dynamic EQ + Unmasking + Smart Reverb)
 

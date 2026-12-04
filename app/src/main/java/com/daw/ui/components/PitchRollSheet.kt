@@ -280,21 +280,14 @@ fun PitchRollSheet(
     var userInteracting by remember { mutableStateOf(false) }
     // P4: the inspector shows the pinned frame, else the tapped one, else the frame under
     // the playhead, so the characteristics are filled whenever a frame exists there.
-    val playheadFrame = remember(voicedFrames, playheadFrames, originFrame, effectiveSr, playheadInClip) {
-        if (!playheadInClip || voicedFrames.isEmpty()) null else {
+    val playheadFrame = remember(voicedFrames, playheadFrames, originFrame, effectiveSr, durationFrames) {
+        if (playheadFrames !in originFrame..(originFrame + durationFrames) || voicedFrames.isEmpty()) null else {
             val offset = (playheadFrames - originFrame).coerceAtLeast(0L)
             voicedFrames.minByOrNull { abs(it.frameIndex - offset) }
         }
     }
     val inspectorFrame = pinnedFrame ?: selectedFrame ?: playheadFrame
     val inspectorPinned = pinnedFrame != null
-    // J3: playhead position from shared helper — same scale as ruler/grid/curve.
-    val playheadContentX = PitchGeometry.playheadContentX(
-        playheadFrames, originFrame, effectiveSr, pxPerSecond,
-    )
-    val playheadOnScreenX = PitchGeometry.screenX(playheadContentX, scrollX)
-    val playheadInClip = playheadFrames in originFrame..(originFrame + durationFrames)
-
 
     LaunchedEffect(highlightedMidi) {
         if (highlightedMidi != null) {
@@ -317,6 +310,13 @@ fun PitchRollSheet(
     // the playhead. All x-coordinates come from PitchGeometry helpers.
     val pxPerSecond = if (visibleSeconds > 0f) vpWidth / visibleSeconds else 1f
     val pxPerSample = pxPerSecond / effectiveSr
+    // J3: playhead position from shared helper — same scale as ruler/grid/curve.
+    val playheadContentX = PitchGeometry.playheadContentX(
+        playheadFrames, originFrame, effectiveSr, pxPerSecond,
+    )
+    val playheadOnScreenX = PitchGeometry.screenX(playheadContentX, scrollX)
+    val playheadInClip = playheadFrames in originFrame..(originFrame + durationFrames)
+
     val rowHeightPx = with(density) { rowHeightDp.dp.toPx() }
     val canvasHeightPx = noteCount * rowHeightPx
 

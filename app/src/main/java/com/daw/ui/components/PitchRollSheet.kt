@@ -63,7 +63,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import java.util.Locale
@@ -311,6 +313,10 @@ fun PitchRollSheet(
     } else {
         fitVisibleSeconds
     }
+    // I1: single scale for ruler, grid, curve and playhead.
+    // pxPerSecond is computed once here and passed to PitchRuler;
+    // pxPerSample = pxPerSecond / sampleRate is used by buildPitchPaths and
+    // the playhead. All x-coordinates come from PitchGeometry helpers.
     val pxPerSecond = if (visibleSeconds > 0f) vpWidth / visibleSeconds else 1f
     val pxPerSample = pxPerSecond / effectiveSr
     val rowHeightPx = with(density) { rowHeightDp.dp.toPx() }
@@ -459,8 +465,11 @@ fun PitchRollSheet(
         }
     }
 
-    val playheadContentX = (playheadFrames - originFrame) / effectiveSr.toFloat() * pxPerSecond
-    val playheadOnScreenX = playheadContentX - scrollX
+    // J3: playhead position from shared helper — same scale as ruler/grid/curve.
+    val playheadContentX = PitchGeometry.playheadContentX(
+        playheadFrames, originFrame, effectiveSr, pxPerSecond,
+    )
+    val playheadOnScreenX = PitchGeometry.screenX(playheadContentX, scrollX)
     val playheadInClip = playheadFrames in originFrame..(originFrame + durationFrames)
 
     LaunchedEffect(frames, viewportSize, playheadFrames, pxPerSecond) {
@@ -808,7 +817,6 @@ fun PitchRollSheet(
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val sx = scrollX
                             val sy = scrollY
-                            val secPerBeat = (timeline.framesPerBeat / effectiveSr).takeIf { it.isFinite() && it > 0.0 } ?: 1.0
 
                             // Semitone rows.
                             for (m in minNote..maxNote) {
@@ -823,15 +831,24 @@ fun PitchRollSheet(
                                 )
                             }
 
-                            // Bar/beat grid aligned to the absolute timeline. Guard against
-                            // pathological scales: only iterate beats that can actually fall
-                            // inside the canvas (plus a small margin).
+                            // Bar/beat grid aligned to the absolute timeline (I1, I4).
+                            // Uses PitchGeometry.visibleBeatRange / beatX — the same
+                            // formula as PitchRuler and the unit tests.
                             val originSec = originFrame / effectiveSr.toDouble()
-                            val firstBeat = floor((originSec + (sx - 4f) / pxPerSecond) / secPerBeat).toLong()
-                            val lastBeat = ceil((originSec + (sx + size.width + 4f) / pxPerSecond) / secPerBeat).toLong()
-                            val clampedLast = firstBeat + (lastBeat - firstBeat).coerceIn(0L, 2048L)
-                            for (beat in firstBeat..clampedLast) {
-                                val x = ((beat * secPerBeat - originSec) * pxPerSecond).toFloat() - sx
+                            val secPerBeat = (timeline.framesPerBeat / effectiveSr)
+                                .takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+                            val beatRange = PitchGeometry.visibleBeatRange(
+                                scrollX = sx,
+                                viewportWidthPx = size.width,
+                                pxPerSecond = pxPerSecond,
+                                secPerBeat = secPerBeat,
+                                originSec = originSec,
+                            )
+                            for (beat in beatRange) {
+                                val x = PitchGeometry.screenX(
+                                    PitchGeometry.beatX(beat, secPerBeat, originSec, pxPerSecond),
+                                    sx,
+                                )
                                 if (x < -4f || x > size.width + 4f) continue
                                 val isBar = beat % beatsPerBar == 0L
                                 drawLine(
@@ -871,10 +888,10 @@ fun PitchRollSheet(
                                 }
 
                                 if (playheadInClip) {
-                                    // H5: keep the line at least one pixel inside the
-                                    // canvas so a playhead parked at the clip start is
-                                    // still visible.
-                                    val x = playheadContentX.coerceIn(
+                                    // J3: use shared helper for playhead content-x.
+                                    val x = PitchGeometry.playheadContentX(
+                                        playheadFrames, originFrame, effectiveSr, pxPerSecond,
+                                    ).coerceIn(
                                         1f,
                                         (durationSeconds.toFloat() * pxPerSecond - 1f)
                                             .coerceAtLeast(1f),
@@ -1107,6 +1124,7 @@ private fun InspectorBar(
     }
 }
 
+// I2: ruler uses the same PitchGeometry helpers as the grid — single source of scale.
 @Composable
 private fun PitchRuler(
     timeline: PitchTimeline,
@@ -1119,41 +1137,44 @@ private fun PitchRuler(
         Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
     }
     Canvas(modifier) {
-        val secPerBeat = (timeline.framesPerBeat / timeline.sampleRate).takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+        val secPerBeat = (timeline.framesPerBeat / timeline.sampleRate)
+            .takeIf { it.isFinite() && it > 0.0 } ?: 1.0
         val originSec = originFrame / timeline.sampleRate.toDouble()
-        val firstBeat = floor((originSec + (scrollX - 4f) / pxPerSecond) / secPerBeat).toLong()
-        val lastBeat = ceil((originSec + (scrollX + size.width + 4f) / pxPerSecond) / secPerBeat).toLong()
-        val clampedLast = firstBeat + (lastBeat - firstBeat).coerceIn(0L, 2048L)
-        val beatsVisible = (size.width / pxPerSecond) / secPerBeat
-        val showSeconds = beatsVisible <= 24
-        for (beat in firstBeat..clampedLast) {
-            val x = ((beat * secPerBeat - originSec) * pxPerSecond).toFloat() - scrollX
-            if (x < -4f || x > size.width + 4f) continue
+        // Use shared helper — same formula as grid lines.
+        val beatRange = PitchGeometry.visibleBeatRange(
+            scrollX = scrollX,
+            viewportWidthPx = size.width,
+            pxPerSecond = pxPerSecond,
+            secPerBeat = secPerBeat,
+            originSec = originSec,
+        )
+        // I2: uniform bar labels with non-overlapping stride.
+        val pxPerBar = (secPerBeat * timeline.beatsPerBar * pxPerSecond).toFloat()
+        val stride = PitchGeometry.barLabelStride(pxPerBar)
+        for (beat in beatRange) {
+            val screenX = PitchGeometry.screenX(
+                PitchGeometry.beatX(beat, secPerBeat, originSec, pxPerSecond),
+                scrollX,
+            )
+            if (screenX < -4f || screenX > size.width + 4f) continue
             val isBar = beat % timeline.beatsPerBar == 0L
             drawLine(
                 color = if (isBar) StudioColors.BarLine else StudioColors.Border,
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
+                start = Offset(screenX, 0f),
+                end = Offset(screenX, size.height),
                 strokeWidth = if (isBar) 2f else 1f,
             )
             if (isBar) {
-                val bar = beat / timeline.beatsPerBar
-                drawIntoCanvas { canvas ->
-                    paint.color = StudioColors.TextMuted.toArgb()
-                    paint.textSize = 11.sp.toPx()
-                    canvas.nativeCanvas.drawText(
-                        "${bar + 1}",
-                        x + 4.dp.toPx(),
-                        13.sp.toPx(),
-                        paint,
-                    )
-                    if (showSeconds) {
-                        paint.textSize = 9.sp.toPx()
-                        val seconds = beat * secPerBeat - originSec
+                val barNumber = beat / timeline.beatsPerBar
+                // Only label every stride-th bar to avoid overlap.
+                if (barNumber % stride == 0L) {
+                    drawIntoCanvas { canvas ->
+                        paint.color = StudioColors.TextMuted.toArgb()
+                        paint.textSize = 11.sp.toPx()
                         canvas.nativeCanvas.drawText(
-                            "${"%.1f".format(Locale.US, seconds)}s",
-                            x + 4.dp.toPx(),
-                            25.sp.toPx(),
+                            "${barNumber + 1}",
+                            screenX + 4.dp.toPx(),
+                            13.sp.toPx(),
                             paint,
                         )
                     }

@@ -144,7 +144,7 @@ class PitchAnalysisLoader(
                 throw e
             } catch (e: Exception) {
                 _state.value = PitchAnalysisState.Error(
-                    e.message ?: "Не удалось проанализировать клип",
+                    e.message ?: "Could not analyze the clip",
                 )
             } finally {
                 if (runningKey == key) runningKey = null

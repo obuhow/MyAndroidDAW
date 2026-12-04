@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -623,7 +624,7 @@ fun PitchRollSheet(
                     .padding(horizontal = 12.dp),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -635,14 +636,14 @@ fun PitchRollSheet(
                         )
                         when {
                             error != null -> Text(
-                                text = "Ошибка анализа",
+                                text = "Analysis error",
                                 color = OffColor,
                                 fontSize = 11.sp,
                                 maxLines = 1,
                             )
                             loading -> Text(
                                 // M4: the loading state is explicit while the job runs.
-                                text = "Анализ клипа…",
+                                text = "Analyzing clip…",
                                 color = StudioColors.TextMuted,
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -676,11 +677,13 @@ fun PitchRollSheet(
                     }
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    // Content-sized with a minimum: a fixed height clips the two text
+                    // lines into the ruler when the system font scale is enlarged.
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (summary.hasData) "$inTunePct%" else "нет данных",
+                        text = if (summary.hasData) "$inTunePct%" else "No data",
                         color = if (summary.hasData) percentColor(inTunePct) else StudioColors.TextMuted,
                         fontSize = if (summary.hasData) 24.sp else 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -705,7 +708,7 @@ fun PitchRollSheet(
                             text = if (summary.hasData) {
                                 meanDeviationText(summary)
                             } else {
-                                "нет данных"
+                                "No data"
                             },
                             color = StudioColors.TextMuted,
                             fontSize = 12.sp,
@@ -935,7 +938,7 @@ fun PitchRollSheet(
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 Text(
-                                    text = "Анализ клипа…",
+                                    text = "Analyzing clip…",
                                     color = StudioColors.TextMuted,
                                     fontSize = 14.sp,
                                     textAlign = TextAlign.Center,
@@ -947,7 +950,7 @@ fun PitchRollSheet(
                                 verticalArrangement = Arrangement.Center,
                             ) {
                                 Text(
-                                    text = "Не удалось проанализировать клип",
+                                    text = "Could not analyze the clip",
                                     color = OffColor,
                                     fontSize = 14.sp,
                                     textAlign = TextAlign.Center,
@@ -964,11 +967,11 @@ fun PitchRollSheet(
                                     onClick = onRetryAnalysis,
                                     modifier = Modifier.testTag("pitch_retry_button"),
                                 ) {
-                                    Text(text = "Повторить")
+                                    Text(text = "Retry")
                                 }
                             }
                             packed == null || voicedFrames.isEmpty() -> Text(
-                                text = "нет данных",
+                                text = "No data",
                                 color = StudioColors.TextMuted,
                                 fontSize = 14.sp,
                                 modifier = Modifier.align(Alignment.Center),
@@ -1026,9 +1029,9 @@ private fun AlgoToggle(isMpm: Boolean, onAlgoToggle: () -> Unit) {
             color = if (isMpm) Accent else Color(0xFF252830),
         ) {
             Text(
-                text = "MPM",
+                text = "MPM (Vocal)",
                 color = if (isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 fontSize = 14.sp,
                 fontWeight = if (isMpm) FontWeight.Bold else FontWeight.Normal,
             )
@@ -1039,9 +1042,9 @@ private fun AlgoToggle(isMpm: Boolean, onAlgoToggle: () -> Unit) {
             color = if (!isMpm) Accent else Color(0xFF252830),
         ) {
             Text(
-                text = "YIN",
+                text = "YIN (Clean)",
                 color = if (!isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 fontSize = 14.sp,
                 fontWeight = if (!isMpm) FontWeight.Bold else FontWeight.Normal,
             )
@@ -1076,7 +1079,7 @@ private fun HeaderButton(
                 enabled -> StudioColors.TextPrimary
                 else -> StudioColors.TextMuted.copy(alpha = 0.5f)
             },
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             fontSize = 15.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
         )
@@ -1100,9 +1103,9 @@ private fun InspectorBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(INSPECTOR_HEIGHT_DP.dp)
+            .heightIn(min = INSPECTOR_HEIGHT_DP.dp)
             .background(StudioColors.SurfaceElevated)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (frame == null) {
@@ -1116,7 +1119,7 @@ private fun InspectorBar(
                             "${midiToNoteName(clipMaxNote)} · Mean " +
                             "%+.0f¢".format(Locale.US, summary.meanCents)
                     } else {
-                        "In-Tune нет данных · Range — · Mean —¢"
+                        "In-Tune — · Range — · Mean —¢"
                     },
                     color = if (summary.hasData) StudioColors.TextPrimary else StudioColors.TextMuted,
                     fontSize = 14.sp,
@@ -1199,9 +1202,9 @@ private fun InspectorBar(
 private fun meanDeviationText(summary: PitchSummary): String {
     val mean = summary.meanCents
     return when {
-        abs(mean) < 0.5f -> "среднее |отклонение| 0¢"
-        mean > 0f -> "+${"%.0f".format(Locale.US, mean)}¢ (остро)"
-        else -> "−${"%.0f".format(Locale.US, abs(mean))}¢ (плоско)"
+        abs(mean) < 0.5f -> "mean |deviation| 0¢"
+        mean > 0f -> "+${"%.0f".format(Locale.US, mean)}¢ (sharp)"
+        else -> "−${"%.0f".format(Locale.US, abs(mean))}¢ (flat)"
     }
 }
 

@@ -50,7 +50,7 @@ class PitchAnalysisLoaderTest {
     private class FakeAnalyzer(var result: FloatArray) {
         var calls = 0
         var fail: Boolean = false
-        var failMessage: String = "анализ не удался"
+        var failMessage: String = "analysis failed"
 
         suspend fun analyze(request: PitchClipRequest, algo: Int): FloatArray {
             calls++
@@ -158,7 +158,7 @@ class PitchAnalysisLoaderTest {
         loader.load(request, 1)
 
         val error = loader.state.value as PitchAnalysisState.Error
-        assertEquals("анализ не удался", error.message)
+        assertEquals("analysis failed", error.message)
 
         fake.fail = false
         loader.retry()
@@ -184,7 +184,7 @@ class PitchAnalysisLoaderTest {
         val loader = loader { _, _ ->
             fake.calls++
             if (fake.calls == 1) {
-                error("анализ не удался")
+                error("analysis failed")
             } else {
                 packed(voice(0))
             }

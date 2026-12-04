@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -1080,6 +1082,9 @@ fun StudioApp() {
 
     if (pitchSheetOpen) {
         val clip = clips.firstOrNull { it.id == selectedClipId }
+        // The dialog window does not report the bottom system bar, so the activity's
+        // inset is read here and handed to the sheet to keep the inspector above it.
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         Dialog(
             onDismissRequest = {
                 // Spec 013 (M2): explicit cancel on dismiss — no DisposableEffect that
@@ -1095,7 +1100,7 @@ fun StudioApp() {
             ),
         ) {
             PitchRollSheet(
-                modifier = Modifier.fillMaxSize().safeDrawingPadding(),
+                modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(bottom = navBarBottom),
                 clipName = clip?.let { "Take · Track ${it.trackId}" } ?: "Take · Track 1",
                 packed = (pitchState as? PitchAnalysisState.Ready)?.packed,
                 loading = pitchState is PitchAnalysisState.Loading,

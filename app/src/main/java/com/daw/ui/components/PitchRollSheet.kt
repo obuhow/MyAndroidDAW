@@ -3,15 +3,15 @@ package com.daw.ui.components
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -52,6 +52,7 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Interactive Piano Roll sheet (Spec 013). Renders the pitch curve on a scrollable,
@@ -93,15 +94,22 @@ fun unpackPitch(packed: FloatArray): Triple<Float, Float, List<PitchFrame>> {
 
 private const val GLOBAL_MIN_NOTE = 36 // C2
 private const val GLOBAL_MAX_NOTE = 84 // C6
-private const val ROW_HEIGHT_DP = 16f
-private const val NOTE_COLUMN_WIDTH_DP = 56f
-private const val RULER_HEIGHT_DP = 26f
+private const val ROW_HEIGHT_DP = 22f
+private const val KEY_STRIP_WIDTH_DP = 18f
+private const val NOTE_LABEL_WIDTH_DP = 44f
+private const val NOTE_COLUMN_WIDTH_DP = KEY_STRIP_WIDTH_DP + NOTE_LABEL_WIDTH_DP
+private const val RULER_HEIGHT_DP = 24f
 
 private fun midiToNoteName(midi: Int): String {
     val names = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
     val name = names[midi % 12]
     val octave = midi / 12 - 1
     return "$name$octave"
+}
+
+private fun midiToFreqHz(midiNote: Int): Float {
+    if (midiNote < 0 || midiNote > 127) return 0f
+    return (440.0 * Math.pow(2.0, (midiNote - 69) / 12.0)).toFloat()
 }
 
 private fun isBlackKey(midi: Int): Boolean = midi % 12 in setOf(1, 3, 6, 8, 10)
@@ -114,11 +122,14 @@ fun PitchRollSheet(
     algoLabel: String,
     onAlgoToggle: () -> Unit,
     onClose: () -> Unit,
-    onReferenceTone: (Int) -> Unit,
+    onReferenceTone: (Float) -> Unit,
     bpm: Float = 120f,
     beatsPerBar: Int = 4,
     clipStartFrame: Long = 0L,
     sampleRate: Int = 48000,
+    isPlaying: Boolean = false,
+    playheadFrames: Long = 0L,
+    onTogglePlayClip: (Long) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -165,8 +176,9 @@ fun PitchRollSheet(
     }
 
     LaunchedEffect(frames) {
-        val target = (((GLOBAL_MAX_NOTE - (maxNote + 4)) * rowHeightPx).toInt())
-            .coerceIn(0, (canvasHeightPx - 100f).toInt().coerceAtLeast(0))
+        val centerNote = (minNote + maxNote) / 2f
+        val target = (((GLOBAL_MAX_NOTE - centerNote + 0.5f) * rowHeightPx) - (canvasHeightPx / 3f))
+            .toInt().coerceIn(0, vScroll.maxValue)
         vScroll.scrollTo(target)
         hScroll.scrollTo(0)
     }
@@ -174,6 +186,54 @@ fun PitchRollSheet(
     val currentPxPerSample by rememberUpdatedState(pxPerSample)
     val currentVoicedFrames by rememberUpdatedState(voicedFrames)
     val currentRowHeightPx by rememberUpdatedState(rowHeightPx)
+
+    val isMpm = algoLabel == "MPM"
+
+    val dragScrollModifier = Modifier.pointerInput(Unit) {
+        detectDragGestures { change, dragAmount ->
+            change.consume()
+            hScroll.dispatchRawDelta(-dragAmount.x)
+            vScroll.dispatchRawDelta(-dragAmount.y)
+        }
+    }
+
+    val tapModifier = Modifier.pointerInput(Unit) {
+        detectTapGestures(
+            onTap = { offset ->
+                val scrollX = hScroll.value.toFloat()
+                val scrollY = vScroll.value.toFloat()
+                val x = offset.x + scrollX
+                val y = offset.y + scrollY
+                val tappedNote = (GLOBAL_MAX_NOTE - (y / currentRowHeightPx) + 0.5f)
+                    .roundToInt().coerceIn(GLOBAL_MIN_NOTE, GLOBAL_MAX_NOTE)
+                val tapFrame = (x / currentPxPerSample).roundToLong()
+                val toleranceFrames = (safeSr * 0.15).roundToLong()
+                val nearest = currentVoicedFrames
+                    .filter { abs(it.frameIndex - tapFrame) <= toleranceFrames }
+                    .minByOrNull { abs(it.frameIndex - tapFrame) }
+                selectedFrame = nearest
+                pinnedFrame = null
+                val midiToPlay = nearest?.midiNote ?: tappedNote
+                onReferenceTone(midiToFreqHz(midiToPlay))
+            },
+            onLongPress = { offset ->
+                val scrollX = hScroll.value.toFloat()
+                val scrollY = vScroll.value.toFloat()
+                val x = offset.x + scrollX
+                val y = offset.y + scrollY
+                val tapFrame = (x / currentPxPerSample).roundToLong()
+                val toleranceFrames = (safeSr * 0.15).roundToLong()
+                val nearest = currentVoicedFrames
+                    .filter { abs(it.frameIndex - tapFrame) <= toleranceFrames }
+                    .minByOrNull { abs(it.frameIndex - tapFrame) }
+                if (nearest != null) {
+                    selectedFrame = nearest
+                    pinnedFrame = nearest
+                    onReferenceTone(midiToFreqHz(nearest.midiNote))
+                }
+            },
+        )
+    }
 
     Surface(color = StudioColors.Canvas, modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize().background(StudioColors.Canvas)) {
@@ -202,17 +262,50 @@ fun PitchRollSheet(
                     LegendDot(Color(0xFFFFD60A), "±35¢")
                     LegendDot(Color(0xFFFF453A), ">35¢")
                 }
-                Surface(
-                    onClick = onAlgoToggle,
+                // Segmented detector toggle.
+                Row(
                     modifier = Modifier.testTag("pitch_algo_toggle"),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp),
+                ) {
+                    Surface(
+                        onClick = { if (!isMpm) onAlgoToggle() },
+                        shape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp, topEnd = 0.dp, bottomEnd = 0.dp),
+                        color = if (isMpm) Color(0xFF8AB4F8) else Color(0xFF252830),
+                    ) {
+                        Text(
+                            text = "MPM (Vocal)",
+                            color = if (isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            fontSize = 11.sp,
+                            fontWeight = if (isMpm) FontWeight.Bold else FontWeight.Normal,
+                        )
+                    }
+                    Surface(
+                        onClick = { if (isMpm) onAlgoToggle() },
+                        shape = RoundedCornerShape(topStart = 0.dp, bottomStart = 0.dp, topEnd = 8.dp, bottomEnd = 8.dp),
+                        color = if (!isMpm) Color(0xFF8AB4F8) else Color(0xFF252830),
+                    ) {
+                        Text(
+                            text = "YIN (Clean)",
+                            color = if (!isMpm) Color(0xFF0F1115) else Color(0xFF8E94A0),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            fontSize = 11.sp,
+                            fontWeight = if (!isMpm) FontWeight.Bold else FontWeight.Normal,
+                        )
+                    }
+                }
+                Surface(
+                    onClick = { onTogglePlayClip(clipStartFrame) },
+                    modifier = Modifier.testTag("pitch_play_button"),
                     shape = RoundedCornerShape(8.dp),
-                    color = StudioColors.SurfaceElevated,
+                    color = if (isPlaying) Color(0xFF8AB4F8) else StudioColors.SurfaceElevated,
                 ) {
                     Text(
-                        text = "Detector: MPM (Vocal) | YIN (Clean)",
-                        color = StudioColors.TextPrimary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        text = if (isPlaying) "Stop" else "Play",
+                        color = if (isPlaying) Color(0xFF0F1115) else StudioColors.TextPrimary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         fontSize = 11.sp,
+                        fontWeight = if (isPlaying) FontWeight.Bold else FontWeight.Normal,
                     )
                 }
                 Surface(onClick = { zoom = (zoom / 1.25f).coerceAtLeast(0.5f) }, shape = RoundedCornerShape(8.dp), color = StudioColors.SurfaceElevated) {
@@ -236,49 +329,52 @@ fun PitchRollSheet(
 
             // Body: shared vertical scroll keeps the note column and canvas aligned.
             Row(modifier = Modifier.weight(1f).verticalScroll(vScroll)) {
-                // Left note-key column.
-                Column(modifier = Modifier.width(NOTE_COLUMN_WIDTH_DP.dp)) {
-                    for (m in GLOBAL_MAX_NOTE downTo GLOBAL_MIN_NOTE) {
-                        val highlighted = highlightedMidi == m
-                        val black = isBlackKey(m)
-                        val keyColor = if (black) Color(0xFF181A1F) else Color(0xFFE8EAED)
-                        val textColor = if (black) Color(0xFFB0B6C3) else Color(0xFF1A1D23)
-                        Box(
-                            modifier = Modifier
-                                .height(ROW_HEIGHT_DP.dp)
-                                .fillMaxWidth()
-                                .background(if (highlighted) StudioColors.Selection.copy(alpha = 0.45f) else keyColor)
-                                .clickable {
-                                    highlightedMidi = m
-                                    onReferenceTone(m)
-                                },
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Text(
-                                text = midiToNoteName(m),
-                                color = textColor,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (m % 12 == 0) FontWeight.Bold else FontWeight.Normal,
-                                modifier = Modifier.padding(start = 6.dp),
-                            )
-                            if (m % 12 == 0) {
-                                // C-note accent.
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.CenterStart)
-                                        .width(3.dp)
-                                        .fillMaxHeight()
-                                        .background(StudioColors.Selection),
-                                )
-                            }
+                // Left note-key column: piano key strip + note labels.
+                Row(modifier = Modifier.width(NOTE_COLUMN_WIDTH_DP.dp)) {
+                    Column(modifier = Modifier.width(KEY_STRIP_WIDTH_DP.dp)) {
+                        for (m in GLOBAL_MAX_NOTE downTo GLOBAL_MIN_NOTE) {
+                            val highlighted = highlightedMidi == m
+                            val black = isBlackKey(m)
+                            val keyColor = if (black) Color(0xFF181A1F) else Color(0xFFE8EAED)
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.BottomStart)
+                                    .height(ROW_HEIGHT_DP.dp)
                                     .fillMaxWidth()
-                                    .height(1.dp)
-                                    .background(Color(0xFF000000).copy(alpha = 0.25f)),
+                                    .background(if (highlighted) Color(0xFF8AB4F8) else keyColor)
+                                    .clickable {
+                                        highlightedMidi = m
+                                        onReferenceTone(midiToFreqHz(m))
+                                    },
                             )
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .width(NOTE_LABEL_WIDTH_DP.dp)
+                            .background(Color(0xFF161920)),
+                    ) {
+                        for (m in GLOBAL_MAX_NOTE downTo GLOBAL_MIN_NOTE) {
+                            val highlighted = highlightedMidi == m
+                            Box(
+                                modifier = Modifier
+                                    .height(ROW_HEIGHT_DP.dp)
+                                    .fillMaxWidth()
+                                    .background(if (highlighted) Color(0xFF8AB4F8) else Color(0xFF161920))
+                                    .clickable {
+                                        highlightedMidi = m
+                                        onReferenceTone(midiToFreqHz(m))
+                                    },
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = midiToNoteName(m),
+                                    color = if (m % 12 == 0) Color(0xFFE8ECF2) else StudioColors.TextMuted,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (m % 12 == 0) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.padding(start = 6.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -302,57 +398,20 @@ fun PitchRollSheet(
                     }
 
                     Box {
-                        val tapModifier = Modifier.pointerInput(Unit) {
-                            detectTapGestures(
-                                onTap = { offset ->
-                                    val px = currentPxPerSample
-                                    val rowH = currentRowHeightPx
-                                    val tappedNote = (GLOBAL_MAX_NOTE - (offset.y / rowH) + 0.5f)
-                                        .roundToInt().coerceIn(GLOBAL_MIN_NOTE, GLOBAL_MAX_NOTE)
-                                    val nearest = currentVoicedFrames.minByOrNull {
-                                        abs(it.frameIndex * px - offset.x)
-                                    }
-                                    val threshold = 60f
-                                    val sel = if (nearest != null && abs(nearest.frameIndex * px - offset.x) <= threshold) nearest else null
-                                    pinnedFrame = null
-                                    selectedFrame = sel
-                                    val midiToPlay = sel?.midiNote ?: tappedNote
-                                    onReferenceTone(midiToPlay)
-                                },
-                                onLongPress = { offset ->
-                                    val px = currentPxPerSample
-                                    val rowH = currentRowHeightPx
-                                    val nearest = currentVoicedFrames.minByOrNull {
-                                        abs(it.frameIndex * px - offset.x)
-                                    }
-                                    val threshold = 60f
-                                    val sel = if (nearest != null && abs(nearest.frameIndex * px - offset.x) <= threshold) nearest else null
-                                    if (sel != null) {
-                                        selectedFrame = sel
-                                        pinnedFrame = sel
-                                    }
-                                },
-                            )
-                        }
-                        val pinchModifier = Modifier.pointerInput(Unit) {
-                            detectTransformGestures { _, _, zoomChange, _ ->
-                                zoom = (zoom * zoomChange).coerceIn(0.5f, 4f)
-                            }
-                        }
-
                         Canvas(
                             modifier = Modifier
                                 .width(with(density) { canvasWidthPx.toDp() })
                                 .height(with(density) { canvasHeightPx.toDp() })
                                 .testTag("pitch_roll_canvas")
-                                .then(pinchModifier)
+                                .then(dragScrollModifier)
                                 .then(tapModifier),
                         ) {
                             // Horizontal semitone lines.
                             for (m in GLOBAL_MIN_NOTE..GLOBAL_MAX_NOTE) {
                                 val y = (GLOBAL_MAX_NOTE - m + 0.5f) * rowHeightPx
                                 val color = if (m % 12 == 0) Color(0xFF434957) else Color(0xFF2E323C)
-                                drawLine(color, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                                val stroke = if (m % 12 == 0) 1.5f else 1f
+                                drawLine(color, Offset(0f, y), Offset(size.width, y), strokeWidth = stroke)
                             }
                             // Vertical bar/beat grid.
                             drawVerticalGrid(
@@ -392,15 +451,28 @@ fun PitchRollSheet(
                                 if (sf.voiced && sf.midiNote in GLOBAL_MIN_NOTE..GLOBAL_MAX_NOTE) {
                                     val x = sf.frameIndex * pxPerSample
                                     drawLine(
-                                        Color.White.copy(alpha = 0.45f),
+                                        Color(0xFF8AB4F8),
                                         Offset(x, 0f),
                                         Offset(x, canvasHeightPx),
-                                        strokeWidth = 1.5f,
+                                        strokeWidth = 2f,
                                     )
                                     val midiFloat = sf.midiNote + sf.cents / 100f
                                     val y = (GLOBAL_MAX_NOTE - midiFloat + 0.5f) * rowHeightPx
-                                    drawCircle(Color.White, radius = 5f, center = Offset(x, y))
-                                    drawCircle(Color(0xFF121316), radius = 2.5f, center = Offset(x, y))
+                                    drawCircle(Color(0xFF8AB4F8), radius = 6f, center = Offset(x, y))
+                                    drawCircle(Color(0xFF121316), radius = 3f, center = Offset(x, y))
+                                }
+                            }
+
+                            // Live playhead.
+                            if (isPlaying) {
+                                val x = (playheadFrames - clipStartFrame) * pxPerSample
+                                if (x in 0f..size.width) {
+                                    drawLine(
+                                        Color(0xFF8AB4F8),
+                                        Offset(x, 0f),
+                                        Offset(x, canvasHeightPx),
+                                        strokeWidth = 2f,
+                                    )
                                 }
                             }
                         }
@@ -411,21 +483,42 @@ fun PitchRollSheet(
                                 color = StudioColors.Surface.copy(alpha = 0.94f),
                                 shape = RoundedCornerShape(12.dp),
                             ) {
-                                val absFrame = clipStartFrame + sf.frameIndex
-                                val barNum = (absFrame.toDouble() / framesPerBar).toInt() + 1
-                                val beatInBar = ((absFrame.toDouble() % framesPerBar) / framesPerBeat).toInt() + 1
-                                val seconds = sf.frameIndex / safeSr.toDouble()
-                                Text(
-                                    text = "${midiToNoteName(sf.midiNote)} / MIDI ${sf.midiNote}  ·  " +
-                                        "${"%.1f".format(sf.freqHz)} Hz  ·  " +
-                                        "${"%+.0f".format(sf.cents)}¢  ·  " +
-                                        "${"%.0f".format(sf.confidence * 100)}%  ·  " +
-                                        "Bar $barNum.$beatInBar / ${"%.2f".format(seconds)}s",
-                                    color = StudioColors.TextPrimary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
+                                ) {
+                                    val absFrame = clipStartFrame + sf.frameIndex
+                                    val barNum = (absFrame.toDouble() / framesPerBar).toInt() + 1
+                                    val beatInBar = ((absFrame.toDouble() % framesPerBar) / framesPerBeat).toInt() + 1
+                                    val seconds = sf.frameIndex / safeSr.toDouble()
+                                    Text(
+                                        text = "${midiToNoteName(sf.midiNote)} / MIDI ${sf.midiNote}  ·  " +
+                                            "${"%.1f".format(sf.freqHz)} Hz  ·  " +
+                                            "${"%+.0f".format(sf.cents)}¢  ·  " +
+                                            "${"%.0f".format(sf.confidence * 100)}%  ·  " +
+                                            "Bar $barNum.$beatInBar / ${"%.2f".format(seconds)}s",
+                                        color = StudioColors.TextPrimary,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    Surface(
+                                        onClick = {
+                                            selectedFrame = null
+                                            pinnedFrame = null
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = StudioColors.SurfaceElevated,
+                                        modifier = Modifier.testTag("pitch_inspector_close"),
+                                    ) {
+                                        Text(
+                                            text = "×",
+                                            color = StudioColors.TextPrimary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -443,6 +536,7 @@ private fun LegendDot(color: Color, label: String) {
     }
 }
 
+
 private fun DrawScope.drawRuler(
     clipStartFrame: Long,
     framesPerBeat: Double,
@@ -453,7 +547,7 @@ private fun DrawScope.drawRuler(
     zoom: Float,
 ) {
     val firstBeat = floor(clipStartFrame.toDouble() / framesPerBeat).toInt()
-    val lastBeat = firstBeat + (size.width / (framesPerBeat * pxPerSample).toFloat()).toInt() + 4
+    val lastBeat = firstBeat + (size.width / (framesPerBeat * pxPerSample).toFloat()).toInt() + 6
     for (beat in firstBeat..lastBeat) {
         val x = (beat * framesPerBeat - clipStartFrame) * pxPerSample
         if (x < -4f || x > size.width + 4f) continue

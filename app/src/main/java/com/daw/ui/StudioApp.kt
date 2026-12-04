@@ -1095,16 +1095,32 @@ fun StudioApp() {
                         }
                     }
                 },
-                onClose = { pitchSheetOpen = false },
-                onReferenceTone = { midi ->
-                    session.playReferenceTone(
-                        (440.0 * Math.pow(2.0, (midi - 69) / 12.0)).toFloat(),
-                    )
+                onClose = {
+                    if (snapshot.transportActive) {
+                        scope.launch { session.stopTransport() }
+                    }
+                    pitchSheetOpen = false
+                },
+                onReferenceTone = { freqHz ->
+                    session.playReferenceTone(freqHz)
                 },
                 bpm = session.bpm.toFloat(),
                 beatsPerBar = session.timeSignature.numerator,
                 clipStartFrame = clip?.startFrame ?: 0L,
                 sampleRate = usbStatus.sampleRate,
+                isPlaying = snapshot.transportActive,
+                playheadFrames = snapshot.playheadFrames,
+                onTogglePlayClip = { startFrame ->
+                    scope.launch {
+                        if (snapshot.transportActive) {
+                            session.stopTransport()
+                        } else {
+                            session.syncTracks(tracks, clips)
+                            session.seekToFrame(startFrame)
+                            session.startTransport()
+                        }
+                    }
+                },
             )
         }
     }

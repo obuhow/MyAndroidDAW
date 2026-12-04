@@ -1092,255 +1092,262 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         return oboe::DataCallbackResult::Continue;
     }
     const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
-    if (!isPlaying_.load(std::memory_order_acquire)) {
+    const bool transportActive = isPlaying_.load(std::memory_order_acquire);
+    std::int64_t currentPlayhead =
+        transportActive ? playheadFrames_.load(std::memory_order_relaxed) : 0;
+    if (!transportActive) {
         std::fill(output, output + totalFrames * 2, 0.0F);
         // Spec 008: no limiter is running while the transport is stopped, so the GR
         // meter must not show a stale value.
         masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
-        return oboe::DataCallbackResult::Continue;
-    }
+    } else {
 
-    // 1. The transport owns the output buffer: every block starts from silence.
-    std::fill(output, output + totalFrames * 2, 0.0F);
+        // 1. The transport owns the output buffer: every block starts from silence.
+        std::fill(output, output + totalFrames * 2, 0.0F);
 
-    // Spec 008: consume a pending FX reset at the block boundary. All DSP objects live
-    // on this thread, so the reset is lock-free flag exchange only (no locks, no I/O).
-    if (fxResetRequested_.exchange(false, std::memory_order_acq_rel)) {
-        for (auto &eq : trackEq_) {
-            eq.reset();
+        // Spec 008: consume a pending FX reset at the block boundary. All DSP objects live
+        // on this thread, so the reset is lock-free flag exchange only (no locks, no I/O).
+        if (fxResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+            for (auto &eq : trackEq_) {
+                eq.reset();
+            }
+            masterLimiter_.reset();
+            // Spec 009: no reverb tail survives a stop/rewind/seek/project switch.
+            sendReverb_.reset();
         }
-        masterLimiter_.reset();
-        // Spec 009: no reverb tail survives a stop/rewind/seek/project switch.
-        sendReverb_.reset();
-    }
 
-    // Spec 008: latch the FX parameters once per block (relaxed loads; the DSP setters
-    // recompute coefficients only when a value actually changed).
-    std::array<dsp::ChannelEqParams, dsp::kMaxTracks> eqParams{};
-    for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
-        dsp::ChannelEqParams &params = eqParams[track];
-        params.enabled = eqEnabled_[track].load(std::memory_order_relaxed);
-        params.hpfEnabled = eqHpfEnabled_[track].load(std::memory_order_relaxed);
-        params.hpfFreqHz = eqHpfFreqHz_[track].load(std::memory_order_relaxed);
-        params.lowGainDb = eqLowGainDb_[track].load(std::memory_order_relaxed);
-        params.midGainDb = eqMidGainDb_[track].load(std::memory_order_relaxed);
-        params.midFreqHz = eqMidFreqHz_[track].load(std::memory_order_relaxed);
-        params.highGainDb = eqHighGainDb_[track].load(std::memory_order_relaxed);
-        trackEq_[track].setParams(params);
-    }
-    dsp::MasterLimiterParams limiterParams{};
-    limiterParams.enabled = limiterEnabled_.load(std::memory_order_relaxed);
-    limiterParams.ceilingDb = limiterCeilingDb_.load(std::memory_order_relaxed);
-    limiterParams.releaseMs = limiterReleaseMs_.load(std::memory_order_relaxed);
-    masterLimiter_.setParams(limiterParams);
-
-    // Spec 009: latch the master reverb parameters once per block. The reverb only
-    // processes when it is enabled, so a session without reverb stays bit-identical.
-    dsp::ReverbParams reverbParams{};
-    reverbParams.enabled = reverbEnabled_.load(std::memory_order_relaxed);
-    reverbParams.roomSize = reverbRoomSize_.load(std::memory_order_relaxed);
-    reverbParams.damping = reverbDamping_.load(std::memory_order_relaxed);
-    reverbParams.width = reverbWidth_.load(std::memory_order_relaxed);
-    reverbParams.returnGain = reverbReturnGain_.load(std::memory_order_relaxed);
-    sendReverb_.setParams(reverbParams);
-    const bool reverbActive = reverbParams.enabled;
-
-    const bool recording = recordingActive_.load(std::memory_order_acquire);
-    const std::int32_t recordingTrack = recordingTrackIndex_.load(std::memory_order_relaxed);
-    const float masterGain = masterGainLinear_.load(std::memory_order_relaxed);
-
-    bool anySolo = false;
-    for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
-        anySolo = anySolo || trackSolo_[track].load(std::memory_order_relaxed);
-    }
-
-    // 2. Stack-only views over the preloaded clips. The armed recording track is silent
-    //    while its input is captured, so it cannot feed back into the monitor. The block
-    //    is processed in bounded chunks: Oboe may request more frames than the scratch
-    //    buffers hold, and the realtime path must never grow or allocate them.
-    std::array<dsp::TrackBufferView, dsp::kMaxTracks> views{};
-    std::array<dsp::TrackMixParams, dsp::kMaxTracks> mixParams{};
-    std::array<float, dsp::kMaxTracks> peaks{};
-    dsp::Mixer mixer;
-    mixer.setMasterGain(masterGain);
-
-    std::int64_t currentPlayhead = playheadFrames_.load(std::memory_order_relaxed);
-    std::size_t offset = 0;
-    // The audio thread announces that it reads the clip payloads. The counter and the
-    // payload pointers use seq_cst, so the control thread either sees a running callback
-    // (and keeps the retired payload alive) or the callback sees the cleared slot pointer
-    // (and never touches the freed payload).
-    audioReaders_.fetch_add(1, std::memory_order_seq_cst);
-    while (offset < totalFrames) {
-        const std::size_t chunkFrames = std::min(kMaxCallbackFrames, totalFrames - offset);
-        float *chunkOutput = output + offset * 2;
-        const std::int64_t blockEnd = currentPlayhead + static_cast<std::int64_t>(chunkFrames);
-        std::size_t activeTracks = 0;
-
+        // Spec 008: latch the FX parameters once per block (relaxed loads; the DSP setters
+        // recompute coefficients only when a value actually changed).
+        std::array<dsp::ChannelEqParams, dsp::kMaxTracks> eqParams{};
         for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
-            if (recording && static_cast<std::int32_t>(track) == recordingTrack) {
-                continue;
-            }
-            const auto &slots = trackClips_[track];
+            dsp::ChannelEqParams &params = eqParams[track];
+            params.enabled = eqEnabled_[track].load(std::memory_order_relaxed);
+            params.hpfEnabled = eqHpfEnabled_[track].load(std::memory_order_relaxed);
+            params.hpfFreqHz = eqHpfFreqHz_[track].load(std::memory_order_relaxed);
+            params.lowGainDb = eqLowGainDb_[track].load(std::memory_order_relaxed);
+            params.midGainDb = eqMidGainDb_[track].load(std::memory_order_relaxed);
+            params.midFreqHz = eqMidFreqHz_[track].load(std::memory_order_relaxed);
+            params.highGainDb = eqHighGainDb_[track].load(std::memory_order_relaxed);
+            trackEq_[track].setParams(params);
+        }
+        dsp::MasterLimiterParams limiterParams{};
+        limiterParams.enabled = limiterEnabled_.load(std::memory_order_relaxed);
+        limiterParams.ceilingDb = limiterCeilingDb_.load(std::memory_order_relaxed);
+        limiterParams.releaseMs = limiterReleaseMs_.load(std::memory_order_relaxed);
+        masterLimiter_.setParams(limiterParams);
 
-            // Cheap pre-scan: a track without an overlapping clip is not mixed at all.
-            bool hasOverlap = false;
-            for (const auto &slot : slots) {
-                if (slot.payload.load(std::memory_order_seq_cst) == nullptr) {
-                    continue;
-                }
-                const std::int64_t clipStart = slot.startFrame.load(std::memory_order_relaxed);
-                const std::int64_t clipLength = slot.lengthFrames.load(std::memory_order_relaxed);
-                if (clipLength <= 0) {
-                    continue;
-                }
-                if (clipStart + clipLength <= currentPlayhead || clipStart >= blockEnd) {
-                    continue;
-                }
-                hasOverlap = true;
-                break;
-            }
-            if (!hasOverlap) {
-                continue;
-            }
+        // Spec 009: latch the master reverb parameters once per block. The reverb only
+        // processes when it is enabled, so a session without reverb stays bit-identical.
+        dsp::ReverbParams reverbParams{};
+        reverbParams.enabled = reverbEnabled_.load(std::memory_order_relaxed);
+        reverbParams.roomSize = reverbRoomSize_.load(std::memory_order_relaxed);
+        reverbParams.damping = reverbDamping_.load(std::memory_order_relaxed);
+        reverbParams.width = reverbWidth_.load(std::memory_order_relaxed);
+        reverbParams.returnGain = reverbReturnGain_.load(std::memory_order_relaxed);
+        sendReverb_.setParams(reverbParams);
+        const bool reverbActive = reverbParams.enabled;
 
-            auto &scratch = trackScratch_[track];
-            std::fill_n(scratch.data(), chunkFrames * 2, 0.0F);
+        const bool recording = recordingActive_.load(std::memory_order_acquire);
+        const std::int32_t recordingTrack = recordingTrackIndex_.load(std::memory_order_relaxed);
+        const float masterGain = masterGainLinear_.load(std::memory_order_relaxed);
 
-            // Every clip of the track is summed into the same stereo scratch buffer.
-            for (const auto &slot : slots) {
-                const ClipPayload *payload = slot.payload.load(std::memory_order_seq_cst);
-                if (payload == nullptr || payload->channels == 0) {
-                    continue;
-                }
-                const std::int64_t clipStart = slot.startFrame.load(std::memory_order_relaxed);
-                const std::int64_t clipLength = slot.lengthFrames.load(std::memory_order_relaxed);
-                if (clipLength <= 0) {
-                    continue;
-                }
-                const std::int64_t clipEnd = clipStart + clipLength;
-                if (clipEnd <= currentPlayhead || clipStart >= blockEnd) {
-                    continue;
-                }
+        bool anySolo = false;
+        for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+            anySolo = anySolo || trackSolo_[track].load(std::memory_order_relaxed);
+        }
 
-                const std::int64_t trim = slot.trimStartFrames.load(std::memory_order_relaxed);
-                const std::int64_t overlapStart = std::max(currentPlayhead, clipStart);
-                const std::int64_t overlapEnd = std::min(blockEnd, clipEnd);
-                const std::size_t destFrame =
-                    static_cast<std::size_t>(overlapStart - currentPlayhead);
-                const std::size_t sourceFrame =
-                    static_cast<std::size_t>(trim + (overlapStart - clipStart));
-                if (sourceFrame >= payload->totalFrames) {
-                    continue;
-                }
-                const std::size_t framesToCopy =
-                    std::min(static_cast<std::size_t>(overlapEnd - overlapStart),
-                             payload->totalFrames - sourceFrame);
-                if (framesToCopy == 0) {
-                    continue;
-                }
+        // 2. Stack-only views over the preloaded clips. The armed recording track is silent
+        //    while its input is captured, so it cannot feed back into the monitor. The block
+        //    is processed in bounded chunks: Oboe may request more frames than the scratch
+        //    buffers hold, and the realtime path must never grow or allocate them.
+        std::array<dsp::TrackBufferView, dsp::kMaxTracks> views{};
+        std::array<dsp::TrackMixParams, dsp::kMaxTracks> mixParams{};
+        std::array<float, dsp::kMaxTracks> peaks{};
+        dsp::Mixer mixer;
+        mixer.setMasterGain(masterGain);
 
-                if (payload->channels == 1) {
-                    for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
-                        const float sample = payload->samples[sourceFrame + frame];
-                        scratch[(destFrame + frame) * 2] += sample;
-                        scratch[(destFrame + frame) * 2 + 1] += sample;
+        std::size_t offset = 0;
+        // The audio thread announces that it reads the clip payloads. The counter and the
+        // payload pointers use seq_cst, so the control thread either sees a running callback
+        // (and keeps the retired payload alive) or the callback sees the cleared slot pointer
+        // (and never touches the freed payload).
+        audioReaders_.fetch_add(1, std::memory_order_seq_cst);
+        while (offset < totalFrames) {
+            const std::size_t chunkFrames = std::min(kMaxCallbackFrames, totalFrames - offset);
+            float *chunkOutput = output + offset * 2;
+            const std::int64_t blockEnd = currentPlayhead + static_cast<std::int64_t>(chunkFrames);
+            std::size_t activeTracks = 0;
+
+            for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+                if (recording && static_cast<std::int32_t>(track) == recordingTrack) {
+                    continue;
+                }
+                const auto &slots = trackClips_[track];
+
+                // Cheap pre-scan: a track without an overlapping clip is not mixed at all.
+                bool hasOverlap = false;
+                for (const auto &slot : slots) {
+                    if (slot.payload.load(std::memory_order_seq_cst) == nullptr) {
+                        continue;
                     }
-                } else {
-                    for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
-                        scratch[(destFrame + frame) * 2] +=
-                            payload->samples[(sourceFrame + frame) * 2];
-                        scratch[(destFrame + frame) * 2 + 1] +=
-                            payload->samples[(sourceFrame + frame) * 2 + 1];
+                    const std::int64_t clipStart = slot.startFrame.load(std::memory_order_relaxed);
+                    const std::int64_t clipLength =
+                        slot.lengthFrames.load(std::memory_order_relaxed);
+                    if (clipLength <= 0) {
+                        continue;
+                    }
+                    if (clipStart + clipLength <= currentPlayhead || clipStart >= blockEnd) {
+                        continue;
+                    }
+                    hasOverlap = true;
+                    break;
+                }
+                if (!hasOverlap) {
+                    continue;
+                }
+
+                auto &scratch = trackScratch_[track];
+                std::fill_n(scratch.data(), chunkFrames * 2, 0.0F);
+
+                // Every clip of the track is summed into the same stereo scratch buffer.
+                for (const auto &slot : slots) {
+                    const ClipPayload *payload = slot.payload.load(std::memory_order_seq_cst);
+                    if (payload == nullptr || payload->channels == 0) {
+                        continue;
+                    }
+                    const std::int64_t clipStart = slot.startFrame.load(std::memory_order_relaxed);
+                    const std::int64_t clipLength =
+                        slot.lengthFrames.load(std::memory_order_relaxed);
+                    if (clipLength <= 0) {
+                        continue;
+                    }
+                    const std::int64_t clipEnd = clipStart + clipLength;
+                    if (clipEnd <= currentPlayhead || clipStart >= blockEnd) {
+                        continue;
+                    }
+
+                    const std::int64_t trim = slot.trimStartFrames.load(std::memory_order_relaxed);
+                    const std::int64_t overlapStart = std::max(currentPlayhead, clipStart);
+                    const std::int64_t overlapEnd = std::min(blockEnd, clipEnd);
+                    const std::size_t destFrame =
+                        static_cast<std::size_t>(overlapStart - currentPlayhead);
+                    const std::size_t sourceFrame =
+                        static_cast<std::size_t>(trim + (overlapStart - clipStart));
+                    if (sourceFrame >= payload->totalFrames) {
+                        continue;
+                    }
+                    const std::size_t framesToCopy =
+                        std::min(static_cast<std::size_t>(overlapEnd - overlapStart),
+                                 payload->totalFrames - sourceFrame);
+                    if (framesToCopy == 0) {
+                        continue;
+                    }
+
+                    if (payload->channels == 1) {
+                        for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
+                            const float sample = payload->samples[sourceFrame + frame];
+                            scratch[(destFrame + frame) * 2] += sample;
+                            scratch[(destFrame + frame) * 2 + 1] += sample;
+                        }
+                    } else {
+                        for (std::size_t frame = 0; frame < framesToCopy; ++frame) {
+                            scratch[(destFrame + frame) * 2] +=
+                                payload->samples[(sourceFrame + frame) * 2];
+                            scratch[(destFrame + frame) * 2 + 1] +=
+                                payload->samples[(sourceFrame + frame) * 2 + 1];
+                        }
                     }
                 }
-            }
 
-            dsp::TrackMixParams params;
-            params.gain = trackGain_[track].load(std::memory_order_relaxed);
-            params.pan = trackPan_[track].load(std::memory_order_relaxed);
-            params.muted = trackMuted_[track].load(std::memory_order_relaxed);
-            params.solo = trackSolo_[track].load(std::memory_order_relaxed);
+                dsp::TrackMixParams params;
+                params.gain = trackGain_[track].load(std::memory_order_relaxed);
+                params.pan = trackPan_[track].load(std::memory_order_relaxed);
+                params.muted = trackMuted_[track].load(std::memory_order_relaxed);
+                params.solo = trackSolo_[track].load(std::memory_order_relaxed);
 
-            if (trackIsAudible(params, anySolo) && params.gain > 0.0F) {
-                const auto [panLeft, panRight] = panGains(params.pan);
-                float trackPeak = peaks[track];
-                // The scratch buffer is always stereo-interleaved (mono clips were
-                // duplicated into L/R above), so the peak meter reads L and R separately.
-                for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
-                    trackPeak =
-                        std::max(trackPeak, std::abs(scratch[frame * 2]) * params.gain * panLeft);
-                    trackPeak = std::max(trackPeak,
-                                         std::abs(scratch[frame * 2 + 1]) * params.gain * panRight);
-                }
-                peaks[track] = trackPeak;
-            }
-
-            // Spec 008: per-channel EQ before the mixer sums the track. processStereo
-            // InPlace is an instantaneous bypass while the EQ is disabled, so a track
-            // without FX keeps the previous behaviour bit-exactly.
-            trackEq_[track].processStereoInPlace(scratch.data(), chunkFrames);
-
-            // Spec 009: post-fader send into the reverb bus. The send is tapped after
-            // the EQ and the fader gain/pan, before the master gain (the wet return is
-            // scaled by the master gain after the reverb, like the export path). The
-            // armed recording track is skipped above, so it cannot send anything.
-            if (reverbActive && trackIsAudible(params, anySolo)) {
-                const float send = trackReverbSend_[track].load(std::memory_order_relaxed);
-                if (params.gain > 0.0F && send > 0.0F) {
+                if (trackIsAudible(params, anySolo) && params.gain > 0.0F) {
                     const auto [panLeft, panRight] = panGains(params.pan);
-                    const float gainLeft = params.gain * send * panLeft;
-                    const float gainRight = params.gain * send * panRight;
+                    float trackPeak = peaks[track];
+                    // The scratch buffer is always stereo-interleaved (mono clips were
+                    // duplicated into L/R above), so the peak meter reads L and R separately.
                     for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
-                        reverbSendBuffer_[frame * 2] += scratch[frame * 2] * gainLeft;
-                        reverbSendBuffer_[frame * 2 + 1] += scratch[frame * 2 + 1] * gainRight;
+                        trackPeak = std::max(trackPeak,
+                                             std::abs(scratch[frame * 2]) * params.gain * panLeft);
+                        trackPeak = std::max(trackPeak, std::abs(scratch[frame * 2 + 1]) *
+                                                            params.gain * panRight);
+                    }
+                    peaks[track] = trackPeak;
+                }
+
+                // Spec 008: per-channel EQ before the mixer sums the track. processStereo
+                // InPlace is an instantaneous bypass while the EQ is disabled, so a track
+                // without FX keeps the previous behaviour bit-exactly.
+                trackEq_[track].processStereoInPlace(scratch.data(), chunkFrames);
+
+                // Spec 009: post-fader send into the reverb bus. The send is tapped after
+                // the EQ and the fader gain/pan, before the master gain (the wet return is
+                // scaled by the master gain after the reverb, like the export path). The
+                // armed recording track is skipped above, so it cannot send anything.
+                if (reverbActive && trackIsAudible(params, anySolo)) {
+                    const float send = trackReverbSend_[track].load(std::memory_order_relaxed);
+                    if (params.gain > 0.0F && send > 0.0F) {
+                        const auto [panLeft, panRight] = panGains(params.pan);
+                        const float gainLeft = params.gain * send * panLeft;
+                        const float gainRight = params.gain * send * panRight;
+                        for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
+                            reverbSendBuffer_[frame * 2] += scratch[frame * 2] * gainLeft;
+                            reverbSendBuffer_[frame * 2 + 1] += scratch[frame * 2 + 1] * gainRight;
+                        }
                     }
                 }
+
+                // The scratch buffer is always stereo-interleaved (mono clips were duplicated
+                // into L/R above), so the mixer view must always declare 2 channels. A mono
+                // view over the interleaved scratch made dsp::Mixer read L/R pairs as a flat
+                // mono sample array: every mono take played back as half-rate duplicated
+                // samples (heavy crackle), while the offline mixdown stayed clean because it
+                // feeds the mixer real mono buffers.
+                views[activeTracks] = dsp::TrackBufferView{scratch.data(), 2, chunkFrames};
+                mixParams[activeTracks] = params;
+                ++activeTracks;
             }
 
-            // The scratch buffer is always stereo-interleaved (mono clips were duplicated
-            // into L/R above), so the mixer view must always declare 2 channels. A mono
-            // view over the interleaved scratch made dsp::Mixer read L/R pairs as a flat
-            // mono sample array: every mono take played back as half-rate duplicated
-            // samples (heavy crackle), while the offline mixdown stayed clean because it
-            // feeds the mixer real mono buffers.
-            views[activeTracks] = dsp::TrackBufferView{scratch.data(), 2, chunkFrames};
-            mixParams[activeTracks] = params;
-            ++activeTracks;
-        }
+            mixer.mixBlock(std::span<const dsp::TrackBufferView>(views.data(), activeTracks),
+                           std::span<const dsp::TrackMixParams>(mixParams.data(), activeTracks),
+                           chunkOutput, chunkFrames);
 
-        mixer.mixBlock(std::span<const dsp::TrackBufferView>(views.data(), activeTracks),
-                       std::span<const dsp::TrackMixParams>(mixParams.data(), activeTracks),
-                       chunkOutput, chunkFrames);
+            // Spec 009: the reverb return is 100 % wet, scaled by the master gain and added
+            // into the dry mix before the limiter, exactly like dsp::OfflineMixdown.
+            if (reverbActive) {
+                sendReverb_.processWetStereoInPlace(reverbSendBuffer_.data(), chunkFrames);
+                const float wetGain = reverbParams.returnGain * masterGain;
+                for (std::size_t sample = 0; sample < chunkFrames * 2; ++sample) {
+                    chunkOutput[sample] += reverbSendBuffer_[sample] * wetGain;
+                }
+                std::fill_n(reverbSendBuffer_.data(), chunkFrames * 2, 0.0F);
+            }
 
-        // Spec 009: the reverb return is 100 % wet, scaled by the master gain and added
-        // into the dry mix before the limiter, exactly like dsp::OfflineMixdown.
-        if (reverbActive) {
-            sendReverb_.processWetStereoInPlace(reverbSendBuffer_.data(), chunkFrames);
-            const float wetGain = reverbParams.returnGain * masterGain;
+            // Spec 008: the master limiter runs on the summed mix BEFORE the metronome is
+            // mixed in, so the click can never cause limiter pumping and the export path
+            // (dsp::OfflineMixdown) stays bit-identical to the live playback. The GR value
+            // of the last block is published for the master meter.
+            masterLimiter_.processStereoInPlace(chunkOutput, chunkFrames);
+
+            // 3. Sample-accurate metronome click, generated on the exact transport frames.
+            metronome_.mixIntoStereo(chunkOutput, chunkFrames, currentPlayhead);
+
+            // 3a. Hard safety before the DAC: the summed mix (tracks + click + master gain)
+            // can exceed the nominal float range and Oboe/HAL clips it hard into crackle.
             for (std::size_t sample = 0; sample < chunkFrames * 2; ++sample) {
-                chunkOutput[sample] += reverbSendBuffer_[sample] * wetGain;
+                chunkOutput[sample] = std::clamp(chunkOutput[sample], -1.0F, 1.0F);
             }
-            std::fill_n(reverbSendBuffer_.data(), chunkFrames * 2, 0.0F);
+
+            currentPlayhead += static_cast<std::int64_t>(chunkFrames);
+            offset += chunkFrames;
         }
-
-        // Spec 008: the master limiter runs on the summed mix BEFORE the metronome is
-        // mixed in, so the click can never cause limiter pumping and the export path
-        // (dsp::OfflineMixdown) stays bit-identical to the live playback. The GR value
-        // of the last block is published for the master meter.
-        masterLimiter_.processStereoInPlace(chunkOutput, chunkFrames);
-
-        // 3. Sample-accurate metronome click, generated on the exact transport frames.
-        metronome_.mixIntoStereo(chunkOutput, chunkFrames, currentPlayhead);
-
-        // 3a. Hard safety before the DAC: the summed mix (tracks + click + master gain)
-        // can exceed the nominal float range and Oboe/HAL clips it hard into crackle.
-        for (std::size_t sample = 0; sample < chunkFrames * 2; ++sample) {
-            chunkOutput[sample] = std::clamp(chunkOutput[sample], -1.0F, 1.0F);
+        for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+            trackPeak_[track].store(peaks[track], std::memory_order_relaxed);
         }
-
-        currentPlayhead += static_cast<std::int64_t>(chunkFrames);
-        offset += chunkFrames;
     }
 
     // Spec 013: reference tone generator (lock-free, no allocs).
@@ -1364,7 +1371,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 static_cast<float>(total - (done + static_cast<std::int32_t>(i)));
             if (remainingIdx < fade)
                 env = std::min(env, remainingIdx / fade);
-            const float sample = std::sin(refTonePhase_) * env * 0.199526F; // -14 dBFS
+            const float sample = std::sin(refTonePhase_) * env * 0.2511886F; // -12 dBFS
             refTonePhase_ += phaseInc;
             if (refTonePhase_ > 6.2831853F)
                 refTonePhase_ -= 6.2831853F;
@@ -1377,11 +1384,18 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     }
 
     // 4. Advance the transport clock once per callback.
-    playheadFrames_.store(currentPlayhead, std::memory_order_relaxed);
+    if (transportActive) {
+        playheadFrames_.store(currentPlayhead, std::memory_order_relaxed);
+    }
 
     // Spec 008: publish the limiter gain reduction of the last block (<= 0 dB; 0 dB
     // when the limiter is off or nothing was limited).
-    masterGainReductionDb_.store(masterLimiter_.lastGainReductionDb(), std::memory_order_relaxed);
+    if (transportActive) {
+        masterGainReductionDb_.store(masterLimiter_.lastGainReductionDb(),
+                                     std::memory_order_relaxed);
+    } else {
+        masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
+    }
 
     // 5. Publish the per-track and master peaks for the UI meters.
     float peakLeft = 0.0F;
@@ -1390,15 +1404,19 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         peakLeft = std::max(peakLeft, std::abs(output[frame * 2]));
         peakRight = std::max(peakRight, std::abs(output[frame * 2 + 1]));
     }
-    for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
-        trackPeak_[track].store(peaks[track], std::memory_order_relaxed);
+    if (!transportActive) {
+        for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+            trackPeak_[track].store(0.0F, std::memory_order_relaxed);
+        }
     }
     masterPeakLeft_.store(peakLeft, std::memory_order_relaxed);
     masterPeakRight_.store(peakRight, std::memory_order_relaxed);
 
     // 6. The audio thread does not read the clip payloads any more: the control thread
     //    may free the retired ones now.
-    audioReaders_.fetch_sub(1, std::memory_order_seq_cst);
+    if (transportActive) {
+        audioReaders_.fetch_sub(1, std::memory_order_seq_cst);
+    }
     return oboe::DataCallbackResult::Continue;
 }
 
@@ -1618,8 +1636,24 @@ void AudioEngine::playReferenceTone(float freqHz, std::int32_t durationMs) noexc
     }
     const std::int32_t sr = latencySampleRate_.load(std::memory_order_relaxed);
     const std::int32_t sampleRate = sr > 0 ? sr : kDefaultOutputSampleRate;
+    // Ensure the output stream is running even when the transport is stopped, so the
+    // reference tone is actually audible.
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        if (!outputStream_) {
+            if (openOutputStream(sampleRate) == oboe::Result::OK && outputStream_) {
+                const auto actualSampleRate = outputStream_->getSampleRate();
+                if (actualSampleRate > 0) {
+                    latencySampleRate_.store(actualSampleRate, std::memory_order_relaxed);
+                }
+                static_cast<void>(outputStream_->requestStart());
+            }
+        }
+    }
+    const std::int32_t actualSr = latencySampleRate_.load(std::memory_order_relaxed);
+    const std::int32_t rate = actualSr > 0 ? actualSr : sampleRate;
     const std::int32_t total =
-        static_cast<std::int32_t>(static_cast<std::int64_t>(durationMs) * sampleRate / 1000);
+        static_cast<std::int32_t>(static_cast<std::int64_t>(durationMs) * rate / 1000);
     refToneFreqHz_.store(freqHz, std::memory_order_relaxed);
     refToneTotalFrames_.store(total, std::memory_order_relaxed);
     refTonePhase_ = 0.0F;

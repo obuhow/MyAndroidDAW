@@ -21,6 +21,8 @@ data class PitchSummary(
     val maxNote: Int,
     val inTunePct: Int,
     val meanAbsCents: Float,
+    /** Signed mean deviation in cents: positive = sung sharp, negative = sung flat. */
+    val meanCents: Float = 0f,
 ) {
     val hasData: Boolean get() = voicedCount > 0
 }
@@ -34,6 +36,28 @@ fun confidentPitchFrames(frames: List<PitchFrame>, isMpm: Boolean): List<PitchFr
     return frames.filter {
         it.voiced && it.midiNote in 0..127 && it.confidence >= threshold
     }
+}
+
+/**
+ * Robust vertical range for the pitch roll (Spec 013, package N1).
+ *
+ * The center is the median MIDI of the voiced frames; only frames within
+ * 14 semitones of that median take part, then the 2 %/98 % percentiles of the
+ * surviving notes are padded by ±3 semitones. A handful of high detection
+ * outliers can no longer stretch the roll over several octaves.
+ *
+ * Returns null for an empty frame list (caller falls back to a default range).
+ */
+fun robustPitchRange(frames: List<PitchFrame>): IntRange? {
+    if (frames.isEmpty()) return null
+    val notes = frames.map { it.midiNote }
+    val median = midiPercentile(notes.sorted(), 0.5)
+    val windowed = notes
+        .filter { abs(it - median) <= 14 }
+        .sorted()
+    val min = (midiPercentile(windowed, 0.02) - 3).coerceIn(0, 127)
+    val max = (midiPercentile(windowed, 0.98) + 3).coerceIn(0, 127)
+    return min..max
 }
 
 /** Linear-interpolated percentile of an already filtered note list. */
@@ -62,11 +86,13 @@ fun summarizePitch(frames: List<PitchFrame>): PitchSummary {
     val notes = frames.map { it.midiNote }.sorted()
     val inTune = frames.count { abs(it.cents) <= 15f }
     val meanAbs = frames.sumOf { abs(it.cents).toDouble() } / frames.size
+    val meanSigned = frames.sumOf { it.cents.toDouble() } / frames.size
     return PitchSummary(
         voicedCount = frames.size,
         minNote = midiPercentile(notes, 0.02),
         maxNote = midiPercentile(notes, 0.98),
         inTunePct = inTune * 100 / frames.size,
         meanAbsCents = meanAbs.toFloat(),
+        meanCents = meanSigned.toFloat(),
     )
 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,8 +46,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daw.BuildConfig
 import com.daw.audio.InputSource
-import android.util.Log
 import com.daw.ui.components.BpmDialog
+import com.daw.ui.components.PitchAnalysisLoader
+import com.daw.ui.components.PitchAnalysisState
+import com.daw.ui.components.PitchClipRequest
 import com.daw.ui.components.ChannelEqSheet
 import com.daw.ui.components.DiagnosticsSheet
 import com.daw.ui.components.ExportWavDialog
@@ -57,8 +60,6 @@ import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
 import com.daw.ui.components.WavExportFormat
-import com.daw.ui.components.confidentPitchFrames
-import com.daw.ui.components.unpackPitch
 import com.daw.ui.screens.MixerScreen
 import com.daw.ui.screens.TimelineScreen
 import com.daw.ui.studio.BarBeatTickUi
@@ -84,9 +85,7 @@ import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import java.util.Locale
 import kotlin.math.log10
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -148,76 +147,23 @@ fun StudioApp() {
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
     var pitchSheetOpen by remember { mutableStateOf(false) }
-    var pitchPacked by remember { mutableStateOf<FloatArray?>(null) }
-    var pitchLoading by remember { mutableStateOf(false) }
     var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
-    var pitchAnalysisJob by remember { mutableStateOf<Job?>(null) }
-    val pitchCache = remember { mutableMapOf<String, FloatArray>() }
-
-    fun pitchCacheKey(clip: ClipUi, algo: Int): String =
-        "${clip.wavPath.orEmpty()}|${clip.trimStartFrames}|${clip.lengthFrames}|$algo"
-
-    fun loadPitchAnalysis(clip: ClipUi, algo: Int) {
-        val key = pitchCacheKey(clip, algo)
-        pitchCache[key]?.let { cached ->
-            pitchPacked = cached
-            pitchLoading = false
-            return
-        }
-        pitchAnalysisJob?.cancel()
-        pitchLoading = true
-        pitchPacked = null
-        pitchAnalysisJob = scope.launch {
-            try {
-                val result = session.analyzeClipPitch(
-                    clip.wavPath!!,
-                    clip.trimStartFrames,
-                    clip.lengthFrames,
-                    algo,
-                )
-                pitchCache[key] = result
-                pitchPacked = result
-                if (BuildConfig.DEBUG) {
-                    // G3: switching the algorithm must recompute from that algorithm's
-                    // own result. If one algorithm sees a voice and the other sees none,
-                    // that is a core-dsp defect, not a UI one: log it loudly and keep the
-                    // core untouched.
-                    val otherAlgo = if (algo == 1) 0 else 1
-                    val other = pitchCache[pitchCacheKey(clip, otherAlgo)]
-                    if (other != null) {
-                        val currentVoiced = confidentPitchFrames(
-                            unpackPitch(result).third,
-                            algo == 1,
-                        ).size
-                        val otherVoiced = confidentPitchFrames(
-                            unpackPitch(other).third,
-                            otherAlgo == 1,
-                        ).size
-                        val mpmEmpty = if (algo == 1) currentVoiced == 0 else otherVoiced == 0
-                        val yinVoiced = if (algo == 1) otherVoiced else currentVoiced
-                        if (mpmEmpty && yinVoiced > 0) {
-                            Log.e(
-                                "PitchRoll",
-                                "MPM returned no confident frames while YIN found " +
-                                    "$yinVoiced frames (${clip.wavPath}); possible core-dsp defect",
-                            )
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } finally {
-                pitchLoading = false
-            }
-        }
+    // Spec 013 (M2): the loader owns the whole analysis lifecycle — one run per
+    // open, successful results cached, explicit cancel on close. It is a plain
+    // object outside Compose state, so recomposition of the dialog can no longer
+    // dispose a freshly launched job (the first-open "нет данных" defect, M1).
+    val pitchLoader = remember {
+        PitchAnalysisLoader(analyzer = { request, algo ->
+            session.analyzeClipPitch(
+                request.wavPath,
+                request.trimStartFrames,
+                request.lengthFrames,
+                algo,
+            )
+        })
     }
-
-    DisposableEffect(pitchSheetOpen, selectedClipId) {
-        onDispose {
-            pitchAnalysisJob?.cancel()
-            pitchAnalysisJob = null
-        }
-    }
+    val pitchState by pitchLoader.state.collectAsState()
+    val pitchError = (pitchState as? PitchAnalysisState.Error)?.message
 
     // The autosave writer: the requests are processed one by one on the IO dispatcher.
     LaunchedEffect(saveRequests) {
@@ -769,7 +715,14 @@ fun StudioApp() {
                             val clip = clips.firstOrNull { it.id == selectedClipId }
                             if (clip != null && !clip.wavPath.isNullOrBlank()) {
                                 pitchSheetOpen = true
-                                loadPitchAnalysis(clip, pitchAlgo)
+                                pitchLoader.load(
+                                    PitchClipRequest(
+                                        wavPath = clip.wavPath!!,
+                                        trimStartFrames = clip.trimStartFrames,
+                                        lengthFrames = clip.lengthFrames,
+                                    ),
+                                    pitchAlgo,
+                                )
                             }
                         },
                         onRedo = { redo() },
@@ -1128,7 +1081,12 @@ fun StudioApp() {
     if (pitchSheetOpen) {
         val clip = clips.firstOrNull { it.id == selectedClipId }
         Dialog(
-            onDismissRequest = { pitchSheetOpen = false },
+            onDismissRequest = {
+                // Spec 013 (M2): explicit cancel on dismiss — no DisposableEffect that
+                // can race with a just-launched analysis.
+                pitchLoader.cancel()
+                pitchSheetOpen = false
+            },
             properties = DialogProperties(
                 dismissOnBackPress = true,
                 dismissOnClickOutside = false,
@@ -1139,17 +1097,27 @@ fun StudioApp() {
             PitchRollSheet(
                 modifier = Modifier.fillMaxSize().safeDrawingPadding(),
                 clipName = clip?.let { "Take · Track ${it.trackId}" } ?: "Take · Track 1",
-                packed = pitchPacked,
-                loading = pitchLoading,
+                packed = (pitchState as? PitchAnalysisState.Ready)?.packed,
+                loading = pitchState is PitchAnalysisState.Loading,
+                error = pitchError,
+                onRetryAnalysis = { pitchLoader.retry() },
                 algoLabel = if (pitchAlgo == 1) "MPM" else "YIN",
                 onAlgoToggle = {
                     pitchAlgo = if (pitchAlgo == 1) 0 else 1
                     val c = clips.firstOrNull { it.id == selectedClipId }
                     if (c != null && !c.wavPath.isNullOrBlank()) {
-                        loadPitchAnalysis(c, pitchAlgo)
+                        pitchLoader.load(
+                            PitchClipRequest(
+                                wavPath = c.wavPath!!,
+                                trimStartFrames = c.trimStartFrames,
+                                lengthFrames = c.lengthFrames,
+                            ),
+                            pitchAlgo,
+                        )
                     }
                 },
                 onClose = {
+                    pitchLoader.cancel()
                     if (snapshot.transportActive) {
                         scope.launch { session.stopTransport() }
                     }

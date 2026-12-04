@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,6 +53,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -70,41 +73,8 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import java.util.Locale
 
-/** One analysed pitch frame. `frameIndex` is relative to the trimmed clip start. */
-data class PitchFrame(
-    val frameIndex: Long,
-    val voiced: Boolean,
-    val freqHz: Float,
-    val midiNote: Int,
-    val cents: Float,
-    val confidence: Float,
-)
-
-fun unpackPitch(packed: FloatArray): Triple<Float, Float, List<PitchFrame>> {
-    if (packed.size < 3) return Triple(48000f, 512f, emptyList())
-    val sr = packed[0]
-    val hop = packed[1]
-    val count = packed[2].toInt()
-    val frames = mutableListOf<PitchFrame>()
-    var idx = 3
-    for (i in 0 until count) {
-        if (idx + 5 >= packed.size) break
-        frames += PitchFrame(
-            frameIndex = packed[idx].toLong(),
-            voiced = packed[idx + 1] > 0.5f,
-            freqHz = packed[idx + 2],
-            midiNote = packed[idx + 3].toInt(),
-            cents = packed[idx + 4],
-            confidence = packed[idx + 5],
-        )
-        idx += 6
-    }
-    return Triple(sr, hop, frames)
-}
-
 private const val MIN_MIDI = 0
 private const val MAX_MIDI = 127
-private const val NOTE_PADDING = 3
 private const val KEY_COLUMN_DP = 56f
 private const val KEY_STRIP_DP = 20f
 private const val RULER_HEIGHT_DP = 30f
@@ -227,6 +197,8 @@ fun PitchRollSheet(
     clipName: String,
     packed: FloatArray?,
     loading: Boolean,
+    error: String? = null,
+    onRetryAnalysis: () -> Unit = {},
     algoLabel: String,
     onAlgoToggle: () -> Unit,
     onClose: () -> Unit,
@@ -263,16 +235,21 @@ fun PitchRollSheet(
     val originFrame = clipStartFrame + trimStartFrames
     val isMpm = algoLabel == "MPM"
 
-    // The native frameIndex is already a sample offset; the confidence gate only decides
-    // which detections are trustworthy enough for the summary and the drawn curve.
-    val audibleFrames = remember(frames, isMpm) { confidentPitchFrames(frames, isMpm).sortedBy { it.frameIndex } }
-    val summary = remember(audibleFrames) { summarizePitch(audibleFrames) }
+    // O3: the drawn curve uses every voiced frame, so the confidence filter can no
+    // longer drop stable vowels inside a take. The algorithm-specific confidence
+    // gate stays only for the summary (In-Tune %, mean deviation).
+    val voicedFrames = remember(frames) {
+        frames.filter { it.voiced && it.midiNote in 0..127 }.sortedBy { it.frameIndex }
+    }
+    val summary = remember(frames, isMpm) { summarizePitch(confidentPitchFrames(frames, isMpm)) }
     val rawVoicedCount = remember(frames) { frames.count { it.voiced } }
-    val clipMinNote = if (summary.hasData) summary.minNote else 60
-    val clipMaxNote = if (summary.hasData) summary.maxNote else 72
-    // The roll shows the take's range plus three semitones of headroom.
-    val minNote = (clipMinNote - NOTE_PADDING).coerceIn(MIN_MIDI, MAX_MIDI)
-    val maxNote = (clipMaxNote + NOTE_PADDING).coerceIn(minNote, MAX_MIDI)
+    // N1: robust vertical range around the median (2 %/98 % percentiles, ±3 padding).
+    val robustRange = remember(voicedFrames) { robustPitchRange(voicedFrames) }
+    // The roll shows the robust range directly; the ±3 headroom is already inside it.
+    val clipMinNote = robustRange?.first ?: 60
+    val clipMaxNote = robustRange?.last ?: 72
+    val minNote = clipMinNote.coerceIn(MIN_MIDI, MAX_MIDI)
+    val maxNote = clipMaxNote.coerceIn(minNote, MAX_MIDI)
     val noteCount = maxNote - minNote + 1
     val lastFrameIndex = frames.maxOfOrNull { it.frameIndex } ?: 0L
     val durationFrames = if (clipLengthFrames > 0L) {
@@ -290,8 +267,6 @@ fun PitchRollSheet(
     var scrollX by rememberSaveable { mutableStateOf(0f) }
     var scrollY by rememberSaveable { mutableStateOf(0f) }
     var rowHeightDp by rememberSaveable { mutableStateOf(DEFAULT_ROW_DP) }
-    var didCenterOnce by rememberSaveable { mutableStateOf(false) }
-    var didRevealPlayhead by remember { mutableStateOf(false) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var highlightedMidi by remember { mutableStateOf<Int?>(null) }
     var selectedFrame by remember { mutableStateOf<PitchFrame?>(null) }
@@ -335,13 +310,17 @@ fun PitchRollSheet(
     LaunchedEffect(secondsVisible, fitVisibleSeconds) {
         if (secondsVisible > fitVisibleSeconds) secondsVisible = fitVisibleSeconds
     }
-    LaunchedEffect(frames, noteCount, viewportSize) {
-        if (!didCenterOnce && viewportSize.height > 0 && frames.isNotEmpty()) {
+    LaunchedEffect(packed, viewportSize) {
+        // N2: on clip open / algorithm change the new result is framed automatically —
+        // the whole clip fits horizontally and the note range is centered vertically,
+        // so the curve starts centered and is never cut off at the edges.
+        if (viewportSize.height > 0 && packed != null) {
+            secondsVisible = 0f
+            scrollX = 0f
             val rowPx = rowHeightDp * density.density
             val centerNote = (clipMinNote + clipMaxNote) / 2f
             scrollY = ((maxNote - centerNote + 0.5f) * rowPx - vpHeight / 2f)
                 .coerceIn(0f, maxScrollYFor(rowHeightDp))
-            didCenterOnce = true
         }
     }
 
@@ -374,14 +353,13 @@ fun PitchRollSheet(
         val centerNote = (clipMinNote + clipMaxNote) / 2f
         scrollY = ((maxNote - centerNote + 0.5f) * rowPx - vpHeight / 2f)
             .coerceIn(0f, maxScrollYFor(DEFAULT_ROW_DP))
-        didCenterOnce = true
     }
 
     fun nearestFrameAt(position: Offset): PitchFrame? {
         val contentX = scrollX + position.x
         val sampleAtTap = (contentX / pxPerSample).roundToLong()
         val tolerance = (effectiveSr * 0.15).roundToLong().coerceAtLeast(1L)
-        return audibleFrames
+        return voicedFrames
             .filter { abs(it.frameIndex - sampleAtTap) <= tolerance }
             .minByOrNull { abs(it.frameIndex - sampleAtTap) }
     }
@@ -428,15 +406,15 @@ fun PitchRollSheet(
             join = StrokeJoin.Round,
         )
     }
-    val pitchPaths = remember(audibleFrames, pxPerSample, rowHeightPx, minNote, maxNote, hopSize) {
-        buildPitchPaths(audibleFrames, pxPerSample, rowHeightPx, minNote, maxNote, hopSize)
+    val pitchPaths = remember(voicedFrames, pxPerSample, rowHeightPx, minNote, maxNote, hopSize) {
+        buildPitchPaths(voicedFrames, pxPerSample, rowHeightPx, minNote, maxNote, hopSize)
     }
 
     if (BuildConfig.DEBUG) {
         LaunchedEffect(frames, pxPerSample, rowHeightPx, viewportSize, algoLabel) {
             val visible = PitchGeometry.visibleFrameRange(scrollX, vpWidth, pxPerSample)
-            val firstVoiced = audibleFrames.firstOrNull()
-            val lastVoiced = audibleFrames.lastOrNull()
+            val firstVoiced = voicedFrames.firstOrNull()
+            val lastVoiced = voicedFrames.lastOrNull()
             Log.d(
                 "PitchRoll",
                 formatPitchRollLog(
@@ -449,8 +427,8 @@ fun PitchRollSheet(
                         hopSize = hopSize,
                         trimStartFrames = trimStartFrames,
                         lengthFrames = clipLengthFrames,
-                        voicedMinMidi = audibleFrames.minOfOrNull { it.midiNote },
-                        voicedMaxMidi = audibleFrames.maxOfOrNull { it.midiNote },
+                        voicedMinMidi = voicedFrames.minOfOrNull { it.midiNote },
+                        voicedMaxMidi = voicedFrames.maxOfOrNull { it.midiNote },
                         clipSeconds = durationSeconds,
                         startBar = startBarBeat,
                         endBar = endBarBeat,
@@ -479,15 +457,6 @@ fun PitchRollSheet(
     )
     val playheadOnScreenX = PitchGeometry.screenX(playheadContentX, scrollX)
     val playheadInClip = playheadFrames in originFrame..(originFrame + durationFrames)
-
-    LaunchedEffect(frames, viewportSize, playheadFrames, pxPerSecond) {
-        if (didRevealPlayhead || vpWidth <= 1f || frames.isEmpty()) return@LaunchedEffect
-        if (playheadInClip) {
-            scrollX = (playheadContentX - vpWidth * 0.3f)
-                .coerceIn(0f, maxScrollXFor(pxPerSecond))
-        }
-        didRevealPlayhead = true
-    }
 
     LaunchedEffect(isPlaying, playheadFrames, pxPerSecond, vpWidth) {
         if (!isPlaying || userInteracting || vpWidth <= 1f) return@LaunchedEffect
@@ -643,88 +612,113 @@ fun PitchRollSheet(
 
     Surface(color = StudioColors.Canvas, modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize().background(StudioColors.Canvas)) {
-            // D1/D4/H1: one fixed header line, never part of any scroll container. The
-            // large percentage and the note range stay on the left, every control on the
-            // right; the bar range moved to the characteristics panel below the canvas.
-            Row(
+            // D1/D4/H1 + O1: a fixed header of two constant-height rows. The control
+            // panel (MPM/YIN, Play, −, +, close) lives in its own row and never
+            // depends on the summary text height, so it can never be pushed into or
+            // over the bar ruler; the summary text is compact and never overlays.
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(StudioColors.SurfaceElevated)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 12.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (loading) "$clipName · Analyzing…" else clipName,
-                        color = StudioColors.TextMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (summary.hasData) "$inTunePct%" else "нет данных",
-                            color = if (summary.hasData) percentColor(inTunePct) else StudioColors.TextMuted,
-                            fontSize = if (summary.hasData) 34.sp else 20.sp,
-                            fontWeight = FontWeight.Bold,
+                            text = clipName,
+                            color = StudioColors.TextMuted,
+                            fontSize = 12.sp,
                             maxLines = 1,
                         )
-                        Spacer(Modifier.width(8.dp))
-                        Column {
-                            Text(
-                                text = if (summary.hasData) {
-                                    "In-Tune · Range ${midiToNoteName(clipMinNote)} – " +
-                                        midiToNoteName(clipMaxNote)
-                                } else {
-                                    "In-Tune · Range —"
-                                },
-                                color = StudioColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = FontFamily.Monospace,
+                        when {
+                            error != null -> Text(
+                                text = "Ошибка анализа",
+                                color = OffColor,
+                                fontSize = 11.sp,
                                 maxLines = 1,
                             )
-                            Text(
-                                text = if (summary.hasData) {
-                                    "Mean deviation ±" +
-                                        "${"%.0f".format(Locale.US, summary.meanAbsCents)}¢"
-                                } else {
-                                    "нет данных"
-                                },
+                            loading -> Text(
+                                // M4: the loading state is explicit while the job runs.
+                                text = "Анализ клипа…",
                                 color = StudioColors.TextMuted,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
                                 maxLines = 1,
                             )
                         }
                     }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AlgoToggle(isMpm = isMpm, onAlgoToggle = onAlgoToggle)
+                        HeaderButton(
+                            text = if (isPlaying) "Stop" else "Play",
+                            active = isPlaying,
+                            testTag = "pitch_play_button",
+                            onClick = { onTogglePlayClip(clipStartFrame) },
+                        )
+                        HeaderButton(
+                            text = "−",
+                            enabled = visibleSeconds < fitVisibleSeconds - 1e-3f,
+                            testTag = "pitch_zoom_out",
+                            onClick = { applyTimeZoom(1f / 1.25f, zoomAnchor(playheadOnScreenX, vpWidth)) },
+                        )
+                        HeaderButton(
+                            text = "+",
+                            enabled = visibleSeconds > MIN_VISIBLE_SECONDS + 1e-3f,
+                            testTag = "pitch_zoom_in",
+                            onClick = { applyTimeZoom(1.25f, zoomAnchor(playheadOnScreenX, vpWidth)) },
+                        )
+                        HeaderButton(text = "X", testTag = "pitch_close", onClick = onClose)
+                    }
                 }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LegendItem(InTuneColor, "±15¢")
-                    LegendItem(SlightlyOffColor, "±35¢")
-                    LegendItem(OffColor, ">35¢")
-                    AlgoToggle(isMpm = isMpm, onAlgoToggle = onAlgoToggle)
-                    HeaderButton(
-                        text = if (isPlaying) "Stop" else "Play",
-                        active = isPlaying,
-                        testTag = "pitch_play_button",
-                        onClick = { onTogglePlayClip(clipStartFrame) },
+                    Text(
+                        text = if (summary.hasData) "$inTunePct%" else "нет данных",
+                        color = if (summary.hasData) percentColor(inTunePct) else StudioColors.TextMuted,
+                        fontSize = if (summary.hasData) 24.sp else 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
                     )
-                    HeaderButton(
-                        text = "−",
-                        enabled = visibleSeconds < fitVisibleSeconds - 1e-3f,
-                        testTag = "pitch_zoom_out",
-                        onClick = { applyTimeZoom(1f / 1.25f, zoomAnchor(playheadOnScreenX, vpWidth)) },
-                    )
-                    HeaderButton(
-                        text = "+",
-                        enabled = visibleSeconds > MIN_VISIBLE_SECONDS + 1e-3f,
-                        testTag = "pitch_zoom_in",
-                        onClick = { applyTimeZoom(1.25f, zoomAnchor(playheadOnScreenX, vpWidth)) },
-                    )
-                    HeaderButton(text = "X", testTag = "pitch_close", onClick = onClose)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = if (summary.hasData) {
+                                "In-Tune · Range ${midiToNoteName(clipMinNote)} – " +
+                                    midiToNoteName(clipMaxNote)
+                            } else {
+                                "In-Tune · Range —"
+                            },
+                            color = StudioColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = if (summary.hasData) {
+                                meanDeviationText(summary)
+                            } else {
+                                "нет данных"
+                            },
+                            color = StudioColors.TextMuted,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LegendItem(InTuneColor, "±15¢")
+                        LegendItem(SlightlyOffColor, "±35¢")
+                        LegendItem(OffColor, ">35¢")
+                    }
                 }
             }
 
@@ -925,6 +919,61 @@ fun PitchRollSheet(
                                 }
                             }
                         }
+
+                        // M4: state overlays on top of the canvas. Loading, empty and
+                        // error are centered and independent of result arrival timing.
+                        when {
+                            loading -> Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Accent,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    text = "Анализ клипа…",
+                                    color = StudioColors.TextMuted,
+                                    fontSize = 14.sp,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                            error != null -> Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    text = "Не удалось проанализировать клип",
+                                    color = OffColor,
+                                    fontSize = 14.sp,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    text = error,
+                                    color = StudioColors.TextMuted,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Button(
+                                    onClick = onRetryAnalysis,
+                                    modifier = Modifier.testTag("pitch_retry_button"),
+                                ) {
+                                    Text(text = "Повторить")
+                                }
+                            }
+                            packed == null || voicedFrames.isEmpty() -> Text(
+                                text = "нет данных",
+                                color = StudioColors.TextMuted,
+                                fontSize = 14.sp,
+                                modifier = Modifier.align(Alignment.Center),
+                            )
+                        }
                     }
                 }
             }
@@ -1061,11 +1110,12 @@ private fun InspectorBar(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = if (summary.hasData) {
+                        // O4: signed mean deviation in the characteristics panel too.
                         "In-Tune $inTunePct% · Range ${midiToNoteName(clipMinNote)} – " +
-                            "${midiToNoteName(clipMaxNote)} · ±" +
-                            "${"%.0f".format(Locale.US, summary.meanAbsCents)}¢"
+                            "${midiToNoteName(clipMaxNote)} · Mean " +
+                            "%+.0f¢".format(Locale.US, summary.meanCents)
                     } else {
-                        "In-Tune нет данных · Range — · ±—¢"
+                        "In-Tune нет данных · Range — · Mean —¢"
                     },
                     color = if (summary.hasData) StudioColors.TextPrimary else StudioColors.TextMuted,
                     fontSize = 14.sp,
@@ -1144,6 +1194,16 @@ private fun InspectorBar(
     }
 }
 
+// O4: signed mean deviation — the direction matters, so sharp/flat are named.
+private fun meanDeviationText(summary: PitchSummary): String {
+    val mean = summary.meanCents
+    return when {
+        abs(mean) < 0.5f -> "среднее |отклонение| 0¢"
+        mean > 0f -> "+${"%.0f".format(Locale.US, mean)}¢ (остро)"
+        else -> "−${"%.0f".format(Locale.US, abs(mean))}¢ (плоско)"
+    }
+}
+
 // I2: ruler uses the same PitchGeometry helpers as the grid — single source of scale.
 @Composable
 private fun PitchRuler(
@@ -1195,6 +1255,16 @@ private fun PitchRuler(
                             "${barNumber + 1}",
                             screenX + 4.dp.toPx(),
                             13.sp.toPx(),
+                            paint,
+                        )
+                        // O1: the clip-local seconds are always visible under the bar
+                        // number, on any clip — clamped at the clip start (0 s).
+                        paint.textSize = 9.sp.toPx()
+                        val barSec = (beat * secPerBeat - originSec).coerceAtLeast(0.0)
+                        canvas.nativeCanvas.drawText(
+                            "%.1f s".format(Locale.US, barSec),
+                            screenX + 4.dp.toPx(),
+                            26.sp.toPx(),
                             paint,
                         )
                     }

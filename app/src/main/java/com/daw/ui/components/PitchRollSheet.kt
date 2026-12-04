@@ -2,7 +2,12 @@ package com.daw.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,28 +16,49 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.daw.ui.theme.StudioColors
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
- * Minimal Pitch Roll sheet (Spec 013). Renders a canvas with grid + pitch curve.
- * Data is passed as a flat FloatArray packed by nativeAnalyzeClipPitch.
+ * Interactive Piano Roll sheet (Spec 013). Renders the pitch curve on a scrollable,
+ * zoomable canvas with a note-key column, bar ruler and an inspector chip.
+ *
+ * Timing data (`bpm`, `beatsPerBar`, `clipStartFrame`, `sampleRate`) is supplied by the
+ * caller so the ruler and vertical grid match the timeline.
  */
 data class PitchFrame(
     val frameIndex: Long,
@@ -65,6 +91,21 @@ fun unpackPitch(packed: FloatArray): Triple<Float, Float, List<PitchFrame>> {
     return Triple(sr, hop, frames)
 }
 
+private const val GLOBAL_MIN_NOTE = 36 // C2
+private const val GLOBAL_MAX_NOTE = 84 // C6
+private const val ROW_HEIGHT_DP = 16f
+private const val NOTE_COLUMN_WIDTH_DP = 56f
+private const val RULER_HEIGHT_DP = 26f
+
+private fun midiToNoteName(midi: Int): String {
+    val names = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+    val name = names[midi % 12]
+    val octave = midi / 12 - 1
+    return "$name$octave"
+}
+
+private fun isBlackKey(midi: Int): Boolean = midi % 12 in setOf(1, 3, 6, 8, 10)
+
 @Composable
 fun PitchRollSheet(
     clipName: String,
@@ -74,75 +115,385 @@ fun PitchRollSheet(
     onAlgoToggle: () -> Unit,
     onClose: () -> Unit,
     onReferenceTone: (Int) -> Unit,
+    bpm: Float = 120f,
+    beatsPerBar: Int = 4,
+    clipStartFrame: Long = 0L,
+    sampleRate: Int = 48000,
     modifier: Modifier = Modifier,
 ) {
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+
+    val (srPacked, hopPacked, frames) = remember(packed) {
+        if (packed != null) unpackPitch(packed) else Triple(48000f, 512f, emptyList())
+    }
+    val safeSr = if (sampleRate > 0) sampleRate else srPacked.toInt().coerceAtLeast(1)
+    val safeBpm = if (bpm > 1f) bpm.toDouble() else 120.0
+    val safeBeatsPerBar = beatsPerBar.coerceAtLeast(1)
+    val framesPerBeat = safeSr * 60.0 / safeBpm
+    val framesPerBar = framesPerBeat * safeBeatsPerBar
+
+    val voicedFrames = remember(frames) { frames.filter { it.voiced && it.midiNote in GLOBAL_MIN_NOTE..GLOBAL_MAX_NOTE } }
+    val minNote = voicedFrames.minOfOrNull { it.midiNote } ?: 60
+    val maxNote = voicedFrames.maxOfOrNull { it.midiNote } ?: 72
+    val inTuneCount = voicedFrames.count { abs(it.cents) <= 15f }
+    val inTunePct = if (voicedFrames.isNotEmpty()) inTuneCount * 100 / voicedFrames.size else 0
+
+    val durationFrames = (frames.maxOfOrNull { it.frameIndex }?.plus(hopPacked.toLong()) ?: hopPacked.toLong())
+        .coerceAtLeast(hopPacked.toLong())
+
+    var zoom by remember { mutableStateOf(1f) }
+    val pxPerSecond = 72f * zoom
+    val pxPerSample = pxPerSecond / safeSr.toFloat()
+    val canvasWidthPx = (durationFrames * pxPerSample).coerceAtLeast(320f)
+    val rowHeightPx = with(density) { ROW_HEIGHT_DP.dp.toPx() }
+    val canvasHeightPx = (GLOBAL_MAX_NOTE - GLOBAL_MIN_NOTE + 1) * rowHeightPx
+
+    val vScroll = rememberScrollState()
+    val hScroll = rememberScrollState()
+
+    var highlightedMidi by remember { mutableStateOf<Int?>(null) }
+    var selectedFrame by remember { mutableStateOf<PitchFrame?>(null) }
+    var pinnedFrame by remember { mutableStateOf<PitchFrame?>(null) }
+    val inspectorFrame = pinnedFrame ?: selectedFrame
+
+    LaunchedEffect(highlightedMidi) {
+        if (highlightedMidi != null) {
+            delay(450)
+            highlightedMidi = null
+        }
+    }
+
+    LaunchedEffect(frames) {
+        val target = (((GLOBAL_MAX_NOTE - (maxNote + 4)) * rowHeightPx).toInt())
+            .coerceIn(0, (canvasHeightPx - 100f).toInt().coerceAtLeast(0))
+        vScroll.scrollTo(target)
+        hScroll.scrollTo(0)
+    }
+
+    val currentPxPerSample by rememberUpdatedState(pxPerSample)
+    val currentVoicedFrames by rememberUpdatedState(voicedFrames)
+    val currentRowHeightPx by rememberUpdatedState(rowHeightPx)
+
     Surface(color = StudioColors.Canvas, modifier = modifier.fillMaxSize()) {
-        Column(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(text = clipName, color = StudioColors.TextPrimary, fontSize = 16.sp)
-                Spacer(Modifier.weight(1f))
+        Column(modifier = Modifier.fillMaxSize().background(StudioColors.Canvas)) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = clipName,
+                        color = StudioColors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "In-Tune: $inTunePct%   Range: ${midiToNoteName(minNote)} – ${midiToNoteName(maxNote)}",
+                        color = StudioColors.TextMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    LegendDot(Color(0xFF30D158), "±15¢")
+                    LegendDot(Color(0xFFFFD60A), "±35¢")
+                    LegendDot(Color(0xFFFF453A), ">35¢")
+                }
                 Surface(
                     onClick = onAlgoToggle,
                     modifier = Modifier.testTag("pitch_algo_toggle"),
+                    shape = RoundedCornerShape(8.dp),
+                    color = StudioColors.SurfaceElevated,
                 ) {
-                    Text(text = algoLabel, color = StudioColors.TextPrimary, modifier = Modifier.padding(8.dp))
+                    Text(
+                        text = "Detector: MPM (Vocal) | YIN (Clean)",
+                        color = StudioColors.TextPrimary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        fontSize = 11.sp,
+                    )
                 }
-                Spacer(Modifier.width(8.dp))
-                Surface(onClick = onClose) { Text(text = "X", color = StudioColors.TextPrimary, modifier = Modifier.padding(8.dp)) }
+                Surface(onClick = { zoom = (zoom / 1.25f).coerceAtLeast(0.5f) }, shape = RoundedCornerShape(8.dp), color = StudioColors.SurfaceElevated) {
+                    Text(text = "-", color = StudioColors.TextPrimary, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                }
+                Surface(onClick = { zoom = (zoom * 1.25f).coerceAtMost(4f) }, shape = RoundedCornerShape(8.dp), color = StudioColors.SurfaceElevated) {
+                    Text(text = "+", color = StudioColors.TextPrimary, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                }
+                Surface(onClick = onClose, shape = RoundedCornerShape(8.dp), color = StudioColors.SurfaceElevated) {
+                    Text(text = "X", color = StudioColors.TextPrimary, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                }
             }
+
             if (loading) {
-                Text(text = "Analyzing...", color = StudioColors.TextMuted, modifier = Modifier.padding(8.dp))
+                Text(
+                    text = "Analyzing...",
+                    color = StudioColors.TextMuted,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
             }
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .background(StudioColors.Surface)
-                    .testTag("pitch_roll_canvas")
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = { offset ->
-                                // tap handling for reference tone could be added; noop here
-                            },
-                            onLongPress = { offset ->
-                                // inspector placeholder
-                            },
-                        )
-                    },
-            ) {
-                val (sr, hop, frames) = if (packed != null) unpackPitch(packed) else Triple(48000f, 512f, emptyList())
-                // draw grid lines
-                val minMidi = 48
-                val maxMidi = 84
-                val range = (maxMidi - minMidi).coerceAtLeast(1)
-                // horizontal semitone lines
-                for (m in minMidi..maxMidi) {
-                    val y = size.height * (1f - (m - minMidi).toFloat() / range)
-                    val color = if (m % 12 == 0) Color(0xFF434957) else Color(0xFF2E323C)
-                    drawLine(color, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+
+            // Body: shared vertical scroll keeps the note column and canvas aligned.
+            Row(modifier = Modifier.weight(1f).verticalScroll(vScroll)) {
+                // Left note-key column.
+                Column(modifier = Modifier.width(NOTE_COLUMN_WIDTH_DP.dp)) {
+                    for (m in GLOBAL_MAX_NOTE downTo GLOBAL_MIN_NOTE) {
+                        val highlighted = highlightedMidi == m
+                        val black = isBlackKey(m)
+                        val keyColor = if (black) Color(0xFF181A1F) else Color(0xFFE8EAED)
+                        val textColor = if (black) Color(0xFFB0B6C3) else Color(0xFF1A1D23)
+                        Box(
+                            modifier = Modifier
+                                .height(ROW_HEIGHT_DP.dp)
+                                .fillMaxWidth()
+                                .background(if (highlighted) StudioColors.Selection.copy(alpha = 0.45f) else keyColor)
+                                .clickable {
+                                    highlightedMidi = m
+                                    onReferenceTone(m)
+                                },
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            Text(
+                                text = midiToNoteName(m),
+                                color = textColor,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (m % 12 == 0) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.padding(start = 6.dp),
+                            )
+                            if (m % 12 == 0) {
+                                // C-note accent.
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterStart)
+                                        .width(3.dp)
+                                        .fillMaxHeight()
+                                        .background(StudioColors.Selection),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(Color(0xFF000000).copy(alpha = 0.25f)),
+                            )
+                        }
+                    }
                 }
-                // draw pitch curve per voiced segment
-                var prev: Offset? = null
-                for (f in frames) {
-                    if (!f.voiced || f.midiNote < minMidi || f.midiNote > maxMidi) {
-                        prev = null
-                        continue
+
+                // Right scrollable area: ruler + canvas.
+                Column(modifier = Modifier.horizontalScroll(hScroll)) {
+                    Canvas(
+                        modifier = Modifier
+                            .width(with(density) { canvasWidthPx.toDp() })
+                            .height(RULER_HEIGHT_DP.dp),
+                    ) {
+                        drawRuler(
+                            clipStartFrame = clipStartFrame,
+                            framesPerBeat = framesPerBeat,
+                            framesPerBar = framesPerBar,
+                            beatsPerBar = safeBeatsPerBar,
+                            pxPerSample = pxPerSample,
+                            sr = safeSr,
+                            zoom = zoom,
+                        )
                     }
-                    val x = (f.frameIndex.toFloat() / (frames.lastOrNull()?.frameIndex?.toFloat()?.coerceAtLeast(1f) ?: 1f)) * size.width
-                    val midiFloat = f.midiNote + f.cents / 100f
-                    val y = size.height * (1f - (midiFloat - minMidi) / range)
-                    val col = when {
-                        kotlin.math.abs(f.cents) <= 15f -> Color(0xFF30D158)
-                        kotlin.math.abs(f.cents) <= 35f -> Color(0xFFFFD60A)
-                        else -> Color(0xFFFF453A)
+
+                    Box {
+                        val tapModifier = Modifier.pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    val px = currentPxPerSample
+                                    val rowH = currentRowHeightPx
+                                    val tappedNote = (GLOBAL_MAX_NOTE - (offset.y / rowH) + 0.5f)
+                                        .roundToInt().coerceIn(GLOBAL_MIN_NOTE, GLOBAL_MAX_NOTE)
+                                    val nearest = currentVoicedFrames.minByOrNull {
+                                        abs(it.frameIndex * px - offset.x)
+                                    }
+                                    val threshold = 60f
+                                    val sel = if (nearest != null && abs(nearest.frameIndex * px - offset.x) <= threshold) nearest else null
+                                    pinnedFrame = null
+                                    selectedFrame = sel
+                                    val midiToPlay = sel?.midiNote ?: tappedNote
+                                    onReferenceTone(midiToPlay)
+                                },
+                                onLongPress = { offset ->
+                                    val px = currentPxPerSample
+                                    val rowH = currentRowHeightPx
+                                    val nearest = currentVoicedFrames.minByOrNull {
+                                        abs(it.frameIndex * px - offset.x)
+                                    }
+                                    val threshold = 60f
+                                    val sel = if (nearest != null && abs(nearest.frameIndex * px - offset.x) <= threshold) nearest else null
+                                    if (sel != null) {
+                                        selectedFrame = sel
+                                        pinnedFrame = sel
+                                    }
+                                },
+                            )
+                        }
+                        val pinchModifier = Modifier.pointerInput(Unit) {
+                            detectTransformGestures { _, _, zoomChange, _ ->
+                                zoom = (zoom * zoomChange).coerceIn(0.5f, 4f)
+                            }
+                        }
+
+                        Canvas(
+                            modifier = Modifier
+                                .width(with(density) { canvasWidthPx.toDp() })
+                                .height(with(density) { canvasHeightPx.toDp() })
+                                .testTag("pitch_roll_canvas")
+                                .then(pinchModifier)
+                                .then(tapModifier),
+                        ) {
+                            // Horizontal semitone lines.
+                            for (m in GLOBAL_MIN_NOTE..GLOBAL_MAX_NOTE) {
+                                val y = (GLOBAL_MAX_NOTE - m + 0.5f) * rowHeightPx
+                                val color = if (m % 12 == 0) Color(0xFF434957) else Color(0xFF2E323C)
+                                drawLine(color, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                            }
+                            // Vertical bar/beat grid.
+                            drawVerticalGrid(
+                                clipStartFrame = clipStartFrame,
+                                framesPerBeat = framesPerBeat,
+                                beatsPerBar = safeBeatsPerBar,
+                                pxPerSample = pxPerSample,
+                                height = canvasHeightPx,
+                            )
+                            // Pitch curve.
+                            var prev: Offset? = null
+                            var prevX = 0f
+                            for (f in frames) {
+                                if (!f.voiced || f.midiNote < GLOBAL_MIN_NOTE || f.midiNote > GLOBAL_MAX_NOTE) {
+                                    prev = null
+                                    continue
+                                }
+                                val x = f.frameIndex * pxPerSample
+                                val midiFloat = f.midiNote + f.cents / 100f
+                                val y = (GLOBAL_MAX_NOTE - midiFloat + 0.5f) * rowHeightPx
+                                val col = when {
+                                    abs(f.cents) <= 15f -> Color(0xFF30D158)
+                                    abs(f.cents) <= 35f -> Color(0xFFFFD60A)
+                                    else -> Color(0xFFFF453A)
+                                }
+                                val stroke = (2f + 3f * f.confidence).coerceAtLeast(1.5f)
+                                val pt = Offset(x, y)
+                                if (prev != null && x - prevX <= hopPacked * pxPerSample * 2f) {
+                                    drawLine(col, prev!!, pt, strokeWidth = stroke)
+                                }
+                                prev = pt
+                                prevX = x
+                            }
+
+                            // Inspector cursor / point.
+                            inspectorFrame?.let { sf ->
+                                if (sf.voiced && sf.midiNote in GLOBAL_MIN_NOTE..GLOBAL_MAX_NOTE) {
+                                    val x = sf.frameIndex * pxPerSample
+                                    drawLine(
+                                        Color.White.copy(alpha = 0.45f),
+                                        Offset(x, 0f),
+                                        Offset(x, canvasHeightPx),
+                                        strokeWidth = 1.5f,
+                                    )
+                                    val midiFloat = sf.midiNote + sf.cents / 100f
+                                    val y = (GLOBAL_MAX_NOTE - midiFloat + 0.5f) * rowHeightPx
+                                    drawCircle(Color.White, radius = 5f, center = Offset(x, y))
+                                    drawCircle(Color(0xFF121316), radius = 2.5f, center = Offset(x, y))
+                                }
+                            }
+                        }
+
+                        inspectorFrame?.let { sf ->
+                            Surface(
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp),
+                                color = StudioColors.Surface.copy(alpha = 0.94f),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                val absFrame = clipStartFrame + sf.frameIndex
+                                val barNum = (absFrame.toDouble() / framesPerBar).toInt() + 1
+                                val beatInBar = ((absFrame.toDouble() % framesPerBar) / framesPerBeat).toInt() + 1
+                                val seconds = sf.frameIndex / safeSr.toDouble()
+                                Text(
+                                    text = "${midiToNoteName(sf.midiNote)} / MIDI ${sf.midiNote}  ·  " +
+                                        "${"%.1f".format(sf.freqHz)} Hz  ·  " +
+                                        "${"%+.0f".format(sf.cents)}¢  ·  " +
+                                        "${"%.0f".format(sf.confidence * 100)}%  ·  " +
+                                        "Bar $barNum.$beatInBar / ${"%.2f".format(seconds)}s",
+                                    color = StudioColors.TextPrimary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                     }
-                    val stroke = (2f + 3f * f.confidence)
-                    if (prev != null) {
-                        drawLine(col, prev!!, Offset(x, y), strokeWidth = stroke)
-                    }
-                    prev = Offset(x, y)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LegendDot(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        Box(modifier = Modifier.size(8.dp).background(color, CircleShape))
+        Text(text = label, color = StudioColors.TextMuted, fontSize = 9.sp)
+    }
+}
+
+private fun DrawScope.drawRuler(
+    clipStartFrame: Long,
+    framesPerBeat: Double,
+    framesPerBar: Double,
+    beatsPerBar: Int,
+    pxPerSample: Float,
+    sr: Int,
+    zoom: Float,
+) {
+    val firstBeat = floor(clipStartFrame.toDouble() / framesPerBeat).toInt()
+    val lastBeat = firstBeat + (size.width / (framesPerBeat * pxPerSample).toFloat()).toInt() + 4
+    for (beat in firstBeat..lastBeat) {
+        val x = (beat * framesPerBeat - clipStartFrame) * pxPerSample
+        if (x < -4f || x > size.width + 4f) continue
+        val isBar = beat % beatsPerBar == 0
+        val color = if (isBar) StudioColors.BarLine else StudioColors.Border
+        drawLine(color, Offset(x.toFloat(), 0f), Offset(x.toFloat(), size.height), strokeWidth = if (isBar) 2f else 1f)
+        if (isBar) {
+            val barIndex = beat / beatsPerBar
+            drawIntoCanvas { canvas ->
+                val paint = android.graphics.Paint().apply {
+                    isAntiAlias = true
+                    this.color = StudioColors.TextMuted.toArgb()
+                    textSize = 10f * density
+                    typeface = android.graphics.Typeface.MONOSPACE
+                }
+                canvas.nativeCanvas.drawText("${barIndex + 1}", (x + 4f).toFloat(), 14f * density, paint)
+                if (zoom > 1.5f) {
+                    val sec = (beat * framesPerBeat - clipStartFrame) / sr
+                    paint.textSize = 8f * density
+                    canvas.nativeCanvas.drawText("%.1fs".format(sec), (x + 4f).toFloat(), 24f * density, paint)
+                }
+            }
+        }
+    }
+}
+
+private fun DrawScope.drawVerticalGrid(
+    clipStartFrame: Long,
+    framesPerBeat: Double,
+    beatsPerBar: Int,
+    pxPerSample: Float,
+    height: Float,
+) {
+    val firstBeat = floor(clipStartFrame.toDouble() / framesPerBeat).toInt()
+    val lastBeat = firstBeat + (size.width / (framesPerBeat * pxPerSample).toFloat()).toInt() + 4
+    for (beat in firstBeat..lastBeat) {
+        val x = (beat * framesPerBeat - clipStartFrame) * pxPerSample
+        if (x < -4f || x > size.width + 4f) continue
+        val isBar = beat % beatsPerBar == 0
+        val color = if (isBar) StudioColors.BarLine.copy(alpha = 0.8f) else StudioColors.Border.copy(alpha = 0.5f)
+        drawLine(color, Offset(x.toFloat(), 0f), Offset(x.toFloat(), height), strokeWidth = if (isBar) 1.5f else 1f)
     }
 }

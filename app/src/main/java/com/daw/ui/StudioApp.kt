@@ -18,8 +18,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Surface
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -1061,34 +1064,49 @@ fun StudioApp() {
 
     if (pitchSheetOpen) {
         val clip = clips.firstOrNull { it.id == selectedClipId }
-        PitchRollSheet(
-            clipName = clip?.name ?: "Clip",
-            packed = pitchPacked,
-            loading = pitchLoading,
-            algoLabel = if (pitchAlgo == 1) "MPM" else "YIN",
-            onAlgoToggle = {
-                pitchAlgo = if (pitchAlgo == 1) 0 else 1
-                val c = clips.firstOrNull { it.id == selectedClipId }
-                if (c != null && !c.wavPath.isNullOrBlank()) {
-                    pitchLoading = true
-                    scope.launch {
-                        pitchPacked = session.analyzeClipPitch(
-                            c.wavPath!!,
-                            c.trimStartFrames,
-                            c.lengthFrames,
-                            pitchAlgo,
-                        )
-                        pitchLoading = false
+        Dialog(
+            onDismissRequest = { pitchSheetOpen = false },
+            properties = DialogProperties(
+                dismissOnBackPress = true,
+                dismissOnClickOutside = false,
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            PitchRollSheet(
+                modifier = Modifier.fillMaxSize().safeDrawingPadding(),
+                clipName = clip?.let { "Take · Track ${it.trackId}" } ?: "Take · Track 1",
+                packed = pitchPacked,
+                loading = pitchLoading,
+                algoLabel = if (pitchAlgo == 1) "MPM" else "YIN",
+                onAlgoToggle = {
+                    pitchAlgo = if (pitchAlgo == 1) 0 else 1
+                    val c = clips.firstOrNull { it.id == selectedClipId }
+                    if (c != null && !c.wavPath.isNullOrBlank()) {
+                        pitchLoading = true
+                        scope.launch {
+                            pitchPacked = session.analyzeClipPitch(
+                                c.wavPath!!,
+                                c.trimStartFrames,
+                                c.lengthFrames,
+                                pitchAlgo,
+                            )
+                            pitchLoading = false
+                        }
                     }
-                }
-            },
-            onClose = { pitchSheetOpen = false },
-            onReferenceTone = { midi ->
-                session.playReferenceTone(
-                    (440.0 * Math.pow(2.0, (midi - 69) / 12.0)).toFloat(),
-                )
-            },
-        )
+                },
+                onClose = { pitchSheetOpen = false },
+                onReferenceTone = { midi ->
+                    session.playReferenceTone(
+                        (440.0 * Math.pow(2.0, (midi - 69) / 12.0)).toFloat(),
+                    )
+                },
+                bpm = session.bpm.toFloat(),
+                beatsPerBar = session.timeSignature.numerator,
+                clipStartFrame = clip?.startFrame ?: 0L,
+                sampleRate = usbStatus.sampleRate,
+            )
+        }
     }
 }
 

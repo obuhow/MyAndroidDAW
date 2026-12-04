@@ -61,6 +61,7 @@ import com.daw.BuildConfig
 import com.daw.ui.theme.StudioColors
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -163,30 +164,47 @@ private fun buildPitchPaths(
     hopSize: Long,
 ): PitchPaths {
     val paths = arrayOf(Path(), Path(), Path())
-    var prevX = 0f
-    var hasPrev = false
-    val maxGap = hopSize * pxPerSample * 2f
+    val safePx = pxPerSample.coerceAtLeast(1e-9f)
+    val maxGap = hopSize.coerceAtLeast(1L) * safePx * 4f
+    val maxPitchJump = 6f // semitones: larger jumps start a new segment
+    val prevXByColor = FloatArray(3) { Float.NaN }
+    val prevMidiByColor = FloatArray(3) { Float.NaN }
+    val hasPrevByColor = BooleanArray(3)
     var pointCount = 0
     var minX = Float.POSITIVE_INFINITY
     var maxX = Float.NEGATIVE_INFINITY
     var minY = Float.POSITIVE_INFINITY
     var maxY = Float.NEGATIVE_INFINITY
+    // The caller sorts by frameIndex; the confidence gate and note range break segments.
     for (f in frames) {
         if (!f.voiced || f.midiNote < minNote || f.midiNote > maxNote) {
-            hasPrev = false
+            for (i in 0..2) hasPrevByColor[i] = false
             continue
         }
-        val x = PitchGeometry.frameX(f.frameIndex, pxPerSample)
+        val x = PitchGeometry.frameX(f.frameIndex, safePx)
         val midiFloat = f.midiNote + f.cents / 100f
         val y = PitchGeometry.midiY(midiFloat, maxNote, rowHeightPx)
-        val path = paths[when (curveColor(f.cents)) {
+        val colorIndex = when (curveColor(f.cents)) {
             InTuneColor -> 0
             SlightlyOffColor -> 1
             else -> 2
-        }]
-        if (hasPrev && x - prevX <= maxGap) path.lineTo(x, y) else path.moveTo(x, y)
-        prevX = x
-        hasPrev = true
+        }
+        val path = paths[colorIndex]
+        val gapShort = hasPrevByColor[colorIndex] && (x - prevXByColor[colorIndex]) <= maxGap
+        val pitchContinuous = hasPrevByColor[colorIndex] &&
+            abs(midiFloat - prevMidiByColor[colorIndex]) <= maxPitchJump
+        if (gapShort && pitchContinuous) {
+            path.lineTo(x, y)
+        } else {
+            // moveTo then a zero-length line so the round cap paints a visible dot even
+            // for an isolated frame or after a gap/octave jump.
+            path.moveTo(x, y)
+            path.lineTo(x, y)
+        }
+        prevXByColor[colorIndex] = x
+        prevMidiByColor[colorIndex] = midiFloat
+        hasPrevByColor[colorIndex] = true
+        for (i in 0..2) if (i != colorIndex) hasPrevByColor[i] = false
         pointCount++
         if (x < minX) minX = x
         if (x > maxX) maxX = x
@@ -244,7 +262,7 @@ fun PitchRollSheet(
 
     // The native frameIndex is already a sample offset; the confidence gate only decides
     // which detections are trustworthy enough for the summary and the drawn curve.
-    val audibleFrames = remember(frames, isMpm) { confidentPitchFrames(frames, isMpm) }
+    val audibleFrames = remember(frames, isMpm) { confidentPitchFrames(frames, isMpm).sortedBy { it.frameIndex } }
     val summary = remember(audibleFrames) { summarizePitch(audibleFrames) }
     val rawVoicedCount = remember(frames) { frames.count { it.voiced } }
     val clipMinNote = if (summary.hasData) summary.minNote else 60
@@ -790,7 +808,7 @@ fun PitchRollSheet(
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val sx = scrollX
                             val sy = scrollY
-                            val secPerBeat = timeline.framesPerBeat / effectiveSr
+                            val secPerBeat = (timeline.framesPerBeat / effectiveSr).takeIf { it.isFinite() && it > 0.0 } ?: 1.0
 
                             // Semitone rows.
                             for (m in minNote..maxNote) {
@@ -805,12 +823,14 @@ fun PitchRollSheet(
                                 )
                             }
 
-                            // Bar/beat grid aligned to the absolute timeline.
+                            // Bar/beat grid aligned to the absolute timeline. Guard against
+                            // pathological scales: only iterate beats that can actually fall
+                            // inside the canvas (plus a small margin).
                             val originSec = originFrame / effectiveSr.toDouble()
-                            val firstBeat = floor((originSec + sx / pxPerSecond) / secPerBeat).toLong()
-                            val beatsVisible = (size.width / pxPerSecond) / secPerBeat
-                            val lastBeat = firstBeat + beatsVisible.toInt() + 2
-                            for (beat in firstBeat..lastBeat) {
+                            val firstBeat = floor((originSec + (sx - 4f) / pxPerSecond) / secPerBeat).toLong()
+                            val lastBeat = ceil((originSec + (sx + size.width + 4f) / pxPerSecond) / secPerBeat).toLong()
+                            val clampedLast = firstBeat + (lastBeat - firstBeat).coerceIn(0L, 2048L)
+                            for (beat in firstBeat..clampedLast) {
                                 val x = ((beat * secPerBeat - originSec) * pxPerSecond).toFloat() - sx
                                 if (x < -4f || x > size.width + 4f) continue
                                 val isBar = beat % beatsPerBar == 0L
@@ -831,6 +851,8 @@ fun PitchRollSheet(
                                 drawPath(pitchPaths.green, InTuneColor, style = curveStroke)
                                 drawPath(pitchPaths.yellow, SlightlyOffColor, style = curveStroke)
                                 drawPath(pitchPaths.red, OffColor, style = curveStroke)
+                                // Isolated frames are already painted as round-capped dots by the
+                                // moveTo+lineTo segments above, so no extra per-frame circles.
 
                                 inspectorFrame?.let { sf ->
                                     if (sf.voiced && sf.midiNote in minNote..maxNote) {
@@ -1097,13 +1119,14 @@ private fun PitchRuler(
         Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
     }
     Canvas(modifier) {
-        val secPerBeat = timeline.framesPerBeat / timeline.sampleRate
+        val secPerBeat = (timeline.framesPerBeat / timeline.sampleRate).takeIf { it.isFinite() && it > 0.0 } ?: 1.0
         val originSec = originFrame / timeline.sampleRate.toDouble()
-        val firstBeat = floor((originSec + scrollX / pxPerSecond) / secPerBeat).toLong()
+        val firstBeat = floor((originSec + (scrollX - 4f) / pxPerSecond) / secPerBeat).toLong()
+        val lastBeat = ceil((originSec + (scrollX + size.width + 4f) / pxPerSecond) / secPerBeat).toLong()
+        val clampedLast = firstBeat + (lastBeat - firstBeat).coerceIn(0L, 2048L)
         val beatsVisible = (size.width / pxPerSecond) / secPerBeat
-        val lastBeat = firstBeat + beatsVisible.toInt() + 2
         val showSeconds = beatsVisible <= 24
-        for (beat in firstBeat..lastBeat) {
+        for (beat in firstBeat..clampedLast) {
             val x = ((beat * secPerBeat - originSec) * pxPerSecond).toFloat() - scrollX
             if (x < -4f || x > size.width + 4f) continue
             val isBar = beat % timeline.beatsPerBar == 0L

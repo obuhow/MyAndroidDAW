@@ -53,4 +53,53 @@ class PitchGeometryTest {
         assertEquals(100_000L, range.first)
         assertEquals(300_000L, range.last)
     }
+
+    // ── Playhead seek (J3) ──────────────────────────────────────────────────────
+
+    @Test
+    fun playheadContentXAtOriginIsZero() {
+        assertEquals(0f,
+            PitchGeometry.playheadContentX(0L, 0L, sampleRate, 100f), 1e-6f)
+    }
+
+    @Test
+    fun playheadContentXAdvancesWithTime() {
+        // At 48 kHz, 1 second = 48000 frames. With pxPerSecond=100, that's 100 px.
+        assertEquals(100f,
+            PitchGeometry.playheadContentX(48_000L, 0L, sampleRate, 100f), 1e-6f)
+    }
+
+    @Test
+    fun playheadBeforeClipIsClampedToZero() {
+        // Playhead at -1000 frames (before origin) → contentX clamped to 0.
+        assertEquals(0f,
+            PitchGeometry.playheadContentX(-1_000L, 0L, sampleRate, 100f), 1e-6f)
+    }
+
+    @Test
+    fun contentXToFrameRoundTrips() {
+        val originFrame = 100_000L
+        val pxPerSecond = 200f
+
+        // Forward: frame → contentX
+        val cx = PitchGeometry.playheadContentX(originFrame + 24_000L, originFrame, sampleRate, pxPerSecond)
+        // Reverse: contentX → frame
+        val back = PitchGeometry.contentXToFrame(cx, originFrame, sampleRate, pxPerSecond)
+
+        // Should recover the original frame (within integer rounding)
+        assertEquals(124_000L, back)
+    }
+
+    @Test
+    fun contentXToFrameAtOriginReturnsOrigin() {
+        assertEquals(50_000L,
+            PitchGeometry.contentXToFrame(0f, 50_000L, sampleRate, 100f))
+    }
+
+    @Test
+    fun contentXToFrameNegativeContentReturnsFrameBeforeOrigin() {
+        // Negative content X returns a frame before origin (caller clamps)
+        val frame = PitchGeometry.contentXToFrame(-100f, 10_000L, sampleRate, 100f)
+        assertTrue("frame should be < origin, got $frame", frame < 10_000L)
+    }
 }

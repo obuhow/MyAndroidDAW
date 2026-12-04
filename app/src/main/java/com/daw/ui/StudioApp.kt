@@ -1178,6 +1178,9 @@ fun StudioApp() {
                         }
                     }
                 },
+                onSeekToFrame = { frame ->
+                    scope.launch { session.seekToFrame(frame) }
+                },
             )
         }
     }

@@ -241,6 +241,7 @@ fun PitchRollSheet(
     isPlaying: Boolean = false,
     playheadFrames: Long = 0L,
     onTogglePlayClip: (Long) -> Unit = {},
+    onSeekToFrame: (Long) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -398,6 +399,13 @@ fun PitchRollSheet(
         onReferenceTone(midiToFreqHz(nearest?.midiNote ?: tappedMidiAt(position)))
     }
 
+    /** Seek the playhead to the transport frame under the given screen position. */
+    fun seekToPosition(screenX: Float) {
+        val contentX = scrollX + screenX
+        val frame = PitchGeometry.contentXToFrame(contentX, originFrame, effectiveSr, pxPerSecond)
+        onSeekToFrame(frame.coerceIn(0L..(originFrame + durationFrames)))
+    }
+
     fun handleLongPress(position: Offset) {
         val nearest = nearestFrameAt(position) ?: return
         selectedFrame = nearest
@@ -500,6 +508,7 @@ fun PitchRollSheet(
             var pastSlop = false
             var zooming = false
             var longPressed = false
+            var seeking = false
             var pinchActive = false
             var pinchBaseDx = 1f
             var pinchBaseDy = 1f
@@ -533,7 +542,10 @@ fun PitchRollSheet(
                 val pressed = event.changes.filter { it.pressed }
                 if (pressed.isEmpty()) {
                     val upTime = event.changes.maxOfOrNull { it.uptimeMillis } ?: downTime
-                    if (!zooming && !pastSlop && !longPressed) {
+                    if (seeking) {
+                        // Final seek position on finger-up
+                        seekToPosition(event.changes.first().position.x)
+                    } else if (!zooming && !pastSlop && !longPressed) {
                         if (upTime - downTime >= viewConfiguration.longPressTimeoutMillis) {
                             currentLongPress(down.position)
                         } else {
@@ -601,8 +613,16 @@ fun PitchRollSheet(
                 drag += delta
                 if (!pastSlop && drag.getDistance() > viewConfiguration.touchSlop) {
                     pastSlop = true
+                    // Horizontal movement past slop → seek mode
+                    if (abs(drag.x) > abs(drag.y)) {
+                        seeking = true
+                    }
                 }
-                if (pastSlop) {
+                if (pastSlop && seeking) {
+                    // Seek: update playhead on every horizontal move
+                    seekToPosition(change.position.x)
+                    change.consume()
+                } else if (pastSlop) {
                     residualX += delta.x
                     residualY += delta.y
                     val axisGate = viewConfiguration.touchSlop * PINCH_AXIS_THRESHOLD

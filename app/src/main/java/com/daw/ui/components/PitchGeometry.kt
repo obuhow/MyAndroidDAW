@@ -142,4 +142,25 @@ object PitchGeometry {
         sampleRate: Int,
         pxPerSecond: Float,
     ): Float = ((playheadFrames - originFrame).coerceAtLeast(0L) / sampleRate.toFloat()) * pxPerSecond
+
+    /**
+     * Reverse map a content-x position back to a transport frame (relative to project
+     * origin, not clip-trim). Used for seek-by-tap/drag on the canvas or ruler.
+     *
+     * @param contentX Horizontal content position (before scroll).
+     * @param originFrame Project frame at x = 0 (clip start).
+     * @param sampleRate Samples per second.
+     * @param pxPerSecond Current horizontal scale.
+     * @return The nearest transport frame for this pixel position.
+     */
+    fun contentXToFrame(
+        contentX: Float,
+        originFrame: Long,
+        sampleRate: Int,
+        pxPerSecond: Float,
+    ): Long {
+        val safePps = pxPerSecond.coerceAtLeast(1e-9f)
+        val sec = contentX / safePps
+        return originFrame + (sec * sampleRate).toLong()
+    }
 }

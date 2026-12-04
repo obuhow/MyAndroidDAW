@@ -9,6 +9,12 @@ const val MAX_TRACKS = 16
 const val MAX_CLIPS_PER_TRACK = 16
 
 /**
+ * Fixed project sample rate of the engine (docs/ARCHITECTURE.md): every imported
+ * WAV is normalized to this rate by `dsp::WavImporter`.
+ */
+const val PROJECT_SAMPLE_RATE = 48_000
+
+/**
  * Per-channel EQ state (Spec 008), mirrored 1:1 from `dsp::ChannelEqParams`.
  *
  * The defaults describe a complete bypass, exactly like the native `dsp::ChannelEqParams`:
@@ -138,6 +144,39 @@ data class WavExportResult(
     val durationSeconds: Double = 0.0,
     val peakLinear: Float = 0.0f,
     val error: String = "",
+)
+
+/**
+ * Error codes of the WAV import (Spec 013.1), mirrored 1:1 from
+ * `dsp::WavImportError`. The JNI bridge returns the raw int, the UI renders
+ * [message] directly in the status line.
+ */
+enum class WavImportError(val code: Int, val message: String) {
+    OK(0, "OK"),
+    FILE_NOT_FOUND(1, "Файл не найден"),
+    BAD_HEADER(2, "Повреждённый заголовок WAV"),
+    NO_FRAMES(3, "Файл не содержит фреймов"),
+    TOO_MANY_CHANNELS(4, "Более двух каналов не поддерживается"),
+    UNSUPPORTED_FORMAT(5, "Формат не поддерживается"),
+    WRITE_ERROR(6, "Ошибка записи файла"),
+    NOT_ENOUGH_SPACE(7, "Недостаточно места на диске"),
+    TOO_LONG(8, "Файл слишком длинный"),
+    ;
+
+    companion object {
+        fun fromCode(code: Int): WavImportError =
+            entries.firstOrNull { it.code == code } ?: BAD_HEADER
+    }
+}
+
+/** Successful WAV import: metadata of the normalized WAV in the session folder. */
+data class WavImportSuccess(
+    val dstPath: String,
+    val channels: Int,
+    val sampleRate: Int,
+    val frames: Long,
+    /** Exact peak envelope of the imported WAV, computed on Dispatchers.IO. */
+    val waveformPeaks: List<Float> = emptyList(),
 )
 
 /**

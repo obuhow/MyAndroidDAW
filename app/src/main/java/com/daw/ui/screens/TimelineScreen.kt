@@ -151,6 +151,7 @@ fun TimelineScreen(
     onToggleSnap: () -> Unit,
     onSplit: () -> Unit,
     onDelete: () -> Unit,
+    onImportWav: () -> Unit = {},
     onPitch: () -> Unit = {},
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -411,6 +412,12 @@ fun TimelineScreen(
                             label = "Del",
                             testTag = "clip_delete",
                             onClick = onDelete,
+                        )
+                        // Spec 013.1: WAV import through SAF, next to the clip tools.
+                        StudioToolButton(
+                            label = "Import",
+                            testTag = "import_wav_button",
+                            onClick = onImportWav,
                         )
                         val pitchEnabled = selectedClipId != null && clips.any {
                             it.id == selectedClipId && !it.wavPath.isNullOrBlank()

@@ -82,6 +82,7 @@ import com.daw.ui.studio.UsbStatusUi
 import com.daw.ui.studio.parseStreamTelemetry
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
+import java.io.File
 import java.util.Locale
 import kotlin.math.log10
 import kotlinx.coroutines.Dispatchers
@@ -257,6 +258,53 @@ fun StudioApp() {
         saveRequests.trySend(
             ProjectSaveRequest(projectId, projectName, currentSnapshot()),
         )
+    }
+
+    // --- Spec 013.1: WAV import through SAF ----------------------------------------------
+
+    var importInProgress by remember { mutableStateOf(false) }
+    val importWavLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importInProgress = true
+        scope.launch {
+            // Target track: the armed one, otherwise the first track (the same rule
+            // as recording). A full lane refuses the import before any file work.
+            val target = tracks.firstOrNull { it.armed }
+                ?: tracks.firstOrNull()
+                ?: TrackUi(id = 1, name = "Track 1")
+            if (tracks.none { it.id == target.id }) {
+                tracks = tracks + target
+            }
+            if (clips.count { it.trackId == target.id } >= MAX_CLIPS_PER_TRACK) {
+                session.updateStatus(
+                    "Дорожка ${target.id} заполнена: $MAX_CLIPS_PER_TRACK клипов",
+                )
+                importInProgress = false
+                return@launch
+            }
+            val imported = session.importWav(uri, target.id, snapshot.playheadFrames)
+            importInProgress = false
+            if (imported != null) {
+                pushUndoStep()
+                val clip = ClipUi(
+                    id = nextClipId,
+                    trackId = target.id,
+                    name = File(imported.dstPath).nameWithoutExtension,
+                    startFrame = snapshot.playheadFrames.coerceAtLeast(0L),
+                    lengthFrames = imported.frames,
+                    totalFrames = imported.frames,
+                    waveformPeaks = imported.waveformPeaks,
+                    wavPath = imported.dstPath,
+                )
+                val updated = clips + clip
+                clips = updated
+                selectedClipId = clip.id
+                session.syncTrackClips(target.id, updated.filter { it.trackId == target.id })
+                persistProject()
+            }
+        }
     }
 
     /** Applies a snapshot from the undo history to the UI and to the engine. */
@@ -709,6 +757,11 @@ fun StudioApp() {
                         onToggleSnap = { snapEnabled = !snapEnabled },
                         onSplit = { splitSelectedClip() },
                         onDelete = { deleteSelectedClip() },
+                        onImportWav = {
+                            importWavLauncher.launch(
+                                arrayOf("audio/wav", "audio/x-wav", "audio/*"),
+                            )
+                        },
                         onUndo = { undo() },
                         onPitch = {
                             val clip = clips.firstOrNull { it.id == selectedClipId }

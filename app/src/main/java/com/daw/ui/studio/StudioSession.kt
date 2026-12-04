@@ -4,9 +4,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Environment
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -358,6 +360,82 @@ class StudioSession(context: Context) {
         assertNotOnMainThread()
         val path = clip.wavPath ?: return@withContext emptyList()
         WaveformPeaks.compute(File(path))
+    }
+
+    /**
+     * Spec 013.1: imports a WAV file picked through SAF onto [trackId] at [startFrame].
+     *
+     * The SAF document is copied into a real cache file first (the native importer
+     * needs a path), then `dsp::importAndNormalize` resamples it to
+     * [PROJECT_SAMPLE_RATE], writes Pcm24 and renames the `.tmp` atomically. The
+     * peak envelope of the normalized file is computed on the IO dispatcher, so the
+     * returned clip can be drawn immediately. The status line carries the result.
+     *
+     * @return metadata of the imported clip, or `null` on failure (status set).
+     */
+    suspend fun importWav(
+        sourceUri: Uri,
+        trackId: Int,
+        startFrame: Long,
+    ): WavImportSuccess? = withContext(Dispatchers.IO) {
+        assertNotOnMainThread()
+        if (trackId < 1 || trackId > MAX_TRACKS) {
+            status = "Track $trackId does not exist"
+            return@withContext null
+        }
+        val temp = File(appContext.cacheDir, "import_${System.nanoTime()}.src")
+        try {
+            appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
+                temp.outputStream().use { output -> input.copyTo(output) }
+            } ?: run {
+                status = WavImportError.FILE_NOT_FOUND.message
+                return@withContext null
+            }
+            if (temp.length() <= 44L) {
+                status = WavImportError.BAD_HEADER.message
+                return@withContext null
+            }
+            // Best-effort pre-check on the project directory; the native importer
+            // re-checks 1.2× the expected output size before writing.
+            if (temp.length() * 2L > sessionDir.usableSpace) {
+                status = WavImportError.NOT_ENOUGH_SPACE.message
+                return@withContext null
+            }
+            val displayName = queryDisplayName(sourceUri) ?: temp.name
+            val dstPath = uniqueImportPath(trackId, displayName)
+            val response = synchronized(engineLock) {
+                AudioEngineBridge.nativeImportWav(
+                    temp.absolutePath,
+                    dstPath,
+                    PROJECT_SAMPLE_RATE,
+                )
+            }
+            val code = response.getOrElse(0) { WavImportError.BAD_HEADER.code }
+            if (code != WavImportError.OK.code) {
+                status = WavImportError.fromCode(code).message
+                return@withContext null
+            }
+            val channels = response.getOrElse(1) { 1 }
+            val sampleRate = response.getOrElse(2) { PROJECT_SAMPLE_RATE }
+            val framesLow = response.getOrElse(3) { 0 }.toLong() and 0xFFFFFFFFL
+            val framesHigh = response.getOrElse(4) { 0 }.toLong()
+            val frames = (framesHigh shl 32) or framesLow
+            if (frames <= 0L) {
+                status = WavImportError.NO_FRAMES.message
+                return@withContext null
+            }
+            val peaks = WaveformPeaks.compute(File(dstPath))
+            status = "Импортировано: $displayName"
+            WavImportSuccess(
+                dstPath = dstPath,
+                channels = channels,
+                sampleRate = sampleRate,
+                frames = frames,
+                waveformPeaks = peaks,
+            )
+        } finally {
+            temp.delete()
+        }
     }
 
     private fun syncTrackClipsLocked(engineIndex: Int, clipList: List<ClipUi>) {
@@ -906,6 +984,34 @@ class StudioSession(context: Context) {
         }
         return candidate.absolutePath
     }
+
+    /**
+     * Collision-free path for an imported take: the sanitized display name of the
+     * source file, the target track and a timestamp (same scheme as [uniqueTakePath]).
+     */
+    private fun uniqueImportPath(trackId: Int, displayName: String): String {
+        sessionDir.mkdirs()
+        val base = displayName.substringBeforeLast('.')
+            .map { char -> if (char.isLetterOrDigit() || char == '-' || char == '_') char else '_' }
+            .joinToString("")
+            .take(40)
+            .ifBlank { "import" }
+        val stamp = System.currentTimeMillis()
+        var candidate = File(sessionDir, "${base}_track${trackId}_import_${stamp}.wav")
+        var suffix = 1
+        while (candidate.exists()) {
+            candidate = File(sessionDir, "${base}_track${trackId}_import_${stamp}_${suffix}.wav")
+            suffix++
+        }
+        return candidate.absolutePath
+    }
+
+    /** DISPLAY_NAME of a SAF document, or null when the provider does not report it. */
+    private fun queryDisplayName(uri: Uri): String? =
+        appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+        }
 
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

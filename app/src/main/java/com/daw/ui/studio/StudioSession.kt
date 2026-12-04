@@ -828,6 +828,7 @@ class StudioSession(context: Context) {
         formatId: Int,
         masterLimiter: MasterLimiterUi,
         masterReverb: MasterReverbUi = MasterReverbUi(),
+        exportRange: ExportRangeUi = ExportRangeUi(),
     ): WavExportResult = withContext(Dispatchers.IO) {
         val trackById = tracks.associateBy { it.id }
         val exportClips = clips.filter { clip ->
@@ -898,6 +899,11 @@ class StudioSession(context: Context) {
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
         val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
+        // Spec 013.1: the custom bar range is converted with the timeline grid, so the
+        // exported window matches exactly what the ruler shows. Auto passes 0/0 and
+        // lets the native side derive the length from the audible clips.
+        val (rangeStartFrame, rangeEndFrame) =
+            exportRangeFrames(exportRange, bpm, timeSignature)
         try {
             val response = synchronized(engineLock) {
                 AudioEngineBridge.nativeExportMixToWav(
@@ -929,6 +935,9 @@ class StudioSession(context: Context) {
                     masterReverb.damping,
                     masterReverb.width,
                     masterReverb.returnGain,
+                    rangeStartFrame,
+                    rangeEndFrame,
+                    exportRange.auto,
                 )
             }
             val parts = response.split("|", limit = 5)

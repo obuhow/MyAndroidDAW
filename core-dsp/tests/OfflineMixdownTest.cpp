@@ -790,8 +790,9 @@ TEST(OfflineMixdownTest, ReverbDisabledKeepsLegacyOutput) {
 // Spec 009: a soloed / muted mix applies to the send too (post-fader).
 TEST(OfflineMixdownTest, ReverbSendFollowsMuteAndSolo) {
     TemporaryWavFile track;
-    TemporaryWavFile outputMuted;
+    TemporaryWavFile outputMutedOnly;
     TemporaryWavFile outputActive;
+    TemporaryWavFile outputMixed;
 
     std::vector<float> samples(4800);
     for (std::size_t i = 0; i < samples.size(); ++i) {
@@ -810,22 +811,249 @@ TEST(OfflineMixdownTest, ReverbSendFollowsMuteAndSolo) {
     dsp::MixdownTrackSpec activeSpec = mutedSpec;
     activeSpec.params.muted = false;
 
+    // Spec 013.1: the auto export range counts audible clips only, so a muted-only
+    // project has nothing to export.
     const auto mutedResult = dsp::exportMixToWav(
-        std::span<const dsp::MixdownTrackSpec>({mutedSpec}), outputMuted.pathString(),
+        std::span<const dsp::MixdownTrackSpec>({mutedSpec}), outputMutedOnly.pathString(),
         dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
+    EXPECT_FALSE(mutedResult.ok);
+    EXPECT_NE(mutedResult.error.find("empty"), std::string::npos);
+
     const auto activeResult = dsp::exportMixToWav(
         std::span<const dsp::MixdownTrackSpec>({activeSpec}), outputActive.pathString(),
         dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
-
-    EXPECT_TRUE(mutedResult.ok) << mutedResult.error;
     EXPECT_TRUE(activeResult.ok) << activeResult.error;
+    // The active track renders the reverb tail past the clip end.
+    EXPECT_GT(activeResult.framesWritten, 4800U);
 
-    // A muted track sends nothing: no tail render at all, dry-only length;
-    // the active track renders the reverb tail past the clip end.
-    EXPECT_EQ(mutedResult.framesWritten, 4800U);
-    EXPECT_GT(activeResult.framesWritten, mutedResult.framesWritten);
+    // Mixed: the muted track with a send adds nothing, so the render is identical
+    // to the single audible track (same length and same silent-before-start).
+    const auto mixedResult = dsp::exportMixToWav(
+        std::span<const dsp::MixdownTrackSpec>({activeSpec, mutedSpec}),
+        outputMixed.pathString(), dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
+    EXPECT_TRUE(mixedResult.ok) << mixedResult.error;
+    EXPECT_EQ(mixedResult.framesWritten, activeResult.framesWritten);
 
-    auto mutedSamples = readWavAllFrames(outputMuted.path());
-    ASSERT_EQ(mutedSamples.size(), 2 * mutedResult.framesWritten);
-    EXPECT_LT(peakOfVector(mutedSamples), 1e-6f);
+    auto mixedSamples = readWavAllFrames(outputMixed.path());
+    auto activeSamples = readWavAllFrames(outputActive.path());
+    ASSERT_EQ(mixedSamples.size(), activeSamples.size());
+    for (std::size_t i = 0; i < mixedSamples.size(); ++i) {
+        EXPECT_NEAR(mixedSamples[i], activeSamples[i], 1e-5f) << "at frame " << i;
+    }
+}
+
+// --- Spec 013.1: Export Range ----------------------------------------------------
+
+TEST(OfflineMixdownTest, ExportRangeAutoSkipsMutedClips) {
+    TemporaryWavFile shortTrack;
+    TemporaryWavFile longTrack;
+    TemporaryWavFile output;
+
+    const std::vector<float> samples(96000, 0.25f);
+    writeMonoWav(shortTrack.path(), 48000, {samples.begin(), samples.begin() + 48000},
+                 dsp::WavFormat::Float32);
+    writeMonoWav(longTrack.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec audible;
+    audible.wavPath = shortTrack.pathString();
+    audible.params = {1.0f, 0.0f, false, false};
+
+    dsp::MixdownTrackSpec muted = audible;
+    muted.wavPath = longTrack.pathString();
+    muted.params.muted = true;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({audible, muted}),
+                            output.pathString(), dsp::WavFormat::Float32);
+    ASSERT_TRUE(result.ok) << result.error;
+    // The muted clip no longer stretches the export: only the audible one counts.
+    EXPECT_EQ(result.framesWritten, 48000U);
+}
+
+TEST(OfflineMixdownTest, ExportRangeAutoUsesSoloOnlyWhenAnySolo) {
+    TemporaryWavFile soloTrack;
+    TemporaryWavFile otherTrack;
+    TemporaryWavFile output;
+
+    const std::vector<float> samples(96000, 0.25f);
+    writeMonoWav(soloTrack.path(), 48000, {samples.begin(), samples.begin() + 48000},
+                 dsp::WavFormat::Float32);
+    writeMonoWav(otherTrack.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec soloed;
+    soloed.wavPath = soloTrack.pathString();
+    soloed.params = {1.0f, 0.0f, false, true};
+
+    dsp::MixdownTrackSpec unsoloed = soloed;
+    unsoloed.wavPath = otherTrack.pathString();
+    unsoloed.params.solo = false;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({soloed, unsoloed}),
+                            output.pathString(), dsp::WavFormat::Float32);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 48000U);
+}
+
+TEST(OfflineMixdownTest, ExportRangeCustomWindowCutsAndShifts) {
+    TemporaryWavFile track;
+    TemporaryWavFile output;
+
+    std::vector<float> samples(96000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.5f * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 48000.0);
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec spec;
+    spec.wavPath = track.pathString();
+    spec.params = {1.0f, 0.0f, false, false};
+
+    dsp::ExportRange range;
+    range.autoRange = false;
+    range.startFrame = 48000;
+    range.endFrame = 96000;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({spec}), output.pathString(),
+                            dsp::WavFormat::Float32, 1.0f, 1024, {}, {}, range);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 48000U);
+
+    const auto rendered = readWavAllFrames(output.path());
+    ASSERT_EQ(rendered.size(), 2 * 48000);
+    // Output frame 0 is project frame 48000: audio starts immediately, the second
+    // half of the source lands at the beginning of the window. Mono sources are
+    // spread with the equal-power pan law (center gain = cos(pi/4)).
+    const float centerGain = std::cos(kPi / 4.0f);
+    EXPECT_NEAR(rendered[0], samples[48000] * centerGain, 1e-4f);
+    EXPECT_NEAR(rendered[2], samples[48001] * centerGain, 1e-4f);
+    EXPECT_NEAR(rendered[2 * 47999], samples[95999] * centerGain, 1e-4f);
+}
+
+TEST(OfflineMixdownTest, ExportRangeCustomCutsCrossingClip) {
+    TemporaryWavFile track;
+    TemporaryWavFile output;
+
+    std::vector<float> samples(96000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.25f;
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec spec;
+    spec.wavPath = track.pathString();
+    spec.params = {1.0f, 0.0f, false, false};
+    spec.startFrame = 24000;
+    spec.lengthFrames = 72000;
+
+    dsp::ExportRange range;
+    range.autoRange = false;
+    range.startFrame = 48000;
+    range.endFrame = 72000;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({spec}), output.pathString(),
+                            dsp::WavFormat::Float32, 1.0f, 1024, {}, {}, range);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 24000U);
+
+    const auto rendered = readWavAllFrames(output.path());
+    ASSERT_EQ(rendered.size(), 2 * 24000);
+    // The window starts 24000 frames into the clip: its head is cut off.
+    // Mono sources are spread with the equal-power pan law (center = cos(pi/4)).
+    const float centerGain = std::cos(kPi / 4.0f);
+    EXPECT_NEAR(rendered[0], samples[24000] * centerGain, 1e-4f);
+    EXPECT_NEAR(rendered[2 * 23999], samples[47999] * centerGain, 1e-4f);
+}
+
+TEST(OfflineMixdownTest, ExportRangeCustomSkipsClipsOutsideTheWindow) {
+    TemporaryWavFile early;
+    TemporaryWavFile late;
+    TemporaryWavFile output;
+
+    std::vector<float> samples(24000, 0.25f);
+    writeMonoWav(early.path(), 48000, samples, dsp::WavFormat::Float32);
+    writeMonoWav(late.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec earlySpec;
+    earlySpec.wavPath = early.pathString();
+    earlySpec.params = {1.0f, 0.0f, false, false};
+
+    dsp::MixdownTrackSpec lateSpec = earlySpec;
+    lateSpec.wavPath = late.pathString();
+    lateSpec.startFrame = 96000;
+
+    dsp::ExportRange range;
+    range.autoRange = false;
+    range.startFrame = 48000;
+    range.endFrame = 72000;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({earlySpec, lateSpec}),
+                            output.pathString(), dsp::WavFormat::Float32, 1.0f, 1024, {}, {},
+                            range);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.framesWritten, 24000U);
+
+    const auto rendered = readWavAllFrames(output.path());
+    ASSERT_EQ(rendered.size(), 2 * 24000);
+    // Both clips are outside the window: the window renders as silence.
+    EXPECT_LT(peakOfVector(rendered), 1e-6f);
+}
+
+TEST(OfflineMixdownTest, ExportRangeEmptyReturnsError) {
+    TemporaryWavFile track;
+    TemporaryWavFile output;
+
+    std::vector<float> samples(48000, 0.25f);
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec spec;
+    spec.wavPath = track.pathString();
+    spec.params = {1.0f, 0.0f, false, false};
+
+    dsp::ExportRange range;
+    range.autoRange = false;
+    range.startFrame = 48000;
+    range.endFrame = 48000;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({spec}), output.pathString(),
+                            dsp::WavFormat::Float32, 1.0f, 1024, {}, {}, range);
+    EXPECT_FALSE(result.ok);
+    EXPECT_NE(result.error.find("range"), std::string::npos);
+}
+
+TEST(OfflineMixdownTest, ExportRangeCustomKeepsReverbTail) {
+    TemporaryWavFile track;
+    TemporaryWavFile output;
+
+    std::vector<float> samples(48000);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = 0.5f * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 48000.0);
+    }
+    writeMonoWav(track.path(), 48000, samples, dsp::WavFormat::Float32);
+
+    dsp::MixdownTrackSpec spec;
+    spec.wavPath = track.pathString();
+    spec.params = {1.0f, 0.0f, false, false};
+    spec.reverbSend = 1.0f;
+
+    dsp::ReverbParams reverbParams;
+    reverbParams.enabled = true;
+    reverbParams.returnGain = 1.0f;
+
+    dsp::ExportRange range;
+    range.autoRange = false;
+    range.startFrame = 0;
+    range.endFrame = 48000;
+
+    const auto result =
+        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({spec}), output.pathString(),
+                            dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams, range);
+    ASSERT_TRUE(result.ok) << result.error;
+    // The tail is included in framesWritten but capped at +3 s.
+    EXPECT_GT(result.framesWritten, 48000U);
+    EXPECT_LE(result.framesWritten, 48000U + 3U * 48000U);
 }

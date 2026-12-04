@@ -1088,7 +1088,7 @@ fun StudioApp() {
                     exportResultText = null
                 }
             },
-            onExport = { format ->
+            onExport = { format, exportRange ->
                 exportInProgress = true
                 exportResultText = null
                 scope.launch {
@@ -1098,6 +1098,7 @@ fun StudioApp() {
                         format.nativeValue,
                         session.masterLimiter,
                         session.masterReverb,
+                        exportRange,
                     )
                     exportInProgress = false
                     exportResultText = if (result.ok) {

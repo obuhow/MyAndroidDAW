@@ -7,13 +7,37 @@
   "style": {
     "vocalDynamicEq": {
       "bands": [
-        { "frequencyHz": 400, "q": 1.0, "thresholdDb": -24, "ratio": 2.0, "attackMs": 10, "releaseMs": 100, "depthDb": -3, "isActive": true }
-      ]
+        {
+          "frequencyHz": 400,
+          "q": 1.0,
+          "thresholdDb": -24,
+          "ratio": 2.0,
+          "attackMs": 10,
+          "releaseMs": 100,
+          "depthDb": -3,
+          "isActive": true
+        }
+      ],
+      "enabled": true
     },
     "synthUnmasking": {
       "mode": "static_carve",
       "bands": [
-        { "frequencyHz": 900, "q": 2.0, "thresholdDb": -20, "ratio": 2.0, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -4, "isActive": true }
+        {
+          "frequencyHz": 900,
+          "q": 2.0,
+          "thresholdDb": -20,
+          "ratio": 2.0,
+          "attackMs": 5,
+          "releaseMs": 50,
+          "maxReductionDb": -4,
+          "isActive": true
+        }
+      ],
+      "enabled": true,
+      "vocalFormants": [
+        720,
+        1800
       ]
     },
     "smartReverb": {
@@ -27,7 +51,8 @@
       "decayTime": 2.0,
       "damping": 0.4,
       "wetGainDb": -12,
-      "dryGainDb": 0
+      "dryGainDb": 0,
+      "enabled": true
     }
   }
 }

@@ -1077,12 +1077,57 @@ fun StudioApp() {
     }
 
     if (styleDialogOpen) {
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val presets = remember {
+            listOf("intimate_vocal", "wide_ambient", "dry_punchy", "vintage_warmth")
+        }
+        var error by remember { mutableStateOf<String?>(null) }
+        val hasKeys = tracks.any { it.role == com.daw.ui.studio.TrackRole.KEYS }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { styleDialogOpen = false },
             confirmButton = { },
             title = { androidx.compose.material3.Text("Стиль") },
             text = {
-                androidx.compose.material3.Text("Intimate Vocal / Wide Ambient / Dry Punchy / Vintage Warmth")
+                androidx.compose.foundation.layout.Column {
+                    if (!hasKeys) {
+                        androidx.compose.material3.Text(
+                            "нет дорожки клавиш",
+                            modifier = Modifier.testTag("style_no_keys"),
+                        )
+                    }
+                    error?.let {
+                        androidx.compose.material3.Text(
+                            it,
+                            modifier = Modifier.testTag("style_error"),
+                        )
+                    }
+                    presets.forEach { name ->
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                try {
+                                    val json = context.assets.open("presets/style/$name.json")
+                                        .bufferedReader().use { it.readText() }
+                                    val parsed = com.daw.ui.studio.StylePresetParser.parse(
+                                        org.json.JSONObject(json),
+                                    )
+                                    if (parsed == null) {
+                                        error = "Невалидный пресет"
+                                    } else {
+                                        pushUndoStep()
+                                        session.applyStylePreset(json)
+                                        persistProject()
+                                        error = null
+                                    }
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Ошибка"
+                                }
+                            },
+                            modifier = Modifier.testTag("style_preset_$name"),
+                        ) {
+                            androidx.compose.material3.Text(name)
+                        }
+                    }
+                }
             },
             modifier = Modifier.testTag("style_dialog"),
         )

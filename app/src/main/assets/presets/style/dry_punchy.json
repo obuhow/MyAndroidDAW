@@ -7,14 +7,48 @@
   "style": {
     "vocalDynamicEq": {
       "bands": [
-        { "frequencyHz": 150, "q": 2.0, "thresholdDb": -20, "ratio": 4.0, "attackMs": 5, "releaseMs": 60, "depthDb": -6, "isActive": true },
-        { "frequencyHz": 3000, "q": 2.0, "thresholdDb": -18, "ratio": 4.0, "attackMs": 3, "releaseMs": 40, "depthDb": -5, "isActive": true }
-      ]
+        {
+          "frequencyHz": 150,
+          "q": 2.0,
+          "thresholdDb": -20,
+          "ratio": 4.0,
+          "attackMs": 5,
+          "releaseMs": 60,
+          "depthDb": -6,
+          "isActive": true
+        },
+        {
+          "frequencyHz": 3000,
+          "q": 2.0,
+          "thresholdDb": -18,
+          "ratio": 4.0,
+          "attackMs": 3,
+          "releaseMs": 40,
+          "depthDb": -5,
+          "isActive": true
+        }
+      ],
+      "enabled": true
     },
     "synthUnmasking": {
       "mode": "sidechain_dynamic",
       "bands": [
-        { "frequencyHz": 720, "q": 3.0, "thresholdDb": -16, "ratio": 4.0, "attackMs": 2, "releaseMs": 30, "maxReductionDb": -6, "isActive": true }
+        {
+          "frequencyHz": 720,
+          "q": 3.0,
+          "thresholdDb": -16,
+          "ratio": 4.0,
+          "attackMs": 2,
+          "releaseMs": 30,
+          "maxReductionDb": -6,
+          "isActive": true
+        }
+      ],
+      "enabled": true,
+      "vocalFormants": [
+        720,
+        1240,
+        2650
       ]
     },
     "smartReverb": {
@@ -28,7 +62,8 @@
       "decayTime": 0.6,
       "damping": 0.5,
       "wetGainDb": -20,
-      "dryGainDb": 0
+      "dryGainDb": 0,
+      "enabled": false
     }
   }
 }

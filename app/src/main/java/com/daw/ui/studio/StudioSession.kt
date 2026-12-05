@@ -646,6 +646,12 @@ class StudioSession(context: Context) {
                 track.id - 1,
                 track.reverbSend.coerceIn(0f, 1f),
             )
+            // Spec 014: track role drives the role-based buses / unmasking.
+            AudioEngineBridge.nativeSetTrackRole(
+                engineHandle,
+                track.id - 1,
+                track.role.ordinal,
+            )
         }
     }
 
@@ -683,6 +689,13 @@ class StudioSession(context: Context) {
                 limiter.ceilingDb,
                 limiter.releaseMs,
             )
+        }
+    }
+
+    /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
+    fun applyStylePreset(presetJson: String) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeApplyStylePreset(engineHandle, presetJson)
         }
     }
 

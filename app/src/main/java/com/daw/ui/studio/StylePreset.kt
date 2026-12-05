@@ -33,6 +33,7 @@ data class StyleUnmaskBand(
 )
 
 data class StyleSmartReverb(
+    val enabled: Boolean = true,
     val wetHpfFreqHz: Float = 500f,
     val wetLpfFreqHz: Float = 6000f,
     val preDelayMs: Float = 25f,
@@ -52,8 +53,11 @@ data class StylePreset(
     val author: String = "",
     val description: String = "",
     val createdAt: String = "",
+    val vocalDynamicEqEnabled: Boolean = true,
     val vocalDynamicEqBands: List<StyleBand> = emptyList(),
+    val unmaskingEnabled: Boolean = true,
     val unmaskingMode: String = "sidechain_dynamic",
+    val vocalFormants: List<Int> = emptyList(),
     val unmaskingBands: List<StyleUnmaskBand> = emptyList(),
     val smartReverb: StyleSmartReverb = StyleSmartReverb(),
 )
@@ -63,9 +67,12 @@ object StylePresetParser {
         if (json.optInt("schemaVersion", 0) != 4) return null
         val style = json.optJSONObject("style") ?: return null
         val vde = style.optJSONObject("vocalDynamicEq")
+        val vdeEnabled = vde?.optBoolean("enabled", true) ?: true
         val bands = parseBands(vde?.optJSONArray("bands"))
         val su = style.optJSONObject("synthUnmasking")
+        val suEnabled = su?.optBoolean("enabled", true) ?: true
         val mode = su?.optString("mode", "sidechain_dynamic") ?: "sidechain_dynamic"
+        val formants = parseFormants(su?.optJSONArray("vocalFormants"))
         val ubands = parseUnmaskBands(su?.optJSONArray("bands"))
         val sr = style.optJSONObject("smartReverb")
         val reverb = parseReverb(sr)
@@ -75,8 +82,11 @@ object StylePresetParser {
             author = json.optString("author", ""),
             description = json.optString("description", ""),
             createdAt = json.optString("createdAt", ""),
+            vocalDynamicEqEnabled = vdeEnabled,
             vocalDynamicEqBands = bands,
+            unmaskingEnabled = suEnabled,
             unmaskingMode = mode,
+            vocalFormants = formants,
             unmaskingBands = ubands,
             smartReverb = reverb,
         )
@@ -85,6 +95,7 @@ object StylePresetParser {
 
     fun validate(preset: StylePreset): Boolean {
         if (preset.presetName.isBlank()) return false
+        if (preset.unmaskingMode !in listOf("static_carve", "sidechain_dynamic")) return false
         for (b in preset.vocalDynamicEqBands) {
             if (b.frequencyHz !in 20f..20000f) return false
             if (b.q < 0.1f) return false
@@ -98,7 +109,18 @@ object StylePresetParser {
         if (r.wetHpfFreqHz !in 20f..20000f) return false
         if (r.wetLpfFreqHz !in 20f..20000f) return false
         if (r.preDelayMs !in 0f..100f) return false
+        if (r.duckRatio < 1f) return false
+        if (r.decayTime <= 0f) return false
         return true
+    }
+
+    private fun parseFormants(arr: JSONArray?): List<Int> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<Int>()
+        for (i in 0 until arr.length()) {
+            out.add(arr.optInt(i, 0))
+        }
+        return out
     }
 
     private fun parseBands(arr: JSONArray?): List<StyleBand> {
@@ -146,6 +168,7 @@ object StylePresetParser {
     private fun parseReverb(o: JSONObject?): StyleSmartReverb {
         if (o == null) return StyleSmartReverb()
         return StyleSmartReverb(
+            enabled = o.optBoolean("enabled", true),
             wetHpfFreqHz = o.optDouble("wetHpfFreqHz", 500.0).toFloat(),
             wetLpfFreqHz = o.optDouble("wetLpfFreqHz", 6000.0).toFloat(),
             preDelayMs = o.optDouble("preDelayMs", 25.0).toFloat(),

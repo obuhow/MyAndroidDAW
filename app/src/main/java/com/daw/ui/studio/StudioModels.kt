@@ -88,14 +88,10 @@ enum class TrackInput(val label: String) {
 }
 
 /** Role of a track in the mix (Spec 014). Drives the role-based buses and unmasking. */
-enum class TrackRole(val label: String) {
-    VOCAL("Vocal"),
-    SYNTH("Synth"),
-    BASS("Bass"),
-    DRUMS("Drums"),
-    GUITAR("Guitar"),
-    KEYS("Keys"),
-    OTHER("Other"),
+enum class TrackRole(val label: String, val nativeValue: Int) {
+    VOCAL("Vocal", 0),
+    KEYS("Keys", 5),
+    OTHER("Other", 6),
 }
 
 data class TimeSignatureUi(val numerator: Int, val denominator: Int) {

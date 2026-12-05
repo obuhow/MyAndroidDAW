@@ -650,7 +650,7 @@ class StudioSession(context: Context) {
             AudioEngineBridge.nativeSetTrackRole(
                 engineHandle,
                 track.id - 1,
-                track.role.ordinal,
+                track.role.nativeValue,
             )
         }
     }

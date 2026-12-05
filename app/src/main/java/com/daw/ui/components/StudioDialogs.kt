@@ -521,12 +521,12 @@ fun NumericInputDialog(
                 },
                 modifier = Modifier.testTag("${testTag}_ok"),
             ) {
-                Text("OK", style = StudioText.MonoSmall)
+                Text("Применить", style = StudioText.MonoSmall)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss, modifier = Modifier.testTag("${testTag}_cancel")) {
-                Text("Cancel", style = StudioText.MonoSmall)
+                Text("Отмена", style = StudioText.MonoSmall)
             }
         },
         modifier = Modifier.testTag(testTag),

@@ -17,15 +17,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.daw.ui.components.NumericInputDialog
 import com.daw.ui.components.StudioHorizontalFader
 import com.daw.ui.components.StudioInputMenu
 import com.daw.ui.components.StudioLevelMeter
@@ -143,6 +154,8 @@ private fun ChannelStrip(
     onMixEditEnd: () -> Unit,
     stylePresetApplied: Boolean = false,
 ) {
+    var numericDialog by remember { mutableStateOf<NumericDialogState?>(null) }
+
     Surface(
         color = StudioColors.Surface,
         modifier = Modifier
@@ -165,26 +178,57 @@ private fun ChannelStrip(
                 onSelected = onInputChange,
                 testTag = "mixer_input_${track.id}",
             )
-            // Spec 014: role selector (tap cycles through roles).
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(22.dp)
-                    .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
-                    .border(1.dp, StudioColors.Border, RoundedCornerShape(4.dp))
-                    .testTag("track_role_${track.id}")
-                    .clickable {
-                        val next = TrackRole.entries[(track.role.ordinal + 1) % TrackRole.entries.size]
-                        onRoleChange(next)
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(text = track.role.label, style = StudioText.MonoSmall, color = StudioColors.TextMuted)
+            // Spec 014: role selector (dropdown, two clicks).
+            var roleMenuExpanded by remember { mutableStateOf(false) }
+            Box {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(22.dp)
+                        .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
+                        .border(1.dp, StudioColors.Border, RoundedCornerShape(4.dp))
+                        .testTag("track_role_${track.id}")
+                        .clickable { roleMenuExpanded = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = track.role.label, style = StudioText.MonoSmall, color = StudioColors.TextMuted)
+                }
+                DropdownMenu(
+                    expanded = roleMenuExpanded,
+                    onDismissRequest = { roleMenuExpanded = false },
+                ) {
+                    TrackRole.entries.forEach { role ->
+                        DropdownMenuItem(
+                            text = { Text(role.label, style = StudioText.MonoSmall) },
+                            onClick = {
+                                onRoleChange(role)
+                                roleMenuExpanded = false
+                            },
+                            modifier = Modifier.testTag("track_role_option_${role.name.lowercase()}"),
+                        )
+                    }
+                }
             }
             Text(
                 text = "Pan ${"%.2f".format(track.pan)}",
                 style = StudioText.MonoSmall,
                 color = StudioColors.TextMuted,
+                modifier = Modifier
+                    .testTag("mixer_pan_value_${track.id}")
+                    .clickable {
+                        numericDialog = NumericDialogState(
+                            title = "Pan",
+                            initial = track.pan,
+                            min = -1f,
+                            max = 1f,
+                            decimals = 2,
+                            onCommit = { v ->
+                                onMixEditStart()
+                                onPanChange(v)
+                                onMixEditEnd()
+                            },
+                        )
+                    },
             )
             StudioHorizontalFader(
                 position = ((track.pan + 1f) / 2f).coerceIn(0f, 1f),
@@ -214,6 +258,22 @@ private fun ChannelStrip(
                 text = "Rev ${"%.0f".format(track.reverbSend * 100f)}%",
                 style = StudioText.MonoSmall,
                 color = StudioColors.TextMuted,
+                modifier = Modifier
+                    .testTag("mixer_rev_value_${track.id}")
+                    .clickable {
+                        numericDialog = NumericDialogState(
+                            title = "Reverb Send",
+                            initial = track.reverbSend,
+                            min = 0f,
+                            max = 1f,
+                            decimals = 2,
+                            onCommit = { v ->
+                                onMixEditStart()
+                                onReverbSendChange(v)
+                                onMixEditEnd()
+                            },
+                        )
+                    },
             )
             StudioHorizontalFader(
                 position = track.reverbSend.coerceIn(0f, 1f),
@@ -281,9 +341,40 @@ private fun ChannelStrip(
                 text = "%.1f dB".format(track.gainDb),
                 style = StudioText.Mono,
                 color = StudioColors.TextPrimary,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("mixer_gain_value_${track.id}")
+                    .clickable {
+                        numericDialog = NumericDialogState(
+                            title = "Gain",
+                            initial = track.gainDb,
+                            min = -60f,
+                            max = 12f,
+                            decimals = 1,
+                            onCommit = { v ->
+                                onMixEditStart()
+                                onGainChange(v)
+                                onMixEditEnd()
+                            },
+                        )
+                    },
             )
         }
+    }
+
+    numericDialog?.let { spec ->
+        NumericInputDialog(
+            title = spec.title,
+            initialValue = spec.initial,
+            minValue = spec.min,
+            maxValue = spec.max,
+            decimals = spec.decimals,
+            onCommit = { v ->
+                spec.onCommit(v)
+                numericDialog = null
+            },
+            onDismiss = { numericDialog = null },
+        )
     }
 }
 
@@ -325,6 +416,7 @@ private fun MasterSection(
     onMixEditStart: () -> Unit,
     onMixEditEnd: () -> Unit,
 ) {
+    var numericDialog by remember { mutableStateOf<NumericDialogState?>(null) }
     Surface(
         color = StudioColors.Surface,
         modifier = Modifier
@@ -460,6 +552,22 @@ private fun MasterSection(
                 text = "%.1f dB".format(gainDb),
                 style = StudioText.Mono,
                 color = StudioColors.TextPrimary,
+                modifier = Modifier
+                    .testTag("master_gain_value")
+                    .clickable {
+                        numericDialog = NumericDialogState(
+                            title = "Master Gain",
+                            initial = gainDb,
+                            min = -60f,
+                            max = 12f,
+                            decimals = 1,
+                            onCommit = { v ->
+                                onMixEditStart()
+                                onGainChange(v)
+                                onMixEditEnd()
+                            },
+                        )
+                    },
             )
             StudioToolButton(
                 label = "Export WAV",
@@ -467,6 +575,21 @@ private fun MasterSection(
                 onClick = onExportWav,
             )
         }
+    }
+
+    numericDialog?.let { spec ->
+        NumericInputDialog(
+            title = spec.title,
+            initialValue = spec.initial,
+            minValue = spec.min,
+            maxValue = spec.max,
+            decimals = spec.decimals,
+            onCommit = { v ->
+                spec.onCommit(v)
+                numericDialog = null
+            },
+            onDismiss = { numericDialog = null },
+        )
     }
 }
 
@@ -506,3 +629,12 @@ private fun GainReductionMeter(gainReductionDb: Float, modifier: Modifier = Modi
         )
     }
 }
+
+private data class NumericDialogState(
+    val title: String,
+    val initial: Float,
+    val min: Float,
+    val max: Float,
+    val decimals: Int,
+    val onCommit: (Float) -> Unit,
+)

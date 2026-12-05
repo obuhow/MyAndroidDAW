@@ -55,6 +55,7 @@ import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.MasterLimiterDialog
 import com.daw.ui.components.MasterReverbDialog
+import com.daw.ui.components.NumericInputDialog
 import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
@@ -119,6 +120,7 @@ fun StudioApp() {
     var selectedTab by remember { mutableStateOf(StudioTab.TIMELINE) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
     var bpmDialogOpen by remember { mutableStateOf(false) }
+    var numericDialog by remember { mutableStateOf<NumericDialogSpec?>(null) }
     var jumpDialogOpen by remember { mutableStateOf(false) }
     var bringIntoViewRequest by remember { mutableStateOf<BringFrameIntoViewRequest?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
@@ -774,10 +776,18 @@ fun StudioApp() {
                     }
                 },
                 onBpmClick = {
-                    // The tempo dialog is one continuous gesture: the snapshot is taken
-                    // when it opens and becomes an undo step when it closes.
-                    pendingTempoSnapshot = currentSnapshot()
-                    bpmDialogOpen = true
+                    numericDialog = NumericDialogSpec(
+                        title = "BPM",
+                        initial = session.bpm.toFloat(),
+                        min = 20f,
+                        max = 300f,
+                        decimals = 1,
+                        onCommit = { v ->
+                            pushUndoStep()
+                            session.updateBpm(v.toDouble())
+                            persistProject()
+                        },
+                    )
                 },
                 onPositionClick = { jumpDialogOpen = true },
                 onMetronomeToggle = { session.updateMetronomeEnabled(it) },
@@ -1072,6 +1082,10 @@ fun StudioApp() {
                     appliedStylePreset?.unmaskingBands ?: emptyList()
                 } else emptyList(),
                 unmaskReductions = emptyList(),
+                formantFreqs = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                    appliedStylePreset?.vocalFormants ?: emptyList()
+                } else emptyList(),
+                transportActive = snapshot.transportActive,
             )
         }
     }
@@ -1175,6 +1189,21 @@ fun StudioApp() {
                 }
             },
             modifier = Modifier.testTag("style_dialog"),
+        )
+    }
+
+    numericDialog?.let { spec ->
+        NumericInputDialog(
+            title = spec.title,
+            initialValue = spec.initial,
+            minValue = spec.min,
+            maxValue = spec.max,
+            decimals = spec.decimals,
+            onCommit = { v ->
+                spec.onCommit(v)
+                numericDialog = null
+            },
+            onDismiss = { numericDialog = null },
         )
     }
 
@@ -1379,3 +1408,12 @@ private fun TrackInput.toInputSource(): InputSource = when (this) {
     TrackInput.IN_2 -> InputSource.MONO_IN_2
     TrackInput.STEREO -> InputSource.STEREO_IN_1_2
 }
+
+private data class NumericDialogSpec(
+    val title: String,
+    val initial: Float,
+    val min: Float,
+    val max: Float,
+    val decimals: Int,
+    val onCommit: (Float) -> Unit,
+)

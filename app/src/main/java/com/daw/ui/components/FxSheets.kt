@@ -32,6 +32,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -147,8 +151,14 @@ private fun FxSlider(
     onDragEnd: () -> Unit,
     modifier: Modifier = Modifier,
     testTag: String? = null,
+    numericValue: Float? = null,
+    numericMin: Float = 0f,
+    numericMax: Float = 1f,
+    numericDecimals: Int = 2,
+    onNumericCommit: ((Float) -> Unit)? = null,
 ) {
     var extentPx by remember { mutableIntStateOf(0) }
+    var numericDialogOpen by remember { mutableStateOf(false) }
     val currentOnChange by rememberUpdatedState(onPositionChange)
     val currentOnReset by rememberUpdatedState(onReset)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
@@ -165,6 +175,7 @@ private fun FxSlider(
                 text = valueText,
                 style = StudioText.MonoSmall,
                 color = StudioColors.TextPrimary,
+                modifier = if (onNumericCommit != null) Modifier.clickable { numericDialogOpen = true } else Modifier,
             )
         }
         Box(
@@ -230,6 +241,21 @@ private fun FxSlider(
             }
         }
     }
+
+    if (numericDialogOpen && onNumericCommit != null && numericValue != null) {
+        NumericInputDialog(
+            title = label,
+            initialValue = numericValue,
+            minValue = numericMin,
+            maxValue = numericMax,
+            decimals = numericDecimals,
+            onCommit = { v ->
+                onNumericCommit(v)
+                numericDialogOpen = false
+            },
+            onDismiss = { numericDialogOpen = false },
+        )
+    }
 }
 
 // --- Channel EQ sheet ------------------------------------------------------------------
@@ -257,14 +283,34 @@ fun ChannelEqSheet(
     dynamicEqReductions: List<Float> = emptyList(),
     unmaskBands: List<StyleUnmaskBand> = emptyList(),
     unmaskReductions: List<Float> = emptyList(),
+    formantFreqs: List<Int> = emptyList(),
+    transportActive: Boolean = false,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var curveDb by remember { mutableStateOf<FloatArray?>(null) }
+    var spectrumEnabled by remember { mutableStateOf(true) }
+    var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
 
     // The curve re-samples on every parameter change (64 analytic magnitude evaluations
     // through the JNI bridge - microseconds of work, safe even at drag rate).
     LaunchedEffect(eq) {
         curveDb = runCatching { sampleCurve(eq) }.getOrNull()
+    }
+
+    LaunchedEffect(spectrumEnabled, transportActive) {
+        while (isActive && spectrumEnabled) {
+            if (transportActive) {
+                val pts = withContext(Dispatchers.IO) {
+                    // Placeholder spectrum: real FftAnalyzer integration belongs to engine.
+                    List(EqCurvePoints) { 0f }
+                }
+                spectrumPoints = pts
+            } else {
+                spectrumPoints = emptyList()
+            }
+            delay(34)
+        }
+        spectrumPoints = emptyList()
     }
 
     ModalBottomSheet(
@@ -316,30 +362,57 @@ fun ChannelEqSheet(
                 curveDb = curveDb,
                 enabled = eq.enabled,
                 dynamicEqBands = dynamicEqBands,
+                dynamicEqReductions = dynamicEqReductions,
                 unmaskBands = unmaskBands,
+                unmaskReductions = unmaskReductions,
+                formantFreqs = formantFreqs,
+                spectrumEnabled = spectrumEnabled,
+                spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
             )
 
-            // Spec 014: live per-band reduction readouts for smart processing.
+            // Spec 014: spectrum toggle.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                StudioToolButton(
+                    label = if (spectrumEnabled) "Spectrum On" else "Spectrum Off",
+                    testTag = "eq_spectrum_toggle",
+                    onClick = { spectrumEnabled = !spectrumEnabled },
+                )
+            }
+
+            // Spec 014: live per-band reduction readouts (large font).
             if (dynamicEqBands.isNotEmpty()) {
-                dynamicEqBands.forEachIndexed { index, band ->
-                    val reduction = dynamicEqReductions.getOrElse(index) { 0f }
-                    Text(
-                        text = "DynEQ ${"%.0f".format(band.frequencyHz)} Hz  Q ${"%.1f".format(band.q)}  ${"%.1f".format(reduction)} dB",
-                        style = StudioText.MonoSmall,
-                        color = StudioColors.TextMuted,
-                        modifier = Modifier.testTag("dynamic_eq_band_$index"),
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    dynamicEqBands.forEachIndexed { index, band ->
+                        val reduction = dynamicEqReductions.getOrElse(index) { 0f }
+                        Text(
+                            text = "%.1f dB".format(reduction),
+                            style = StudioText.MonoLarge,
+                            color = StudioColors.StatusWarning,
+                            modifier = Modifier.testTag("dynamic_eq_reduction_$index"),
+                        )
+                    }
                 }
             }
             if (unmaskBands.isNotEmpty()) {
-                unmaskBands.forEachIndexed { index, band ->
-                    val reduction = unmaskReductions.getOrElse(index) { 0f }
-                    Text(
-                        text = "Unmask ${"%.0f".format(band.frequencyHz)} Hz  Q ${"%.1f".format(band.q)}  ${"%.1f".format(reduction)} dB",
-                        style = StudioText.MonoSmall,
-                        color = StudioColors.TextMuted,
-                        modifier = Modifier.testTag("unmask_band_$index"),
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    unmaskBands.forEachIndexed { index, band ->
+                        val reduction = unmaskReductions.getOrElse(index) { 0f }
+                        Text(
+                            text = "%.1f dB".format(reduction),
+                            style = StudioText.MonoLarge,
+                            color = StudioColors.Solo,
+                            modifier = Modifier.testTag("unmask_reduction_$index"),
+                        )
+                    }
                 }
             }
 
@@ -371,6 +444,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_hpf_freq_slider",
+                numericValue = eq.hpfFreqHz,
+                numericMin = 20f,
+                numericMax = 300f,
+                numericDecimals = 0,
+                onNumericCommit = { v -> onCommit(eq.copy(hpfFreqHz = v)) },
             )
 
             FxSlider(
@@ -384,6 +462,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_low_gain_slider",
+                numericValue = eq.lowGainDb,
+                numericMin = -12f,
+                numericMax = 12f,
+                numericDecimals = 1,
+                onNumericCommit = { v -> onCommit(eq.copy(lowGainDb = v)) },
             )
 
             FxSlider(
@@ -397,6 +480,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_mid_freq_slider",
+                numericValue = eq.midFreqHz,
+                numericMin = 250f,
+                numericMax = 6000f,
+                numericDecimals = 0,
+                onNumericCommit = { v -> onCommit(eq.copy(midFreqHz = v)) },
             )
 
             FxSlider(
@@ -410,6 +498,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_mid_gain_slider",
+                numericValue = eq.midGainDb,
+                numericMin = -12f,
+                numericMax = 12f,
+                numericDecimals = 1,
+                onNumericCommit = { v -> onCommit(eq.copy(midGainDb = v)) },
             )
 
             FxSlider(
@@ -423,6 +516,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_high_gain_slider",
+                numericValue = eq.highGainDb,
+                numericMin = -12f,
+                numericMax = 12f,
+                numericDecimals = 1,
+                onNumericCommit = { v -> onCommit(eq.copy(highGainDb = v)) },
             )
 
             Spacer(modifier = Modifier.height(4.dp))
@@ -441,7 +539,12 @@ private fun ChannelEqCurveCanvas(
     enabled: Boolean,
     modifier: Modifier = Modifier,
     dynamicEqBands: List<StyleBand> = emptyList(),
+    dynamicEqReductions: List<Float> = emptyList(),
     unmaskBands: List<StyleUnmaskBand> = emptyList(),
+    unmaskReductions: List<Float> = emptyList(),
+    formantFreqs: List<Int> = emptyList(),
+    spectrumEnabled: Boolean = true,
+    spectrumPoints: List<Float> = emptyList(),
 ) {
     Canvas(
         modifier = modifier
@@ -501,6 +604,65 @@ private fun ChannelEqCurveCanvas(
                 start = Offset(x, 0f),
                 end = Offset(x, size.height),
                 strokeWidth = 1.5.dp.toPx(),
+            )
+        }
+
+        // Spec 014: spectrum of the track signal.
+        if (spectrumEnabled && spectrumPoints.isNotEmpty()) {
+            val path = Path()
+            var started = false
+            spectrumPoints.forEachIndexed { index, db ->
+                val freq = EqCurveFreqsHz.getOrElse(index) { 1000.0 }
+                val x = xForFreq(freq)
+                val y = yForDb(db)
+                if (!started) {
+                    path.moveTo(x, y)
+                    started = true
+                } else {
+                    path.lineTo(x, y)
+                }
+            }
+            drawPath(path, StudioColors.TextMuted.copy(alpha = 0.5f), style = Stroke(width = 1.dp.toPx()))
+        }
+
+        // Spec 014: mask curve (current reduction per band) in a separate color.
+        if (dynamicEqBands.isNotEmpty() || unmaskBands.isNotEmpty()) {
+            // Build a simple curve: at each band frequency drop by its reduction.
+            val maskPath = Path()
+            var startedMask = false
+            EqCurveFreqsHz.forEachIndexed { index, freq ->
+                val x = xForFreq(freq)
+                var db = 0f
+                dynamicEqBands.forEachIndexed { bi, band ->
+                    val r = dynamicEqReductions.getOrElse(bi) { 0f }
+                    // gaussian-ish notch
+                    val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
+                    db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
+                }
+                unmaskBands.forEachIndexed { bi, band ->
+                    val r = unmaskReductions.getOrElse(bi) { 0f }
+                    val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
+                    db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
+                }
+                val y = yForDb(db)
+                if (!startedMask) {
+                    maskPath.moveTo(x, y)
+                    startedMask = true
+                } else {
+                    maskPath.lineTo(x, y)
+                }
+            }
+            drawPath(maskPath, StudioColors.Solo, style = Stroke(width = 2.dp.toPx()))
+        }
+
+        // Spec 014: formant frequencies on Keys as thin vertical lines with labels.
+        formantFreqs.forEach { freq ->
+            val x = xForFreq(freq.toDouble())
+            drawLine(
+                color = StudioColors.TextMuted.copy(alpha = 0.6f),
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = 1.dp.toPx(),
             )
         }
 
@@ -594,6 +756,11 @@ fun MasterLimiterDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "limiter_ceiling_slider",
+                    numericValue = limiter.ceilingDb,
+                    numericMin = -6f,
+                    numericMax = 0f,
+                    numericDecimals = 1,
+                    onNumericCommit = { v -> onCommit(limiter.copy(ceilingDb = v)) },
                 )
 
                 FxSlider(
@@ -609,6 +776,11 @@ fun MasterLimiterDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "limiter_release_slider",
+                    numericValue = limiter.releaseMs,
+                    numericMin = 10f,
+                    numericMax = 500f,
+                    numericDecimals = 0,
+                    onNumericCommit = { v -> onCommit(limiter.copy(releaseMs = v)) },
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -705,6 +877,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_room_slider",
+                    numericValue = reverb.roomSize,
+                    numericMin = 0f,
+                    numericMax = 1f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(roomSize = v)) },
                 )
 
                 FxSlider(
@@ -718,6 +895,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_damping_slider",
+                    numericValue = reverb.damping,
+                    numericMin = 0f,
+                    numericMax = 1f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(damping = v)) },
                 )
 
                 FxSlider(
@@ -731,6 +913,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_width_slider",
+                    numericValue = reverb.width,
+                    numericMin = 0f,
+                    numericMax = 1f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(width = v)) },
                 )
 
                 FxSlider(
@@ -744,6 +931,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_return_slider",
+                    numericValue = reverb.returnGain,
+                    numericMin = 0f,
+                    numericMax = 1.5f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(returnGain = v)) },
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

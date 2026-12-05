@@ -290,6 +290,9 @@ fun ChannelEqSheet(
     reductionUpdateBlocks: Long = 0L,
     stylePresetName: String? = null,
     unmaskingMode: String = "sidechain_dynamic",
+    /** Solo state of the track; the button is shown when [onToggleSolo] is set. */
+    trackSolo: Boolean = false,
+    onToggleSolo: (() -> Unit)? = null,
     /** Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). */
     styleIntensity: Float = 1f,
     onStyleIntensityChange: ((Float) -> Unit)? = null,
@@ -382,6 +385,14 @@ fun ChannelEqSheet(
                     testTag = "eq_enabled_toggle",
                     onCheckedChange = { onCommit(eq.copy(enabled = !eq.enabled)) },
                 )
+                if (onToggleSolo != null) {
+                    FxToggle(
+                        label = "Solo",
+                        checked = trackSolo,
+                        testTag = "eq_solo_toggle",
+                        onCheckedChange = onToggleSolo,
+                    )
+                }
                 StudioToolButton(
                     label = "Reset",
                     testTag = "eq_reset",

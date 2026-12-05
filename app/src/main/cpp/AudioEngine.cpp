@@ -1451,7 +1451,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 params.muted = trackMuted_[track].load(std::memory_order_relaxed);
                 params.solo = trackSolo_[track].load(std::memory_order_relaxed);
 
-                if (trackIsAudible(params, anySolo) && params.gain > 0.0F) {
+                const bool audible = trackIsAudible(params, anySolo);
+                if (audible && params.gain > 0.0F) {
                     const auto [panLeft, panRight] = panGains(params.pan);
                     float trackPeak = peaks[track];
                     // The scratch buffer is always stereo-interleaved (mono clips were
@@ -1464,6 +1465,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                     }
                     peaks[track] = trackPeak;
                 }
+
+                // The global solo state is known on the audio thread, but a soloed track
+                // without an overlapping clip is absent from this block's span. Normalise
+                // solo into mute so SignalPath still silences every other track then.
+                params.muted = !audible;
+                params.solo = false;
 
                 // Spec 014: hand the track to SignalPath (EQ, role, reverb send). The
                 // scratch buffer is always stereo-interleaved.

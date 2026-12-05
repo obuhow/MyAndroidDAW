@@ -102,6 +102,13 @@ class SignalPath {
     std::array<TrackBufferView, kMaxTracks> views_{};
     std::array<TrackMixParams, kMaxTracks> mixParams_{};
 
+    // Spec 014: mute/solo gate. The target is computed once per block and approached
+    // sample by sample, so switching solo or mute never steps the waveform.
+    std::array<float, kMaxTracks> trackGateGain_{};
+    std::array<bool, kMaxTracks> trackGatePresent_{};
+    float gateRampStep_ = 1.0f;
+    bool gatePrimed_ = false;
+
     float lastMasterGainReductionDb_ = 0.0f;
     float lastUnmaskReductionDb_ = 0.0f;
     std::array<float, DynamicBiquadEQ::kMaxBands> lastDynamicReductionDb_{};

@@ -1149,6 +1149,12 @@ fun StudioApp() {
                 reductionUpdateBlocks = snapshot.reductionUpdateBlocks,
                 stylePresetName = appliedStylePresetName,
                 unmaskingMode = appliedStylePreset?.unmaskingMode ?: "sidechain_dynamic",
+                trackSolo = eqTrack.solo,
+                onToggleSolo = {
+                    pushUndoStep()
+                    updateTrack(trackId) { it.copy(solo = !it.solo) }
+                    persistProject()
+                },
                 styleIntensity = session.styleIntensity,
                 onStyleIntensityChange = { session.updateStyleIntensity(it) },
                 spectrumReader = {

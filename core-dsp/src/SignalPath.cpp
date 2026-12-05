@@ -45,6 +45,14 @@ void SignalPath::prepare(double sampleRate) {
     sendBuffer_.assign(2 * kMaxFrames, 0.0f);
     vocalKey_.assign(2 * kMaxFrames, 0.0f);
 
+    // 10 ms linear gate: long enough to hide a solo/mute step, short enough to feel
+    // immediate. The step is per sample and is recomputed only on prepare().
+    const double safeRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+    gateRampStep_ = static_cast<float>(1.0 / (0.010 * safeRate));
+    trackGateGain_.fill(1.0f);
+    trackGatePresent_.fill(false);
+    gatePrimed_ = false;
+
     prepared_ = true;
 }
 
@@ -56,6 +64,11 @@ void SignalPath::reset() noexcept {
     for (auto &eq : vocalEq_) {
         eq.reset();
     }
+    // The next block snaps the gates to their targets instead of fading from stale
+    // state left by the previous transport run.
+    trackGateGain_.fill(1.0f);
+    trackGatePresent_.fill(false);
+    gatePrimed_ = false;
 }
 
 void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outStereo,
@@ -85,7 +98,16 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     lastUnmaskReductionDbPerBand_.fill(0.0f);
     bool hasVocal = false;
 
+    bool anySolo = false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (tracks[i].mix.solo) {
+            anySolo = true;
+            break;
+        }
+    }
+
     // Copy raw track data into scratch, apply DynamicBiquadEQ (vocals) and ChannelEq.
+    std::array<bool, kMaxTracks> presentNow{};
     for (std::size_t i = 0; i < n; ++i) {
         const auto &t = tracks[i];
         std::uint32_t ch = t.channels;
@@ -143,11 +165,42 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
 
+        // Mute/solo gate, smoothed sample by sample. A track that just (re)appeared in
+        // the block snaps to its target instead of fading in: a muted clip must not
+        // leak its attack through a stale gate state.
+        const bool audible = anySolo ? t.mix.solo : !t.mix.muted;
+        const float gateTarget = audible ? 1.0f : 0.0f;
+        if (!gatePrimed_ || !trackGatePresent_[i]) {
+            trackGateGain_[i] = gateTarget;
+        }
+        float gate = trackGateGain_[i];
+        if (gate != gateTarget) {
+            for (std::size_t f = 0; f < numFrames; ++f) {
+                gate += std::clamp(gateTarget - gate, -gateRampStep_, gateRampStep_);
+                if (ch == 1) {
+                    scratch[f] *= gate;
+                } else {
+                    scratch[2 * f] *= gate;
+                    scratch[2 * f + 1] *= gate;
+                }
+            }
+            trackGateGain_[i] = gate;
+        } else if (gate != 1.0f) {
+            const std::size_t count = (ch == 1) ? numFrames : numFrames * 2;
+            for (std::size_t f = 0; f < count; ++f) {
+                scratch[f] *= gate;
+            }
+        }
+        presentNow[i] = true;
+
         views_[i].data = scratch.data();
         views_[i].channels = ch;
         views_[i].numFrames = numFrames;
 
+        // The gate above already applied mute/solo; keep Mixer from hard-gating it again.
         mixParams_[i] = t.mix;
+        mixParams_[i].muted = false;
+        mixParams_[i].solo = false;
 
         // dry tap vocal (before dynamic eq / channel eq): raw src.
         if (t.role == TrackRole::Vocal && src != nullptr) {
@@ -165,6 +218,8 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
     }
+    trackGatePresent_ = presentNow;
+    gatePrimed_ = true;
 
     // Unmasking: target keys (and synth for compat).
     float unmaskReduction = 0.0f;
@@ -260,14 +315,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     }
     const bool reverbBusActive = reverbActive && anySend;
 
-    bool anySolo = false;
-    for (std::size_t i = 0; i < n; ++i) {
-        if (tracks[i].mix.solo) {
-            anySolo = true;
-            break;
-        }
-    }
-
     if (reverbBusActive) {
         if (smartMode) {
             smartReverb_.setParams(reverbParams);
@@ -279,9 +326,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             const auto &t = tracks[i];
             const auto &v = views_[i];
             if (v.data == nullptr)
-                continue;
-            const bool active = anySolo ? t.mix.solo : !t.mix.muted;
-            if (!active)
                 continue;
             const float trackGain =
                 (t.mix.gain >= 0.0f && std::isfinite(t.mix.gain)) ? t.mix.gain : 0.0f;

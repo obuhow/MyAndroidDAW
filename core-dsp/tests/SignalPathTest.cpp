@@ -291,3 +291,41 @@ TEST(SignalPathTest, ChunkedProcessingSustainsReductionsAcrossBlocks) {
     EXPECT_LT(minDynamic, -1.0f);
     EXPECT_LT(minUnmask, -1.0f);
 }
+
+// Spec 014: switching Solo must not step the waveform. The non-soloed track fades out
+// over the block instead of disappearing on the first sample; after the 10 ms ramp the
+// steady state is exactly the soloed track.
+TEST(SignalPathTest, SoloTransitionIsRamped) {
+    constexpr std::size_t n = 1024;
+    dsp::SignalPath sp;
+    sp.prepare(48000.0);
+
+    std::vector<float> a(n, 0.5f);
+    std::vector<float> b(n, 0.5f);
+    std::vector<dsp::SignalPathTrack> tracks(2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        tracks[i].channels = 1;
+        tracks[i].numFrames = n;
+        tracks[i].mix.gain = 1.0f;
+    }
+    tracks[0].data = a.data();
+    tracks[1].data = b.data();
+
+    std::vector<float> out(n * 2, 0.0f);
+    dsp::MasterLimiterParams lp{};
+    dsp::SmartReverbParams rp{};
+    rp.enabled = false;
+
+    sp.process(tracks, out.data(), n, 1.0f, lp, rp);
+    const float bothTracks = out[0];
+    ASSERT_NEAR(bothTracks, 0.70711f, 1e-3f);
+
+    tracks[0].mix.solo = true;
+    sp.process(tracks, out.data(), n, 1.0f, lp, rp);
+
+    // Not an instantaneous step: the first sample keeps most of the other track.
+    EXPECT_LT(out[0], bothTracks);
+    EXPECT_GT(out[0], bothTracks * 0.9f);
+    // 10 ms at 48 kHz = 480 frames; afterwards only the soloed track remains.
+    EXPECT_NEAR(out[2 * 600], 0.35355f, 1e-3f);
+}

@@ -200,9 +200,7 @@ TEST(WavImporterTest, BadHeaderReturnsError) {
 
 TEST(WavImporterTest, EmptyFileReturnsBadHeader) {
     TemporaryPath src(".wav");
-    {
-        std::ofstream out(src.path(), std::ios::binary);
-    }
+    { std::ofstream out(src.path(), std::ios::binary); }
     TemporaryPath dst(".wav");
     const auto result = dsp::importAndNormalize(src.path(), dst.path(), 48000);
     EXPECT_FALSE(result.ok);

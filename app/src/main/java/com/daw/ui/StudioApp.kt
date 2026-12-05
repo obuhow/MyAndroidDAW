@@ -899,6 +899,7 @@ fun StudioApp() {
                         onOpenMasterReverb = { reverbDialogOpen = true },
                         onOpenStyle = { styleDialogOpen = true },
                         stylePresetApplied = appliedStylePreset != null,
+                        activeStylePresetName = appliedStylePresetName,
                         onMixEditStart = { pushUndoStep() },
                         onMixEditEnd = { persistProject() },
                         onTrackInputChange = { trackId, input ->
@@ -1086,6 +1087,25 @@ fun StudioApp() {
                     appliedStylePreset?.vocalFormants ?: emptyList()
                 } else emptyList(),
                 transportActive = snapshot.transportActive,
+                stylePresetName = appliedStylePresetName,
+                unmaskingMode = appliedStylePreset?.unmaskingMode ?: "sidechain_dynamic",
+                spectrumReader = {
+                    val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
+                    val buf = FloatArray(8192)
+                    val read = session.readSpectrumSamples(buf)
+                    if (read <= 0) emptyList() else {
+                        val samples = buf.copyOf(read)
+                        val spec = session.computeSpectrum(samples, sr) ?: FloatArray(0)
+                        // transform spectrum bins to 64 curve points
+                        com.daw.ui.components.spectrumBinsToCurvePoints(spec, sr, 4096)
+                    }
+                },
+                dynamicReductionReader = {
+                    session.styleDynamicReductions().take((appliedStylePreset?.vocalDynamicEqBands?.size ?: 0))
+                },
+                unmaskReductionReader = {
+                    session.styleUnmaskReductions().take((appliedStylePreset?.unmaskingBands?.size ?: 0))
+                },
             )
         }
     }
@@ -1098,6 +1118,7 @@ fun StudioApp() {
             onEditEnd = { persistProject() },
             onCommit = { commitMasterLimiter(it) },
             onDismiss = { limiterDialogOpen = false },
+            stylePresetName = appliedStylePresetName,
         )
     }
 
@@ -1109,6 +1130,7 @@ fun StudioApp() {
             onEditEnd = { persistProject() },
             onCommit = { commitMasterReverb(it) },
             onDismiss = { reverbDialogOpen = false },
+            stylePresetName = appliedStylePresetName,
         )
     }
 
@@ -1180,6 +1202,12 @@ fun StudioApp() {
                                 if (preset.description.isNotBlank()) {
                                     androidx.compose.material3.Text(
                                         text = preset.description,
+                                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                preset.processingLines().forEach { line ->
+                                    androidx.compose.material3.Text(
+                                        text = line,
                                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                     )
                                 }

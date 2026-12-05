@@ -94,6 +94,20 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Spec 014: track role + style preset application (control thread only).
     void setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept;
     void applyStylePreset(const std::string &presetJson) noexcept;
+    void setStyleDynamicEq(bool enabled, const dsp::DynamicBandConfig *bands,
+                           std::size_t count) noexcept;
+    void setStyleUnmasking(std::int32_t mode, const dsp::StaticCarveBand *staticBands,
+                           std::size_t staticCount, const dsp::SidechainBandConfig *sideBands,
+                           std::size_t sideCount) noexcept;
+    void setStyleSmartReverb(bool enabled, float wetHpfFreqHz, float wetLpfFreqHz, float preDelayMs,
+                             float duckThresholdDb, float duckRatio, float duckAttackMs,
+                             float duckReleaseMs, float decayTime, float damping, float wetGainDb,
+                             float dryGainDb) noexcept;
+    [[nodiscard]] std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
+    styleDynamicReductions() const noexcept;
+    [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>
+    styleUnmaskReductions() const noexcept;
+    [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
     [[nodiscard]] float unmaskReductionDb() const noexcept;
     [[nodiscard]] float masterGainReductionDb() const noexcept;
     // Requests a filter/limiter state reset on the next audio block (lock-free; used
@@ -356,6 +370,34 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackRole_{};
     std::atomic<float> unmaskReductionDb_{0.0F};
     std::string lastStylePresetJson_;
+
+    std::atomic<bool> styleDynamicEqEnabled_{false};
+    std::array<dsp::DynamicBandConfig, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicEqBands_{};
+    std::atomic<std::size_t> styleDynamicEqBandCount_{0};
+
+    std::atomic<std::int32_t> styleUnmaskMode_{0};
+    std::array<dsp::StaticCarveBand, dsp::SidechainUnmasker::kMaxBands> styleStaticCarveBands_{};
+    std::atomic<std::size_t> styleStaticCarveBandCount_{0};
+    std::array<dsp::SidechainBandConfig, dsp::SidechainUnmasker::kMaxBands> styleUnmaskBands_{};
+    std::atomic<std::size_t> styleUnmaskBandCount_{0};
+
+    std::atomic<bool> styleSmartReverbEnabled_{false};
+    std::atomic<float> styleWetHpfFreqHz_{500.0F};
+    std::atomic<float> styleWetLpfFreqHz_{6000.0F};
+    std::atomic<float> stylePreDelayMs_{25.0F};
+    std::atomic<float> styleDuckThresholdDb_{-20.0F};
+    std::atomic<float> styleDuckRatio_{3.0F};
+    std::atomic<float> styleDuckAttackMs_{5.0F};
+    std::atomic<float> styleDuckReleaseMs_{150.0F};
+    std::atomic<float> styleDecayTime_{1.8F};
+    std::atomic<float> styleDamping_{0.3F};
+    std::atomic<float> styleWetGainDb_{-12.0F};
+    std::atomic<float> styleDryGainDb_{0.0F};
+
+    std::array<std::atomic<float>, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
+    std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
+
+    dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
     dsp::SignalPath signalPath_{};
 

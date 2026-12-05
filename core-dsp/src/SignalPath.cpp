@@ -76,6 +76,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     const std::size_t n = std::min(nTracks, kMaxTracks);
 
     std::fill(vocalKey_.begin(), vocalKey_.begin() + 2 * numFrames, 0.0f);
+    lastUnmaskReductionDb_ = 0.0f;
+    lastDynamicReductionDb_.fill(0.0f);
+    lastUnmaskReductionDbPerBand_.fill(0.0f);
     bool hasVocal = false;
 
     // Copy raw track data into scratch, apply DynamicBiquadEQ (vocals) and ChannelEq.
@@ -108,6 +111,13 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 vocalEq_[i].processMonoInPlace(scratch.data(), numFrames);
             } else {
                 vocalEq_[i].processStereoInPlace(scratch.data(), numFrames);
+            }
+            for (std::size_t b = 0; b < t.dynamicEqBandCount && b < DynamicBiquadEQ::kMaxBands;
+                 ++b) {
+                const float r = vocalEq_[i].lastBandReductionDb(b);
+                if (r < lastDynamicReductionDb_[b]) {
+                    lastDynamicReductionDb_[b] = r;
+                }
             }
         }
 
@@ -155,7 +165,13 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
 
         // configure bands
-        if (t.unmaskBandCount > 0) {
+        if (t.unmaskMode == UnmaskingMode::StaticCarve && t.staticCarveBandCount > 0) {
+            unmasker_.setMode(UnmaskingMode::StaticCarve);
+            unmasker_.setStaticBands(t.staticCarveBands, t.staticCarveBandCount);
+        } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && t.unmaskBandCount > 0) {
+            unmasker_.setMode(UnmaskingMode::SidechainDynamic);
+            unmasker_.setSidechainBands(t.unmaskBands, t.unmaskBandCount);
+        } else if (t.unmaskBandCount > 0) {
             unmasker_.setMode(UnmaskingMode::SidechainDynamic);
             unmasker_.setSidechainBands(t.unmaskBands, t.unmaskBandCount);
         } else if (t.staticCarveBandCount > 0) {
@@ -184,7 +200,18 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             unmasker_.processStereoInPlace(keyPtr, trackScratch_[i].data(), numFrames);
         }
 
-        if (t.unmaskBandCount > 0 && t.unmaskBandCount <= SidechainUnmasker::kMaxBands) {
+        if (unmasker_.mode() == UnmaskingMode::SidechainDynamic && t.unmaskBandCount > 0) {
+            for (std::size_t b = 0; b < t.unmaskBandCount && b < SidechainUnmasker::kMaxBands;
+                 ++b) {
+                const float r = unmasker_.lastBandReductionDb(b);
+                if (r < lastUnmaskReductionDbPerBand_[b]) {
+                    lastUnmaskReductionDbPerBand_[b] = r;
+                }
+                if (r < unmaskReduction) {
+                    unmaskReduction = r;
+                }
+            }
+        } else if (t.unmaskBandCount > 0 && t.unmaskBandCount <= SidechainUnmasker::kMaxBands) {
             float r = unmasker_.lastBandReductionDb(0);
             if (r < unmaskReduction) {
                 unmaskReduction = r;
@@ -283,3 +310,16 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 }
 
 } // namespace dsp
+float dsp::SignalPath::lastDynamicBandReductionDb(std::size_t band) const noexcept {
+    if (band >= DynamicBiquadEQ::kMaxBands) {
+        return 0.0f;
+    }
+    return lastDynamicReductionDb_[band];
+}
+
+float dsp::SignalPath::lastUnmaskBandReductionDb(std::size_t band) const noexcept {
+    if (band >= SidechainUnmasker::kMaxBands) {
+        return 0.0f;
+    }
+    return lastUnmaskReductionDbPerBand_[band];
+}

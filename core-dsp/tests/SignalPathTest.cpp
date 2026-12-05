@@ -100,3 +100,56 @@ TEST(SignalPathTest, ZeroReverbSendGivesZeroWetOutput) {
         EXPECT_FLOAT_EQ(out[i], 0.0f);
     }
 }
+TEST(SignalPathTest, AttenuationNonZeroForSineAboveThreshold) {
+    const std::size_t n = 4096;
+    std::vector<float> sine(n * 2, 0.0f);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float v = std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+        sine[2 * i] = v;
+        sine[2 * i + 1] = v;
+    }
+
+    dsp::SignalPath sp;
+    sp.prepare(48000.0);
+
+    std::vector<dsp::SignalPathTrack> tracks(2);
+    // Vocal: dynamic EQ band at 200 Hz.
+    tracks[0].data = sine.data();
+    tracks[0].channels = 2;
+    tracks[0].numFrames = n;
+    tracks[0].mix.gain = 1.0f;
+    tracks[0].mix.pan = 0.0f;
+    tracks[0].role = dsp::TrackRole::Vocal;
+    tracks[0].dynamicEqBandCount = 1;
+    tracks[0].dynamicEqBands[0].frequencyHz = 200.0f;
+    tracks[0].dynamicEqBands[0].q = 2.0f;
+    tracks[0].dynamicEqBands[0].thresholdDb = -20.0f;
+    tracks[0].dynamicEqBands[0].ratio = 3.0f;
+    tracks[0].dynamicEqBands[0].depthDb = -6.0f;
+    tracks[0].dynamicEqBands[0].isActive = true;
+
+    // Keys: sidechain unmasking band at 200 Hz.
+    tracks[1].data = sine.data();
+    tracks[1].channels = 2;
+    tracks[1].numFrames = n;
+    tracks[1].mix.gain = 1.0f;
+    tracks[1].mix.pan = 0.0f;
+    tracks[1].role = dsp::TrackRole::Keys;
+    tracks[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    tracks[1].unmaskBandCount = 1;
+    tracks[1].unmaskBands[0].frequencyHz = 200.0f;
+    tracks[1].unmaskBands[0].q = 3.0f;
+    tracks[1].unmaskBands[0].thresholdDb = -20.0f;
+    tracks[1].unmaskBands[0].ratio = 3.0f;
+    tracks[1].unmaskBands[0].maxReductionDb = -6.0f;
+    tracks[1].unmaskBands[0].isActive = true;
+
+    std::vector<float> out(n * 2, 0.0f);
+    dsp::MasterLimiterParams lp{};
+    dsp::SmartReverbParams rp{};
+    rp.enabled = false;
+    sp.process(tracks, out.data(), n, 1.0f, lp, rp);
+
+    EXPECT_LT(sp.lastDynamicBandReductionDb(0), 0.0f);
+    EXPECT_LT(sp.lastUnmaskReductionDb(), 0.0f);
+}

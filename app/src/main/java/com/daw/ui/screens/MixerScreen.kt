@@ -91,6 +91,7 @@ fun MixerScreen(
     onTrackPanChange: (Int, Float) -> Unit,
     onTrackReverbSendChange: (Int, Float) -> Unit,
     stylePresetApplied: Boolean = false,
+    activeStylePresetName: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -127,6 +128,7 @@ fun MixerScreen(
             gainDb = masterGainDb,
             limiterEnabled = limiterEnabled,
             reverbEnabled = reverbEnabled,
+            activeStylePresetName = activeStylePresetName,
             onGainChange = onMasterGainChange,
             onExportWav = onExportWav,
             onOpenLimiter = onOpenMasterLimiter,
@@ -408,6 +410,7 @@ private fun MasterSection(
     gainDb: Float,
     limiterEnabled: Boolean,
     reverbEnabled: Boolean,
+    activeStylePresetName: String? = null,
     onGainChange: (Float) -> Unit,
     onExportWav: () -> Unit,
     onOpenLimiter: () -> Unit,
@@ -488,7 +491,11 @@ private fun MasterSection(
                     .clickable(onClick = onOpenStyle)
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
-                Text(text = "Style", style = StudioText.MonoSmall, color = StudioColors.TextMuted)
+                Text(
+                    text = if (activeStylePresetName != null) "Стиль: $activeStylePresetName" else "Стиль: нет",
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                )
             }
             Row(
                 modifier = Modifier

@@ -60,7 +60,44 @@ data class StylePreset(
     val vocalFormants: List<Int> = emptyList(),
     val unmaskingBands: List<StyleUnmaskBand> = emptyList(),
     val smartReverb: StyleSmartReverb = StyleSmartReverb(),
-)
+) {
+    fun processingLines(): List<String> {
+        val lines = mutableListOf<String>()
+        // Vocal
+        if (vocalDynamicEqEnabled) {
+            vocalDynamicEqBands.forEach { b ->
+                lines.add("Вокал: ${b.frequencyHz.toInt()} Гц, до ${b.depthDb.toInt()} дБ")
+            }
+        } else {
+            lines.add("Вокал: Dynamic EQ выкл.")
+        }
+        // Keys
+        if (unmaskingEnabled) {
+            if (unmaskingMode == "static_carve") {
+                val freqs = unmaskingBands.map { it.frequencyHz.toInt() }.joinToString("/")
+                val depth = unmaskingBands.firstOrNull()?.maxReductionDb ?: 0f
+                lines.add("Клавиши: статические вырезы $freqs Гц, ${depth.toInt()} дБ")
+            } else {
+                val freqs = unmaskingBands.map { it.frequencyHz.toInt() }.joinToString("/")
+                lines.add("Клавиши: sidechain от вокала $freqs Гц")
+            }
+            if (vocalFormants.isNotEmpty()) {
+                lines.add("Форманты вокала: ${vocalFormants.joinToString(", ")} Гц")
+            }
+        } else {
+            lines.add("Клавиши: unmasking выкл.")
+        }
+        // Reverb
+        val sr = smartReverb
+        if (sr.enabled) {
+            lines.add("Реверб: SmartReverb, затухание ${"%.1f".format(sr.decayTime)} с, предзадержка ${sr.preDelayMs.toInt()} мс, ducking ${if (sr.duckRatio > 1f) "вкл." else "выкл."}")
+            lines.add("Срезы: ${sr.wetHpfFreqHz.toInt()}–${sr.wetLpfFreqHz.toInt()} Гц")
+        } else {
+            lines.add("Реверб: обычный")
+        }
+        return lines
+    }
+}
 
 object StylePresetParser {
     fun parse(json: JSONObject): StylePreset? {

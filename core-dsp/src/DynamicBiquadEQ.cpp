@@ -134,6 +134,7 @@ void DynamicBiquadEQ::setBands(const DynamicBandConfig *bands, std::size_t count
     for (std::size_t i = 0; i < kMaxBands; ++i) {
         bands_[i] = DynamicBandConfig{};
         runtime_[i].envelope.fill(0.0f);
+        runtime_[i].lastGainDb = 0.0f;
     }
     const std::size_t n = std::min(count, kMaxBands);
     for (std::size_t i = 0; i < n; ++i) {
@@ -208,9 +209,17 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
         }
 
         rt.eqs[ci].configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q, gainDb);
+        rt.lastGainDb = gainDb;
         rt.eqs[ci].processMonoInPlace(&sample, 1);
     }
     return sample;
+}
+
+float DynamicBiquadEQ::lastBandReductionDb(std::size_t bandIndex) const noexcept {
+    if (bandIndex >= numBands_) {
+        return 0.0f;
+    }
+    return runtime_[bandIndex].lastGainDb;
 }
 
 void DynamicBiquadEQ::process(float **channelBuffers, std::size_t numChannels,

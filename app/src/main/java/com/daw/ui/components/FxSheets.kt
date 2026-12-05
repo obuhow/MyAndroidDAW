@@ -285,11 +285,18 @@ fun ChannelEqSheet(
     unmaskReductions: List<Float> = emptyList(),
     formantFreqs: List<Int> = emptyList(),
     transportActive: Boolean = false,
+    stylePresetName: String? = null,
+    unmaskingMode: String = "sidechain_dynamic",
+    spectrumReader: (suspend () -> List<Float>)? = null,
+    dynamicReductionReader: (suspend () -> List<Float>)? = null,
+    unmaskReductionReader: (suspend () -> List<Float>)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var curveDb by remember { mutableStateOf<FloatArray?>(null) }
     var spectrumEnabled by remember { mutableStateOf(true) }
     var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
+    var liveDynamicReductions by remember { mutableStateOf(dynamicEqReductions) }
+    var liveUnmaskReductions by remember { mutableStateOf(unmaskReductions) }
 
     // The curve re-samples on every parameter change (64 analytic magnitude evaluations
     // through the JNI bridge - microseconds of work, safe even at drag rate).
@@ -297,20 +304,28 @@ fun ChannelEqSheet(
         curveDb = runCatching { sampleCurve(eq) }.getOrNull()
     }
 
-    LaunchedEffect(spectrumEnabled, transportActive) {
+    LaunchedEffect(spectrumEnabled, transportActive, spectrumReader) {
         while (isActive && spectrumEnabled) {
-            if (transportActive) {
-                val pts = withContext(Dispatchers.IO) {
-                    // Placeholder spectrum: real FftAnalyzer integration belongs to engine.
-                    List(EqCurvePoints) { 0f }
-                }
-                spectrumPoints = pts
+            if (transportActive && spectrumReader != null) {
+                spectrumPoints = spectrumReader()
+            } else if (transportActive) {
+                spectrumPoints = emptyList()
             } else {
                 spectrumPoints = emptyList()
             }
             delay(34)
         }
         spectrumPoints = emptyList()
+    }
+
+    LaunchedEffect(transportActive, dynamicReductionReader, unmaskReductionReader) {
+        while (isActive) {
+            if (transportActive) {
+                dynamicReductionReader?.let { liveDynamicReductions = it() }
+                unmaskReductionReader?.let { liveUnmaskReductions = it() }
+            }
+            delay(34)
+        }
     }
 
     ModalBottomSheet(
@@ -358,16 +373,25 @@ fun ChannelEqSheet(
                 )
             }
 
+            if (stylePresetName != null) {
+                Text(
+                    text = "Стиль: $stylePresetName",
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                )
+            }
+
             ChannelEqCurveCanvas(
                 curveDb = curveDb,
                 enabled = eq.enabled,
                 dynamicEqBands = dynamicEqBands,
-                dynamicEqReductions = dynamicEqReductions,
+                dynamicEqReductions = liveDynamicReductions,
                 unmaskBands = unmaskBands,
-                unmaskReductions = unmaskReductions,
+                unmaskReductions = liveUnmaskReductions,
                 formantFreqs = formantFreqs,
                 spectrumEnabled = spectrumEnabled,
                 spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
+                unmaskingMode = unmaskingMode,
             )
 
             // Spec 014: spectrum toggle.
@@ -382,16 +406,13 @@ fun ChannelEqSheet(
                 )
             }
 
-            // Spec 014: live per-band reduction readouts (large font).
+            // Spec 014: live per-band reduction readouts (large font), each on its own line.
             if (dynamicEqBands.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     dynamicEqBands.forEachIndexed { index, band ->
-                        val reduction = dynamicEqReductions.getOrElse(index) { 0f }
+                        val reduction = liveDynamicReductions.getOrElse(index) { 0f }
                         Text(
-                            text = "%.1f dB".format(reduction),
+                            text = "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction),
                             style = StudioText.MonoLarge,
                             color = StudioColors.StatusWarning,
                             modifier = Modifier.testTag("dynamic_eq_reduction_$index"),
@@ -399,15 +420,12 @@ fun ChannelEqSheet(
                     }
                 }
             }
-            if (unmaskBands.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+            if (unmaskBands.isNotEmpty() && unmaskingMode == "sidechain_dynamic") {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     unmaskBands.forEachIndexed { index, band ->
-                        val reduction = unmaskReductions.getOrElse(index) { 0f }
+                        val reduction = liveUnmaskReductions.getOrElse(index) { 0f }
                         Text(
-                            text = "%.1f dB".format(reduction),
+                            text = "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction),
                             style = StudioText.MonoLarge,
                             color = StudioColors.Solo,
                             modifier = Modifier.testTag("unmask_reduction_$index"),
@@ -545,6 +563,7 @@ private fun ChannelEqCurveCanvas(
     formantFreqs: List<Int> = emptyList(),
     spectrumEnabled: Boolean = true,
     spectrumPoints: List<Float> = emptyList(),
+    unmaskingMode: String = "sidechain_dynamic",
 ) {
     Canvas(
         modifier = modifier
@@ -627,7 +646,6 @@ private fun ChannelEqCurveCanvas(
 
         // Spec 014: mask curve (current reduction per band) in a separate color.
         if (dynamicEqBands.isNotEmpty() || unmaskBands.isNotEmpty()) {
-            // Build a simple curve: at each band frequency drop by its reduction.
             val maskPath = Path()
             var startedMask = false
             EqCurveFreqsHz.forEachIndexed { index, freq ->
@@ -635,12 +653,15 @@ private fun ChannelEqCurveCanvas(
                 var db = 0f
                 dynamicEqBands.forEachIndexed { bi, band ->
                     val r = dynamicEqReductions.getOrElse(bi) { 0f }
-                    // gaussian-ish notch
                     val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
                     db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
                 }
                 unmaskBands.forEachIndexed { bi, band ->
-                    val r = unmaskReductions.getOrElse(bi) { 0f }
+                    val r = if (unmaskingMode == "sidechain_dynamic") {
+                        unmaskReductions.getOrElse(bi) { 0f }
+                    } else {
+                        band.maxReductionDb
+                    }
                     val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
                     db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
                 }
@@ -711,6 +732,7 @@ fun MasterLimiterDialog(
     onEditEnd: () -> Unit,
     onCommit: (MasterLimiterUi) -> Unit,
     onDismiss: () -> Unit,
+    stylePresetName: String? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -724,6 +746,13 @@ fun MasterLimiterDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (stylePresetName != null) {
+                    Text(
+                        text = "Стиль: $stylePresetName",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -814,6 +843,7 @@ fun MasterReverbDialog(
     onEditEnd: () -> Unit,
     onCommit: (MasterReverbUi) -> Unit,
     onDismiss: () -> Unit,
+    stylePresetName: String? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -827,6 +857,13 @@ fun MasterReverbDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (stylePresetName != null) {
+                    Text(
+                        text = "Стиль: $stylePresetName",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -953,4 +990,23 @@ fun MasterReverbDialog(
             }
         },
     )
+}
+
+
+/**
+ * Transforms an LTAS spectrum (dB, size = fftSize/2 + 1) into [EqCurvePoints] curve points
+ * on the [EqCurveFreqsHz] grid by nearest-bin lookup.
+ */
+fun spectrumBinsToCurvePoints(
+    spectrum: FloatArray,
+    sampleRate: Int,
+    fftSize: Int,
+): List<Float> {
+    val bins = spectrum.size
+    val binSpacing = if (fftSize > 0) sampleRate.toDouble() / fftSize.toDouble() else 1.0
+    return List(EqCurvePoints) { i ->
+        val freq = EqCurveFreqsHz[i]
+        val idx = (freq / binSpacing).toInt().coerceIn(0, (bins - 1).coerceAtLeast(0))
+        if (bins == 0) 0f else spectrum.getOrElse(idx) { 0f }
+    }
 }

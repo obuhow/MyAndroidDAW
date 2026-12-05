@@ -181,3 +181,14 @@ TEST(SpscRingBufferTest, TransfersOneMillionSamplesBetweenTwoThreadsWithoutLoss)
 }
 
 } // namespace
+
+TEST(SpscRingBufferTest, PublishesSignalBlockForAnalysis) {
+    dsp::SpscRingBuffer<float> buffer(1 << 12);
+    std::vector<float> block(256, 0.5f);
+    ASSERT_EQ(buffer.write(block.data(), block.size()), block.size());
+    std::vector<float> out(block.size(), 0.0f);
+    ASSERT_EQ(buffer.read(out.data(), out.size()), out.size());
+    for (float v : out) {
+        EXPECT_FLOAT_EQ(v, 0.5f);
+    }
+}

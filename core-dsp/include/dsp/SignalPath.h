@@ -79,6 +79,8 @@ class SignalPath {
         return lastMasterGainReductionDb_;
     }
     [[nodiscard]] float lastUnmaskReductionDb() const noexcept { return lastUnmaskReductionDb_; }
+    [[nodiscard]] float lastDynamicBandReductionDb(std::size_t band) const noexcept;
+    [[nodiscard]] float lastUnmaskBandReductionDb(std::size_t band) const noexcept;
 
   private:
     double sampleRate_ = 48000.0;
@@ -101,6 +103,8 @@ class SignalPath {
 
     float lastMasterGainReductionDb_ = 0.0f;
     float lastUnmaskReductionDb_ = 0.0f;
+    std::array<float, DynamicBiquadEQ::kMaxBands> lastDynamicReductionDb_{};
+    std::array<float, SidechainUnmasker::kMaxBands> lastUnmaskReductionDbPerBand_{};
 };
 
 } // namespace dsp

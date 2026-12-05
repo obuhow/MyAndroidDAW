@@ -3,6 +3,7 @@
 #include "dsp/OfflineMixdown.h"
 #include "dsp/PitchTracker.h"
 #include "dsp/WavFile.h"
+#include "dsp/WavImporter.h"
 
 #include <jni.h>
 
@@ -10,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>
@@ -819,4 +821,55 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     } catch (...) {
         return jniError("Offline mixdown failed");
     }
+}
+
+// --- Spec 013.1: WAV import -----------------------------------------------------
+
+// Imports a WAV file and normalizes it to the project format (Pcm24 at
+// `targetSampleRate`, mono/stereo kept). The resampling and the atomic
+// `.tmp` + rename write live in `dsp::importAndNormalize`; this bridge only
+// maps the error enum into an int array:
+//   failure: [errorCode]
+//   success: [0, channels, sampleRate, framesLow, framesHigh]
+// (the frame count is a 64-bit value split into two 32-bit halves).
+extern "C" JNIEXPORT jintArray JNICALL Java_com_daw_audio_AudioEngineBridge_nativeImportWav(
+    JNIEnv *env, jobject, jstring srcPath, jstring dstPath, jint targetSampleRate) {
+    const auto failure = [&env](dsp::WavImportError code) {
+        const jintArray result = env->NewIntArray(1);
+        if (result == nullptr)
+            return result;
+        const jint value = static_cast<jint>(code);
+        env->SetIntArrayRegion(result, 0, 1, &value);
+        return result;
+    };
+
+    if (srcPath == nullptr || dstPath == nullptr) {
+        return failure(dsp::WavImportError::FileNotFound);
+    }
+    const std::string source = copyString(env, srcPath);
+    const std::string destination = copyString(env, dstPath);
+    if (source.empty() || destination.empty()) {
+        return failure(dsp::WavImportError::FileNotFound);
+    }
+
+    const dsp::WavImportResult result =
+        dsp::importAndNormalize(std::filesystem::path(source), std::filesystem::path(destination),
+                                static_cast<std::uint32_t>(targetSampleRate));
+    if (!result.ok) {
+        return failure(result.errorCode);
+    }
+
+    jintArray response = env->NewIntArray(5);
+    if (response == nullptr)
+        return nullptr;
+    const std::int64_t frames = result.frames;
+    const jint values[5] = {
+        static_cast<jint>(dsp::WavImportError::Ok),
+        static_cast<jint>(result.channels),
+        static_cast<jint>(result.sampleRate),
+        static_cast<jint>(frames & 0xFFFFFFFFLL),
+        static_cast<jint>((frames >> 32) & 0xFFFFFFFFLL),
+    };
+    env->SetIntArrayRegion(response, 0, 5, values);
+    return response;
 }

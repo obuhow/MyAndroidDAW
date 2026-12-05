@@ -186,6 +186,12 @@ object AudioEngineBridge {
         freqsHz: DoubleArray,
     ): FloatArray
 
+    external fun nativeImportWav(
+        srcPath: String,
+        dstPath: String,
+        targetSampleRate: Int,
+    ): IntArray
+
     external fun nativeExportMixToWav(
         handle: Long,
         wavPaths: Array<String>,

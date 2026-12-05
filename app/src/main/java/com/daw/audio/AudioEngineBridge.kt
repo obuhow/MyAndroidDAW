@@ -169,6 +169,15 @@ object AudioEngineBridge {
         returnGain: Float,
     )
 
+    /** Spec 014: role of a track in the mix (0=Vocal..6=Other). */
+    external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int)
+
+    /** Spec 014: apply an author style preset (JSON string) outside the audio callback. */
+    external fun nativeApplyStylePreset(handle: Long, presetJson: String)
+
+    /** Spec 014: published unmasking attenuation for the UI (dB, <= 0). */
+    external fun nativeGetUnmaskReductionDb(handle: Long): Float
+
     /**
      * Exact analytic magnitude response of a [com.daw.ui.studio.ChannelEqUi] configuration
      * in dB, computed by the real `dsp::ChannelEq::magnitudeDbAt` (the RBJ biquad math is

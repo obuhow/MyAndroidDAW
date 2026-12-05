@@ -34,6 +34,7 @@ import com.daw.ui.components.StudioToolButton
 import com.daw.ui.components.StudioVerticalFader
 import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.TrackInput
+import com.daw.ui.studio.TrackRole
 import com.daw.ui.studio.TrackUi
 import com.daw.ui.studio.dbToFaderPosition
 import com.daw.ui.studio.faderPositionToDb
@@ -67,9 +68,11 @@ fun MixerScreen(
     onOpenTrackEq: (Int) -> Unit,
     onOpenMasterLimiter: () -> Unit,
     onOpenMasterReverb: () -> Unit,
+    onOpenStyle: () -> Unit = {},
     onMixEditStart: () -> Unit = {},
     onMixEditEnd: () -> Unit = {},
     onTrackInputChange: (Int, TrackInput) -> Unit,
+    onTrackRoleChange: (Int, TrackRole) -> Unit = { _, _ -> },
     onToggleArm: (Int) -> Unit,
     onToggleMute: (Int) -> Unit,
     onToggleSolo: (Int) -> Unit,
@@ -90,6 +93,7 @@ fun MixerScreen(
                 ChannelStrip(
                     track = track,
                     onInputChange = { onTrackInputChange(track.id, it) },
+                    onRoleChange = { onTrackRoleChange(track.id, it) },
                     onToggleArm = { onToggleArm(track.id) },
                     onToggleMute = { onToggleMute(track.id) },
                     onToggleSolo = { onToggleSolo(track.id) },
@@ -114,6 +118,7 @@ fun MixerScreen(
             onExportWav = onExportWav,
             onOpenLimiter = onOpenMasterLimiter,
             onOpenReverb = onOpenMasterReverb,
+            onOpenStyle = onOpenStyle,
             onMixEditStart = onMixEditStart,
             onMixEditEnd = onMixEditEnd,
         )
@@ -124,6 +129,7 @@ fun MixerScreen(
 private fun ChannelStrip(
     track: TrackUi,
     onInputChange: (TrackInput) -> Unit,
+    onRoleChange: (TrackRole) -> Unit,
     onToggleArm: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSolo: () -> Unit,
@@ -156,6 +162,22 @@ private fun ChannelStrip(
                 onSelected = onInputChange,
                 testTag = "mixer_input_${track.id}",
             )
+            // Spec 014: role selector (tap cycles through roles).
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(22.dp)
+                    .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
+                    .border(1.dp, StudioColors.Border, RoundedCornerShape(4.dp))
+                    .testTag("track_role_${track.id}")
+                    .clickable {
+                        val next = TrackRole.entries[(track.role.ordinal + 1) % TrackRole.entries.size]
+                        onRoleChange(next)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = track.role.label, style = StudioText.MonoSmall, color = StudioColors.TextMuted)
+            }
             Text(
                 text = "Pan ${"%.2f".format(track.pan)}",
                 style = StudioText.MonoSmall,
@@ -287,6 +309,7 @@ private fun MasterSection(
     onExportWav: () -> Unit,
     onOpenLimiter: () -> Unit,
     onOpenReverb: () -> Unit,
+    onOpenStyle: () -> Unit,
     onMixEditStart: () -> Unit,
     onMixEditEnd: () -> Unit,
 ) {
@@ -352,6 +375,16 @@ private fun MasterSection(
                         color = if (reverbEnabled) StudioColors.Selection else StudioColors.TextMuted,
                     )
                 }
+            }
+            Box(
+                modifier = Modifier
+                    .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
+                    .border(1.dp, StudioColors.Border, RoundedCornerShape(4.dp))
+                    .testTag("master_style_button")
+                    .clickable(onClick = onOpenStyle)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(text = "Style", style = StudioText.MonoSmall, color = StudioColors.TextMuted)
             }
             Row(
                 modifier = Modifier

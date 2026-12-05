@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 4,
+  "presetName": "Intimate Vocal",
+  "author": "DAW",
+  "description": "Близкий, вкусный вокальный звук для chambre pop",
+  "createdAt": "2026-12-02T14:30:00Z",
+  "style": {
+    "vocalDynamicEq": {
+      "bands": [
+        { "frequencyHz": 200, "q": 1.5, "thresholdDb": -24, "ratio": 3.0, "attackMs": 10, "releaseMs": 100, "depthDb": -4, "isActive": true },
+        { "frequencyHz": 600, "q": 2.5, "thresholdDb": -20, "ratio": 4.0, "attackMs": 8, "releaseMs": 80, "depthDb": -5, "isActive": true },
+        { "frequencyHz": 7500, "q": 1.8, "thresholdDb": -18, "ratio": 5.0, "attackMs": 2, "releaseMs": 50, "depthDb": -6, "isActive": true }
+      ]
+    },
+    "synthUnmasking": {
+      "mode": "sidechain_dynamic",
+      "bands": [
+        { "frequencyHz": 720, "q": 3.0, "thresholdDb": -18, "ratio": 3.0, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -6, "isActive": true },
+        { "frequencyHz": 1240, "q": 2.5, "thresholdDb": -18, "ratio": 2.5, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -4, "isActive": true },
+        { "frequencyHz": 2650, "q": 3.5, "thresholdDb": -20, "ratio": 3.0, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -5, "isActive": true }
+      ]
+    },
+    "smartReverb": {
+      "wetHpfFreqHz": 500,
+      "wetLpfFreqHz": 6000,
+      "preDelayMs": 20,
+      "duckThresholdDb": -18,
+      "duckRatio": 3.0,
+      "duckAttackMs": 5,
+      "duckReleaseMs": 120,
+      "decayTime": 1.6,
+      "damping": 0.35,
+      "wetGainDb": -14,
+      "dryGainDb": 0
+    }
+  }
+}

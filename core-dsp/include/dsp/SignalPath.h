@@ -1,0 +1,90 @@
+#pragma once
+
+#include "dsp/ChannelEq.h"
+#include "dsp/MasterLimiter.h"
+#include "dsp/Mixer.h"
+#include "dsp/SidechainUnmasker.h"
+#include "dsp/SmartReverb.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace dsp {
+
+// Роль дорожки в миксе (Spec 014). Используется для шин по ролям и для
+// Vocal–Synth unmasking: дорожки с ролью Vocal становятся ключом для синтезаторов.
+enum class TrackRole : std::uint8_t {
+    Vocal = 0,
+    Synth = 1,
+    Bass = 2,
+    Drums = 3,
+    Guitar = 4,
+    Keys = 5,
+    Other = 6,
+};
+
+// Снимок параметров одной дорожки для одного блока обработки. Указатели на
+// PCM-данные принадлежат вызывающему и должны жить на время вызова process().
+struct SignalPathTrack {
+    const float *data = nullptr; // stereo interleaved (или mono -> дублируется)
+    std::uint32_t channels = 2;
+    std::size_t numFrames = 0;
+
+    TrackMixParams mix{};
+    ChannelEqParams eq{};
+    bool eqActive = false;
+
+    TrackRole role = TrackRole::Other;
+    float reverbSend = 0.0f;
+
+    // Необязательные полосы unmasking, если дорожка — синтезатор.
+    SidechainBandConfig unmaskBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t unmaskBandCount = 0;
+};
+
+// Общий сигнальный тракт (Spec 014): микширование дорожек с учётом ролей,
+// Vocal–Synth unmasking, send-шина реверберации, суммирование с лимитером.
+// AudioEngine и OfflineMixdown вызывают только этот класс.
+class SignalPath {
+  public:
+    SignalPath() = default;
+    ~SignalPath() = default;
+
+    SignalPath(const SignalPath &) = delete;
+    SignalPath &operator=(const SignalPath &) = delete;
+
+    void prepare(double sampleRate);
+    void reset() noexcept;
+
+    // Обработка одного блока. [tracks] — входные дорожки, [outStereo] — выход
+    // (2 * numFrames float, interleaved). Параметры мастер-шины передаются
+    // снимком. Возвращает максимальное подавление лимитера в dB (<= 0).
+    void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
+                 float masterGain, const MasterLimiterParams &limiterParams,
+                 const SmartReverbParams &reverbParams) noexcept;
+
+    [[nodiscard]] float lastMasterGainReductionDb() const noexcept {
+        return lastMasterGainReductionDb_;
+    }
+    [[nodiscard]] float lastUnmaskReductionDb() const noexcept { return lastUnmaskReductionDb_; }
+
+  private:
+    double sampleRate_ = 48000.0;
+    bool prepared_ = false;
+
+    Mixer mixer_{};
+    MasterLimiter limiter_{};
+    SmartReverb reverb_{};
+    SidechainUnmasker unmasker_{};
+
+    std::vector<float> sendBuffer_;
+    std::vector<float> trackEqScratch_; // not used
+
+    float lastMasterGainReductionDb_ = 0.0f;
+    float lastUnmaskReductionDb_ = 0.0f;
+};
+
+} // namespace dsp

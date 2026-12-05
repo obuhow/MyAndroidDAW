@@ -186,6 +186,10 @@ AudioEngine::AudioEngine() {
     for (auto &send : trackReverbSend_) {
         send.store(0.0F, std::memory_order_relaxed);
     }
+    for (auto &role : trackRole_) {
+        role.store(static_cast<std::uint8_t>(dsp::TrackRole::Other), std::memory_order_relaxed);
+    }
+    unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
 }
 
 AudioEngine::~AudioEngine() {
@@ -867,6 +871,22 @@ void AudioEngine::setMasterReverbParams(const dsp::ReverbParams &params) noexcep
 
 float AudioEngine::masterGainReductionDb() const noexcept {
     return masterGainReductionDb_.load(std::memory_order_relaxed);
+}
+
+void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return;
+    }
+    trackRole_[static_cast<std::size_t>(trackIndex)].store(static_cast<std::uint8_t>(role),
+                                                           std::memory_order_relaxed);
+}
+
+void AudioEngine::applyStylePreset(const std::string &presetJson) noexcept {
+    lastStylePresetJson_ = presetJson;
+}
+
+float AudioEngine::unmaskReductionDb() const noexcept {
+    return unmaskReductionDb_.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::requestFxReset() noexcept {

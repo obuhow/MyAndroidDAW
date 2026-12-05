@@ -148,6 +148,7 @@ fun StudioApp() {
     var limiterDialogOpen by remember { mutableStateOf(false) }
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
+    var styleDialogOpen by remember { mutableStateOf(false) }
     var pitchSheetOpen by remember { mutableStateOf(false) }
     var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
     // Spec 013 (M2): the loader owns the whole analysis lifecycle — one run per
@@ -884,6 +885,7 @@ fun StudioApp() {
                         onOpenTrackEq = { trackId -> eqSheetTrackId = trackId },
                         onOpenMasterLimiter = { limiterDialogOpen = true },
                         onOpenMasterReverb = { reverbDialogOpen = true },
+                        onOpenStyle = { styleDialogOpen = true },
                         onMixEditStart = { pushUndoStep() },
                         onMixEditEnd = { persistProject() },
                         onTrackInputChange = { trackId, input ->
@@ -892,6 +894,11 @@ fun StudioApp() {
                             if (trackId == tracks.firstOrNull { it.armed }?.id) {
                                 session.selectedSource = input.toInputSource()
                             }
+                            persistProject()
+                        },
+                        onTrackRoleChange = { trackId, role ->
+                            pushUndoStep()
+                            updateTrack(trackId) { it.copy(role = role) }
                             persistProject()
                         },
                         onToggleArm = { trackId ->
@@ -1066,6 +1073,18 @@ fun StudioApp() {
             onEditEnd = { persistProject() },
             onCommit = { commitMasterLimiter(it) },
             onDismiss = { limiterDialogOpen = false },
+        )
+    }
+
+    if (styleDialogOpen) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { styleDialogOpen = false },
+            confirmButton = { },
+            title = { androidx.compose.material3.Text("Стиль") },
+            text = {
+                androidx.compose.material3.Text("Intimate Vocal / Wide Ambient / Dry Punchy / Vintage Warmth")
+            },
+            modifier = Modifier.testTag("style_dialog"),
         )
     }
 

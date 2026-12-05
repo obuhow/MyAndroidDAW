@@ -22,6 +22,7 @@
 #include "dsp/Mixer.h"
 #include "dsp/OverdubEngine.h"
 #include "dsp/RingBuffer.h"
+#include "dsp/SignalPath.h"
 #include "dsp/StereoReverb.h"
 #include "dsp/TempoGrid.h"
 
@@ -90,6 +91,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // limiter parameters; the reverb tail is reset on requestFxReset().
     void setTrackReverbSend(std::int32_t trackIndex, float send) noexcept;
     void setMasterReverbParams(const dsp::ReverbParams &params) noexcept;
+    // Spec 014: track role + style preset application (control thread only).
+    void setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept;
+    void applyStylePreset(const std::string &presetJson) noexcept;
+    [[nodiscard]] float unmaskReductionDb() const noexcept;
     [[nodiscard]] float masterGainReductionDb() const noexcept;
     // Requests a filter/limiter state reset on the next audio block (lock-free; used
     // by rewind and seek so no resonant filter tail survives the jump).
@@ -348,6 +353,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> reverbWidth_{1.0F};
     std::atomic<float> reverbReturnGain_{0.50F};
     std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
+    std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackRole_{};
+    std::atomic<float> unmaskReductionDb_{0.0F};
+    std::string lastStylePresetJson_;
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
 
     // Spec 013: lock-free reference tone generator state.

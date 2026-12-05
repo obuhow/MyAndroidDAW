@@ -87,6 +87,17 @@ enum class TrackInput(val label: String) {
     STEREO("St"),
 }
 
+/** Role of a track in the mix (Spec 014). Drives the role-based buses and unmasking. */
+enum class TrackRole(val label: String) {
+    VOCAL("Vocal"),
+    SYNTH("Synth"),
+    BASS("Bass"),
+    DRUMS("Drums"),
+    GUITAR("Guitar"),
+    KEYS("Keys"),
+    OTHER("Other"),
+}
+
 data class TimeSignatureUi(val numerator: Int, val denominator: Int) {
     val label: String get() = "$numerator/$denominator"
 }
@@ -104,6 +115,8 @@ data class TrackUi(
     val eq: ChannelEqUi = ChannelEqUi(),
     /** Post-fader reverb send (Spec 009), `0f..1f`. */
     val reverbSend: Float = 0f,
+    /** Role of the track in the mix (Spec 014). */
+    val role: TrackRole = TrackRole.OTHER,
 )
 
 data class ClipUi(

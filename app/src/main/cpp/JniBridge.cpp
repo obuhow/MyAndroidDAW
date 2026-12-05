@@ -597,6 +597,51 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackRole(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jint role) {
+    if (auto *engine = fromHandle(handle)) {
+        dsp::TrackRole r = dsp::TrackRole::Other;
+        switch (role) {
+        case 0:
+            r = dsp::TrackRole::Vocal;
+            break;
+        case 1:
+            r = dsp::TrackRole::Synth;
+            break;
+        case 2:
+            r = dsp::TrackRole::Bass;
+            break;
+        case 3:
+            r = dsp::TrackRole::Drums;
+            break;
+        case 4:
+            r = dsp::TrackRole::Guitar;
+            break;
+        case 5:
+            r = dsp::TrackRole::Keys;
+            break;
+        default:
+            r = dsp::TrackRole::Other;
+            break;
+        }
+        engine->setTrackRole(static_cast<std::int32_t>(trackIndex), r);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeApplyStylePreset(
+    JNIEnv *env, jobject, jlong handle, jstring presetJson) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->applyStylePreset(copyString(env, presetJson));
+    }
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetUnmaskReductionDb(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->unmaskReductionDb();
+    return 0.0F;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterReverbParams(
     JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat roomSize, jfloat damping,
     jfloat width, jfloat returnGain) {

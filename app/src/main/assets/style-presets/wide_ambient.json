@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 4,
+  "presetName": "Wide Ambient",
+  "author": "DAW",
+  "description": "Атмосферный бэк-вокал, длинный реверб",
+  "createdAt": "2026-12-02T14:30:00Z",
+  "style": {
+    "vocalDynamicEq": {
+      "bands": [
+        { "frequencyHz": 180, "q": 1.2, "thresholdDb": -26, "ratio": 2.0, "attackMs": 12, "releaseMs": 120, "depthDb": -3, "isActive": true }
+      ]
+    },
+    "synthUnmasking": {
+      "mode": "static_carve",
+      "bands": [
+        { "frequencyHz": 800, "q": 2.0, "thresholdDb": -18, "ratio": 2.0, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -4, "isActive": true }
+      ]
+    },
+    "smartReverb": {
+      "wetHpfFreqHz": 400,
+      "wetLpfFreqHz": 7000,
+      "preDelayMs": 35,
+      "duckThresholdDb": -22,
+      "duckRatio": 2.0,
+      "duckAttackMs": 5,
+      "duckReleaseMs": 200,
+      "decayTime": 3.5,
+      "damping": 0.25,
+      "wetGainDb": -12,
+      "dryGainDb": 0
+    }
+  }
+}

@@ -69,6 +69,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
                              const MasterLimiterParams &masterLimiter = {},
-                             const ReverbParams &reverb = {}, const ExportRange &range = {});
+                             const ReverbParams &reverb = {}, const ExportRange &range = {},
+                             const SmartReverbParams &smartReverb = {});
 
 } // namespace dsp

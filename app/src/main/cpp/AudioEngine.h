@@ -20,6 +20,7 @@
 #include "dsp/MasterLimiter.h"
 #include "dsp/Metronome.h"
 #include "dsp/Mixer.h"
+#include "dsp/OfflineMixdown.h"
 #include "dsp/OverdubEngine.h"
 #include "dsp/RingBuffer.h"
 #include "dsp/SignalPath.h"
@@ -103,6 +104,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                              float duckThresholdDb, float duckRatio, float duckAttackMs,
                              float duckReleaseMs, float decayTime, float damping, float wetGainDb,
                              float dryGainDb) noexcept;
+    // Applies the currently published style to an offline render. Called on the control
+    // thread only; Live and Export therefore consume the same bands and reverb mode.
+    void applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
+                             dsp::SmartReverbParams &reverb) const noexcept;
     [[nodiscard]] std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
     styleDynamicReductions() const noexcept;
     [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>

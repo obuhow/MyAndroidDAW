@@ -293,6 +293,7 @@ object AudioEngineBridge {
         limiterCeilingDb: Float,
         limiterReleaseMs: Float,
         reverbSends: FloatArray?,
+        trackRoles: IntArray,
         reverbEnabled: Boolean,
         reverbRoomSize: Float,
         reverbDamping: Float,

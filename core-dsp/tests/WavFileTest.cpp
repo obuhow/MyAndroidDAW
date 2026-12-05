@@ -1,4 +1,5 @@
 #include "dsp/WavFile.h"
+#include "TemporaryPath.h"
 
 #include <algorithm>
 #include <array>
@@ -19,22 +20,12 @@ namespace {
 
 class TemporaryWavFile {
   public:
-    TemporaryWavFile() {
-        static std::atomic<std::uint64_t> nextId{0};
-        path_ = std::filesystem::temp_directory_path() /
-                ("android_daw_wav_" + std::to_string(nextId.fetch_add(1)) + ".wav");
-        std::error_code error;
-        std::filesystem::remove(path_, error);
-    }
-
-    ~TemporaryWavFile() {
-        std::error_code error;
-        std::filesystem::remove(path_, error);
-    }
+    TemporaryWavFile() : directory_("android_daw_wav"), path_(directory_.path() / "file.wav") {}
 
     const std::filesystem::path &path() const noexcept { return path_; }
 
   private:
+    dsp::test::UniqueTempDirectory directory_;
     std::filesystem::path path_;
 };
 

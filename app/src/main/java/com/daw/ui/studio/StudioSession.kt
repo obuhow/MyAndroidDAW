@@ -1037,6 +1037,11 @@ class StudioSession(context: Context) {
         val reverbSends = FloatArray(exportClips.size) {
             trackById[exportClips[it].trackId]?.reverbSend ?: 0f
         }
+        // Spec 014: each clip carries the role of its track so the native export can
+        // select the same Vocal Dynamic EQ and Keys unmasking as Live playback.
+        val trackRoles = IntArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.role?.nativeValue ?: TrackRole.OTHER.nativeValue
+        }
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
         val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
@@ -1071,6 +1076,7 @@ class StudioSession(context: Context) {
                     masterLimiter.ceilingDb,
                     masterLimiter.releaseMs,
                     reverbSends,
+                    trackRoles,
                     masterReverb.enabled,
                     masterReverb.roomSize,
                     masterReverb.damping,

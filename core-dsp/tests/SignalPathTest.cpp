@@ -31,6 +31,4 @@ TEST(SignalPathTest, MixesTwoTracks) {
     EXPECT_NEAR(out[0], 0.53033f, 1e-3f);
 }
 
-TEST(SignalPathTest, RoleDefaultOther) {
-    EXPECT_EQ(static_cast<int>(dsp::TrackRole::Other), 6);
-}
+TEST(SignalPathTest, RoleDefaultOther) { EXPECT_EQ(static_cast<int>(dsp::TrackRole::Other), 6); }

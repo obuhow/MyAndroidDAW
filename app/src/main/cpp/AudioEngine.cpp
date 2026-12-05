@@ -578,6 +578,7 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
     // Spec 009: the reverb delay buffers are allocated before the stream starts, never
     // inside the realtime callback.
     sendReverb_.prepare(preparedRate);
+    signalPath_.prepare(preparedRate);
     fxResetRequested_.store(false, std::memory_order_relaxed);
     isPlaying_.store(true, std::memory_order_release);
     if (outputStream_->requestStart() != oboe::Result::OK) {
@@ -1134,6 +1135,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             masterLimiter_.reset();
             // Spec 009: no reverb tail survives a stop/rewind/seek/project switch.
             sendReverb_.reset();
+            signalPath_.reset();
         }
 
         // Spec 008: latch the FX parameters once per block (relaxed loads; the DSP setters
@@ -1165,7 +1167,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         reverbParams.width = reverbWidth_.load(std::memory_order_relaxed);
         reverbParams.returnGain = reverbReturnGain_.load(std::memory_order_relaxed);
         sendReverb_.setParams(reverbParams);
-        const bool reverbActive = reverbParams.enabled;
+        const bool reverbActive = false; // unused (SignalPath handles reverb)
+        (void)reverbActive;
 
         const bool recording = recordingActive_.load(std::memory_order_acquire);
         const std::int32_t recordingTrack = recordingTrackIndex_.load(std::memory_order_relaxed);
@@ -1183,8 +1186,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         std::array<dsp::TrackBufferView, dsp::kMaxTracks> views{};
         std::array<dsp::TrackMixParams, dsp::kMaxTracks> mixParams{};
         std::array<float, dsp::kMaxTracks> peaks{};
-        dsp::Mixer mixer;
-        mixer.setMasterGain(masterGain);
+        std::array<dsp::SignalPathTrack, dsp::kMaxTracks> spTracks{};
 
         std::size_t offset = 0;
         // The audio thread announces that it reads the clip payloads. The counter and the
@@ -1299,59 +1301,35 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                     peaks[track] = trackPeak;
                 }
 
-                // Spec 008: per-channel EQ before the mixer sums the track. processStereo
-                // InPlace is an instantaneous bypass while the EQ is disabled, so a track
-                // without FX keeps the previous behaviour bit-exactly.
-                trackEq_[track].processStereoInPlace(scratch.data(), chunkFrames);
-
-                // Spec 009: post-fader send into the reverb bus. The send is tapped after
-                // the EQ and the fader gain/pan, before the master gain (the wet return is
-                // scaled by the master gain after the reverb, like the export path). The
-                // armed recording track is skipped above, so it cannot send anything.
-                if (reverbActive && trackIsAudible(params, anySolo)) {
-                    const float send = trackReverbSend_[track].load(std::memory_order_relaxed);
-                    if (params.gain > 0.0F && send > 0.0F) {
-                        const auto [panLeft, panRight] = panGains(params.pan);
-                        const float gainLeft = params.gain * send * panLeft;
-                        const float gainRight = params.gain * send * panRight;
-                        for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
-                            reverbSendBuffer_[frame * 2] += scratch[frame * 2] * gainLeft;
-                            reverbSendBuffer_[frame * 2 + 1] += scratch[frame * 2 + 1] * gainRight;
-                        }
-                    }
-                }
-
-                // The scratch buffer is always stereo-interleaved (mono clips were duplicated
-                // into L/R above), so the mixer view must always declare 2 channels. A mono
-                // view over the interleaved scratch made dsp::Mixer read L/R pairs as a flat
-                // mono sample array: every mono take played back as half-rate duplicated
-                // samples (heavy crackle), while the offline mixdown stayed clean because it
-                // feeds the mixer real mono buffers.
+                // Spec 014: hand the track to SignalPath (EQ, role, reverb send). The
+                // scratch buffer is always stereo-interleaved.
                 views[activeTracks] = dsp::TrackBufferView{scratch.data(), 2, chunkFrames};
                 mixParams[activeTracks] = params;
+                auto &spt = spTracks[activeTracks];
+                spt.data = scratch.data();
+                spt.channels = 2;
+                spt.numFrames = chunkFrames;
+                spt.mix = params;
+                spt.eq = eqParams[track];
+                spt.eqActive = eqEnabled_[track].load(std::memory_order_relaxed);
+                spt.role =
+                    static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
+                spt.reverbSend = trackReverbSend_[track].load(std::memory_order_relaxed);
+                spt.dynamicEqBandCount = 0;
+                spt.unmaskBandCount = 0;
+                spt.staticCarveBandCount = 0;
                 ++activeTracks;
             }
 
-            mixer.mixBlock(std::span<const dsp::TrackBufferView>(views.data(), activeTracks),
-                           std::span<const dsp::TrackMixParams>(mixParams.data(), activeTracks),
-                           chunkOutput, chunkFrames);
+            // Spec 014: one shared signal path.
+            dsp::SmartReverbParams smartReverbParams{};
+            smartReverbParams.enabled = false;
+            smartReverbParams.reverb = reverbParams;
+            signalPath_.process(
+                std::span<const dsp::SignalPathTrack>(spTracks.data(), activeTracks), chunkOutput,
+                chunkFrames, masterGain, limiterParams, smartReverbParams);
 
-            // Spec 009: the reverb return is 100 % wet, scaled by the master gain and added
-            // into the dry mix before the limiter, exactly like dsp::OfflineMixdown.
-            if (reverbActive) {
-                sendReverb_.processWetStereoInPlace(reverbSendBuffer_.data(), chunkFrames);
-                const float wetGain = reverbParams.returnGain * masterGain;
-                for (std::size_t sample = 0; sample < chunkFrames * 2; ++sample) {
-                    chunkOutput[sample] += reverbSendBuffer_[sample] * wetGain;
-                }
-                std::fill_n(reverbSendBuffer_.data(), chunkFrames * 2, 0.0F);
-            }
-
-            // Spec 008: the master limiter runs on the summed mix BEFORE the metronome is
-            // mixed in, so the click can never cause limiter pumping and the export path
-            // (dsp::OfflineMixdown) stays bit-identical to the live playback. The GR value
-            // of the last block is published for the master meter.
-            masterLimiter_.processStereoInPlace(chunkOutput, chunkFrames);
+            // Spec 008: GR published later.
 
             // 3. Sample-accurate metronome click, generated on the exact transport frames.
             metronome_.mixIntoStereo(chunkOutput, chunkFrames, currentPlayhead);
@@ -1411,10 +1389,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     // Spec 008: publish the limiter gain reduction of the last block (<= 0 dB; 0 dB
     // when the limiter is off or nothing was limited).
     if (transportActive) {
-        masterGainReductionDb_.store(masterLimiter_.lastGainReductionDb(),
+        masterGainReductionDb_.store(signalPath_.lastMasterGainReductionDb(),
                                      std::memory_order_relaxed);
+        unmaskReductionDb_.store(signalPath_.lastUnmaskReductionDb(), std::memory_order_relaxed);
     } else {
         masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
+        unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
     }
 
     // 5. Publish the per-track and master peaks for the UI meters.

@@ -357,6 +357,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> unmaskReductionDb_{0.0F};
     std::string lastStylePresetJson_;
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
+    dsp::SignalPath signalPath_{};
 
     // Spec 013: lock-free reference tone generator state.
     std::atomic<float> refToneFreqHz_{0.0F};

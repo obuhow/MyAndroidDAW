@@ -1056,3 +1056,53 @@ TEST(OfflineMixdownTest, ExportRangeCustomKeepsReverbTail) {
     EXPECT_GT(result.framesWritten, 48000U);
     EXPECT_LE(result.framesWritten, 48000U + 3U * 48000U);
 }
+TEST(OfflineMixdownTest, LiveAndExportIdentical) {
+    TemporaryWavFile track1;
+    TemporaryWavFile track2;
+    TemporaryWavFile output;
+
+    std::vector<float> s1 = {0.5f, -0.25f, 0.125f, -0.125f};
+    std::vector<float> s2 = {0.25f, 0.25f, -0.125f, -0.125f};
+    writeMonoWav(track1.path(), 48000, s1, dsp::WavFormat::Float32);
+    writeMonoWav(track2.path(), 48000, s2, dsp::WavFormat::Float32);
+
+    std::vector<dsp::MixdownTrackSpec> tracks = {{track1.pathString(), {1.0f, 0.0f, false, false}},
+                                                 {track2.pathString(), {1.0f, 0.0f, false, false}}};
+
+    auto result = dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32);
+    ASSERT_TRUE(result.ok);
+
+    std::vector<float> exported = readWavAllFrames(output.path());
+    ASSERT_FALSE(exported.empty());
+    const std::size_t N = exported.size() / 2;
+
+    dsp::SignalPathTrack t0{};
+    t0.data = s1.data();
+    t0.channels = 1;
+    t0.numFrames = N;
+    t0.mix = {1.0f, 0.0f, false, false};
+
+    dsp::SignalPathTrack t1{};
+    t1.data = s2.data();
+    t1.channels = 1;
+    t1.numFrames = N;
+    t1.mix = {1.0f, 0.0f, false, false};
+
+    std::array<dsp::SignalPathTrack, 2> arr{t0, t1};
+    dsp::SignalPath sp;
+    sp.prepare(48000.0);
+    dsp::MasterLimiterParams lp{};
+    lp.enabled = false;
+    dsp::SmartReverbParams rp{};
+    rp.enabled = false;
+    rp.reverb.enabled = false;
+
+    std::vector<float> live(2 * N, 0.0f);
+    sp.process(std::span<const dsp::SignalPathTrack>(arr.data(), arr.size()), live.data(), N, 1.0f,
+               lp, rp);
+
+    ASSERT_EQ(live.size(), exported.size());
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        EXPECT_NEAR(live[i], exported[i], 1e-4f) << "at sample " << i;
+    }
+}

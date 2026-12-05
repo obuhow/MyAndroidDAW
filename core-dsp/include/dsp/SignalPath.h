@@ -1,10 +1,12 @@
 #pragma once
 
 #include "dsp/ChannelEq.h"
+#include "dsp/DynamicBiquadEQ.h"
 #include "dsp/MasterLimiter.h"
 #include "dsp/Mixer.h"
 #include "dsp/SidechainUnmasker.h"
 #include "dsp/SmartReverb.h"
+#include "dsp/StereoReverb.h"
 
 #include <array>
 #include <cstddef>
@@ -40,7 +42,14 @@ struct SignalPathTrack {
     TrackRole role = TrackRole::Other;
     float reverbSend = 0.0f;
 
-    // Необязательные полосы unmasking, если дорожка — синтезатор.
+    // DynamicBiquadEQ (insert, только vocals).
+    DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
+    std::size_t dynamicEqBandCount = 0;
+
+    // Unmasking.
+    UnmaskingMode unmaskMode = UnmaskingMode::Off;
+    StaticCarveBand staticCarveBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t staticCarveBandCount = 0;
     SidechainBandConfig unmaskBands[SidechainUnmasker::kMaxBands]{};
     std::size_t unmaskBandCount = 0;
 };
@@ -77,11 +86,18 @@ class SignalPath {
 
     Mixer mixer_{};
     MasterLimiter limiter_{};
-    SmartReverb reverb_{};
+    SmartReverb smartReverb_{};
+    StereoReverb stereoReverb_{};
     SidechainUnmasker unmasker_{};
+    std::array<DynamicBiquadEQ, kMaxTracks> vocalEq_{};
 
+    static constexpr std::size_t kMaxFrames = 4096;
+    std::array<std::vector<float>, kMaxTracks> trackScratch_{};
     std::vector<float> sendBuffer_;
-    std::vector<float> trackEqScratch_; // not used
+    std::vector<float> vocalKey_;
+
+    std::array<TrackBufferView, kMaxTracks> views_{};
+    std::array<TrackMixParams, kMaxTracks> mixParams_{};
 
     float lastMasterGainReductionDb_ = 0.0f;
     float lastUnmaskReductionDb_ = 0.0f;

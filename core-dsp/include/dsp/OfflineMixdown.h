@@ -1,9 +1,6 @@
 #pragma once
 
-#include "dsp/ChannelEq.h"
-#include "dsp/MasterLimiter.h"
-#include "dsp/Mixer.h"
-#include "dsp/StereoReverb.h"
+#include "dsp/SignalPath.h"
 #include "dsp/WavFile.h"
 
 #include <cstdint>
@@ -32,6 +29,17 @@ struct MixdownTrackSpec {
     // Post-fader reverb send (Spec 009), 0..1. Kept last so existing positional
     // aggregate initializers keep compiling; zero by default.
     float reverbSend = 0.0f;
+    // Spec 014: track role in the mix (default Other).
+    TrackRole role = TrackRole::Other;
+    // Spec 014: dynamic EQ bands (vocals).
+    DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
+    std::size_t dynamicEqBandCount = 0;
+    // Spec 014: unmasking mode/bands (keys).
+    UnmaskingMode unmaskMode = UnmaskingMode::Off;
+    StaticCarveBand staticCarveBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t staticCarveBandCount = 0;
+    SidechainBandConfig unmaskBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t unmaskBandCount = 0;
 };
 
 struct MixdownResult {

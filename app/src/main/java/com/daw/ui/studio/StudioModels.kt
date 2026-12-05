@@ -1,6 +1,7 @@
 package com.daw.ui.studio
 
 import kotlin.math.pow
+import kotlin.math.roundToLong
 
 /** Mirrors `dsp::kMaxTracks`; the native engine has exactly this many mixer slots. */
 const val MAX_TRACKS = 16
@@ -145,6 +146,41 @@ data class WavExportResult(
     val peakLinear: Float = 0.0f,
     val error: String = "",
 )
+
+/**
+ * Spec 013.1: export range selection of the export dialog. Bars are 1-based;
+ * `auto = true` renders the audible clips, `false` renders the bar window.
+ */
+data class ExportRangeUi(
+    val auto: Boolean = true,
+    val startBar: Int = 1,
+    val endBar: Int = 2,
+) {
+    val isValid: Boolean get() = auto || endBar > startBar
+}
+
+/**
+ * Converts a 1-based bar range into project frames for the offline export
+ * (Spec 013.1). The grid matches the timeline: one beat lasts
+ * `sampleRate * 60 / bpm * (4 / denominator)` frames, one bar holds [TimeSignatureUi.numerator]
+ * of them. `endFrame <= 0` is only produced for an open-ended auto range.
+ */
+fun exportRangeFrames(
+    range: ExportRangeUi,
+    bpm: Double,
+    timeSignature: TimeSignatureUi,
+    sampleRate: Int = PROJECT_SAMPLE_RATE,
+): Pair<Long, Long> {
+    if (range.auto) {
+        return 0L to 0L
+    }
+    val safeBpm = bpm.coerceAtLeast(1.0)
+    val framesPerBeat = sampleRate * 60.0 / safeBpm * (4.0 / timeSignature.denominator.coerceAtLeast(1))
+    val framesPerBar = framesPerBeat * timeSignature.numerator.coerceAtLeast(1)
+    val startFrame = ((range.startBar - 1).coerceAtLeast(0) * framesPerBar).roundToLong()
+    val endFrame = (range.endBar * framesPerBar).roundToLong()
+    return startFrame to endFrame
+}
 
 /**
  * Error codes of the WAV import (Spec 013.1), mirrored 1:1 from

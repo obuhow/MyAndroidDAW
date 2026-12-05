@@ -221,6 +221,9 @@ object AudioEngineBridge {
         reverbDamping: Float,
         reverbWidth: Float,
         reverbReturnGain: Float,
+        exportStartFrame: Long,
+        exportEndFrame: Long,
+        autoRange: Boolean,
     ): String
 
     external fun nativeGetRawInputPeakLeft(handle: Long): Float

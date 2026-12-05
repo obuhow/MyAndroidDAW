@@ -671,7 +671,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     jfloatArray eqLowGainDb, jfloatArray eqMidGainDb, jfloatArray eqMidFreqHz,
     jfloatArray eqHighGainDb, jboolean limiterEnabled, jfloat limiterCeilingDb,
     jfloat limiterReleaseMs, jfloatArray reverbSends, jboolean reverbEnabled, jfloat reverbRoomSize,
-    jfloat reverbDamping, jfloat reverbWidth, jfloat reverbReturnGain) {
+    jfloat reverbDamping, jfloat reverbWidth, jfloat reverbReturnGain, jlong exportStartFrame,
+    jlong exportEndFrame, jboolean autoRange) {
     const auto jniError = [env](const std::string &message) {
         return env->NewStringUTF(("ERROR|" + message).c_str());
     };
@@ -806,8 +807,15 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         reverbParams.width = reverbWidth;
         reverbParams.returnGain = reverbReturnGain;
 
-        const dsp::MixdownResult result = dsp::exportMixToWav(specs, outputPath, format, masterGain,
-                                                              1024, limiterParams, reverbParams);
+        // Spec 013.1: the export range; legacy callers pass autoRange = true and
+        // the frame values are ignored on the native side.
+        dsp::ExportRange range;
+        range.autoRange = autoRange == JNI_TRUE;
+        range.startFrame = std::max<std::int64_t>(0, static_cast<std::int64_t>(exportStartFrame));
+        range.endFrame = std::max<std::int64_t>(0, static_cast<std::int64_t>(exportEndFrame));
+
+        const dsp::MixdownResult result = dsp::exportMixToWav(
+            specs, outputPath, format, masterGain, 1024, limiterParams, reverbParams, range);
         if (!result.ok) {
             return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
         }

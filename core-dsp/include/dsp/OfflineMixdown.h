@@ -43,13 +43,24 @@ struct MixdownResult {
     std::string error;
 };
 
+// Spec 013.1: export range. `autoRange` renders the audible clips only (the
+// Mute/Solo rule of the live mixer) and derives the length from them; a custom
+// range renders the project window `[startFrame, endFrame)` (endFrame <= 0 means
+// "to the end"), skipping clips fully outside it and cutting the clips that cross
+// a boundary. Kept last so existing positional initializers keep compiling.
+struct ExportRange {
+    bool autoRange = true;
+    std::int64_t startFrame = 0;
+    std::int64_t endFrame = 0;
+};
+
 // The master limiter parameter (Spec 007) and the master reverb parameters
 // (Spec 009) default to disabled, so every existing call site stays
-// source-compatible.
+// source-compatible. The export range (Spec 013.1) defaults to auto.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
                              const MasterLimiterParams &masterLimiter = {},
-                             const ReverbParams &reverb = {});
+                             const ReverbParams &reverb = {}, const ExportRange &range = {});
 
 } // namespace dsp

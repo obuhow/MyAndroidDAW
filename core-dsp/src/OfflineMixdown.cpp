@@ -39,6 +39,9 @@ struct TrackReader {
     std::size_t startFrame = 0;
     // Frames of the trimmed region that are still to be read.
     std::size_t remainingFrames = 0;
+    // File offset the reader is parked at (trim, Spec 006); a custom export range
+    // (Spec 013.1) seeks further from here when it cuts into a crossing clip.
+    std::size_t trimOffset = 0;
     bool exhausted = false;
     // Post-fader reverb send (Spec 009), clamped to 0..1.
     float reverbSend = 0.0f;
@@ -49,7 +52,8 @@ struct TrackReader {
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain, std::size_t blockSize,
-                             const MasterLimiterParams &masterLimiter, const ReverbParams &reverb) {
+                             const MasterLimiterParams &masterLimiter, const ReverbParams &reverb,
+                             const ExportRange &range) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -106,6 +110,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         // requested length. The source file itself is never modified.
         const std::size_t fileFrames = tr->reader.totalFrames();
         const std::size_t trim = std::min(spec.trimStartFrames, fileFrames);
+        tr->trimOffset = trim;
         if (trim > 0 && !tr->reader.seekFrame(trim)) {
             result.error = "Failed to seek to trim offset in file: " + spec.wavPath;
             return result;
@@ -117,13 +122,73 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         readers.push_back(std::move(tr));
     }
 
+    // Spec 013.1: the solo state drives both the export range and the send bus,
+    // so it is computed once for the whole render. The audible rule mirrors the
+    // real-time mixer: any solo -> the solo tracks only, otherwise the non-muted.
+    const bool anySolo =
+        std::any_of(readers.begin(), readers.end(), [](const auto &tr) { return tr->params.solo; });
+    const auto audible = [&anySolo](const TrackReader &tr) {
+        return anySolo ? tr.params.solo : !tr.params.muted;
+    };
+
     std::size_t maxFrames = 0;
-    for (const auto &tr : readers) {
-        if (tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
-            result.error = "Track start frame is out of range";
+    if (range.autoRange) {
+        // Auto: the export length comes from the audible clips only (muted tracks
+        // stay silent and no longer stretch the rendered file).
+        for (const auto &tr : readers) {
+            if (!audible(*tr)) {
+                continue;
+            }
+            if (tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
+                result.error = "Track start frame is out of range";
+                return result;
+            }
+            maxFrames = std::max(maxFrames, tr->startFrame + tr->remainingFrames);
+        }
+    } else {
+        // Custom: the window [startFrame, endFrame) of the project timeline.
+        // endFrame <= 0 means "to the end". Clips fully outside the window are
+        // skipped, clips crossing a boundary are cut.
+        std::size_t projectEnd = 0;
+        for (const auto &tr : readers) {
+            if (tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
+                result.error = "Track start frame is out of range";
+                return result;
+            }
+            projectEnd = std::max(projectEnd, tr->startFrame + tr->remainingFrames);
+        }
+        const std::int64_t windowStart = std::max<std::int64_t>(0, range.startFrame);
+        const std::int64_t windowEnd =
+            range.endFrame > 0
+                ? std::min<std::int64_t>(range.endFrame, static_cast<std::int64_t>(projectEnd))
+                : static_cast<std::int64_t>(projectEnd);
+        if (projectEnd == 0) {
+            result.error = "All input tracks are empty";
             return result;
         }
-        maxFrames = std::max(maxFrames, tr->startFrame + tr->remainingFrames);
+        if (windowEnd <= windowStart) {
+            result.error = "Invalid export range: the range is empty";
+            return result;
+        }
+        for (auto &tr : readers) {
+            const std::int64_t clipStart = static_cast<std::int64_t>(tr->startFrame);
+            const std::int64_t clipEnd = clipStart + static_cast<std::int64_t>(tr->remainingFrames);
+            if (clipEnd <= windowStart || clipStart >= windowEnd) {
+                tr->remainingFrames = 0;
+                tr->exhausted = true;
+                continue;
+            }
+            const std::int64_t audibleStart = std::max(clipStart, windowStart);
+            const std::int64_t audibleEnd = std::min(clipEnd, windowEnd);
+            const std::size_t skip = static_cast<std::size_t>(audibleStart - clipStart);
+            tr->startFrame = static_cast<std::size_t>(audibleStart - windowStart);
+            tr->remainingFrames = static_cast<std::size_t>(audibleEnd - audibleStart);
+            if (skip > 0 && !tr->reader.seekFrame(tr->trimOffset + skip)) {
+                result.error = "Failed to seek to the export range offset";
+                return result;
+            }
+        }
+        maxFrames = static_cast<std::size_t>(windowEnd - windowStart);
     }
 
     if (maxFrames == 0) {
@@ -135,13 +200,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     // least one audible track sends something into it (muted tracks send
     // nothing, matching the real-time path).
     bool reverbActive = reverb.enabled;
-    bool anySolo = false;
-    for (const auto &tr : readers) {
-        if (tr->params.solo) {
-            anySolo = true;
-            break;
-        }
-    }
     bool anySend = false;
     for (const auto &tr : readers) {
         const bool audible = anySolo ? tr->params.solo : !tr->params.muted;

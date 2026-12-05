@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.daw.ui.studio.BarBeatTickUi
+import com.daw.ui.studio.ExportRangeUi
 import com.daw.ui.studio.ProjectSummary
 import com.daw.ui.studio.TimeSignatureUi
 import com.daw.ui.theme.StudioColors
@@ -493,11 +494,13 @@ private fun JumpPositionField(
 @Composable
 fun ExportWavDialog(
     onDismiss: () -> Unit,
-    onExport: (WavExportFormat) -> Unit,
+    onExport: (WavExportFormat, ExportRangeUi) -> Unit,
     isExporting: Boolean = false,
     resultText: String? = null,
+    initialRange: ExportRangeUi = ExportRangeUi(),
 ) {
     var format by remember { mutableStateOf(WavExportFormat.PCM24) }
+    var range by remember { mutableStateOf(initialRange) }
 
     AlertDialog(
         onDismissRequest = { if (!isExporting) onDismiss() },
@@ -538,12 +541,85 @@ fun ExportWavDialog(
                             )
                         }
                     }
+
+                    // --- Spec 013.1: export range (Auto / Custom bars) --------------
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isExporting) { range = range.copy(auto = true) }
+                            .testTag("export_range_auto"),
+                    ) {
+                        RadioButton(
+                            selected = range.auto,
+                            onClick = { range = range.copy(auto = true) },
+                            enabled = !isExporting,
+                        )
+                        Text(
+                            text = "Auto (audible clips)",
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextPrimary,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isExporting) {
+                                range = range.copy(auto = false)
+                            }
+                            .testTag("export_range_custom"),
+                    ) {
+                        RadioButton(
+                            selected = !range.auto,
+                            onClick = { range = range.copy(auto = false) },
+                            enabled = !isExporting,
+                        )
+                        Text(
+                            text = "Custom range (bars)",
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextPrimary,
+                        )
+                    }
+                    if (!range.auto) {
+                        ExportRangeStepper(
+                            label = "Start bar",
+                            value = range.startBar,
+                            canDecrease = range.startBar > 1,
+                            canIncrease = range.startBar + 1 < range.endBar,
+                            enabled = !isExporting,
+                            onDecrease = { range = range.copy(startBar = range.startBar - 1) },
+                            onIncrease = { range = range.copy(startBar = range.startBar + 1) },
+                            testTag = "export_start_bar",
+                        )
+                        ExportRangeStepper(
+                            label = "End bar",
+                            value = range.endBar,
+                            canDecrease = range.endBar - 1 > range.startBar,
+                            canIncrease = true,
+                            enabled = !isExporting,
+                            onDecrease = { range = range.copy(endBar = range.endBar - 1) },
+                            onIncrease = { range = range.copy(endBar = range.endBar + 1) },
+                            testTag = "export_end_bar",
+                        )
+                        if (!range.isValid) {
+                            Text(
+                                text = "Start must be before end",
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.Rec,
+                            )
+                        }
+                    }
                     Text(
                         text = if (isExporting) {
                             "Rendering the offline mixdown…"
-                        } else {
+                        } else if (range.auto) {
                             "All recorded tracks, their Gain / Pan / Mute / Solo and the " +
                                 "Master Gain are rendered to a stereo WAV in " +
+                                "Downloads/MyAndroidDAW/."
+                        } else {
+                            "Bars ${range.startBar}–${range.endBar} are rendered with the " +
+                                "reverb tail (max +3 s) to a stereo WAV in " +
                                 "Downloads/MyAndroidDAW/."
                         },
                         style = StudioText.MonoSmall,
@@ -574,7 +650,8 @@ fun ExportWavDialog(
                 }
                 else -> {
                     TextButton(
-                        onClick = { onExport(format) },
+                        onClick = { onExport(format, range) },
+                        enabled = range.isValid,
                         modifier = Modifier.testTag("export_confirm"),
                     ) {
                         Text("Export", style = StudioText.MonoSmall)
@@ -592,4 +669,47 @@ fun ExportWavDialog(
             null
         },
     )
+}
+
+/**
+ * Spec 013.1: one bar stepper of the custom export range (1-based bars).
+ * The whole row carries [testTag] (`export_start_bar` / `export_end_bar`) so the
+ * L4 tests can find it; the value text is the second child.
+ */
+@Composable
+private fun ExportRangeStepper(
+    label: String,
+    value: Int,
+    canDecrease: Boolean,
+    canIncrease: Boolean,
+    enabled: Boolean,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit,
+    testTag: String,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag),
+    ) {
+        Text(
+            text = label,
+            style = StudioText.MonoSmall,
+            color = StudioColors.TextPrimary,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onDecrease, enabled = enabled && canDecrease) {
+            Text("-", style = StudioText.MonoSmall)
+        }
+        Text(
+            text = "$value",
+            style = StudioText.MonoSmall,
+            color = StudioColors.TextPrimary,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+        TextButton(onClick = onIncrease, enabled = enabled && canIncrease) {
+            Text("+", style = StudioText.MonoSmall)
+        }
+    }
 }

@@ -468,6 +468,71 @@ fun JumpToPositionDialog(
     )
 }
 
+/**
+ * Generic numeric input dialog (Spec 014, point 4): a single decimal field with range
+ * validation. The value is committed in one Undo/Redo step through [onCommit].
+ */
+@Composable
+fun NumericInputDialog(
+    title: String,
+    initialValue: Float,
+    minValue: Float,
+    maxValue: Float,
+    decimals: Int = 2,
+    onCommit: (Float) -> Unit,
+    onDismiss: () -> Unit,
+    testTag: String = "numeric_input_dialog",
+) {
+    var text by remember { mutableStateOf("%.${decimals}f".format(initialValue)) }
+    val parsed = text.toFloatOrNull()
+    val valid = parsed != null && parsed in minValue..maxValue
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StudioColors.SurfaceElevated,
+        title = { Text(title, style = StudioText.Mono, color = StudioColors.TextPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { raw ->
+                        // Allow digits, decimal point and leading minus.
+                        text = raw.filter { it.isDigit() || it == '.' || it == '-' }
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.testTag("${testTag}_field"),
+                )
+                if (!valid) {
+                    Text(
+                        text = "Range: ${"%.${decimals}f".format(minValue)} .. ${"%.${decimals}f".format(maxValue)}",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = valid,
+                onClick = {
+                    onCommit(parsed!!)
+                    onDismiss()
+                },
+                modifier = Modifier.testTag("${testTag}_ok"),
+            ) {
+                Text("OK", style = StudioText.MonoSmall)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("${testTag}_cancel")) {
+                Text("Cancel", style = StudioText.MonoSmall)
+            }
+        },
+        modifier = Modifier.testTag(testTag),
+    )
+}
+
 /** One numeric Bar / Beat / Tick field of the jump dialog. */
 @Composable
 private fun JumpPositionField(

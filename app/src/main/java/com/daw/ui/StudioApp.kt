@@ -149,6 +149,8 @@ fun StudioApp() {
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
     var styleDialogOpen by remember { mutableStateOf(false) }
+    var appliedStylePresetName by remember { mutableStateOf<String?>(null) }
+    var appliedStylePreset by remember { mutableStateOf<com.daw.ui.studio.StylePreset?>(null) }
     var pitchSheetOpen by remember { mutableStateOf(false) }
     var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
     // Spec 013 (M2): the loader owns the whole analysis lifecycle — one run per
@@ -886,6 +888,7 @@ fun StudioApp() {
                         onOpenMasterLimiter = { limiterDialogOpen = true },
                         onOpenMasterReverb = { reverbDialogOpen = true },
                         onOpenStyle = { styleDialogOpen = true },
+                        stylePresetApplied = appliedStylePreset != null,
                         onMixEditStart = { pushUndoStep() },
                         onMixEditEnd = { persistProject() },
                         onTrackInputChange = { trackId, input ->
@@ -1061,6 +1064,14 @@ fun StudioApp() {
                     )
                 },
                 onDismiss = { eqSheetTrackId = null },
+                dynamicEqBands = if (eqTrack.role == com.daw.ui.studio.TrackRole.VOCAL) {
+                    appliedStylePreset?.vocalDynamicEqBands ?: emptyList()
+                } else emptyList(),
+                dynamicEqReductions = emptyList(),
+                unmaskBands = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                    appliedStylePreset?.unmaskingBands ?: emptyList()
+                } else emptyList(),
+                unmaskReductions = emptyList(),
             )
         }
     }
@@ -1076,10 +1087,30 @@ fun StudioApp() {
         )
     }
 
+    if (reverbDialogOpen) {
+        MasterReverbDialog(
+            reverb = session.masterReverb,
+            onReverbChange = { session.updateMasterReverb(it) },
+            onEditStart = { pushUndoStep() },
+            onEditEnd = { persistProject() },
+            onCommit = { commitMasterReverb(it) },
+            onDismiss = { reverbDialogOpen = false },
+        )
+    }
+
     if (styleDialogOpen) {
         val context = androidx.compose.ui.platform.LocalContext.current
-        val presets = remember {
+        val presetFiles = remember {
             listOf("intimate_vocal", "wide_ambient", "dry_punchy", "vintage_warmth")
+        }
+        val parsedPresets = remember {
+            presetFiles.mapNotNull { file ->
+                runCatching {
+                    val json = context.assets.open("presets/style/$file.json")
+                        .bufferedReader().use { it.readText() }
+                    com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))?.let { it to file }
+                }.getOrNull()
+            }
         }
         var error by remember { mutableStateOf<String?>(null) }
         val hasKeys = tracks.any { it.role == com.daw.ui.studio.TrackRole.KEYS }
@@ -1101,11 +1132,12 @@ fun StudioApp() {
                             modifier = Modifier.testTag("style_error"),
                         )
                     }
-                    presets.forEach { name ->
+                    parsedPresets.forEach { (preset, file) ->
+                        val isApplied = appliedStylePresetName == preset.presetName
                         androidx.compose.material3.TextButton(
                             onClick = {
                                 try {
-                                    val json = context.assets.open("presets/style/$name.json")
+                                    val json = context.assets.open("presets/style/$file.json")
                                         .bufferedReader().use { it.readText() }
                                     val parsed = com.daw.ui.studio.StylePresetParser.parse(
                                         org.json.JSONObject(json),
@@ -1116,15 +1148,28 @@ fun StudioApp() {
                                         pushUndoStep()
                                         session.applyStylePreset(json)
                                         persistProject()
+                                        appliedStylePresetName = parsed.presetName
+                                        appliedStylePreset = parsed
                                         error = null
+                                        styleDialogOpen = false
                                     }
                                 } catch (e: Exception) {
                                     error = e.message ?: "Ошибка"
                                 }
                             },
-                            modifier = Modifier.testTag("style_preset_$name"),
+                            modifier = Modifier.testTag("style_preset_$file"),
                         ) {
-                            androidx.compose.material3.Text(name)
+                            androidx.compose.foundation.layout.Column {
+                                androidx.compose.material3.Text(
+                                    text = (if (isApplied) "✓ " else "") + preset.presetName,
+                                )
+                                if (preset.description.isNotBlank()) {
+                                    androidx.compose.material3.Text(
+                                        text = preset.description,
+                                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

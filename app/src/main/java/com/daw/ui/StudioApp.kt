@@ -826,6 +826,12 @@ fun StudioApp() {
                     }
                 },
                 onBpmClick = {
+                    // A tap opens the full Tempo dialog (Tap Tempo + time signature).
+                    pendingTempoSnapshot = currentSnapshot()
+                    bpmDialogOpen = true
+                },
+                onBpmLongClick = {
+                    // Numeric BPM entry stays available as its own explicit action.
                     numericDialog = NumericDialogSpec(
                         title = "BPM",
                         initial = session.bpm.toFloat(),

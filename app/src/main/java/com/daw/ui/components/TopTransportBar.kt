@@ -2,7 +2,9 @@ package com.daw.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -38,6 +40,7 @@ import com.daw.ui.theme.StudioText
  * The transport buttons are deliberately large (52 x 44 dp, 20 sp glyph, 10 dp of free
  * space between them): they are the controls that are used with a finger on a tablet.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TopTransportBar(
     usbStatus: UsbStatusUi,
@@ -53,6 +56,8 @@ fun TopTransportBar(
     onStop: () -> Unit,
     onRecord: () -> Unit,
     onBpmClick: () -> Unit,
+    /** Long press opens the direct numeric BPM input, keeping the tap for Tempo. */
+    onBpmLongClick: () -> Unit,
     onPositionClick: () -> Unit,
     onMetronomeToggle: (Boolean) -> Unit,
     onTabSelected: (StudioTab) -> Unit,
@@ -153,7 +158,10 @@ fun TopTransportBar(
                     modifier = Modifier
                         .height(44.dp)
                         .testTag("transport_bpm")
-                        .clickable(onClick = onBpmClick),
+                        .combinedClickable(
+                            onClick = onBpmClick,
+                            onLongClick = onBpmLongClick,
+                        ),
                 ) {
                     Box(
                         modifier = Modifier.padding(horizontal = 12.dp),

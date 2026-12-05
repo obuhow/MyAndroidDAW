@@ -50,7 +50,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain, std::size_t blockSize,
                              const MasterLimiterParams &masterLimiter, const ReverbParams &reverb,
-                             const ExportRange &range, const SmartReverbParams &smartReverb) {
+                             const ExportRange &range, const SmartReverbParams &smartReverb,
+                             float styleIntensity) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -336,7 +337,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         }
 
         signalPath.process(spTracks, outputBuffer.data(), framesThisBlock, masterGain,
-                           masterLimiter, smartReverbParams);
+                           masterLimiter, smartReverbParams, styleIntensity);
 
         // Tail handling: once clips are over, keep rendering until the reverb tail
         // drops below threshold (or the 3 s cap).

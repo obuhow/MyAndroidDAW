@@ -104,6 +104,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                              float duckThresholdDb, float duckRatio, float duckAttackMs,
                              float duckReleaseMs, float decayTime, float damping, float wetGainDb,
                              float dryGainDb) noexcept;
+    // Spec 014: "выраженность" 0..2 (0 = style bypass, 1 = preset, 2 = double depth).
+    void setStyleIntensity(float intensity) noexcept;
+    [[nodiscard]] float styleIntensity() const noexcept;
     // Applies the currently published style to an offline render. Called on the control
     // thread only; Live and Export therefore consume the same bands and reverb mode.
     void applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
@@ -391,6 +394,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::size_t> styleUnmaskBandCount_{0};
 
     std::atomic<bool> styleSmartReverbEnabled_{false};
+    std::atomic<float> styleIntensity_{1.0F};
     std::atomic<float> styleWetHpfFreqHz_{500.0F};
     std::atomic<float> styleWetLpfFreqHz_{6000.0F};
     std::atomic<float> stylePreDelayMs_{25.0F};

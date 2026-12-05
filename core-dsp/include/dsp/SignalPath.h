@@ -70,10 +70,11 @@ class SignalPath {
 
     // Обработка одного блока. [tracks] — входные дорожки, [outStereo] — выход
     // (2 * numFrames float, interleaved). Параметры мастер-шины передаются
-    // снимком. Возвращает максимальное подавление лимитера в dB (<= 0).
+    // снимком. [styleIntensity] (0..2) масштабирует глубину всех вырезов стиля
+    // (Dynamic EQ, Static Carve, Sidechain unmasking); 0 — полный bypass стиля.
     void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
                  float masterGain, const MasterLimiterParams &limiterParams,
-                 const SmartReverbParams &reverbParams) noexcept;
+                 const SmartReverbParams &reverbParams, float styleIntensity = 1.0f) noexcept;
 
     [[nodiscard]] float lastMasterGainReductionDb() const noexcept {
         return lastMasterGainReductionDb_;

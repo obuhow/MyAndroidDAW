@@ -954,6 +954,15 @@ void AudioEngine::setStyleSmartReverb(bool enabled, float wetHpfFreqHz, float we
     styleDryGainDb_.store(dryGainDb, std::memory_order_relaxed);
 }
 
+void AudioEngine::setStyleIntensity(float intensity) noexcept {
+    const float clamped = std::isfinite(intensity) ? std::clamp(intensity, 0.0F, 2.0F) : 1.0F;
+    styleIntensity_.store(clamped, std::memory_order_relaxed);
+}
+
+float AudioEngine::styleIntensity() const noexcept {
+    return styleIntensity_.load(std::memory_order_relaxed);
+}
+
 void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
                                       dsp::SmartReverbParams &reverb) const noexcept {
     const bool dynamicEnabled = styleDynamicEqEnabled_.load(std::memory_order_relaxed);
@@ -1526,10 +1535,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             smartReverbParams.duckRatio = styleDuckRatio_.load(std::memory_order_relaxed);
             smartReverbParams.duckAttackMs = styleDuckAttackMs_.load(std::memory_order_relaxed);
             smartReverbParams.duckReleaseMs = styleDuckReleaseMs_.load(std::memory_order_relaxed);
-            smartReverbParams.reverb = smartReverbParams.reverb;
             signalPath_.process(
                 std::span<const dsp::SignalPathTrack>(spTracks.data(), activeTracks), chunkOutput,
-                chunkFrames, masterGain, limiterParams, smartReverbParams);
+                chunkFrames, masterGain, limiterParams, smartReverbParams,
+                styleIntensity_.load(std::memory_order_relaxed));
 
             // Spec 008: GR published later.
 

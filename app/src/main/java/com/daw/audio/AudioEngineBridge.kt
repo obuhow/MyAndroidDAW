@@ -227,6 +227,9 @@ object AudioEngineBridge {
         dryGainDb: Float,
     )
 
+    /** Spec 014: style intensity 0..2 (1 = preset, 0 = bypass). */
+    external fun nativeSetStyleIntensity(handle: Long, intensity: Float)
+
     /** Spec 014: published per-band dynamic EQ reductions (dB, <= 0). */
     external fun nativeGetStyleDynamicReductions(handle: Long): FloatArray?
 

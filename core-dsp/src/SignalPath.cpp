@@ -61,7 +61,7 @@ void SignalPath::reset() noexcept {
 void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outStereo,
                          std::size_t numFrames, float masterGain,
                          const MasterLimiterParams &limiterParams,
-                         const SmartReverbParams &reverbParams) noexcept {
+                         const SmartReverbParams &reverbParams, float styleIntensity) noexcept {
     if (outStereo == nullptr || numFrames == 0) {
         return;
     }
@@ -74,6 +74,10 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 
     const std::size_t nTracks = tracks.size();
     const std::size_t n = std::min(nTracks, kMaxTracks);
+    // Style intensity is a block-rate control: it scales every preset cut and is applied
+    // here, at the block boundary, without touching the detector/envelope state.
+    const float intensity =
+        std::isfinite(styleIntensity) ? std::clamp(styleIntensity, 0.0f, 2.0f) : 1.0f;
 
     std::fill(vocalKey_.begin(), vocalKey_.begin() + 2 * numFrames, 0.0f);
     lastUnmaskReductionDb_ = 0.0f;
@@ -105,15 +109,21 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
 
         // DynamicBiquadEQ (insert, only vocals).
-        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0) {
-            vocalEq_[i].updateBands(t.dynamicEqBands, t.dynamicEqBandCount);
+        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0 && intensity > 0.0f) {
+            const std::size_t bandCount =
+                std::min(t.dynamicEqBandCount, DynamicBiquadEQ::kMaxBands);
+            std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
+            for (std::size_t b = 0; b < bandCount; ++b) {
+                scaledBands[b] = t.dynamicEqBands[b];
+                scaledBands[b].depthDb *= intensity;
+            }
+            vocalEq_[i].updateBands(scaledBands.data(), bandCount);
             if (ch == 1) {
                 vocalEq_[i].processMonoInPlace(scratch.data(), numFrames);
             } else {
                 vocalEq_[i].processStereoInPlace(scratch.data(), numFrames);
             }
-            for (std::size_t b = 0; b < t.dynamicEqBandCount && b < DynamicBiquadEQ::kMaxBands;
-                 ++b) {
+            for (std::size_t b = 0; b < bandCount; ++b) {
                 const float r = vocalEq_[i].lastBandReductionDb(b);
                 if (r < lastDynamicReductionDb_[b]) {
                     lastDynamicReductionDb_[b] = r;
@@ -164,26 +174,41 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             continue;
         }
 
-        // configure bands
-        if (t.unmaskMode == UnmaskingMode::StaticCarve && t.staticCarveBandCount > 0) {
+        // Configure bands on a stack-only scaled snapshot; no allocation in the callback.
+        const std::size_t staticCount =
+            std::min(t.staticCarveBandCount, SidechainUnmasker::kMaxBands);
+        const std::size_t sideCount = std::min(t.unmaskBandCount, SidechainUnmasker::kMaxBands);
+        std::array<StaticCarveBand, SidechainUnmasker::kMaxBands> scaledStatic{};
+        std::array<SidechainBandConfig, SidechainUnmasker::kMaxBands> scaledSide{};
+        if (intensity > 0.0f) {
+            for (std::size_t b = 0; b < staticCount; ++b) {
+                scaledStatic[b] = t.staticCarveBands[b];
+                scaledStatic[b].gainDb *= intensity;
+            }
+            for (std::size_t b = 0; b < sideCount; ++b) {
+                scaledSide[b] = t.unmaskBands[b];
+                scaledSide[b].maxReductionDb *= intensity;
+            }
+        }
+        if (intensity <= 0.0f) {
+            unmasker_.setMode(UnmaskingMode::Off);
+        } else if (t.unmaskMode == UnmaskingMode::StaticCarve && staticCount > 0) {
             unmasker_.setMode(UnmaskingMode::StaticCarve);
-            unmasker_.updateStaticBands(t.staticCarveBands, t.staticCarveBandCount);
-        } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && t.unmaskBandCount > 0) {
+            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
+        } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && sideCount > 0) {
             unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-            unmasker_.updateSidechainBands(t.unmaskBands, t.unmaskBandCount);
-        } else if (t.unmaskBandCount > 0) {
+            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+        } else if (sideCount > 0) {
             unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-            unmasker_.updateSidechainBands(t.unmaskBands, t.unmaskBandCount);
-        } else if (t.staticCarveBandCount > 0) {
+            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+        } else if (staticCount > 0) {
             unmasker_.setMode(UnmaskingMode::StaticCarve);
-            unmasker_.updateStaticBands(t.staticCarveBands, t.staticCarveBandCount);
+            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
         } else {
             unmasker_.setMode(UnmaskingMode::Off);
         }
 
         if (unmasker_.mode() == UnmaskingMode::Off) {
-            if (t.unmaskBandCount > 0 || t.staticCarveBandCount > 0) {
-            }
             continue;
         }
 

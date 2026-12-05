@@ -696,6 +696,22 @@ class StudioSession(context: Context) {
         }
     }
 
+    /**
+     * Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). It scales the
+     * Dynamic EQ / unmasking depths without touching the preset itself.
+     */
+    var styleIntensity by mutableStateOf(1.0f)
+        private set
+
+    /** Scales the applied style preset in the realtime engine (Spec 014). */
+    fun updateStyleIntensity(intensity: Float) {
+        val clamped = if (intensity.isFinite()) intensity.coerceIn(0f, 2f) else 1f
+        styleIntensity = clamped
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetStyleIntensity(engineHandle, clamped)
+        }
+    }
+
     /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
     fun applyStylePreset(presetJson: String) {
         synchronized(engineLock) {

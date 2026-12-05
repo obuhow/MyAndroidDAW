@@ -210,6 +210,9 @@ class ProjectStore(context: Context) {
                 // Spec 014: an applied style preset is stored by its display name.
                 stylePresetName = json.optString("stylePreset", "")
                     .takeIf { it.isNotBlank() },
+                // Spec 014: legacy projects have no intensity and load at the authored 100%.
+                styleIntensity = json.optDouble("styleIntensity", 1.0).toFloat()
+                    .coerceIn(0f, 2f),
             ),
         )
     }
@@ -255,6 +258,7 @@ class ProjectStore(context: Context) {
         )
         // Spec 014: the applied style preset is re-applied when the project is opened.
         snapshot.stylePresetName?.let { json.put("stylePreset", it) }
+        json.put("styleIntensity", snapshot.styleIntensity.toDouble())
 
         val tracksJson = JSONArray()
         snapshot.tracks.forEach { track ->

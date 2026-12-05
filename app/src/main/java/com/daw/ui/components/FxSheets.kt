@@ -59,6 +59,7 @@ import com.daw.ui.theme.StudioText
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 // --- Curve sampling -------------------------------------------------------------------
 
@@ -289,6 +290,9 @@ fun ChannelEqSheet(
     reductionUpdateBlocks: Long = 0L,
     stylePresetName: String? = null,
     unmaskingMode: String = "sidechain_dynamic",
+    /** Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). */
+    styleIntensity: Float = 1f,
+    onStyleIntensityChange: ((Float) -> Unit)? = null,
     spectrumReader: (suspend () -> List<Float>)? = null,
     dynamicReductionReader: (suspend () -> List<Float>)? = null,
     unmaskReductionReader: (suspend () -> List<Float>)? = null,
@@ -396,6 +400,19 @@ fun ChannelEqSheet(
                     style = StudioText.MonoSmall,
                     color = StudioColors.TextMuted,
                 )
+                // Spec 014: intensity scales the authored depths; 0 % is a bypass.
+                if (onStyleIntensityChange != null) {
+                    FxSlider(
+                        label = "Выраженность",
+                        valueText = "${(styleIntensity * 100f).roundToInt()} %",
+                        position = (styleIntensity / 2f).coerceIn(0f, 1f),
+                        onPositionChange = { onStyleIntensityChange(it * 2f) },
+                        onReset = { onStyleIntensityChange(1f) },
+                        onDragStart = onEditStart,
+                        onDragEnd = onEditEnd,
+                        testTag = "style_intensity_slider",
+                    )
+                }
             }
 
             ChannelEqCurveCanvas(

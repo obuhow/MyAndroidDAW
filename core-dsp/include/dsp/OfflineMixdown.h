@@ -62,14 +62,16 @@ struct ExportRange {
     std::int64_t endFrame = 0;
 };
 
-// The master limiter parameter (Spec 007) and the master reverb parameters
-// (Spec 009) default to disabled, so every existing call site stays
-// source-compatible. The export range (Spec 013.1) defaults to auto.
+// The master limiter parameter (Spec 007), the master reverb parameters
+// (Spec 009) and the style intensity (Spec 014, 0..2) default to disabled,
+// so every existing call site stays source-compatible. The export range
+// (Spec 013.1) defaults to auto.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
                              const MasterLimiterParams &masterLimiter = {},
                              const ReverbParams &reverb = {}, const ExportRange &range = {},
-                             const SmartReverbParams &smartReverb = {});
+                             const SmartReverbParams &smartReverb = {},
+                             float styleIntensity = 1.0f);
 
 } // namespace dsp

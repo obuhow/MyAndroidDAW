@@ -262,6 +262,7 @@ fun StudioApp() {
         masterReverb = session.masterReverb,
         // Spec 014: the style preset is restored from its name on project open.
         stylePresetName = appliedStylePresetName,
+        styleIntensity = session.styleIntensity,
     )
 
     /** Loads a built-in style preset by display name; does asset I/O. */
@@ -377,6 +378,7 @@ fun StudioApp() {
         session.updateMasterReverb(state.masterReverb)
         // Spec 014: Undo / Redo also restores the applied style preset.
         restoreStylePreset(state.stylePresetName)
+        session.updateStyleIntensity(state.styleIntensity)
         scope.launch { session.syncTracks(state.tracks, state.clips) }
     }
 
@@ -433,6 +435,7 @@ fun StudioApp() {
             session.updateMasterReverb(file.snapshot.masterReverb)
             // Spec 014: restore the applied style preset (dynamic EQ / unmasking / reverb).
             restoreStylePreset(file.snapshot.stylePresetName)
+            session.updateStyleIntensity(file.snapshot.styleIntensity)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
@@ -1146,6 +1149,8 @@ fun StudioApp() {
                 reductionUpdateBlocks = snapshot.reductionUpdateBlocks,
                 stylePresetName = appliedStylePresetName,
                 unmaskingMode = appliedStylePreset?.unmaskingMode ?: "sidechain_dynamic",
+                styleIntensity = session.styleIntensity,
+                onStyleIntensityChange = { session.updateStyleIntensity(it) },
                 spectrumReader = {
                     val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
                     val buf = FloatArray(8192)
@@ -1244,6 +1249,8 @@ fun StudioApp() {
                                     } else {
                                         pushUndoStep()
                                         session.applyStylePreset(json)
+                                        // A freshly applied preset starts at its authored 100%.
+                                        session.updateStyleIntensity(1f)
                                         appliedStylePresetName = parsed.presetName
                                         appliedStylePreset = parsed
                                         persistProject()

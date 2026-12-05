@@ -778,6 +778,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleIntensity(
+    JNIEnv *, jobject, jlong handle, jfloat intensity) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setStyleIntensity(intensity);
+    }
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetStyleDynamicReductions(JNIEnv *env, jobject,
                                                                      jlong handle) {
@@ -1096,13 +1103,15 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         // plain mixdown instead of silently applying a different processing chain.
         dsp::SmartReverbParams smartReverbParams{};
         smartReverbParams.reverb = reverbParams;
+        float styleIntensity = 1.0F;
         if (auto *engine = fromHandle(handle)) {
             engine->applyStyleToMixdown(specs, smartReverbParams);
+            styleIntensity = engine->styleIntensity();
         }
 
         const dsp::MixdownResult result =
             dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024, limiterParams,
-                                reverbParams, range, smartReverbParams);
+                                reverbParams, range, smartReverbParams, styleIntensity);
         if (!result.ok) {
             return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
         }

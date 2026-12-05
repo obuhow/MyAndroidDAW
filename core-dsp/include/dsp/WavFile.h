@@ -9,6 +9,7 @@ namespace dsp {
 
 enum class WavFormat : std::uint16_t {
     Pcm24 = 1,
+    Pcm16 = 2,
     Float32 = 3,
 };
 

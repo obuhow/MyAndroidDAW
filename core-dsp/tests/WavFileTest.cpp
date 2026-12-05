@@ -248,6 +248,98 @@ TEST(WavFileTest, ReaderRejectsMissingAndCorruptFiles) {
     EXPECT_FALSE(reader.open(corrupt.path()));
 }
 
+void VerifyPcm16RoundTrip(std::uint16_t channels) {
+    TemporaryWavFile temporaryFile;
+    const std::vector<float> samples{-1.0F, -0.75F, 0.125F, 0.0F, 0.25F, 0.5F, 0.999F, 1.0F};
+    ASSERT_EQ(samples.size() % channels, 0U);
+    const std::size_t frames = samples.size() / channels;
+
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(temporaryFile.path(), 48000, channels, dsp::WavFormat::Pcm16));
+    ASSERT_TRUE(writer.writeFrames(samples.data(), frames));
+    ASSERT_TRUE(writer.close());
+
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(temporaryFile.path()));
+    EXPECT_EQ(reader.sampleRate(), 48000U);
+    EXPECT_EQ(reader.channels(), channels);
+    EXPECT_EQ(reader.format(), dsp::WavFormat::Pcm16);
+    EXPECT_EQ(reader.totalFrames(), frames);
+
+    std::vector<float> decoded(samples.size());
+    EXPECT_EQ(reader.readFrames(decoded.data(), frames), frames);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const float clamped = std::clamp(samples[i], -1.0F, 1.0F);
+        EXPECT_NEAR(decoded[i], clamped, 1.0F / 32768.0F + 1e-6F) << "sample index " << i;
+    }
+}
+
+TEST(WavFileTest, Pcm16RoundTripsMonoAt48kHz) { VerifyPcm16RoundTrip(1); }
+
+TEST(WavFileTest, Pcm16RoundTripsStereoAt48kHz) { VerifyPcm16RoundTrip(2); }
+
+TEST(WavFileTest, Pcm16BoundarySamplesAndClipping) {
+    TemporaryWavFile temporaryFile;
+    const std::array<float, 4> samples{-1.5F, -1.0F, 1.0F, 1.5F};
+
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(temporaryFile.path(), 48000, 1, dsp::WavFormat::Pcm16));
+    ASSERT_TRUE(writer.writeFrames(samples.data(), samples.size()));
+    ASSERT_TRUE(writer.close());
+
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(temporaryFile.path()));
+    EXPECT_EQ(reader.totalFrames(), samples.size());
+
+    std::vector<float> decoded(samples.size());
+    EXPECT_EQ(reader.readFrames(decoded.data(), samples.size()), samples.size());
+    EXPECT_NEAR(decoded[0], -1.0F, 1e-6F);
+    EXPECT_NEAR(decoded[1], -1.0F, 1e-6F);
+    EXPECT_NEAR(decoded[2], 1.0F, 1.0F / 32768.0F);
+    EXPECT_NEAR(decoded[3], 1.0F, 1.0F / 32768.0F);
+}
+
+TEST(WavFileTest, Pcm16ReaderSkipsUnknownChunk) {
+    TemporaryWavFile temporaryFile;
+    std::vector<std::uint8_t> bytes;
+    AppendFourCc(bytes, "RIFF");
+    AppendU32Le(bytes, 0);
+    AppendFourCc(bytes, "WAVE");
+
+    AppendFourCc(bytes, "JUNK");
+    AppendU32Le(bytes, 3);
+    bytes.insert(bytes.end(), {0x11U, 0x22U, 0x33U, 0U});
+
+    AppendFourCc(bytes, "fmt ");
+    AppendU32Le(bytes, 16);
+    AppendU16Le(bytes, 1); // PCM
+    AppendU16Le(bytes, 1);
+    AppendU32Le(bytes, 48000);
+    AppendU32Le(bytes, 96000);
+    AppendU16Le(bytes, 2);
+    AppendU16Le(bytes, 16);
+
+    AppendFourCc(bytes, "data");
+    AppendU32Le(bytes, 2);
+    AppendU16Le(bytes, static_cast<std::uint16_t>(0.375F * 32768.0F));
+    StoreU32Le(bytes, 4, static_cast<std::uint32_t>(bytes.size() - 8));
+
+    {
+        std::ofstream output(temporaryFile.path(), std::ios::binary);
+        ASSERT_TRUE(output.good());
+        output.write(reinterpret_cast<const char *>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(output.good());
+    }
+
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(temporaryFile.path()));
+    EXPECT_EQ(reader.totalFrames(), 1U);
+    float sample = 0.0F;
+    EXPECT_EQ(reader.readFrames(&sample, 1), 1U);
+    EXPECT_NEAR(sample, 0.375F, 1.0F / 32768.0F + 1e-6F);
+}
+
 TEST(WavFileTest, WriterRejectsUnsupportedParametersAndHandlesEmptyWrite) {
     TemporaryWavFile temporaryFile;
     dsp::WavWriter writer;

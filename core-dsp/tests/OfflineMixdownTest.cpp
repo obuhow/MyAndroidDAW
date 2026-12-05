@@ -829,8 +829,8 @@ TEST(OfflineMixdownTest, ReverbSendFollowsMuteAndSolo) {
     // Mixed: the muted track with a send adds nothing, so the render is identical
     // to the single audible track (same length and same silent-before-start).
     const auto mixedResult = dsp::exportMixToWav(
-        std::span<const dsp::MixdownTrackSpec>({activeSpec, mutedSpec}),
-        outputMixed.pathString(), dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
+        std::span<const dsp::MixdownTrackSpec>({activeSpec, mutedSpec}), outputMixed.pathString(),
+        dsp::WavFormat::Float32, 1.0f, 512, {}, reverbParams);
     EXPECT_TRUE(mixedResult.ok) << mixedResult.error;
     EXPECT_EQ(mixedResult.framesWritten, activeResult.framesWritten);
 
@@ -989,10 +989,9 @@ TEST(OfflineMixdownTest, ExportRangeCustomSkipsClipsOutsideTheWindow) {
     range.startFrame = 48000;
     range.endFrame = 72000;
 
-    const auto result =
-        dsp::exportMixToWav(std::span<const dsp::MixdownTrackSpec>({earlySpec, lateSpec}),
-                            output.pathString(), dsp::WavFormat::Float32, 1.0f, 1024, {}, {},
-                            range);
+    const auto result = dsp::exportMixToWav(
+        std::span<const dsp::MixdownTrackSpec>({earlySpec, lateSpec}), output.pathString(),
+        dsp::WavFormat::Float32, 1.0f, 1024, {}, {}, range);
     ASSERT_TRUE(result.ok) << result.error;
     EXPECT_EQ(result.framesWritten, 24000U);
 

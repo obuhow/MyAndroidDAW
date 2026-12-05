@@ -79,6 +79,7 @@ fun MixerScreen(
     onTrackGainChange: (Int, Float) -> Unit,
     onTrackPanChange: (Int, Float) -> Unit,
     onTrackReverbSendChange: (Int, Float) -> Unit,
+    stylePresetApplied: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val scrollState = rememberScrollState()
@@ -103,6 +104,7 @@ fun MixerScreen(
                     onReverbSendChange = { onTrackReverbSendChange(track.id, it) },
                     onMixEditStart = onMixEditStart,
                     onMixEditEnd = onMixEditEnd,
+                    stylePresetApplied = stylePresetApplied,
                 )
             }
         }
@@ -139,6 +141,7 @@ private fun ChannelStrip(
     onReverbSendChange: (Float) -> Unit,
     onMixEditStart: () -> Unit,
     onMixEditEnd: () -> Unit,
+    stylePresetApplied: Boolean = false,
 ) {
     Surface(
         color = StudioColors.Surface,
@@ -197,6 +200,15 @@ private fun ChannelStrip(
             // Spec 008: compact EQ button above Arm / M / S; highlighted while the
             // channel EQ is enabled so processed tracks are recognisable at a glance.
             EqStripButton(eq = track.eq, testTag = "track_eq_${track.id}", onClick = onOpenEq)
+            if (stylePresetApplied && (track.role == TrackRole.VOCAL || track.role == TrackRole.KEYS)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .background(StudioColors.Selection, RoundedCornerShape(2.dp))
+                        .testTag("smart_processing_${track.id}"),
+                )
+            }
             // Spec 009: post-fader reverb send, 0-100 %, double-tap resets to 0.
             Text(
                 text = "Rev ${"%.0f".format(track.reverbSend * 100f)}%",

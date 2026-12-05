@@ -45,6 +45,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.daw.ui.studio.ChannelEqUi
+import com.daw.ui.studio.StyleBand
+import com.daw.ui.studio.StyleUnmaskBand
 import com.daw.ui.studio.DefaultChannelEq
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
@@ -251,6 +253,10 @@ fun ChannelEqSheet(
     onCommit: (ChannelEqUi) -> Unit,
     sampleCurve: suspend (ChannelEqUi) -> FloatArray,
     onDismiss: () -> Unit,
+    dynamicEqBands: List<StyleBand> = emptyList(),
+    dynamicEqReductions: List<Float> = emptyList(),
+    unmaskBands: List<StyleUnmaskBand> = emptyList(),
+    unmaskReductions: List<Float> = emptyList(),
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var curveDb by remember { mutableStateOf<FloatArray?>(null) }
@@ -306,7 +312,36 @@ fun ChannelEqSheet(
                 )
             }
 
-            ChannelEqCurveCanvas(curveDb = curveDb, enabled = eq.enabled)
+            ChannelEqCurveCanvas(
+                curveDb = curveDb,
+                enabled = eq.enabled,
+                dynamicEqBands = dynamicEqBands,
+                unmaskBands = unmaskBands,
+            )
+
+            // Spec 014: live per-band reduction readouts for smart processing.
+            if (dynamicEqBands.isNotEmpty()) {
+                dynamicEqBands.forEachIndexed { index, band ->
+                    val reduction = dynamicEqReductions.getOrElse(index) { 0f }
+                    Text(
+                        text = "DynEQ ${"%.0f".format(band.frequencyHz)} Hz  Q ${"%.1f".format(band.q)}  ${"%.1f".format(reduction)} dB",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                        modifier = Modifier.testTag("dynamic_eq_band_$index"),
+                    )
+                }
+            }
+            if (unmaskBands.isNotEmpty()) {
+                unmaskBands.forEachIndexed { index, band ->
+                    val reduction = unmaskReductions.getOrElse(index) { 0f }
+                    Text(
+                        text = "Unmask ${"%.0f".format(band.frequencyHz)} Hz  Q ${"%.1f".format(band.q)}  ${"%.1f".format(reduction)} dB",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                        modifier = Modifier.testTag("unmask_band_$index"),
+                    )
+                }
+            }
 
             // HPF: toggle + logarithmic frequency slider (20..300 Hz, default 80 Hz).
             Row(
@@ -405,6 +440,8 @@ private fun ChannelEqCurveCanvas(
     curveDb: FloatArray?,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    dynamicEqBands: List<StyleBand> = emptyList(),
+    unmaskBands: List<StyleUnmaskBand> = emptyList(),
 ) {
     Canvas(
         modifier = modifier
@@ -444,6 +481,26 @@ private fun ChannelEqCurveCanvas(
                 start = Offset(0f, y),
                 end = Offset(size.width, y),
                 strokeWidth = if (db == 0f) 1.5F else 1.dp.toPx(),
+            )
+        }
+
+        // Spec 014: overlay Dynamic EQ / unmasking bands from the applied style preset.
+        dynamicEqBands.forEach { band ->
+            val x = xForFreq(band.frequencyHz.toDouble())
+            drawLine(
+                color = StudioColors.StatusWarning.copy(alpha = 0.7f),
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = 1.5.dp.toPx(),
+            )
+        }
+        unmaskBands.forEach { band ->
+            val x = xForFreq(band.frequencyHz.toDouble())
+            drawLine(
+                color = StudioColors.Solo.copy(alpha = 0.7f),
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = 1.5.dp.toPx(),
             )
         }
 

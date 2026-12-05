@@ -137,6 +137,41 @@ data class RecordingTake(
     val lengthFrames: Long,
 )
 
+/**
+ * Result of a clip track move validation (Spec 013.1, D1–D3). The move itself only
+ * rewrites `trackId`; the geometry (start/trim/length), the WAV path and the pitch
+ * analysis data of the clip never change.
+ */
+enum class ClipTrackMoveStatus {
+    OK,
+    SAME_TRACK,
+    NOT_FOUND,
+    TARGET_FULL,
+    RECORDING_TARGET,
+}
+
+/**
+ * Validates a clip move onto [targetTrackId] without touching any state: a full
+ * target lane (16 clips) and the track that is currently recording refuse the move,
+ * a drop onto the source lane is a no-op.
+ */
+fun evaluateClipTrackMove(
+    clips: List<ClipUi>,
+    clipId: Int,
+    targetTrackId: Int,
+    recordingTrackId: Int? = null,
+): ClipTrackMoveStatus {
+    val clip = clips.firstOrNull { it.id == clipId } ?: return ClipTrackMoveStatus.NOT_FOUND
+    if (clip.trackId == targetTrackId) return ClipTrackMoveStatus.SAME_TRACK
+    if (recordingTrackId != null && targetTrackId == recordingTrackId) {
+        return ClipTrackMoveStatus.RECORDING_TARGET
+    }
+    if (clips.count { it.trackId == targetTrackId } >= MAX_CLIPS_PER_TRACK) {
+        return ClipTrackMoveStatus.TARGET_FULL
+    }
+    return ClipTrackMoveStatus.OK
+}
+
 /** Result of the offline WAV export, ready for the export dialog. */
 data class WavExportResult(
     val ok: Boolean,

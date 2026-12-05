@@ -237,7 +237,14 @@ object AudioEngineBridge {
     external fun nativeReadSpectrumSamples(handle: Long, buffer: FloatArray): Int
 
     /** Spec 014: compute LTAS spectrum (dB) from captured samples (stereo interleaved). */
-    external fun nativeComputeSpectrum(samples: FloatArray, sampleRate: Int): FloatArray?
+    external fun nativeComputeSpectrum(
+        handle: Long,
+        samples: FloatArray,
+        sampleRate: Int,
+    ): FloatArray?
+
+    /** Spec 014 diagnostics: published blocks, computed spectra, reduction updates. */
+    external fun nativeGetAnalysisCounters(handle: Long): LongArray?
 
     /**
      * Exact analytic magnitude response of a [com.daw.ui.studio.ChannelEqUi] configuration

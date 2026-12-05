@@ -218,6 +218,7 @@ class StudioSession(context: Context) {
                 engineHandle,
                 MAX_TRACKS,
             )
+            val analysis = AudioEngineBridge.nativeGetAnalysisCounters(engineHandle)
             EngineSnapshot(
                 rawPeakLeft = AudioEngineBridge.nativeGetRawInputPeakLeft(engineHandle),
                 rawPeakRight = AudioEngineBridge.nativeGetRawInputPeakRight(engineHandle),
@@ -253,6 +254,9 @@ class StudioSession(context: Context) {
                 metronomeEnabled = AudioEngineBridge.nativeIsMetronomeEnabled(engineHandle),
                 masterGainReductionDb =
                     AudioEngineBridge.nativeGetMasterGainReductionDb(engineHandle),
+                spectrumPublishedBlocks = analysis?.getOrElse(0) { 0L } ?: 0L,
+                spectrumComputedBlocks = analysis?.getOrElse(1) { 0L } ?: 0L,
+                reductionUpdateBlocks = analysis?.getOrElse(2) { 0L } ?: 0L,
             )
         }
         snapshot = next
@@ -800,7 +804,14 @@ class StudioSession(context: Context) {
 
     fun computeSpectrum(samples: FloatArray, sampleRate: Int): FloatArray? {
         synchronized(engineLock) {
-            return AudioEngineBridge.nativeComputeSpectrum(samples, sampleRate)
+            return AudioEngineBridge.nativeComputeSpectrum(engineHandle, samples, sampleRate)
+        }
+    }
+
+    /** Spec 014 diagnostics: [published blocks, computed spectra, reduction updates]. */
+    fun analysisCounters(): List<Long> {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeGetAnalysisCounters(engineHandle)?.toList() ?: emptyList()
         }
     }
 

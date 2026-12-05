@@ -9,6 +9,8 @@ import android.media.AudioManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -99,6 +102,14 @@ private data class ProjectSaveRequest(
     val projectId: String,
     val name: String,
     val snapshot: ProjectSnapshot,
+)
+
+/** Built-in author style presets (Spec 014). */
+private val STYLE_PRESET_FILES = listOf(
+    "intimate_vocal",
+    "wide_ambient",
+    "dry_punchy",
+    "vintage_warmth",
 )
 
 /**
@@ -249,7 +260,42 @@ fun StudioApp() {
         masterLimiter = session.masterLimiter,
         // Spec 009: the reverb participates in Undo / Redo and in the JSON save.
         masterReverb = session.masterReverb,
+        // Spec 014: the style preset is restored from its name on project open.
+        stylePresetName = appliedStylePresetName,
     )
+
+    /** Loads a built-in style preset by display name; does asset I/O. */
+    fun loadStylePreset(name: String): Pair<String, com.daw.ui.studio.StylePreset>? {
+        STYLE_PRESET_FILES.forEach { file ->
+            val json = runCatching {
+                context.assets.open("presets/style/$file.json")
+                    .bufferedReader().use { it.readText() }
+            }.getOrNull() ?: return@forEach
+            val parsed = runCatching {
+                com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))
+            }.getOrNull() ?: return@forEach
+            if (parsed.presetName == name) return json to parsed
+        }
+        return null
+    }
+
+    /**
+     * Restores a saved style preset (Spec 014) into the UI and the engine.
+     *
+     * There is no "clear preset" native call, so a null name only drops the UI label;
+     * the last applied engine parameters stay in place until another preset is applied.
+     */
+    fun restoreStylePreset(name: String?) {
+        appliedStylePresetName = null
+        appliedStylePreset = null
+        if (name.isNullOrBlank()) return
+        scope.launch {
+            val found = withContext(Dispatchers.IO) { loadStylePreset(name) } ?: return@launch
+            session.applyStylePreset(found.first)
+            appliedStylePresetName = found.second.presetName
+            appliedStylePreset = found.second
+        }
+    }
 
     /** Records the state before an action, so the action can be undone. */
     fun pushUndoStep() {
@@ -329,6 +375,8 @@ fun StudioApp() {
         session.updateMasterLimiter(state.masterLimiter)
         // Spec 009: the reverb is resynchronised as well.
         session.updateMasterReverb(state.masterReverb)
+        // Spec 014: Undo / Redo also restores the applied style preset.
+        restoreStylePreset(state.stylePresetName)
         scope.launch { session.syncTracks(state.tracks, state.clips) }
     }
 
@@ -383,6 +431,8 @@ fun StudioApp() {
             session.updateMasterLimiter(file.snapshot.masterLimiter)
             // Spec 009: restore the saved master reverb as well.
             session.updateMasterReverb(file.snapshot.masterReverb)
+            // Spec 014: restore the applied style preset (dynamic EQ / unmasking / reverb).
+            restoreStylePreset(file.snapshot.stylePresetName)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
@@ -1087,6 +1137,7 @@ fun StudioApp() {
                     appliedStylePreset?.vocalFormants ?: emptyList()
                 } else emptyList(),
                 transportActive = snapshot.transportActive,
+                reductionUpdateBlocks = snapshot.reductionUpdateBlocks,
                 stylePresetName = appliedStylePresetName,
                 unmaskingMode = appliedStylePreset?.unmaskingMode ?: "sidechain_dynamic",
                 spectrumReader = {
@@ -1136,9 +1187,7 @@ fun StudioApp() {
 
     if (styleDialogOpen) {
         val context = androidx.compose.ui.platform.LocalContext.current
-        val presetFiles = remember {
-            listOf("intimate_vocal", "wide_ambient", "dry_punchy", "vintage_warmth")
-        }
+        val presetFiles = STYLE_PRESET_FILES
         val parsedPresets = remember {
             presetFiles.mapNotNull { file ->
                 runCatching {
@@ -1155,7 +1204,13 @@ fun StudioApp() {
             confirmButton = { },
             title = { androidx.compose.material3.Text("Стиль") },
             text = {
-                androidx.compose.foundation.layout.Column {
+                androidx.compose.foundation.layout.Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clipToBounds()
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 4.dp),
+                ) {
                     if (!hasKeys) {
                         androidx.compose.material3.Text(
                             "нет дорожки клавиш",
@@ -1183,9 +1238,9 @@ fun StudioApp() {
                                     } else {
                                         pushUndoStep()
                                         session.applyStylePreset(json)
-                                        persistProject()
                                         appliedStylePresetName = parsed.presetName
                                         appliedStylePreset = parsed
+                                        persistProject()
                                         error = null
                                         styleDialogOpen = false
                                     }
@@ -1193,7 +1248,9 @@ fun StudioApp() {
                                     error = e.message ?: "Ошибка"
                                 }
                             },
-                            modifier = Modifier.testTag("style_preset_$file"),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("style_preset_$file"),
                         ) {
                             androidx.compose.foundation.layout.Column {
                                 androidx.compose.material3.Text(

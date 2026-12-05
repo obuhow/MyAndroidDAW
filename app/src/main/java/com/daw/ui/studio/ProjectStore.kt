@@ -207,6 +207,9 @@ class ProjectStore(context: Context) {
                 masterLimiter = parseLimiter(json.optJSONObject("masterLimiter")),
                 // Spec 009: legacy projects without `masterReverb` load with reverb off.
                 masterReverb = parseReverb(json.optJSONObject("masterReverb")),
+                // Spec 014: an applied style preset is stored by its display name.
+                stylePresetName = json.optString("stylePreset", "")
+                    .takeIf { it.isNotBlank() },
             ),
         )
     }
@@ -250,6 +253,8 @@ class ProjectStore(context: Context) {
                 .put("width", snapshot.masterReverb.width.toDouble())
                 .put("returnGain", snapshot.masterReverb.returnGain.toDouble()),
         )
+        // Spec 014: the applied style preset is re-applied when the project is opened.
+        snapshot.stylePresetName?.let { json.put("stylePreset", it) }
 
         val tracksJson = JSONArray()
         snapshot.tracks.forEach { track ->

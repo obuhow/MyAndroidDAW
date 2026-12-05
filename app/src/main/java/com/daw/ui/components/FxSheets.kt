@@ -285,6 +285,8 @@ fun ChannelEqSheet(
     unmaskReductions: List<Float> = emptyList(),
     formantFreqs: List<Int> = emptyList(),
     transportActive: Boolean = false,
+    /** Monotonic engine counter: advances every time reductions are republished. */
+    reductionUpdateBlocks: Long = 0L,
     stylePresetName: String? = null,
     unmaskingMode: String = "sidechain_dynamic",
     spectrumReader: (suspend () -> List<Float>)? = null,
@@ -297,6 +299,9 @@ fun ChannelEqSheet(
     var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
     var liveDynamicReductions by remember { mutableStateOf(dynamicEqReductions) }
     var liveUnmaskReductions by remember { mutableStateOf(unmaskReductions) }
+    // Spec 014: true when the reduction publication counter has not advanced for >1 s
+    // while the transport runs. A frozen value must not be shown as a live 0,0 dB.
+    var reductionsStale by remember { mutableStateOf(false) }
 
     // The curve re-samples on every parameter change (64 analytic magnitude evaluations
     // through the JNI bridge - microseconds of work, safe even at drag rate).
@@ -326,6 +331,18 @@ fun ChannelEqSheet(
             }
             delay(34)
         }
+    }
+
+    // Every counter change restarts this effect, so the 1 s delay only completes when
+    // the audio callback stopped republishing reductions (stale data, broken tap).
+    LaunchedEffect(transportActive, reductionUpdateBlocks) {
+        if (!transportActive) {
+            reductionsStale = false
+            return@LaunchedEffect
+        }
+        reductionsStale = false
+        delay(1000)
+        reductionsStale = true
     }
 
     ModalBottomSheet(
@@ -394,6 +411,16 @@ fun ChannelEqSheet(
                 unmaskingMode = unmaskingMode,
             )
 
+            // Spec 014: formants are preset hints, not measured from the recording.
+            if (formantFreqs.isNotEmpty()) {
+                Text(
+                    text = "Типовые форманты из пресета, не подбираются по записи",
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                    modifier = Modifier.testTag("formant_note"),
+                )
+            }
+
             // Spec 014: spectrum toggle.
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -412,7 +439,11 @@ fun ChannelEqSheet(
                     dynamicEqBands.forEachIndexed { index, band ->
                         val reduction = liveDynamicReductions.getOrElse(index) { 0f }
                         Text(
-                            text = "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction),
+                            text = if (reductionsStale) {
+                                "${band.frequencyHz.toInt()} Гц: нет данных"
+                            } else {
+                                "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction)
+                            },
                             style = StudioText.MonoLarge,
                             color = StudioColors.StatusWarning,
                             modifier = Modifier.testTag("dynamic_eq_reduction_$index"),
@@ -425,7 +456,11 @@ fun ChannelEqSheet(
                     unmaskBands.forEachIndexed { index, band ->
                         val reduction = liveUnmaskReductions.getOrElse(index) { 0f }
                         Text(
-                            text = "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction),
+                            text = if (reductionsStale) {
+                                "${band.frequencyHz.toInt()} Гц: нет данных"
+                            } else {
+                                "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction)
+                            },
                             style = StudioText.MonoLarge,
                             color = StudioColors.Solo,
                             modifier = Modifier.testTag("unmask_reduction_$index"),
@@ -626,22 +661,30 @@ private fun ChannelEqCurveCanvas(
             )
         }
 
-        // Spec 014: spectrum of the track signal.
+        // Spec 014: spectrum of the track signal. It is dBFS, so it gets its own
+        // auto-scaled vertical mapping instead of the ±15 dB EQ axis.
         if (spectrumEnabled && spectrumPoints.isNotEmpty()) {
-            val path = Path()
-            var started = false
-            spectrumPoints.forEachIndexed { index, db ->
-                val freq = EqCurveFreqsHz.getOrElse(index) { 1000.0 }
-                val x = xForFreq(freq)
-                val y = yForDb(db)
-                if (!started) {
-                    path.moveTo(x, y)
-                    started = true
-                } else {
-                    path.lineTo(x, y)
+            val spectrumMax = spectrumPoints.maxOrNull() ?: -120f
+            if (spectrumMax.isFinite() && spectrumMax > -110f) {
+                val path = Path()
+                var started = false
+                spectrumPoints.forEachIndexed { index, db ->
+                    val freq = EqCurveFreqsHz.getOrElse(index) { 1000.0 }
+                    val x = xForFreq(freq)
+                    val y = size.height * spectrumYFraction(db, spectrumMax)
+                    if (!started) {
+                        path.moveTo(x, y)
+                        started = true
+                    } else {
+                        path.lineTo(x, y)
+                    }
                 }
+                drawPath(
+                    path,
+                    StudioColors.TextMuted.copy(alpha = 0.5f),
+                    style = Stroke(width = 1.dp.toPx()),
+                )
             }
-            drawPath(path, StudioColors.TextMuted.copy(alpha = 0.5f), style = Stroke(width = 1.dp.toPx()))
         }
 
         // Spec 014: mask curve (current reduction per band) in a separate color.
@@ -1009,4 +1052,21 @@ fun spectrumBinsToCurvePoints(
         val idx = (freq / binSpacing).toInt().coerceIn(0, (bins - 1).coerceAtLeast(0))
         if (bins == 0) 0f else spectrum.getOrElse(idx) { 0f }
     }
+}
+
+/**
+ * Y fraction of a spectrum point inside [ChannelEqCurveCanvas] (0 = top, 1 = bottom).
+ *
+ * The spectrum is dBFS (roughly -20…-100 dB for music) and therefore must not be drawn
+ * on the EQ axis, which is clamped to ±15 dB: every bin would sit on the bottom edge.
+ * Instead the curve auto-scales to its own range — the loudest bin touches the top and
+ * [rangeDb] below it is the bottom.
+ */
+internal fun spectrumYFraction(db: Float, maxDb: Float, rangeDb: Float = 80f): Float {
+    if (!db.isFinite() || !maxDb.isFinite() || rangeDb <= 0f) {
+        return 1f
+    }
+    val floorDb = maxDb - rangeDb
+    val normalized = (db.coerceIn(floorDb, maxDb) - floorDb) / rangeDb
+    return (1f - normalized).coerceIn(0f, 1f)
 }

@@ -108,6 +108,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>
     styleUnmaskReductions() const noexcept;
     [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
+    // Spec 014 diagnostics: [0] spectrum blocks published by the callback,
+    // [1] spectra computed on the analysis thread, [2] reduction updates published.
+    [[nodiscard]] std::array<std::int64_t, 3> analysisCounters() const noexcept;
+    void notifySpectrumComputed() noexcept;
     [[nodiscard]] float unmaskReductionDb() const noexcept;
     [[nodiscard]] float masterGainReductionDb() const noexcept;
     // Requests a filter/limiter state reset on the next audio block (lock-free; used
@@ -398,6 +402,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
 
     dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};
+    std::atomic<std::uint64_t> spectrumPublishedBlocks_{0};
+    std::atomic<std::uint64_t> spectrumComputedBlocks_{0};
+    std::atomic<std::uint64_t> reductionUpdateBlocks_{0};
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
     dsp::SignalPath signalPath_{};
 

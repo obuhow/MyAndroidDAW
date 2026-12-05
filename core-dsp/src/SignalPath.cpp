@@ -106,7 +106,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 
         // DynamicBiquadEQ (insert, only vocals).
         if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0) {
-            vocalEq_[i].setBands(t.dynamicEqBands, t.dynamicEqBandCount);
+            vocalEq_[i].updateBands(t.dynamicEqBands, t.dynamicEqBandCount);
             if (ch == 1) {
                 vocalEq_[i].processMonoInPlace(scratch.data(), numFrames);
             } else {
@@ -167,16 +167,16 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         // configure bands
         if (t.unmaskMode == UnmaskingMode::StaticCarve && t.staticCarveBandCount > 0) {
             unmasker_.setMode(UnmaskingMode::StaticCarve);
-            unmasker_.setStaticBands(t.staticCarveBands, t.staticCarveBandCount);
+            unmasker_.updateStaticBands(t.staticCarveBands, t.staticCarveBandCount);
         } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && t.unmaskBandCount > 0) {
             unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-            unmasker_.setSidechainBands(t.unmaskBands, t.unmaskBandCount);
+            unmasker_.updateSidechainBands(t.unmaskBands, t.unmaskBandCount);
         } else if (t.unmaskBandCount > 0) {
             unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-            unmasker_.setSidechainBands(t.unmaskBands, t.unmaskBandCount);
+            unmasker_.updateSidechainBands(t.unmaskBands, t.unmaskBandCount);
         } else if (t.staticCarveBandCount > 0) {
             unmasker_.setMode(UnmaskingMode::StaticCarve);
-            unmasker_.setStaticBands(t.staticCarveBands, t.staticCarveBandCount);
+            unmasker_.updateStaticBands(t.staticCarveBands, t.staticCarveBandCount);
         } else {
             unmasker_.setMode(UnmaskingMode::Off);
         }

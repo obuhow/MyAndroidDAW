@@ -295,6 +295,8 @@ data class ProjectSnapshot(
     val masterGainDb: Float,
     val masterLimiter: MasterLimiterUi = MasterLimiterUi(),
     val masterReverb: MasterReverbUi = MasterReverbUi(),
+    /** Spec 014: display name of the applied style preset, if any. */
+    val stylePresetName: String? = null,
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */
@@ -340,6 +342,9 @@ data class EngineSnapshot(
     val bpm: Double = 120.0,
     val metronomeEnabled: Boolean = false,
     val masterGainReductionDb: Float = 0f,
+    val spectrumPublishedBlocks: Long = 0L,
+    val spectrumComputedBlocks: Long = 0L,
+    val reductionUpdateBlocks: Long = 0L,
 ) {
     val hasOpenStream: Boolean
         get() = streamDiagnostics.isNotBlank() && streamDiagnostics != "Input stream not opened"

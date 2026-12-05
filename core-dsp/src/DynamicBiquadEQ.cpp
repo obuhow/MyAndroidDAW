@@ -14,6 +14,12 @@ inline void flushDenormal(float &v) noexcept {
         v = 0.0f;
     }
 }
+
+inline bool sameBandConfig(const DynamicBandConfig &a, const DynamicBandConfig &b) noexcept {
+    return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
+           a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
+           a.depthDb == b.depthDb && a.isActive == b.isActive;
+}
 } // namespace
 
 DynamicBiquadEQ::DynamicBiquadEQ() noexcept : DynamicBiquadEQ(48000, 2) {}
@@ -142,6 +148,34 @@ void DynamicBiquadEQ::setBands(const DynamicBandConfig *bands, std::size_t count
             bands_[i] = bands[i];
         }
         configureBand(i);
+    }
+    numBands_ = n;
+}
+
+void DynamicBiquadEQ::updateBands(const std::vector<DynamicBandConfig> &bands) noexcept {
+    updateBands(bands.data(), bands.size());
+}
+
+void DynamicBiquadEQ::updateBands(const DynamicBandConfig *bands, std::size_t count) noexcept {
+    const std::size_t n = std::min(count, kMaxBands);
+    for (std::size_t i = 0; i < kMaxBands; ++i) {
+        DynamicBandConfig cfg = (i < n && bands != nullptr) ? bands[i] : DynamicBandConfig{};
+        clampConfig(cfg);
+        if (i >= n) {
+            // Unused slot: retire it without touching the live bands.
+            if (!sameBandConfig(bands_[i], cfg)) {
+                bands_[i] = cfg;
+                runtime_[i].envelope.fill(0.0f);
+                runtime_[i].lastGainDb = 0.0f;
+                configureBand(i);
+            }
+            continue;
+        }
+        if (sameBandConfig(bands_[i], cfg)) {
+            continue; // keep detector / envelope state
+        }
+        bands_[i] = cfg;
+        configureBand(i); // resets only this band's runtime state
     }
     numBands_ = n;
 }

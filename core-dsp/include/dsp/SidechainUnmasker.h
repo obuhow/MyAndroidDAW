@@ -58,6 +58,15 @@ class SidechainUnmasker {
     void setSidechainBands(const std::vector<SidechainBandConfig> &bands) noexcept;
     std::size_t sidechainBandCount() const noexcept;
 
+    // Non-destructive counterparts of the setters above: unchanged (clamped)
+    // configurations keep their filter/envelope runtime state. The audio callback
+    // re-publishes the same preset bands every block, so calling the plain setters
+    // there would reset the detector before it can reach a reduction.
+    void updateStaticBands(const StaticCarveBand *bands, std::size_t count) noexcept;
+    void updateStaticBands(const std::vector<StaticCarveBand> &bands) noexcept;
+    void updateSidechainBands(const SidechainBandConfig *bands, std::size_t count) noexcept;
+    void updateSidechainBands(const std::vector<SidechainBandConfig> &bands) noexcept;
+
     void processStereoInPlace(const float *vocalKeyStereo, float *synthStereoInOut,
                               std::size_t numFrames) noexcept;
     void processMonoInPlace(const float *vocalKeyMono, float *synthMonoInOut,

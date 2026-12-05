@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -152,4 +153,68 @@ TEST(SignalPathTest, AttenuationNonZeroForSineAboveThreshold) {
 
     EXPECT_LT(sp.lastDynamicBandReductionDb(0), 0.0f);
     EXPECT_LT(sp.lastUnmaskReductionDb(), 0.0f);
+}
+
+// Regression for the on-device chain (Spec 014): the audio callback re-publishes the
+// same preset bands and processes small blocks (a few hundred frames), not one large
+// 4096-frame block. The detector state must survive across those calls — the old code
+// called setBands()/setSidechainBands() on every block, which zeroed the envelope
+// before it could cross the threshold, so reductions stayed at/near 0 dB on device.
+TEST(SignalPathTest, ChunkedProcessingSustainsReductionsAcrossBlocks) {
+    constexpr std::size_t kChunk = 32;
+    constexpr std::size_t kChunks = 400;
+    const std::size_t total = kChunk * kChunks;
+
+    std::vector<float> sine(total * 2, 0.0f);
+    for (std::size_t i = 0; i < total; ++i) {
+        const float v = std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+        sine[2 * i] = v;
+        sine[2 * i + 1] = v;
+    }
+
+    dsp::SignalPath sp;
+    sp.prepare(48000.0);
+
+    std::vector<dsp::SignalPathTrack> tracks(2);
+    tracks[0].channels = 2;
+    tracks[0].mix.gain = 1.0f;
+    tracks[0].role = dsp::TrackRole::Vocal;
+    tracks[0].dynamicEqBandCount = 1;
+    tracks[0].dynamicEqBands[0].frequencyHz = 200.0f;
+    tracks[0].dynamicEqBands[0].q = 2.0f;
+    tracks[0].dynamicEqBands[0].thresholdDb = -20.0f;
+    tracks[0].dynamicEqBands[0].ratio = 3.0f;
+    tracks[0].dynamicEqBands[0].depthDb = -6.0f;
+    tracks[0].dynamicEqBands[0].isActive = true;
+
+    tracks[1].channels = 2;
+    tracks[1].mix.gain = 1.0f;
+    tracks[1].role = dsp::TrackRole::Keys;
+    tracks[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    tracks[1].unmaskBandCount = 1;
+    tracks[1].unmaskBands[0].frequencyHz = 200.0f;
+    tracks[1].unmaskBands[0].q = 3.0f;
+    tracks[1].unmaskBands[0].thresholdDb = -20.0f;
+    tracks[1].unmaskBands[0].ratio = 3.0f;
+    tracks[1].unmaskBands[0].maxReductionDb = -6.0f;
+    tracks[1].unmaskBands[0].isActive = true;
+
+    std::vector<float> out(kChunk * 2, 0.0f);
+    dsp::MasterLimiterParams lp{};
+    dsp::SmartReverbParams rp{};
+    rp.enabled = false;
+    float minDynamic = 0.0f;
+    float minUnmask = 0.0f;
+    for (std::size_t c = 0; c < kChunks; ++c) {
+        tracks[0].data = sine.data() + c * kChunk * 2;
+        tracks[0].numFrames = kChunk;
+        tracks[1].data = sine.data() + c * kChunk * 2;
+        tracks[1].numFrames = kChunk;
+        sp.process(tracks, out.data(), kChunk, 1.0f, lp, rp);
+        minDynamic = std::min(minDynamic, sp.lastDynamicBandReductionDb(0));
+        minUnmask = std::min(minUnmask, sp.lastUnmaskReductionDb());
+    }
+
+    EXPECT_LT(minDynamic, -1.0f);
+    EXPECT_LT(minUnmask, -1.0f);
 }

@@ -22,6 +22,18 @@ inline float clampf(float v, float lo, float hi) noexcept {
     return std::clamp(v, lo, hi);
 }
 
+inline bool sameStaticConfig(const StaticCarveBand &a, const StaticCarveBand &b) noexcept {
+    return a.frequencyHz == b.frequencyHz && a.gainDb == b.gainDb && a.q == b.q &&
+           a.isActive == b.isActive;
+}
+
+inline bool sameSidechainConfig(const SidechainBandConfig &a,
+                                const SidechainBandConfig &b) noexcept {
+    return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
+           a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
+           a.maxReductionDb == b.maxReductionDb && a.isActive == b.isActive;
+}
+
 } // namespace
 
 void SidechainUnmasker::clampStatic(StaticCarveBand &band) const noexcept {
@@ -67,6 +79,9 @@ void SidechainUnmasker::reset() noexcept {
 }
 
 void SidechainUnmasker::setMode(UnmaskingMode mode) noexcept {
+    if (mode_ == mode) {
+        return; // configuration unchanged: keep detector state across blocks
+    }
     mode_ = mode;
     reset();
 }
@@ -97,6 +112,34 @@ void SidechainUnmasker::setStaticBands(const std::vector<StaticCarveBand> &bands
     setStaticBands(bands.data(), bands.size());
 }
 
+void SidechainUnmasker::updateStaticBands(const std::vector<StaticCarveBand> &bands) noexcept {
+    updateStaticBands(bands.data(), bands.size());
+}
+
+void SidechainUnmasker::updateStaticBands(const StaticCarveBand *bands,
+                                          std::size_t count) noexcept {
+    const std::size_t n = std::min(count, kMaxBands);
+    for (std::size_t i = 0; i < kMaxBands; ++i) {
+        StaticCarveBand cfg = (i < n && bands != nullptr) ? bands[i] : StaticCarveBand{};
+        clampStatic(cfg);
+        if (i >= n) {
+            if (!sameStaticConfig(staticBands_[i], cfg)) {
+                staticBands_[i] = cfg;
+                staticRuntime_[i].carveFilter.reset();
+                staticRuntime_[i].lastAppliedDb = 0.0f;
+            }
+            continue;
+        }
+        if (sameStaticConfig(staticBands_[i], cfg)) {
+            continue;
+        }
+        staticBands_[i] = cfg;
+        staticRuntime_[i].carveFilter.reset();
+        configureStaticBand(i);
+    }
+    staticCount_ = n;
+}
+
 std::size_t SidechainUnmasker::staticBandCount() const noexcept { return staticCount_; }
 
 void SidechainUnmasker::setSidechainBands(const SidechainBandConfig *bands,
@@ -122,6 +165,38 @@ void SidechainUnmasker::setSidechainBands(const SidechainBandConfig *bands,
 
 void SidechainUnmasker::setSidechainBands(const std::vector<SidechainBandConfig> &bands) noexcept {
     setSidechainBands(bands.data(), bands.size());
+}
+
+void SidechainUnmasker::updateSidechainBands(
+    const std::vector<SidechainBandConfig> &bands) noexcept {
+    updateSidechainBands(bands.data(), bands.size());
+}
+
+void SidechainUnmasker::updateSidechainBands(const SidechainBandConfig *bands,
+                                             std::size_t count) noexcept {
+    const std::size_t n = std::min(count, kMaxBands);
+    for (std::size_t i = 0; i < kMaxBands; ++i) {
+        SidechainBandConfig cfg = (i < n && bands != nullptr) ? bands[i] : SidechainBandConfig{};
+        clampSidechain(cfg);
+        if (i >= n) {
+            if (!sameSidechainConfig(sideBands_[i], cfg)) {
+                sideBands_[i] = cfg;
+                sideRuntime_[i].sideFilter.reset();
+                sideRuntime_[i].envelope = 0.0f;
+                sideRuntime_[i].lastReductionDb = 0.0f;
+                sideRuntime_[i].lastAppliedDb = 0.0f;
+                sideRuntime_[i].updateCounter = 0;
+            }
+            continue;
+        }
+        if (sameSidechainConfig(sideBands_[i], cfg)) {
+            continue; // keep detector / envelope state
+        }
+        sideBands_[i] = cfg;
+        sideRuntime_[i].sideFilter.reset();
+        configureSidechainBand(i);
+    }
+    sideCount_ = n;
 }
 
 std::size_t SidechainUnmasker::sidechainBandCount() const noexcept { return sideCount_; }

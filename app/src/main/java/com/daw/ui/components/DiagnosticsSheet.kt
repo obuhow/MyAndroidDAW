@@ -154,6 +154,11 @@ fun DiagnosticsSheet(
             LevelIndicator("Raw R (In 2)", snapshot.rawPeakRight)
             LevelIndicator("Routed", snapshot.routedPeak)
 
+            SectionTitle("Spec 014 analysis")
+            TelemetryRow("Spectrum blocks", snapshot.spectrumPublishedBlocks.toString())
+            TelemetryRow("Spectra computed", snapshot.spectrumComputedBlocks.toString())
+            TelemetryRow("Reduction updates", snapshot.reductionUpdateBlocks.toString())
+
             SectionTitle("Oboe telemetry")
             TelemetryRow("API", telemetry["API"] ?: "n/a")
             TelemetryRow("ChannelCount", telemetry["Channels"] ?: "n/a")

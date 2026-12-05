@@ -821,8 +821,21 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRea
     return 0;
 }
 
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetAnalysisCounters(JNIEnv *env, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        const auto counters = engine->analysisCounters();
+        jlongArray arr = env->NewLongArray(static_cast<jsize>(counters.size()));
+        if (arr) {
+            env->SetLongArrayRegion(arr, 0, static_cast<jsize>(counters.size()), counters.data());
+        }
+        return arr;
+    }
+    return nullptr;
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_nativeComputeSpectrum(
-    JNIEnv *env, jobject, jfloatArray samples, jint sampleRate) {
+    JNIEnv *env, jobject, jlong handle, jfloatArray samples, jint sampleRate) {
     if (!samples)
         return nullptr;
     const jsize len = env->GetArrayLength(samples);
@@ -842,6 +855,10 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_na
     cfg.sampleRate = sampleRate > 0 ? sampleRate : 48000;
     dsp::FftAnalyzer analyzer(cfg);
     std::vector<float> spectrum = analyzer.computeLtas(mono.data(), mono.size());
+
+    if (auto *engine = fromHandle(handle)) {
+        engine->notifySpectrumComputed();
+    }
 
     jfloatArray arr = env->NewFloatArray(static_cast<jsize>(spectrum.size()));
     if (arr) {

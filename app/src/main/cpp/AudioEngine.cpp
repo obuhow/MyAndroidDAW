@@ -966,6 +966,18 @@ std::size_t AudioEngine::readSpectrumSamples(float *dest, std::size_t max) noexc
     return spectrumBuffer_.read(dest, max);
 }
 
+std::array<std::int64_t, 3> AudioEngine::analysisCounters() const noexcept {
+    return {
+        static_cast<std::int64_t>(spectrumPublishedBlocks_.load(std::memory_order_relaxed)),
+        static_cast<std::int64_t>(spectrumComputedBlocks_.load(std::memory_order_relaxed)),
+        static_cast<std::int64_t>(reductionUpdateBlocks_.load(std::memory_order_relaxed)),
+    };
+}
+
+void AudioEngine::notifySpectrumComputed() noexcept {
+    spectrumComputedBlocks_.fetch_add(1, std::memory_order_relaxed);
+}
+
 float AudioEngine::unmaskReductionDb() const noexcept {
     return unmaskReductionDb_.load(std::memory_order_relaxed);
 }
@@ -1527,6 +1539,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             styleUnmaskReductionDb_[b].store(signalPath_.lastUnmaskBandReductionDb(b),
                                              std::memory_order_relaxed);
         }
+        reductionUpdateBlocks_.fetch_add(1, std::memory_order_relaxed);
     } else {
         masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
         unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
@@ -1549,7 +1562,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
     // Spec 014: publish the master output block for background spectrum analysis.
     if (transportActive) {
-        (void)spectrumBuffer_.write(output, totalFrames * 2);
+        const std::size_t written = spectrumBuffer_.write(output, totalFrames * 2);
+        if (written == totalFrames * 2) {
+            spectrumPublishedBlocks_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     // 6. The audio thread does not read the clip payloads any more: the control thread

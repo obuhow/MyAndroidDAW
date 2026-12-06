@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.ui.window.Dialog
@@ -38,7 +40,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -1273,17 +1274,52 @@ fun StudioApp() {
             voiceAnalysis,
             parsedPresets.map { it.first },
         )
-        androidx.compose.material3.AlertDialog(
+        // Spec 014: the dialog is a custom surface instead of an AlertDialog: the
+        // Material alert clips its content on a tablet in landscape, so the presets
+        // were cut off. The surface now has a fixed width, the safe drawing insets
+        // and a scrollable body without clipping.
+        Dialog(
             onDismissRequest = { styleDialogOpen = false },
-            confirmButton = { },
-            title = { androidx.compose.material3.Text("Стиль") },
-            text = {
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .widthIn(max = 640.dp)
+                    .heightIn(max = 640.dp)
+                    .background(
+                        com.daw.ui.theme.StudioColors.SurfaceElevated,
+                        androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                    )
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .testTag("style_dialog"),
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                ) {
+                    androidx.compose.material3.Text(
+                        text = "Стиль",
+                        style = com.daw.ui.theme.StudioText.Mono,
+                        color = com.daw.ui.theme.StudioColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.TextButton(
+                        onClick = { styleDialogOpen = false },
+                        modifier = Modifier.testTag("style_dialog_close"),
+                    ) {
+                        androidx.compose.material3.Text("Закрыть")
+                    }
+                }
                 androidx.compose.foundation.layout.Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clipToBounds()
-                        .verticalScroll(rememberScrollState())
-                        .padding(start = 4.dp),
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
                 ) {
                     if (!hasKeys) {
                         androidx.compose.material3.Text(
@@ -1371,26 +1407,29 @@ fun StudioApp() {
                             androidx.compose.foundation.layout.Column {
                                 androidx.compose.material3.Text(
                                     text = (if (isApplied) "✓ " else "") + preset.presetName,
+                                    style = com.daw.ui.theme.StudioText.Mono,
+                                    color = com.daw.ui.theme.StudioColors.TextPrimary,
                                 )
                                 if (preset.description.isNotBlank()) {
                                     androidx.compose.material3.Text(
                                         text = preset.description,
                                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                        color = com.daw.ui.theme.StudioColors.TextMuted,
                                     )
                                 }
                                 preset.processingLines().forEach { line ->
                                     androidx.compose.material3.Text(
                                         text = line,
                                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                        color = com.daw.ui.theme.StudioColors.TextMuted,
                                     )
                                 }
                             }
                         }
                     }
                 }
-            },
-            modifier = Modifier.testTag("style_dialog"),
-        )
+            }
+        }
     }
 
     numericDialog?.let { spec ->

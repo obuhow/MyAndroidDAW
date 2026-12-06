@@ -359,7 +359,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // the parameters are exchanged with the control thread through lock-free atomics.
     // fxResetRequested_ is set by stopTransport()/rewind/seek and consumed at the next
     // block boundary, so a seek never leaves a filter tail behind.
-    std::array<dsp::ChannelEq, dsp::kMaxTracks> trackEq_{};
+    // (ChannelEq instances now live inside SignalPath; per-track state persists there.)
     std::array<std::atomic<bool>, dsp::kMaxTracks> eqEnabled_{};
     std::array<std::atomic<bool>, dsp::kMaxTracks> eqHpfEnabled_{};
     std::array<std::atomic<float>, dsp::kMaxTracks> eqHpfFreqHz_{};

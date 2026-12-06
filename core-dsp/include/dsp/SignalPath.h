@@ -35,6 +35,16 @@ struct SignalPathTrack {
     std::uint32_t channels = 2;
     std::size_t numFrames = 0;
 
+    // Стабильный индекс дорожки (0..kMaxTracks-1). Используется для привязки
+    // состояния ChannelEq (и других per-track объектов) к дорожке, а не к
+    // позиции в списке активных дорожек. Значение по умолчанию SIZE_MAX
+    // означает «использовать позицию в span» (обратная совместимость).
+    std::size_t trackIndex = static_cast<std::size_t>(-1);
+    std::size_t trackId = static_cast<std::size_t>(-1);
+    std::size_t trackSlot = static_cast<std::size_t>(-1);
+    std::size_t stableTrackIndex = static_cast<std::size_t>(-1);
+    std::size_t id = static_cast<std::size_t>(-1);
+
     TrackMixParams mix{};
     ChannelEqParams eq{};
     bool eqActive = false;
@@ -99,6 +109,9 @@ class SignalPath {
     StereoReverb stereoReverb_{};
     SidechainUnmasker unmasker_{};
     std::array<DynamicBiquadEQ, kMaxTracks> vocalEq_{};
+    std::array<ChannelEq, kMaxTracks> channelEq_{};
+    std::array<ChannelEqParams, kMaxTracks> channelEqLastParams_{};
+    std::array<bool, kMaxTracks> channelEqHasParams_{};
 
     static constexpr std::size_t kMaxFrames = 4096;
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};

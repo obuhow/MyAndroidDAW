@@ -316,6 +316,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         for (std::size_t i = 0; i < readers.size(); ++i) {
             auto &tr = readers[i];
             auto &spt = spTracks[i];
+            spt.trackIndex = i;
             spt.data = trackViews[i].data;
             spt.channels = static_cast<std::uint32_t>(trackViews[i].channels);
             spt.numFrames = framesThisBlock;

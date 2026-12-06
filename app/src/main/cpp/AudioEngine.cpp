@@ -569,11 +569,7 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
                                     : static_cast<double>(kDefaultOutputSampleRate);
     metronome_.prepare(preparedRate);
     tempoGrid_.setSampleRate(preparedRate);
-    // Spec 008: prepare every EQ and the master limiter for the actual stream rate, so
-    // the coefficients are built before the first realtime block (never on the thread).
-    for (auto &eq : trackEq_) {
-        eq.prepare(preparedRate);
-    }
+    // Spec 008: prepare the master limiter for the actual stream rate.
     masterLimiter_.prepare(preparedRate);
     // Spec 009: the reverb delay buffers are allocated before the stream starts, never
     // inside the realtime callback.
@@ -1307,9 +1303,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         // Spec 008: consume a pending FX reset at the block boundary. All DSP objects live
         // on this thread, so the reset is lock-free flag exchange only (no locks, no I/O).
         if (fxResetRequested_.exchange(false, std::memory_order_acq_rel)) {
-            for (auto &eq : trackEq_) {
-                eq.reset();
-            }
             masterLimiter_.reset();
             // Spec 009: no reverb tail survives a stop/rewind/seek/project switch.
             sendReverb_.reset();
@@ -1328,7 +1321,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             params.midGainDb = eqMidGainDb_[track].load(std::memory_order_relaxed);
             params.midFreqHz = eqMidFreqHz_[track].load(std::memory_order_relaxed);
             params.highGainDb = eqHighGainDb_[track].load(std::memory_order_relaxed);
-            trackEq_[track].setParams(params);
         }
         dsp::MasterLimiterParams limiterParams{};
         limiterParams.enabled = limiterEnabled_.load(std::memory_order_relaxed);
@@ -1491,6 +1483,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 views[activeTracks] = dsp::TrackBufferView{scratch.data(), 2, chunkFrames};
                 mixParams[activeTracks] = params;
                 auto &spt = spTracks[activeTracks];
+                spt.trackIndex = track;
                 spt.data = scratch.data();
                 spt.channels = 2;
                 spt.numFrames = chunkFrames;

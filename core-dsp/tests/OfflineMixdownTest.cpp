@@ -1089,6 +1089,9 @@ dsp::MixdownTrackSpec styleTrackSpec(const std::string &path, dsp::TrackRole rol
     spec.wavPath = path;
     spec.params = {1.0f, 0.0f, false, false};
     spec.role = role;
+    spec.eq.enabled = true;
+    spec.eq.midGainDb = -12.0f;
+    spec.eq.midFreqHz = 1000.0f;
     if (role == dsp::TrackRole::Vocal) {
         spec.dynamicEqBands[0] = styleDynamicBand();
         spec.dynamicEqBandCount = 1;
@@ -1107,6 +1110,10 @@ dsp::SignalPathTrack styleSignalTrack(const std::vector<float> &samples, dsp::Tr
     track.numFrames = samples.size();
     track.mix = {1.0f, 0.0f, false, false};
     track.role = role;
+    track.eqActive = true;
+    track.eq.enabled = true;
+    track.eq.midGainDb = -12.0f;
+    track.eq.midFreqHz = 1000.0f;
     if (role == dsp::TrackRole::Vocal) {
         track.dynamicEqBands[0] = styleDynamicBand();
         track.dynamicEqBandCount = 1;
@@ -1156,7 +1163,16 @@ TEST(OfflineMixdownTest, LiveAndExportIdentical) {
     reverb.reverb.enabled = false;
 
     std::vector<float> live(2 * kStyleFrames, 0.0f);
-    signalPath.process(liveTracks, live.data(), kStyleFrames, 1.0f, limiter, reverb);
+    constexpr std::size_t kLiveBlock = 256;
+    for (std::size_t off = 0; off < kStyleFrames; off += kLiveBlock) {
+        // Advance data pointers for this block.
+        std::array<dsp::SignalPathTrack, 2> blockTracks = liveTracks;
+        blockTracks[0].data = vocal.data() + off;
+        blockTracks[1].data = keys.data() + off;
+        blockTracks[0].numFrames = kLiveBlock;
+        blockTracks[1].numFrames = kLiveBlock;
+        signalPath.process(blockTracks, live.data() + 2 * off, kLiveBlock, 1.0f, limiter, reverb);
+    }
 
     ASSERT_LT(signalPath.lastDynamicBandReductionDb(0), -0.5f);
     ASSERT_LT(signalPath.lastUnmaskBandReductionDb(0), -0.5f);

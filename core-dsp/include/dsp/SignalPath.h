@@ -99,6 +99,13 @@ class SignalPath {
     // Текущая сглаженная «выраженность» стиля (диагностика и тесты).
     [[nodiscard]] float styleAmount() const noexcept { return styleAmount_; }
 
+    // Порог тишины в dBFS (Spec 014): пока пик дорожки ниже порога, динамическая
+    // обработка и unmasking не ослабляют полосы, а опубликованные ослабления
+    // остаются нулевыми. Так кривая в UI и звук используют одно и то же решение.
+    // Значение по умолчанию -50 dBFS; допускается диапазон [-120, 0].
+    void setSilenceThresholdDb(float db) noexcept;
+    [[nodiscard]] float silenceThresholdDb() const noexcept { return silenceThresholdDb_; }
+
     [[nodiscard]] float lastMasterGainReductionDb() const noexcept {
         return lastMasterGainReductionDb_;
     }
@@ -146,6 +153,8 @@ class SignalPath {
     // return is audible even when the EQ cuts are already smooth.
     float reverbStyleGain_ = 1.0f;
     float reverbRampCoeff_ = 1.0f;
+
+    float silenceThresholdDb_ = -50.0f;
 
     float lastMasterGainReductionDb_ = 0.0f;
     float lastUnmaskReductionDb_ = 0.0f;

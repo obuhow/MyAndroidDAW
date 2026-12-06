@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import kotlinx.coroutines.Dispatchers
@@ -47,11 +48,17 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.daw.ui.studio.ChannelEqUi
@@ -313,8 +320,14 @@ fun ChannelEqSheet(
     spectrumReader: (suspend () -> List<Float>)? = null,
     dynamicReductionReader: (suspend () -> List<Float>)? = null,
     unmaskReductionReader: (suspend () -> List<Float>)? = null,
+    /** Peak of the selected track in dBFS; null while the transport is stopped. */
+    trackPeakDb: Float? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // Spec 014: the same measured peak feeds the boost warning and the silence gate
+    // that the native SignalPath applies, so the graph never disagrees with the sound.
+    val unsafeBands = unsafeEqBands(eq, trackPeakDb)
+    val silent = isSilentTrack(trackPeakDb)
     var curveDb by remember { mutableStateOf<FloatArray?>(null) }
     var spectrumEnabled by remember { mutableStateOf(true) }
     // Spec 014: the full-screen graph mode (the sheet stays open underneath).
@@ -401,12 +414,20 @@ fun ChannelEqSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = trackName,
-                    style = StudioText.Mono,
-                    color = StudioColors.TextPrimary,
-                    modifier = Modifier.weight(1f),
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = trackName,
+                        style = StudioText.Mono,
+                        color = StudioColors.TextPrimary,
+                    )
+                    // Item 4g: the header names the shown track signal and its unit.
+                    Text(
+                        text = "дБ относительно полной шкалы (dBFS)",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                        modifier = Modifier.testTag("eq_units"),
+                    )
+                }
                 FxToggle(
                     label = if (eq.enabled) "EQ On" else "EQ Off",
                     checked = eq.enabled,
@@ -496,6 +517,18 @@ fun ChannelEqSheet(
                 spectrumEnabled = spectrumEnabled,
                 spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
                 unmaskingMode = unmaskingMode,
+                unsafeBands = unsafeBands,
+                silent = silent,
+            )
+            EqGraphNotes(
+                eq = eq,
+                dynamicEqBands = dynamicEqBands,
+                dynamicEqReductions = liveDynamicReductions,
+                unmaskBands = unmaskBands,
+                unmaskReductions = liveUnmaskReductions,
+                unmaskingMode = unmaskingMode,
+                unsafeBands = unsafeBands,
+                silent = silent,
             )
 
             // Spec 014: the numeric values of the channel EQ, always visible.
@@ -738,22 +771,31 @@ fun ChannelEqSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "$trackName · EQ",
-                        style = StudioText.Mono,
-                        color = StudioColors.TextPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "$trackName · EQ",
+                            style = StudioText.Mono,
+                            color = StudioColors.TextPrimary,
+                        )
+                        Text(
+                            text = "дБ относительно полной шкалы (dBFS)",
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                        )
+                    }
                     StudioToolButton(
                         label = "✕",
                         testTag = "eq_fullscreen_close",
                         onClick = { fullscreen = false },
                     )
                 }
+                // Same state variables as the sheet canvas: the full-screen view cannot
+                // drift from the normal one, it only gets more room.
                 ChannelEqCurveCanvas(
                     curveDb = curveDb,
                     enabled = eq.enabled,
-                    height = 320.dp,
+                    modifier = Modifier.weight(1f),
+                    height = null,
                     dynamicEqBands = dynamicEqBands,
                     dynamicEqReductions = liveDynamicReductions,
                     unmaskBands = unmaskBands,
@@ -762,6 +804,18 @@ fun ChannelEqSheet(
                     spectrumEnabled = spectrumEnabled,
                     spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
                     unmaskingMode = unmaskingMode,
+                    unsafeBands = unsafeBands,
+                    silent = silent,
+                )
+                EqGraphNotes(
+                    eq = eq,
+                    dynamicEqBands = dynamicEqBands,
+                    dynamicEqReductions = liveDynamicReductions,
+                    unmaskBands = unmaskBands,
+                    unmaskReductions = liveUnmaskReductions,
+                    unmaskingMode = unmaskingMode,
+                    unsafeBands = unsafeBands,
+                    silent = silent,
                 )
                 Text(
                     text = "HPF %.0f Гц · Low %+.1f дБ · Mid %+.1f дБ @ %.0f Гц · High %+.1f дБ".format(
@@ -824,16 +878,17 @@ fun ChannelEqSheet(
 }
 
 /**
- * Live magnitude-response canvas of the channel EQ: log-frequency axis 20 Hz – 20 kHz,
- * amplitude axis -15 .. +15 dB, grid lines at 100 Hz / 1 kHz / 10 kHz and
- * +12 / +6 / 0 / -6 / -12 dB (Spec 008).
+ * Live EQ graph (Spec 014): log-frequency axis 20 Hz – 20 kHz with 50 Hz … 10 kHz
+ * grid, level axis -60 … +12 dBFS with horizontal lines, the track spectrum, the
+ * current dynamic reduction and the channel EQ response. Labels live in the axis
+ * margins and the legend below the plot, so they never sit on top of a curve.
  */
 @Composable
 private fun ChannelEqCurveCanvas(
     curveDb: FloatArray?,
     enabled: Boolean,
     modifier: Modifier = Modifier,
-    height: Dp = 130.dp,
+    height: Dp? = 130.dp,
     dynamicEqBands: List<StyleBand> = emptyList(),
     dynamicEqReductions: List<Float> = emptyList(),
     unmaskBands: List<StyleUnmaskBand> = emptyList(),
@@ -842,163 +897,360 @@ private fun ChannelEqCurveCanvas(
     spectrumEnabled: Boolean = true,
     spectrumPoints: List<Float> = emptyList(),
     unmaskingMode: String = "sidechain_dynamic",
+    unsafeBands: List<EqBandWarning> = emptyList(),
+    silent: Boolean = false,
 ) {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val axisLeft = with(density) { 34.dp.toPx() }
+    val axisRight = with(density) { 6.dp.toPx() }
+    val axisTop = with(density) { 6.dp.toPx() }
+    val axisBottom = with(density) { 16.dp.toPx() }
+
+    var touchReadout by remember { mutableStateOf<Pair<Double, Float>?>(null) }
+    var lastTouchNanos by remember { mutableLongStateOf(0L) }
+    val currentTouch by rememberUpdatedState<(Offset, Float, Float) -> Unit> {
+            offset, width, heightPx ->
+        // Item 4d: touch readout, throttled to 30 Hz so a drag cannot outpace the UI.
+        val now = System.nanoTime()
+        if (now - lastTouchNanos >= 33_000_000L) {
+            lastTouchNanos = now
+            touchReadout = eqGraphFreqAtX(offset.x, width, axisLeft, axisRight) to
+                eqGraphDbAtY(offset.y, heightPx, axisTop, axisBottom)
+        }
+    }
+
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(height)
+            .then(if (height != null) Modifier.height(height) else Modifier)
             .background(StudioColors.Surface, RoundedCornerShape(6.dp))
-            .testTag("eq_curve_canvas"),
+            .testTag("eq_curve_canvas")
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    currentTouch(down.position, size.width.toFloat(), size.height.toFloat())
+                    down.consume()
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        currentTouch(change.position, size.width.toFloat(), size.height.toFloat())
+                        change.consume()
+                    }
+                }
+            },
     ) {
-        val topDb = 15f
-        val dbRange = 30f
+        val width = size.width
+        val heightPx = size.height
+        val plotRight = width - axisRight
+        val plotBottom = heightPx - axisBottom
+        val axisStyle = TextStyle(color = StudioColors.TextMuted, fontSize = 9.sp)
 
-        fun xForFreq(freq: Double): Float {
-            val lo = ln(20.0)
-            val hi = ln(20000.0)
-            return ((ln(freq.coerceIn(20.0, 20000.0)) - lo) / (hi - lo)).toFloat() * size.width
+        fun drawLabel(text: String, x: Float, y: Float, style: TextStyle = axisStyle) {
+            val layout = textMeasurer.measure(text, style)
+            drawText(layout, topLeft = Offset(x, y))
         }
 
-        fun yForDb(db: Float): Float =
-            size.height * (1f - ((db.coerceIn(-topDb, topDb) + topDb) / dbRange))
-
-        // Vertical grid: 100 Hz, 1 kHz, 10 kHz.
-        listOf(100.0, 1000.0, 10000.0).forEach { freq ->
-            val x = xForFreq(freq)
+        // Frequency grid and labels (item 4a).
+        EqFrequencyGridHz.forEach { freq ->
+            val x = eqGraphXForFreq(freq, width, axisLeft, axisRight)
             drawLine(
                 color = StudioColors.Border,
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
-                strokeWidth = 1.dp.toPx(),
+                start = Offset(x, axisTop),
+                end = Offset(x, plotBottom),
+                strokeWidth = 0.5.dp.toPx(),
             )
         }
+        val freqLabels = EqFrequencyGridHz.map { freq ->
+            val text = formatEqFrequency(freq)
+            val layout = textMeasurer.measure(text, axisStyle)
+            val x = (eqGraphXForFreq(freq, width, axisLeft, axisRight) - layout.size.width / 2f)
+                .coerceIn(axisLeft, plotRight - layout.size.width)
+            EqGraphLabel(
+                id = "f$freq",
+                text = text,
+                x = x,
+                y = plotBottom + 1.dp.toPx(),
+                width = layout.size.width.toFloat(),
+                height = layout.size.height.toFloat(),
+            )
+        }
+        placeEqGraphLabels(freqLabels, axisLeft, plotBottom, plotRight, heightPx,
+            gap = 1.dp.toPx()).forEach { label ->
+            drawLabel(label.text, label.x, label.y)
+        }
 
-        // Horizontal grid: ±12 / ±6 / -12 ... dB; the 0 dB line is slightly brighter.
-        listOf(12f, 6f, 0f, -6f, -12f).forEach { db ->
-            val y = yForDb(db)
+        // Level grid and labels (item 4b).
+        EqLevelGridDb.forEach { db ->
+            val y = eqGraphYForDb(db, heightPx, axisTop, axisBottom)
             drawLine(
                 color = if (db == 0f) StudioColors.BarLine else StudioColors.Border,
-                start = Offset(0f, y),
-                end = Offset(size.width, y),
-                strokeWidth = if (db == 0f) 1.5F else 1.dp.toPx(),
+                start = Offset(axisLeft, y),
+                end = Offset(plotRight, y),
+                strokeWidth = if (db == 0f) 1.dp.toPx() else 0.5.dp.toPx(),
             )
+        }
+        val levelLabels = EqLevelGridDb.map { db ->
+            val text = formatEqLevel(db)
+            val layout = textMeasurer.measure(text, axisStyle)
+            EqGraphLabel(
+                id = "l$db",
+                text = text,
+                x = (axisLeft - 2.dp.toPx() - layout.size.width).coerceAtLeast(0f),
+                y = (eqGraphYForDb(db, heightPx, axisTop, axisBottom) - layout.size.height / 2f)
+                    .coerceIn(axisTop, plotBottom - layout.size.height),
+                width = layout.size.width.toFloat(),
+                height = layout.size.height.toFloat(),
+            )
+        }
+        placeEqGraphLabels(levelLabels, 0f, axisTop, axisLeft, plotBottom).forEach { label ->
+            drawLabel(label.text, label.x, label.y)
         }
 
-        // Spec 014: overlay Dynamic EQ / unmasking bands from the applied style preset.
-        dynamicEqBands.forEach { band ->
-            val x = xForFreq(band.frequencyHz.toDouble())
-            drawLine(
-                color = StudioColors.StatusWarning.copy(alpha = 0.7f),
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
-                strokeWidth = 1.5.dp.toPx(),
-            )
-        }
-        unmaskBands.forEach { band ->
-            val x = xForFreq(band.frequencyHz.toDouble())
-            drawLine(
-                color = StudioColors.Solo.copy(alpha = 0.7f),
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
-                strokeWidth = 1.5.dp.toPx(),
-            )
-        }
+        drawRect(
+            color = StudioColors.Border,
+            topLeft = Offset(axisLeft, axisTop),
+            size = Size(plotRight - axisLeft, plotBottom - axisTop),
+            style = Stroke(width = 1.dp.toPx()),
+        )
 
-        // Spec 014: spectrum of the track signal. It is dBFS, so it gets its own
-        // auto-scaled vertical mapping instead of the ±15 dB EQ axis.
-        if (spectrumEnabled && spectrumPoints.isNotEmpty()) {
-            val spectrumMax = spectrumPoints.maxOrNull() ?: -120f
-            if (spectrumMax.isFinite() && spectrumMax > -110f) {
+        clipRect(left = axisLeft, top = axisTop, right = plotRight, bottom = plotBottom) {
+            // Style preset bands: vertical guides for Dynamic EQ and unmasking.
+            dynamicEqBands.forEach { band ->
+                val x = eqGraphXForFreq(band.frequencyHz.toDouble(), width, axisLeft, axisRight)
+                drawLine(
+                    color = StudioColors.StatusWarning.copy(alpha = 0.6f),
+                    start = Offset(x, axisTop),
+                    end = Offset(x, plotBottom),
+                    strokeWidth = 1.dp.toPx(),
+                )
+            }
+            unmaskBands.forEach { band ->
+                val x = eqGraphXForFreq(band.frequencyHz.toDouble(), width, axisLeft, axisRight)
+                drawLine(
+                    color = StudioColors.Solo.copy(alpha = 0.6f),
+                    start = Offset(x, axisTop),
+                    end = Offset(x, plotBottom),
+                    strokeWidth = 1.dp.toPx(),
+                )
+            }
+            // Item 1: warning marker on every band that pushes the track over the safe peak.
+            unsafeBands.forEach { band ->
+                val x = eqGraphXForFreq(band.frequencyHz.toDouble(), width, axisLeft, axisRight)
+                val y = eqGraphYForDb(band.gainDb, heightPx, axisTop, axisBottom)
+                drawLine(
+                    color = StudioColors.StatusWarning,
+                    start = Offset(x, axisTop),
+                    end = Offset(x, plotBottom),
+                    strokeWidth = 1.5.dp.toPx(),
+                )
+                drawCircle(StudioColors.StatusWarning, radius = 3.dp.toPx(), center = Offset(x, y))
+            }
+            formantFreqs.forEach { freq ->
+                val x = eqGraphXForFreq(freq.toDouble(), width, axisLeft, axisRight)
+                drawLine(
+                    color = StudioColors.TextMuted.copy(alpha = 0.5f),
+                    start = Offset(x, axisTop),
+                    end = Offset(x, plotBottom),
+                    strokeWidth = 1.dp.toPx(),
+                )
+            }
+
+            // Spectrum of the selected track, in dBFS on the shared level axis.
+            if (spectrumEnabled && spectrumPoints.isNotEmpty()) {
+                val spectrumMax = spectrumPoints.maxOrNull() ?: -120f
+                if (spectrumMax.isFinite() && spectrumMax > -110f) {
+                    val path = Path()
+                    var started = false
+                    spectrumPoints.forEachIndexed { index, db ->
+                        val freq = EqCurveFreqsHz.getOrElse(index) { 1000.0 }
+                        val x = eqGraphXForFreq(freq, width, axisLeft, axisRight)
+                        val y = eqGraphYForDb(db, heightPx, axisTop, axisBottom)
+                        if (!started) {
+                            path.moveTo(x, y)
+                            started = true
+                        } else {
+                            path.lineTo(x, y)
+                        }
+                    }
+                    drawPath(
+                        path,
+                        StudioColors.TextMuted.copy(alpha = 0.5f),
+                        style = Stroke(width = 1.dp.toPx()),
+                    )
+                }
+            }
+
+            // Current dynamic reduction. Below the silence threshold the native path
+            // does not attenuate, so the curve is not drawn at all (item 3).
+            if (!silent && (dynamicEqBands.isNotEmpty() || unmaskBands.isNotEmpty())) {
+                val maskPath = Path()
+                var startedMask = false
+                EqCurveFreqsHz.forEach { freq ->
+                    val x = eqGraphXForFreq(freq, width, axisLeft, axisRight)
+                    var db = 0f
+                    dynamicEqBands.forEachIndexed { bi, band ->
+                        val r = dynamicEqReductions.getOrElse(bi) { 0f }
+                        val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
+                        db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
+                    }
+                    unmaskBands.forEachIndexed { bi, band ->
+                        val r = if (unmaskingMode == "sidechain_dynamic") {
+                            unmaskReductions.getOrElse(bi) { 0f }
+                        } else {
+                            band.maxReductionDb
+                        }
+                        val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
+                        db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
+                    }
+                    val y = eqGraphYForDb(db, heightPx, axisTop, axisBottom)
+                    if (!startedMask) {
+                        maskPath.moveTo(x, y)
+                        startedMask = true
+                    } else {
+                        maskPath.lineTo(x, y)
+                    }
+                }
+                drawPath(maskPath, StudioColors.Solo, style = Stroke(width = 2.dp.toPx()))
+            }
+
+            // Channel EQ response with a translucent fill down to 0 dB.
+            val curve = curveDb
+            if (enabled && curve != null && curve.size == EqCurvePoints) {
                 val path = Path()
+                val fillPath = Path()
                 var started = false
-                spectrumPoints.forEachIndexed { index, db ->
-                    val freq = EqCurveFreqsHz.getOrElse(index) { 1000.0 }
-                    val x = xForFreq(freq)
-                    val y = size.height * spectrumYFraction(db, spectrumMax)
+                curve.forEachIndexed { index, db ->
+                    val x = eqGraphXForFreq(EqCurveFreqsHz[index], width, axisLeft, axisRight)
+                    val y = eqGraphYForDb(db, heightPx, axisTop, axisBottom)
                     if (!started) {
                         path.moveTo(x, y)
+                        fillPath.moveTo(x, eqGraphYForDb(0f, heightPx, axisTop, axisBottom))
+                        fillPath.lineTo(x, y)
                         started = true
                     } else {
                         path.lineTo(x, y)
+                        fillPath.lineTo(x, y)
                     }
                 }
-                drawPath(
-                    path,
-                    StudioColors.TextMuted.copy(alpha = 0.5f),
-                    style = Stroke(width = 1.dp.toPx()),
-                )
+                fillPath.lineTo(plotRight, eqGraphYForDb(0f, heightPx, axisTop, axisBottom))
+                fillPath.close()
+                drawPath(fillPath, StudioColors.Selection.copy(alpha = 0.16F))
+                drawPath(path, StudioColors.Selection, style = Stroke(width = 2.dp.toPx()))
             }
         }
 
-        // Spec 014: mask curve (current reduction per band) in a separate color.
-        if (dynamicEqBands.isNotEmpty() || unmaskBands.isNotEmpty()) {
-            val maskPath = Path()
-            var startedMask = false
-            EqCurveFreqsHz.forEachIndexed { index, freq ->
-                val x = xForFreq(freq)
-                var db = 0f
-                dynamicEqBands.forEachIndexed { bi, band ->
-                    val r = dynamicEqReductions.getOrElse(bi) { 0f }
-                    val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
-                    db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
-                }
-                unmaskBands.forEachIndexed { bi, band ->
-                    val r = if (unmaskingMode == "sidechain_dynamic") {
-                        unmaskReductions.getOrElse(bi) { 0f }
-                    } else {
-                        band.maxReductionDb
-                    }
-                    val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
-                    db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
-                }
-                val y = yForDb(db)
-                if (!startedMask) {
-                    maskPath.moveTo(x, y)
-                    startedMask = true
-                } else {
-                    maskPath.lineTo(x, y)
-                }
-            }
-            drawPath(maskPath, StudioColors.Solo, style = Stroke(width = 2.dp.toPx()))
-        }
-
-        // Spec 014: formant frequencies on Keys as thin vertical lines with labels.
-        formantFreqs.forEach { freq ->
-            val x = xForFreq(freq.toDouble())
+        // Touch crosshair and readout (item 4d).
+        touchReadout?.let { (freq, db) ->
+            val x = eqGraphXForFreq(freq, width, axisLeft, axisRight)
+            val y = eqGraphYForDb(db, heightPx, axisTop, axisBottom)
             drawLine(
-                color = StudioColors.TextMuted.copy(alpha = 0.6f),
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
-                strokeWidth = 1.dp.toPx(),
+                color = StudioColors.Selection.copy(alpha = 0.5f),
+                start = Offset(x, axisTop),
+                end = Offset(x, plotBottom),
+                strokeWidth = 0.5.dp.toPx(),
+            )
+            drawLine(
+                color = StudioColors.Selection.copy(alpha = 0.5f),
+                start = Offset(axisLeft, y),
+                end = Offset(plotRight, y),
+                strokeWidth = 0.5.dp.toPx(),
+            )
+            val text = "${formatEqFrequency(freq)} Гц · ${formatEqGainDb(db)}"
+            val style = axisStyle.copy(color = StudioColors.TextPrimary)
+            val layout = textMeasurer.measure(text, style)
+            val pad = 2.dp.toPx()
+            val tx = (plotRight - layout.size.width - pad).coerceAtLeast(axisLeft + pad)
+            val ty = axisTop + pad
+            drawRect(
+                color = StudioColors.Surface.copy(alpha = 0.85f),
+                topLeft = Offset(tx - pad, ty - pad),
+                size = Size(layout.size.width + 2f * pad, layout.size.height + 2f * pad),
+            )
+            drawText(layout, topLeft = Offset(tx, ty))
+        }
+    }
+}
+
+/** Legend, boost warning and silence note shared by the sheet and full-screen graph. */
+@Composable
+private fun EqGraphNotes(
+    eq: ChannelEqUi,
+    dynamicEqBands: List<StyleBand>,
+    dynamicEqReductions: List<Float>,
+    unmaskBands: List<StyleUnmaskBand>,
+    unmaskReductions: List<Float>,
+    unmaskingMode: String,
+    unsafeBands: List<EqBandWarning>,
+    silent: Boolean,
+) {
+    if (eq.enabled) {
+        val parts = buildList {
+            if (eq.hpfEnabled) add("HPF ${formatEqFrequency(eq.hpfFreqHz.toDouble())} Гц")
+            add("Low 120 Гц ${formatEqGainDb(eq.lowGainDb)}")
+            add("Mid ${formatEqFrequency(eq.midFreqHz.toDouble())} Гц " +
+                formatEqGainDb(eq.midGainDb))
+            add("High 8k Гц ${formatEqGainDb(eq.highGainDb)}")
+        }
+        if (parts.isNotEmpty()) {
+            Text(
+                text = "EQ · " + parts.joinToString(" · "),
+                style = StudioText.MonoSmall,
+                color = StudioColors.Selection,
+                modifier = Modifier.testTag("eq_band_legend"),
             )
         }
-
-        val curve = curveDb ?: return@Canvas
-        if (!enabled || curve.size != EqCurvePoints) {
-            return@Canvas
+    }
+    if (dynamicEqBands.isNotEmpty()) {
+        val parts = dynamicEqBands.mapIndexed { index, band ->
+            "${formatEqFrequency(band.frequencyHz.toDouble())} Гц " +
+                formatEqGainDb(dynamicEqReductions.getOrElse(index) { 0f })
         }
-
-        val path = Path()
-        val fillPath = Path()
-        var started = false
-        curve.forEachIndexed { index, db ->
-            val x = xForFreq(EqCurveFreqsHz[index])
-            val y = yForDb(db)
-            if (!started) {
-                path.moveTo(x, y)
-                fillPath.moveTo(x, yForDb(0f))
-                fillPath.lineTo(x, y)
-                started = true
+        Text(
+            text = "Dynamic · " + parts.joinToString(" · "),
+            style = StudioText.MonoSmall,
+            color = StudioColors.StatusWarning,
+            modifier = Modifier.testTag("eq_dynamic_legend"),
+        )
+    }
+    if (unmaskBands.isNotEmpty()) {
+        val parts = unmaskBands.mapIndexed { index, band ->
+            val reduction = if (unmaskingMode == "sidechain_dynamic") {
+                unmaskReductions.getOrElse(index) { 0f }
             } else {
-                path.lineTo(x, y)
-                fillPath.lineTo(x, y)
+                band.maxReductionDb
             }
+            "${formatEqFrequency(band.frequencyHz.toDouble())} Гц " +
+                formatEqGainDb(reduction)
         }
-        // Fill from the curve down/up to the 0 dB line (Spec 008: translucent accent).
-        fillPath.lineTo(size.width, yForDb(0f))
-        fillPath.close()
-        drawPath(fillPath, StudioColors.Selection.copy(alpha = 0.16F))
-        drawPath(path, StudioColors.Selection, style = Stroke(width = 2.dp.toPx()))
+        Text(
+            text = "Unmask · " + parts.joinToString(" · "),
+            style = StudioText.MonoSmall,
+            color = StudioColors.Solo,
+            modifier = Modifier.testTag("eq_unmask_legend"),
+        )
+    }
+    if (unsafeBands.isNotEmpty()) {
+        val parts = unsafeBands.joinToString(" · ") {
+            "${it.label} ${formatEqFrequency(it.frequencyHz.toDouble())} Гц " +
+                formatEqGainDb(it.gainDb)
+        }
+        Text(
+            text = "Уровень выше безопасного, возможны искажения: $parts",
+            style = StudioText.MonoSmall,
+            color = StudioColors.StatusWarning,
+            modifier = Modifier.testTag("eq_level_warning"),
+        )
+    }
+    if (silent) {
+        Text(
+            text = "Тишина или фон: кривая динамической обработки скрыта " +
+                "(ниже ${formatEqLevel(EqSilenceThresholdDb)} dBFS)",
+            style = StudioText.MonoSmall,
+            color = StudioColors.TextMuted,
+            modifier = Modifier.testTag("eq_silence_note"),
+        )
     }
 }
 

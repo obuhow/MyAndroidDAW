@@ -24,6 +24,20 @@ inline SendPanGains computeSendPanGains(float pan) noexcept {
     return {std::cos(theta), std::sin(theta)};
 }
 
+// Peak level of one track block in dBFS. Mono scratch is packed, stereo scratch is
+// interleaved, exactly like the copies made in process().
+inline float blockPeakDb(const float *data, std::size_t frames, std::uint32_t channels) noexcept {
+    if (data == nullptr || frames == 0) {
+        return -120.0f;
+    }
+    const std::size_t count = (channels == 1) ? frames : frames * 2;
+    float peak = 0.0f;
+    for (std::size_t i = 0; i < count; ++i) {
+        peak = std::max(peak, std::fabs(data[i]));
+    }
+    return peak > 0.0f ? 20.0f * std::log10(peak) : -120.0f;
+}
+
 } // namespace
 
 void SignalPath::prepare(double sampleRate) {
@@ -65,6 +79,13 @@ void SignalPath::prepare(double sampleRate) {
     styleAmountPrimed_ = false;
 
     prepared_ = true;
+}
+
+void SignalPath::setSilenceThresholdDb(float db) noexcept {
+    if (!std::isfinite(db)) {
+        db = -50.0f;
+    }
+    silenceThresholdDb_ = std::clamp(db, -120.0f, 0.0f);
 }
 
 void SignalPath::reset() noexcept {
@@ -167,8 +188,14 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
 
+        // Spec 014: the silence gate is decided once per block from the track level,
+        // and the same decision drives both processing and the published reductions.
+        const float trackLevelDb = blockPeakDb(scratch.data(), numFrames, ch);
+        const bool aboveSilence = trackLevelDb >= silenceThresholdDb_;
+
         // DynamicBiquadEQ (insert, only vocals).
-        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0 && intensity > 0.0f) {
+        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0 && intensity > 0.0f &&
+            aboveSilence) {
             const std::size_t bandCount =
                 std::min(t.dynamicEqBandCount, DynamicBiquadEQ::kMaxBands);
             std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
@@ -339,6 +366,12 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             ch = 2;
         if (ch > 2)
             ch = 2;
+
+        // The target track is below the silence threshold: leave it untouched and keep
+        // the published reductions at zero instead of showing a curve driven by noise.
+        if (blockPeakDb(trackScratch_[i].data(), numFrames, ch) < silenceThresholdDb_) {
+            continue;
+        }
 
         const float *keyPtr = hasVocal ? vocalKey_.data() : nullptr;
         if (ch == 1) {

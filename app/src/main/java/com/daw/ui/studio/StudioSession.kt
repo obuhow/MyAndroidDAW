@@ -982,6 +982,20 @@ class StudioSession(context: Context) {
         AudioEngineBridge.nativeAnalyzeClipPitch(wavPath, trimStartFrames, lengthFrames, algo)
     }
 
+    /**
+     * Spec 014: analyses the vocal clip on Dispatchers.IO and returns the measured
+     * formants and problem zones. Returns null when the clip cannot be analysed.
+     */
+    suspend fun analyzeVoice(
+        wavPath: String,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ): VoiceAnalysisUi? = withContext(Dispatchers.IO) {
+        assertNotOnMainThread()
+        val json = AudioEngineBridge.nativeAnalyzeVoice(wavPath, trimStartFrames, lengthFrames)
+        VoiceAnalysisParser.parse(json)
+    }
+
     fun computeClipStartFrame(engineFrameAtRecordStart: Long): Long {
         return synchronized(engineLock) {
             AudioEngineBridge.nativeComputeClipStartFrame(engineHandle, engineFrameAtRecordStart)

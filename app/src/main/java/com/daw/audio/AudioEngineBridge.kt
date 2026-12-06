@@ -340,4 +340,14 @@ object AudioEngineBridge {
         lengthFrames: Long,
         algo: Int,
     ): FloatArray
+
+    /**
+     * Spec 014: offline vocal analysis (formants + problem zones + suggested bands).
+     * Returns a JSON document, or null when the clip cannot be analysed.
+     */
+    external fun nativeAnalyzeVoice(
+        wavPath: String,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ): String?
 }

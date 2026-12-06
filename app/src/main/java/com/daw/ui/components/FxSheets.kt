@@ -285,6 +285,8 @@ fun ChannelEqSheet(
     unmaskBands: List<StyleUnmaskBand> = emptyList(),
     unmaskReductions: List<Float> = emptyList(),
     formantFreqs: List<Int> = emptyList(),
+    /** Spec 014: true when [formantFreqs] were measured from the recording. */
+    formantsMeasured: Boolean = false,
     transportActive: Boolean = false,
     /** Monotonic engine counter: advances every time reductions are republished. */
     reductionUpdateBlocks: Long = 0L,
@@ -467,13 +469,24 @@ fun ChannelEqSheet(
                 unmaskingMode = unmaskingMode,
             )
 
-            // Spec 014: formants are preset hints, not measured from the recording.
+            // Spec 014: the formants are either measured from the recording or taken
+            // from the preset; the note says which one is on screen.
             if (formantFreqs.isNotEmpty()) {
                 Text(
-                    text = "Типовые форманты из пресета, не подбираются по записи",
+                    text = if (formantsMeasured) {
+                        "Форманты измерены по записи вокала"
+                    } else {
+                        "Типовые форманты из пресета, не подбираются по записи"
+                    },
                     style = StudioText.MonoSmall,
                     color = StudioColors.TextMuted,
                     modifier = Modifier.testTag("formant_note"),
+                )
+                Text(
+                    text = formantFreqs.joinToString(", ") { "$it Гц" },
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                    modifier = Modifier.testTag("formant_values"),
                 )
             }
 

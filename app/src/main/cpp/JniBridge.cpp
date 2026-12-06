@@ -3,6 +3,7 @@
 #include "dsp/FftAnalyzer.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/PitchTracker.h"
+#include "dsp/VoiceAnalyzer.h"
 #include "dsp/WavFile.h"
 #include "dsp/WavImporter.h"
 
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -36,6 +38,66 @@ std::string copyString(JNIEnv *env, jstring value) {
     std::string result(utf);
     env->ReleaseStringUTFChars(value, utf);
     return result;
+}
+
+// Compact JSON number formatting for the voice-analysis document.
+std::string jsonNumber(double value) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.6g", value);
+    return std::string(buf);
+}
+
+// Spec 014: serialises the voice analysis for the Kotlin side.
+std::string voiceAnalysisJson(const dsp::VoiceAnalysis &analysis, std::int32_t sampleRate) {
+    std::string out = "{";
+    out += "\"sampleRate\":" + jsonNumber(sampleRate);
+    out += ",\"formants\":[";
+    for (std::size_t i = 0; i < analysis.formants.size(); ++i) {
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"hz\":" + jsonNumber(analysis.formants[i].first) +
+               ",\"db\":" + jsonNumber(analysis.formants[i].second) + "}";
+    }
+    out += "],\"zones\":{";
+    out += "\"boom\":" + std::string(analysis.boom ? "true" : "false");
+    out += ",\"resonance\":" + std::string(analysis.resonance ? "true" : "false");
+    out += ",\"sibilance\":" + std::string(analysis.sibilance ? "true" : "false");
+    out += "},\"dynamicBands\":[";
+    for (std::size_t i = 0; i < analysis.dynamicBands.size(); ++i) {
+        const auto &b = analysis.dynamicBands[i];
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"frequencyHz\":" + jsonNumber(b.frequencyHz) + ",\"q\":" + jsonNumber(b.q) +
+               ",\"thresholdDb\":" + jsonNumber(b.thresholdDb) +
+               ",\"ratio\":" + jsonNumber(b.ratio) + ",\"attackMs\":" + jsonNumber(b.attackMs) +
+               ",\"releaseMs\":" + jsonNumber(b.releaseMs) +
+               ",\"depthDb\":" + jsonNumber(b.depthDb) + "}";
+    }
+    out += "],\"staticCarveBands\":[";
+    for (std::size_t i = 0; i < analysis.staticCarveBands.size(); ++i) {
+        const auto &b = analysis.staticCarveBands[i];
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"frequencyHz\":" + jsonNumber(b.frequencyHz) +
+               ",\"gainDb\":" + jsonNumber(b.gainDb) + ",\"q\":" + jsonNumber(b.q) + "}";
+    }
+    out += "],\"sidechainBands\":[";
+    for (std::size_t i = 0; i < analysis.sidechainBands.size(); ++i) {
+        const auto &b = analysis.sidechainBands[i];
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"frequencyHz\":" + jsonNumber(b.frequencyHz) + ",\"q\":" + jsonNumber(b.q) +
+               ",\"thresholdDb\":" + jsonNumber(b.thresholdDb) +
+               ",\"ratio\":" + jsonNumber(b.ratio) + ",\"attackMs\":" + jsonNumber(b.attackMs) +
+               ",\"releaseMs\":" + jsonNumber(b.releaseMs) +
+               ",\"maxReductionDb\":" + jsonNumber(b.maxReductionDb) + "}";
+    }
+    out += "]}";
+    return out;
 }
 } // namespace
 
@@ -123,6 +185,62 @@ Java_com_daw_audio_AudioEngineBridge_nativeAnalyzeClipPitch(JNIEnv *env, jobject
     }
     env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(totalFloats), packed.data());
     return arr;
+}
+
+// Spec 014: offline vocal analysis. The clip is read, mixed down to mono and analysed
+// with the core-dsp voice analyser (LTAS + formants + problem zones). The result is
+// returned as a JSON document; the call runs on a worker thread, never in the callback.
+extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeAnalyzeVoice(
+    JNIEnv *env, jobject, jstring wavPath, jlong trimStartFrames, jlong lengthFrames) {
+    if (wavPath == nullptr)
+        return nullptr;
+    const std::string path = copyString(env, wavPath);
+    if (path.empty())
+        return nullptr;
+
+    dsp::WavReader reader;
+    if (!reader.open(path))
+        return nullptr;
+    const std::uint32_t sr = reader.sampleRate();
+    const std::uint16_t ch = reader.channels();
+    const std::size_t total = reader.totalFrames();
+    if (sr == 0 || total == 0) {
+        reader.close();
+        return nullptr;
+    }
+    std::vector<float> interleaved(total * ch);
+    const std::size_t read = reader.readFrames(interleaved.data(), total);
+    reader.close();
+    if (read != total)
+        return nullptr;
+
+    std::vector<float> mono(total);
+    if (ch == 1) {
+        for (std::size_t i = 0; i < total; ++i)
+            mono[i] = interleaved[i];
+    } else {
+        for (std::size_t i = 0; i < total; ++i) {
+            mono[i] = 0.5f * (interleaved[i * ch] + interleaved[i * ch + 1]);
+        }
+    }
+
+    std::int64_t start = trimStartFrames;
+    std::int64_t len = lengthFrames;
+    if (len <= 0)
+        len = static_cast<std::int64_t>(total) - start;
+    if (start < 0)
+        start = 0;
+    if (start + len > static_cast<std::int64_t>(total))
+        len = static_cast<std::int64_t>(total) - start;
+    if (len <= 0)
+        return nullptr;
+
+    dsp::VoiceAnalyzer analyzer(static_cast<double>(sr));
+    const dsp::VoiceAnalysis analysis =
+        analyzer.analyze(mono.data() + start, static_cast<std::size_t>(len));
+
+    const std::string json = voiceAnalysisJson(analysis, static_cast<std::int32_t>(sr));
+    return env->NewStringUTF(json.c_str());
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCreate(JNIEnv *,

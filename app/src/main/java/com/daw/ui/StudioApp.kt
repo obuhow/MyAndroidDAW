@@ -164,6 +164,11 @@ fun StudioApp() {
     var styleDialogOpen by remember { mutableStateOf(false) }
     var appliedStylePresetName by remember { mutableStateOf<String?>(null) }
     var appliedStylePreset by remember { mutableStateOf<com.daw.ui.studio.StylePreset?>(null) }
+    // Spec 014: the measured vocal analysis (formants + problem zones). It is produced
+    // by the native analyser on Dispatchers.IO and stored with the project.
+    var voiceAnalysis by remember { mutableStateOf<com.daw.ui.studio.VoiceAnalysisUi?>(null) }
+    var voiceAnalysisBusy by remember { mutableStateOf(false) }
+    var voiceAnalysisError by remember { mutableStateOf<String?>(null) }
     var pitchSheetOpen by remember { mutableStateOf(false) }
     var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
     // Spec 013 (M2): the loader owns the whole analysis lifecycle — one run per
@@ -263,6 +268,8 @@ fun StudioApp() {
         // Spec 014: the style preset is restored from its name on project open.
         stylePresetName = appliedStylePresetName,
         styleIntensity = session.styleIntensity,
+        // Spec 014: the measured vocal analysis travels with the project.
+        voiceAnalysis = voiceAnalysis,
     )
 
     /** Loads a built-in style preset by display name; does asset I/O. */
@@ -312,6 +319,39 @@ fun StudioApp() {
         saveRequests.trySend(
             ProjectSaveRequest(projectId, projectName, currentSnapshot()),
         )
+    }
+
+    /**
+     * Spec 014: analyses the vocal clip and stores the measured formants.
+     *
+     * The analysis runs on Dispatchers.IO (the native analyser reads the WAV and
+     * computes the LTAS); the UI only shows its state.
+     */
+    fun analyzeVoice() {
+        val vocalTrack = tracks.firstOrNull { it.role == com.daw.ui.studio.TrackRole.VOCAL }
+        val clip = clips.firstOrNull {
+            it.trackId == vocalTrack?.id && !it.wavPath.isNullOrBlank()
+        }
+        if (vocalTrack == null || clip == null || clip.wavPath.isNullOrBlank()) {
+            voiceAnalysisError = "Нет вокальной дорожки с записью"
+            return
+        }
+        voiceAnalysisBusy = true
+        voiceAnalysisError = null
+        scope.launch {
+            val result = session.analyzeVoice(
+                clip.wavPath,
+                clip.trimStartFrames,
+                clip.lengthFrames,
+            )
+            voiceAnalysisBusy = false
+            if (result == null) {
+                voiceAnalysisError = "Голос не проанализирован: нет формант"
+            } else {
+                voiceAnalysis = result.copy(clipId = clip.id.toString())
+                persistProject()
+            }
+        }
     }
 
     // --- Spec 013.1: WAV import through SAF ----------------------------------------------
@@ -379,6 +419,8 @@ fun StudioApp() {
         // Spec 014: Undo / Redo also restores the applied style preset.
         restoreStylePreset(state.stylePresetName)
         session.updateStyleIntensity(state.styleIntensity)
+        // ... and the measured vocal analysis.
+        voiceAnalysis = state.voiceAnalysis
         scope.launch { session.syncTracks(state.tracks, state.clips) }
     }
 
@@ -436,6 +478,8 @@ fun StudioApp() {
             // Spec 014: restore the applied style preset (dynamic EQ / unmasking / reverb).
             restoreStylePreset(file.snapshot.stylePresetName)
             session.updateStyleIntensity(file.snapshot.styleIntensity)
+            // Spec 014: restore the measured vocal analysis.
+            voiceAnalysis = file.snapshot.voiceAnalysis
             // The A/B bypass is a live-only audition switch and is not stored: a freshly
             // opened project always starts with the style audible.
             session.updateStyleBypass(false)
@@ -1146,8 +1190,11 @@ fun StudioApp() {
                 } else emptyList(),
                 unmaskReductions = emptyList(),
                 formantFreqs = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
-                    appliedStylePreset?.vocalFormants ?: emptyList()
+                    // Spec 014: the measured formants win over the preset hints.
+                    val measured = voiceAnalysis?.formants?.map { it.toInt() } ?: emptyList()
+                    if (measured.isNotEmpty()) measured else (appliedStylePreset?.vocalFormants ?: emptyList())
                 } else emptyList(),
+                formantsMeasured = voiceAnalysis?.formants?.isNotEmpty() == true,
                 transportActive = snapshot.transportActive,
                 reductionUpdateBlocks = snapshot.reductionUpdateBlocks,
                 stylePresetName = appliedStylePresetName,
@@ -1221,6 +1268,11 @@ fun StudioApp() {
         }
         var error by remember { mutableStateOf<String?>(null) }
         val hasKeys = tracks.any { it.role == com.daw.ui.studio.TrackRole.KEYS }
+        // Spec 014: the preset whose expected formants fit the measured voice best.
+        val recommendedPreset = com.daw.ui.studio.matchStylePreset(
+            voiceAnalysis,
+            parsedPresets.map { it.first },
+        )
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { styleDialogOpen = false },
             confirmButton = { },
@@ -1237,6 +1289,44 @@ fun StudioApp() {
                         androidx.compose.material3.Text(
                             "нет дорожки клавиш",
                             modifier = Modifier.testTag("style_no_keys"),
+                        )
+                    }
+                    // Spec 014: the measured voice and the preset that fits it best.
+                    androidx.compose.foundation.layout.Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                    ) {
+                        androidx.compose.material3.Text(
+                            text = voiceAnalysis?.summary() ?: "Голос не проанализирован",
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("voice_analysis_summary"),
+                        )
+                        androidx.compose.material3.TextButton(
+                            onClick = { analyzeVoice() },
+                            enabled = !voiceAnalysisBusy,
+                            modifier = Modifier.testTag("voice_analyze_button"),
+                        ) {
+                            androidx.compose.material3.Text(
+                                if (voiceAnalysisBusy) "Анализ…" else "Анализ голоса",
+                            )
+                        }
+                    }
+                    recommendedPreset?.let { recommended ->
+                        androidx.compose.material3.Text(
+                            text = "Подходит по формантам: ${recommended.presetName}",
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.testTag("style_voice_match"),
+                        )
+                    }
+                    voiceAnalysisError?.let { message ->
+                        androidx.compose.material3.Text(
+                            text = message,
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("voice_analysis_error"),
                         )
                     }
                     error?.let {

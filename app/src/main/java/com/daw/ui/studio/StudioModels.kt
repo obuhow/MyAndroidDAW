@@ -299,6 +299,8 @@ data class ProjectSnapshot(
     val stylePresetName: String? = null,
     /** Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). */
     val styleIntensity: Float = 1.0f,
+    /** Spec 014: the measured vocal analysis (formants + problem zones) of the project. */
+    val voiceAnalysis: VoiceAnalysisUi? = null,
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */

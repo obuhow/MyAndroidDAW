@@ -2,10 +2,12 @@
 
 #include "dsp/DynamicBiquadEQ.h"
 #include "dsp/SidechainUnmasker.h"
-#include "dsp/StereoReverb.h"
+#include "dsp/SmartReverb.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -13,7 +15,7 @@ namespace dsp {
 
 // POD snapshot of the style preset parameters consumed by the audio callback.
 // All fields are plain data (no atomics) so the struct is trivially copyable
-// and can be published through a double buffer with an atomic index.
+// and can be published through a triple buffer with an atomic index.
 struct StyleSnapshotData {
     // Dynamic EQ (vocals).
     bool dynamicEqEnabled = false;
@@ -90,7 +92,32 @@ struct StyleSnapshotData {
     std::uint64_t ver = 0;
 };
 
-// Double-buffered publisher of StyleSnapshotData.
+// One conversion for the live block and the export capture. SmartReverb keeps
+// its established preset mapping; ordinary master reverb is the fallback.
+inline SmartReverbParams reverbParamsFromSnapshot(const StyleSnapshotData &style) noexcept {
+    SmartReverbParams params;
+    params.reverb = style.masterReverb;
+    params.enabled = style.smartReverbEnabled;
+    if (params.enabled) {
+        params.reverb.enabled = true;
+        params.reverb.roomSize = std::clamp(style.decayTime / 4.0f, 0.0f, 1.0f);
+        params.reverb.damping = style.damping;
+        params.reverb.width = 1.0f;
+        params.reverb.returnGain = std::clamp(std::pow(10.0f, style.wetGainDb / 20.0f), 0.0f, 1.5f);
+        params.wetHpfFreqHz = style.wetHpfFreqHz;
+        params.wetLpfFreqHz = style.wetLpfFreqHz;
+        params.preDelayMs = style.preDelayMs;
+        params.duckThresholdDb = style.duckThresholdDb;
+        params.duckRatio = style.duckRatio;
+        params.duckAttackMs = style.duckAttackMs;
+        params.duckReleaseMs = style.duckReleaseMs;
+    }
+    return params;
+}
+
+// Single-producer/single-consumer triple buffer. The consumer owns its read
+// slot until the next load; the producer never writes that slot. Export reads
+// the control-side snapshot under the same serialization as the producer.
 class StyleSnapshot : public StyleSnapshotData {
   public:
     using Data = StyleSnapshotData;
@@ -108,7 +135,6 @@ class StyleSnapshot : public StyleSnapshotData {
     }
 
     void publish(const StyleSnapshotData &s) {
-        const std::size_t inactive = activeIndex_.load(std::memory_order_relaxed) ^ 1U;
         StyleSnapshotData copy = s;
 
         std::uint64_t v = copy.version;
@@ -131,15 +157,18 @@ class StyleSnapshot : public StyleSnapshotData {
         }
         copy.version = copy.revision = copy.seq = copy.sequence = copy.generation = copy.ver = v;
 
-        buffers_[inactive] = copy;
-        activeIndex_.store(inactive, std::memory_order_release);
+        buffers_[writeIndex_] = copy;
+        writeIndex_ =
+            middleIndex_.exchange(writeIndex_ | kDirty, std::memory_order_acq_rel) & kIndexMask;
     }
 
     void publish(const StyleSnapshot &s) { publish(static_cast<const StyleSnapshotData &>(s)); }
 
     StyleSnapshotData load() const {
-        const std::size_t idx = activeIndex_.load(std::memory_order_acquire);
-        return buffers_[idx];
+        if ((middleIndex_.load(std::memory_order_acquire) & kDirty) != 0) {
+            readIndex_ = middleIndex_.exchange(readIndex_, std::memory_order_acq_rel) & kIndexMask;
+        }
+        return buffers_[readIndex_];
     }
 
     // Aliases for publish.
@@ -164,8 +193,13 @@ class StyleSnapshot : public StyleSnapshotData {
     StyleSnapshotData active() const { return load(); }
 
   private:
-    std::array<StyleSnapshotData, 2> buffers_{};
-    std::atomic<std::size_t> activeIndex_{0};
+    static constexpr std::size_t kDirty = 4;
+    static constexpr std::size_t kIndexMask = 3;
+    static_assert(std::atomic<std::size_t>::is_always_lock_free);
+    std::array<StyleSnapshotData, 3> buffers_{};
+    std::size_t writeIndex_ = 0;        // Producer-owned.
+    mutable std::size_t readIndex_ = 1; // Consumer-owned.
+    mutable std::atomic<std::size_t> middleIndex_{2};
     std::atomic<std::uint64_t> versionCounter_{0};
 };
 

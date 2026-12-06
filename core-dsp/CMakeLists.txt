@@ -53,6 +53,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/ResamplerTest.cpp
         tests/WavImporterTest.cpp
         tests/MixerTest.cpp
+        tests/LiveExportParityTest.cpp
         tests/OfflineMixdownTest.cpp
         tests/TempoGridTest.cpp
         tests/MetronomeTest.cpp

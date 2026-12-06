@@ -277,7 +277,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     signalPath.reset();
 
     SmartReverbParams smartReverbParams = smartReverb;
-    if (!smartReverbParams.enabled) {
+    if (!smartReverbParams.enabled && !smartReverbParams.reverb.enabled) {
         smartReverbParams.reverb = reverb;
     }
 

@@ -1160,6 +1160,9 @@ class StudioSession(context: Context) {
                     masterLimiter.releaseMs,
                     reverbSends,
                     trackRoles,
+                    IntArray(exportClips.size) { index ->
+                        tracks.indexOfFirst { it.id == exportClips[index].trackId }
+                    },
                     masterReverb.enabled,
                     masterReverb.roomSize,
                     masterReverb.damping,

@@ -1,0 +1,293 @@
+#include "TemporaryPath.h"
+#include "dsp/OfflineMixdown.h"
+#include "dsp/StyleSnapshot.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <iostream>
+#include <numbers>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace {
+constexpr std::size_t rate = 48000;
+constexpr std::size_t block = 256;
+using Samples = std::vector<float>;
+
+Samples tone(float amplitude, float frequency = 1000.0f) {
+    Samples result(rate);
+    for (std::size_t i = 0; i < rate; ++i)
+        result[i] = amplitude * std::sin(2.0f * std::numbers::pi_v<float> * frequency *
+                                         static_cast<float>(i) / static_cast<float>(rate));
+    return result;
+}
+
+Samples noise() {
+    Samples result(rate);
+    std::uint32_t state = 42;
+    for (auto &sample : result) {
+        state = state * 1664525U + 1013904223U;
+        sample = (static_cast<float>(state >> 8) / 16777216.0f - 0.5f) * 0.5f;
+    }
+    return result;
+}
+
+double rms(const Samples &samples, std::size_t begin, std::size_t end, std::size_t channel = 0) {
+    double energy = 0;
+    for (std::size_t f = begin; f < end; ++f) {
+        const double value = f * 2 + channel < samples.size() ? samples[f * 2 + channel] : 0;
+        energy += value * value;
+    }
+    return std::sqrt(energy / static_cast<double>(end - begin));
+}
+
+double db(double value) { return 20.0 * std::log10(value); }
+
+class LiveExportParityTest : public testing::Test {
+  protected:
+    dsp::test::UniqueTempDirectory directory{"live_export_parity"};
+    std::vector<dsp::MixdownTrackSpec> specs;
+    std::vector<Samples> inputs;
+
+    void add(Samples samples, dsp::TrackRole role = dsp::TrackRole::Other) {
+        dsp::MixdownTrackSpec spec;
+        spec.wavPath = (directory.path() / (std::to_string(specs.size()) + ".wav")).string();
+        spec.role = role;
+        dsp::WavWriter writer;
+        ASSERT_TRUE(writer.open(spec.wavPath, rate, 1, dsp::WavFormat::Float32));
+        ASSERT_TRUE(writer.writeFrames(samples.data(), samples.size()));
+        ASSERT_TRUE(writer.close());
+        specs.push_back(spec);
+        inputs.push_back(std::move(samples));
+    }
+
+    Samples offline(const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
+                    const dsp::ReverbParams &legacy = {}) {
+        const auto path = directory.path() / "out.wav";
+        const auto result = dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f,
+                                                block, {}, legacy, {}, reverb, 1.0f, bypass);
+        EXPECT_TRUE(result.ok) << result.error;
+        dsp::WavReader reader;
+        EXPECT_TRUE(reader.open(path));
+        Samples samples(reader.totalFrames() * 2);
+        EXPECT_EQ(reader.readFrames(samples.data(), reader.totalFrames()), reader.totalFrames());
+        return samples;
+    }
+
+    Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {},
+                 bool bypass = false) {
+        dsp::SignalPath path;
+        path.prepare(rate);
+        Samples out(frames * 2);
+        std::vector<Samples> buffers(specs.size(), Samples(block));
+        std::vector<dsp::SignalPathTrack> tracks(specs.size());
+        for (std::size_t offset = 0; offset < frames; offset += block) {
+            const auto count = std::min(block, frames - offset);
+            for (std::size_t i = 0; i < specs.size(); ++i) {
+                const auto &s = specs[i];
+                auto &t = tracks[i];
+                std::fill(buffers[i].begin(), buffers[i].end(), 0);
+                for (std::size_t f = 0; f < count; ++f)
+                    if (offset + f >= s.startFrame && offset + f - s.startFrame < inputs[i].size())
+                        buffers[i][f] = inputs[i][offset + f - s.startFrame];
+                t.data = buffers[i].data();
+                t.channels = 1;
+                t.numFrames = count;
+                t.role = s.role;
+                t.mix = s.params;
+                t.eq = s.eq;
+                t.eqActive = s.eq.enabled;
+                t.reverbSend = s.reverbSend;
+                t.dynamicEqBandCount = s.dynamicEqBandCount;
+                std::copy_n(s.dynamicEqBands, s.dynamicEqBandCount, t.dynamicEqBands);
+                t.unmaskMode = s.unmaskMode;
+                t.unmaskBandCount = s.unmaskBandCount;
+                std::copy_n(s.unmaskBands, s.unmaskBandCount, t.unmaskBands);
+                t.staticCarveBandCount = s.staticCarveBandCount;
+                std::copy_n(s.staticCarveBands, s.staticCarveBandCount, t.staticCarveBands);
+            }
+            path.process(tracks, out.data() + offset * 2, count, 1.0f, {}, reverb, 1.0f, bypass);
+        }
+        return out;
+    }
+
+    void near(const Samples &a, const Samples &b) {
+        ASSERT_EQ(a.size(), b.size());
+        float error = 0;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            error = std::max(error, std::abs(a[i] - b[i]));
+        EXPECT_LT(error, 2e-6f);
+    }
+};
+
+TEST_F(LiveExportParityTest, T1ThreeTracksWithMasterReverb) {
+    add(tone(0.1f), dsp::TrackRole::Vocal);
+    add(tone(0.15f, 440), dsp::TrackRole::Keys);
+    add(noise());
+    for (auto &s : specs)
+        s.reverbSend = 0.5f;
+    specs[0].dynamicEqBandCount = 1;
+    specs[1].unmaskMode = dsp::UnmaskingMode::StaticCarve;
+    specs[1].staticCarveBandCount = 1;
+    specs[2].eq.enabled = true;
+    specs[2].eq.midGainDb = -3;
+    dsp::StyleSnapshotData snapshot;
+    snapshot.masterReverb.enabled = true;
+    const auto reverb = dsp::reverbParamsFromSnapshot(snapshot);
+    auto exported = offline(reverb, false, reverb.reverb);
+    near(live(exported.size() / 2, reverb), exported);
+    EXPECT_GT(rms(exported, rate, rate + rate / 2), 1e-5);
+}
+
+TEST_F(LiveExportParityTest, T2MasterReverbTailAndNestedParams) {
+    add(noise());
+    specs[0].reverbSend = 0.5f;
+    dsp::SmartReverbParams reverb;
+    reverb.reverb.enabled = true;
+    const auto legacy = offline({}, false, reverb.reverb);
+    const auto nested = offline(reverb);
+    std::cout << "D1 legacy=" << db(rms(legacy, rate, rate + rate / 2))
+              << " nested=" << db(rms(nested, rate, rate + rate / 2)) << " dBFS\n";
+    EXPECT_GT(rms(nested, rate, rate + rate / 2), 1e-5);
+    near(legacy, nested);
+    near(live(nested.size() / 2, reverb), nested);
+    near(nested, offline(reverb));
+}
+
+TEST_F(LiveExportParityTest, T3OverlappingClipsSumBeforeProcessing) {
+    add(tone(std::pow(10.0f, -12.0f / 20.0f)));
+    const auto single = offline();
+    add(inputs[0]);
+    specs[1].startFrame = rate / 2;
+    specs[0].trackIndex = 0;
+    specs[1].trackIndex = 0;
+    const auto overlap = offline();
+    const auto ratio = db(rms(overlap, rate / 2, rate) / rms(single, rate / 2, rate));
+    std::cout << "D4 overlap=" << ratio << " dB\n";
+    EXPECT_NEAR(ratio, 6.0206, 0.001);
+    // A dynamic insert must see the summed waveform, not two independent detectors.
+    specs[0].role = dsp::TrackRole::Vocal;
+    specs[0].dynamicEqBandCount = 1;
+    specs[1].role = specs[0].role;
+    specs[1].dynamicEqBandCount = 1;
+    const auto grouped = offline();
+    Samples sum(rate + rate / 2);
+    for (std::size_t i = 0; i < rate; ++i) {
+        sum[i] += inputs[0][i];
+        sum[i + rate / 2] += inputs[1][i];
+    }
+    specs.resize(1);
+    inputs[0] = std::move(sum);
+    near(live(grouped.size() / 2), grouped);
+}
+
+TEST_F(LiveExportParityTest, T4StyleBypassMatchesLive) {
+    add(tone(0.2f), dsp::TrackRole::Keys);
+    specs[0].unmaskMode = dsp::UnmaskingMode::StaticCarve;
+    specs[0].staticCarveBandCount = 1;
+    specs[0].staticCarveBands[0].gainDb = -9;
+    const auto on = offline();
+    const auto off = offline({}, true);
+    near(live(off.size() / 2, {}, true), off);
+    near(live(on.size() / 2), on);
+    EXPECT_GT(db(rms(off, rate / 2, rate) / rms(on, rate / 2, rate)), 8.0);
+}
+
+TEST_F(LiveExportParityTest, T5KeysSidechainMatchesLive) {
+    add(tone(std::pow(10.0f, -18.0f / 20.0f)), dsp::TrackRole::Vocal);
+    add(tone(0.1264f), dsp::TrackRole::Keys);
+    specs[0].params.pan = -1; // Left-only vocal; measure keys on the right.
+    specs[1].params.pan = 1;
+    specs[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    specs[1].unmaskBandCount = 1;
+    specs[1].unmaskBands[0].thresholdDb = -36;
+    specs[1].unmaskBands[0].maxReductionDb = -12;
+    const auto with = offline();
+    const auto liveWith = live(with.size() / 2);
+    specs.erase(specs.begin());
+    inputs.erase(inputs.begin());
+    const auto without = offline();
+    const auto liveWithout = live(without.size() / 2);
+    near(with, liveWith);
+    near(without, liveWithout);
+    std::cout << "D3 live without=" << rms(liveWithout, rate / 2, rate, 1)
+              << " with=" << rms(liveWith, rate / 2, rate, 1)
+              << " export without=" << rms(without, rate / 2, rate, 1)
+              << " with=" << rms(with, rate / 2, rate, 1) << '\n';
+    EXPECT_LT(rms(with, rate / 2, rate, 1), rms(without, rate / 2, rate, 1) * 0.8);
+}
+TEST_F(LiveExportParityTest, SmartReverbSnapshotPreservesLiveWetLevel) {
+    add(noise(), dsp::TrackRole::Vocal);
+    specs[0].reverbSend = 0.5f;
+    dsp::StyleSnapshotData snapshot;
+    snapshot.smartReverbEnabled = true;
+    snapshot.decayTime = 2.4f;
+    snapshot.damping = 0.4f;
+    snapshot.wetGainDb = -9.0f;
+    // Exact mapping used by AudioEngine before this change, independent of the helper.
+    dsp::SmartReverbParams before;
+    before.enabled = true;
+    before.reverb.enabled = true;
+    before.reverb.roomSize = 0.6f;
+    before.reverb.damping = 0.4f;
+    before.reverb.width = 1.0f;
+    before.reverb.returnGain = std::pow(10.0f, -9.0f / 20.0f);
+    const auto oldLive = live(rate * 2, before);
+    dsp::StyleSnapshot publisher;
+    publisher.publish(snapshot);
+    const auto after = dsp::reverbParamsFromSnapshot(publisher.load());
+    const auto newLive = live(rate * 2, after);
+    const auto oldWet = rms(oldLive, rate, rate + rate / 2);
+    const auto newWet = rms(newLive, rate, rate + rate / 2);
+    std::cout << "Live SmartReverb wet before=" << db(oldWet) << " after=" << db(newWet)
+              << " delta=" << db(newWet / oldWet) << " dB\n";
+    EXPECT_GT(oldWet, 1e-5);
+    EXPECT_NEAR(db(newWet / oldWet), 0, 0.1);
+    near(oldLive, newLive);
+    snapshot.smartReverbEnabled = false;
+    snapshot.masterReverb.enabled = true;
+    publisher.publish(snapshot);
+    const auto master = dsp::reverbParamsFromSnapshot(publisher.load());
+    const auto oldMaster = live(rate * 2);
+    const auto newMaster = live(rate * 2, master);
+    std::cout << "Live ordinary wet before=" << db(rms(oldMaster, rate, rate + rate / 2))
+              << " after=" << db(rms(newMaster, rate, rate + rate / 2)) << " dBFS\n";
+    EXPECT_GT(rms(newMaster, rate, rate + rate / 2), 1e-5);
+}
+TEST(StyleSnapshotPublicationTest, ConcurrentMasterReverbSnapshotsStayCoherent) {
+    dsp::StyleSnapshot publisher;
+    std::atomic<bool> done{false};
+    std::atomic<bool> start{false};
+    std::thread writer([&] {
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (std::uint64_t i = 1; i <= 100000; ++i) {
+            dsp::StyleSnapshotData value;
+            value.version = i;
+            value.masterReverb.roomSize = static_cast<float>(i);
+            value.masterReverb.damping = -static_cast<float>(i);
+            value.wetGainDb = static_cast<float>(i);
+            publisher.publish(value);
+        }
+        done.store(true, std::memory_order_release);
+    });
+    start.store(true, std::memory_order_release);
+    std::uint64_t previous = 0;
+    do {
+        const auto value = publisher.load();
+        EXPECT_GE(value.version, previous);
+        if (value.version != 0) {
+            EXPECT_EQ(value.masterReverb.roomSize, static_cast<float>(value.version));
+            EXPECT_EQ(value.masterReverb.damping, -static_cast<float>(value.version));
+            EXPECT_EQ(value.wetGainDb, static_cast<float>(value.version));
+        }
+        previous = value.version;
+    } while (!done.load(std::memory_order_acquire));
+    writer.join();
+    EXPECT_EQ(publisher.load().version, 100000U);
+}
+} // namespace

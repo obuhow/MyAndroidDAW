@@ -11,12 +11,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,6 +35,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -43,8 +50,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.daw.ui.studio.ChannelEqUi
+import com.daw.ui.studio.StyleBand
+import com.daw.ui.studio.StyleUnmaskBand
 import com.daw.ui.studio.DefaultChannelEq
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
@@ -53,6 +65,7 @@ import com.daw.ui.theme.StudioText
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 // --- Curve sampling -------------------------------------------------------------------
 
@@ -145,8 +158,14 @@ private fun FxSlider(
     onDragEnd: () -> Unit,
     modifier: Modifier = Modifier,
     testTag: String? = null,
+    numericValue: Float? = null,
+    numericMin: Float = 0f,
+    numericMax: Float = 1f,
+    numericDecimals: Int = 2,
+    onNumericCommit: ((Float) -> Unit)? = null,
 ) {
     var extentPx by remember { mutableIntStateOf(0) }
+    var numericDialogOpen by remember { mutableStateOf(false) }
     val currentOnChange by rememberUpdatedState(onPositionChange)
     val currentOnReset by rememberUpdatedState(onReset)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
@@ -163,6 +182,7 @@ private fun FxSlider(
                 text = valueText,
                 style = StudioText.MonoSmall,
                 color = StudioColors.TextPrimary,
+                modifier = if (onNumericCommit != null) Modifier.clickable { numericDialogOpen = true } else Modifier,
             )
         }
         Box(
@@ -228,6 +248,21 @@ private fun FxSlider(
             }
         }
     }
+
+    if (numericDialogOpen && onNumericCommit != null && numericValue != null) {
+        NumericInputDialog(
+            title = label,
+            initialValue = numericValue,
+            minValue = numericMin,
+            maxValue = numericMax,
+            decimals = numericDecimals,
+            onCommit = { v ->
+                onNumericCommit(v)
+                numericDialogOpen = false
+            },
+            onDismiss = { numericDialogOpen = false },
+        )
+    }
 }
 
 // --- Channel EQ sheet ------------------------------------------------------------------
@@ -251,14 +286,83 @@ fun ChannelEqSheet(
     onCommit: (ChannelEqUi) -> Unit,
     sampleCurve: suspend (ChannelEqUi) -> FloatArray,
     onDismiss: () -> Unit,
+    dynamicEqBands: List<StyleBand> = emptyList(),
+    dynamicEqReductions: List<Float> = emptyList(),
+    unmaskBands: List<StyleUnmaskBand> = emptyList(),
+    unmaskReductions: List<Float> = emptyList(),
+    formantFreqs: List<Int> = emptyList(),
+    /** Spec 014: true when [formantFreqs] were measured from the recording. */
+    formantsMeasured: Boolean = false,
+    transportActive: Boolean = false,
+    /** Monotonic engine counter: advances every time reductions are republished. */
+    reductionUpdateBlocks: Long = 0L,
+    stylePresetName: String? = null,
+    unmaskingMode: String = "sidechain_dynamic",
+    /** Solo state of the track; the button is shown when [onToggleSolo] is set. */
+    trackSolo: Boolean = false,
+    onToggleSolo: (() -> Unit)? = null,
+    /** Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). */
+    styleIntensity: Float = 1f,
+    onStyleIntensityChange: ((Float) -> Unit)? = null,
+    /** Spec 014: A/B bypass of the style chain (listening only). */
+    styleBypass: Boolean = false,
+    onStyleBypassChange: ((Boolean) -> Unit)? = null,
+    spectrumReader: (suspend () -> List<Float>)? = null,
+    dynamicReductionReader: (suspend () -> List<Float>)? = null,
+    unmaskReductionReader: (suspend () -> List<Float>)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var curveDb by remember { mutableStateOf<FloatArray?>(null) }
+    var spectrumEnabled by remember { mutableStateOf(true) }
+    // Spec 014: the full-screen graph mode (the sheet stays open underneath).
+    var fullscreen by remember { mutableStateOf(false) }
+    var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
+    var liveDynamicReductions by remember { mutableStateOf(dynamicEqReductions) }
+    var liveUnmaskReductions by remember { mutableStateOf(unmaskReductions) }
+    // Spec 014: true when the reduction publication counter has not advanced for >1 s
+    // while the transport runs. A frozen value must not be shown as a live 0,0 dB.
+    var reductionsStale by remember { mutableStateOf(false) }
 
     // The curve re-samples on every parameter change (64 analytic magnitude evaluations
     // through the JNI bridge - microseconds of work, safe even at drag rate).
     LaunchedEffect(eq) {
         curveDb = runCatching { sampleCurve(eq) }.getOrNull()
+    }
+
+    LaunchedEffect(spectrumEnabled, transportActive, spectrumReader) {
+        while (isActive && spectrumEnabled) {
+            if (transportActive && spectrumReader != null) {
+                spectrumPoints = spectrumReader()
+            } else if (transportActive) {
+                spectrumPoints = emptyList()
+            } else {
+                spectrumPoints = emptyList()
+            }
+            delay(34)
+        }
+        spectrumPoints = emptyList()
+    }
+
+    LaunchedEffect(transportActive, dynamicReductionReader, unmaskReductionReader) {
+        while (isActive) {
+            if (transportActive) {
+                dynamicReductionReader?.let { liveDynamicReductions = it() }
+                unmaskReductionReader?.let { liveUnmaskReductions = it() }
+            }
+            delay(34)
+        }
+    }
+
+    // Every counter change restarts this effect, so the 1 s delay only completes when
+    // the audio callback stopped republishing reductions (stale data, broken tap).
+    LaunchedEffect(transportActive, reductionUpdateBlocks) {
+        if (!transportActive) {
+            reductionsStale = false
+            return@LaunchedEffect
+        }
+        reductionsStale = false
+        delay(1000)
+        reductionsStale = true
     }
 
     ModalBottomSheet(
@@ -294,10 +398,24 @@ fun ChannelEqSheet(
                     testTag = "eq_enabled_toggle",
                     onCheckedChange = { onCommit(eq.copy(enabled = !eq.enabled)) },
                 )
+                if (onToggleSolo != null) {
+                    FxToggle(
+                        label = "Solo",
+                        checked = trackSolo,
+                        testTag = "eq_solo_toggle",
+                        onCheckedChange = onToggleSolo,
+                    )
+                }
                 StudioToolButton(
                     label = "Reset",
                     testTag = "eq_reset",
                     onClick = { onCommit(DefaultChannelEq) },
+                )
+                // Spec 014: the graph can be opened full screen for a detailed look.
+                StudioToolButton(
+                    label = "⛶",
+                    testTag = "eq_expand_button",
+                    onClick = { fullscreen = true },
                 )
                 StudioToolButton(
                     label = "✕",
@@ -306,7 +424,173 @@ fun ChannelEqSheet(
                 )
             }
 
-            ChannelEqCurveCanvas(curveDb = curveDb, enabled = eq.enabled)
+            if (stylePresetName != null) {
+                Text(
+                    text = "Стиль: $stylePresetName",
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                )
+                // Spec 014: intensity scales the authored depths; 0 % is a bypass.
+                if (onStyleIntensityChange != null) {
+                    FxSlider(
+                        label = "Выраженность",
+                        valueText = "${(styleIntensity * 100f).roundToInt()} %",
+                        position = (styleIntensity / 2f).coerceIn(0f, 1f),
+                        onPositionChange = { onStyleIntensityChange(it * 2f) },
+                        onReset = { onStyleIntensityChange(1f) },
+                        onDragStart = onEditStart,
+                        onDragEnd = onEditEnd,
+                        testTag = "style_intensity_slider",
+                    )
+                }
+                // Spec 014: A/B bypass of the whole style chain. Listening aid only:
+                // the saved intensity is untouched and no undo step is created.
+                if (onStyleBypassChange != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FxToggle(
+                            label = if (styleBypass) "A/B: стиль выкл" else "A/B: стиль вкл",
+                            checked = styleBypass,
+                            testTag = "eq_bypass_toggle",
+                            onCheckedChange = { onStyleBypassChange(!styleBypass) },
+                        )
+                        Text(
+                            text = if (styleBypass) {
+                                "Стиль приглушён, остальная цепочка работает"
+                            } else {
+                                "Нажми для сравнения со стилем"
+                            },
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                        )
+                    }
+                }
+            }
+
+            ChannelEqCurveCanvas(
+                curveDb = curveDb,
+                enabled = eq.enabled,
+                dynamicEqBands = dynamicEqBands,
+                dynamicEqReductions = liveDynamicReductions,
+                unmaskBands = unmaskBands,
+                unmaskReductions = liveUnmaskReductions,
+                formantFreqs = formantFreqs,
+                spectrumEnabled = spectrumEnabled,
+                spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
+                unmaskingMode = unmaskingMode,
+            )
+
+            // Spec 014: the numeric values of the channel EQ, always visible.
+            Text(
+                text = "HPF %.0f Гц · Low %+.1f дБ · Mid %+.1f дБ @ %.0f Гц · High %+.1f дБ".format(
+                    eq.hpfFreqHz,
+                    eq.lowGainDb,
+                    eq.midGainDb,
+                    eq.midFreqHz,
+                    eq.highGainDb,
+                ),
+                style = StudioText.MonoSmall,
+                color = StudioColors.TextMuted,
+                modifier = Modifier.testTag("eq_values_summary"),
+            )
+
+            // Spec 014: the formants are either measured from the recording or taken
+            // from the preset; the note says which one is on screen.
+            if (formantFreqs.isNotEmpty()) {
+                Text(
+                    text = if (formantsMeasured) {
+                        "Форманты измерены по записи вокала"
+                    } else {
+                        "Типовые форманты из пресета, не подбираются по записи"
+                    },
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                    modifier = Modifier.testTag("formant_note"),
+                )
+                Text(
+                    text = formantFreqs.joinToString(", ") { "$it Гц" },
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                    modifier = Modifier.testTag("formant_values"),
+                )
+            }
+
+            // Spec 014: spectrum toggle.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                StudioToolButton(
+                    label = if (spectrumEnabled) "Spectrum On" else "Spectrum Off",
+                    testTag = "eq_spectrum_toggle",
+                    onClick = { spectrumEnabled = !spectrumEnabled },
+                )
+            }
+
+            // Spec 014: live per-band reduction readouts (large font), each on its own line.
+            if (dynamicEqBands.isNotEmpty()) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    dynamicEqBands.forEachIndexed { index, band ->
+                        val reduction = liveDynamicReductions.getOrElse(index) { 0f }
+                        Text(
+                            text = if (reductionsStale) {
+                                "${band.frequencyHz.toInt()} Гц: нет данных"
+                            } else {
+                                "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction)
+                            },
+                            style = StudioText.MonoLarge,
+                            color = StudioColors.StatusWarning,
+                            modifier = Modifier.testTag("dynamic_eq_reduction_$index"),
+                        )
+                        // Spec 014: the numeric parameters of the band.
+                        Text(
+                            text = "%.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · до %.1f дБ".format(
+                                band.frequencyHz,
+                                band.q,
+                                band.thresholdDb,
+                                band.ratio,
+                                band.depthDb,
+                            ),
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                            modifier = Modifier.testTag("dynamic_eq_band_$index"),
+                        )
+                    }
+                }
+            }
+            if (unmaskBands.isNotEmpty() && unmaskingMode == "sidechain_dynamic") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    unmaskBands.forEachIndexed { index, band ->
+                        val reduction = liveUnmaskReductions.getOrElse(index) { 0f }
+                        Text(
+                            text = if (reductionsStale) {
+                                "${band.frequencyHz.toInt()} Гц: нет данных"
+                            } else {
+                                "${band.frequencyHz.toInt()} Гц: %.1f dB".format(reduction)
+                            },
+                            style = StudioText.MonoLarge,
+                            color = StudioColors.Solo,
+                            modifier = Modifier.testTag("unmask_reduction_$index"),
+                        )
+                        // Spec 014: the numeric parameters of the band.
+                        Text(
+                            text = "%.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · до %.1f дБ".format(
+                                band.frequencyHz,
+                                band.q,
+                                band.thresholdDb,
+                                band.ratio,
+                                band.maxReductionDb,
+                            ),
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                            modifier = Modifier.testTag("unmask_band_$index"),
+                        )
+                    }
+                }
+            }
 
             // HPF: toggle + logarithmic frequency slider (20..300 Hz, default 80 Hz).
             Row(
@@ -336,6 +620,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_hpf_freq_slider",
+                numericValue = eq.hpfFreqHz,
+                numericMin = 20f,
+                numericMax = 300f,
+                numericDecimals = 0,
+                onNumericCommit = { v -> onCommit(eq.copy(hpfFreqHz = v)) },
             )
 
             FxSlider(
@@ -349,6 +638,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_low_gain_slider",
+                numericValue = eq.lowGainDb,
+                numericMin = -12f,
+                numericMax = 12f,
+                numericDecimals = 1,
+                onNumericCommit = { v -> onCommit(eq.copy(lowGainDb = v)) },
             )
 
             FxSlider(
@@ -362,6 +656,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_mid_freq_slider",
+                numericValue = eq.midFreqHz,
+                numericMin = 250f,
+                numericMax = 6000f,
+                numericDecimals = 0,
+                onNumericCommit = { v -> onCommit(eq.copy(midFreqHz = v)) },
             )
 
             FxSlider(
@@ -375,6 +674,11 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_mid_gain_slider",
+                numericValue = eq.midGainDb,
+                numericMin = -12f,
+                numericMax = 12f,
+                numericDecimals = 1,
+                onNumericCommit = { v -> onCommit(eq.copy(midGainDb = v)) },
             )
 
             FxSlider(
@@ -388,9 +692,118 @@ fun ChannelEqSheet(
                 onDragStart = onEditStart,
                 onDragEnd = onEditEnd,
                 testTag = "eq_high_gain_slider",
+                numericValue = eq.highGainDb,
+                numericMin = -12f,
+                numericMax = 12f,
+                numericDecimals = 1,
+                onNumericCommit = { v -> onCommit(eq.copy(highGainDb = v)) },
             )
 
             Spacer(modifier = Modifier.height(4.dp))
+        }
+    }
+
+    // Spec 014: the full-screen graph. The sheet stays open underneath, so every
+    // live value (curve, spectrum, reductions) keeps updating.
+    if (fullscreen) {
+        Dialog(
+            onDismissRequest = { fullscreen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(StudioColors.SurfaceElevated)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "$trackName · EQ",
+                        style = StudioText.Mono,
+                        color = StudioColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    StudioToolButton(
+                        label = "✕",
+                        testTag = "eq_fullscreen_close",
+                        onClick = { fullscreen = false },
+                    )
+                }
+                ChannelEqCurveCanvas(
+                    curveDb = curveDb,
+                    enabled = eq.enabled,
+                    height = 320.dp,
+                    dynamicEqBands = dynamicEqBands,
+                    dynamicEqReductions = liveDynamicReductions,
+                    unmaskBands = unmaskBands,
+                    unmaskReductions = liveUnmaskReductions,
+                    formantFreqs = formantFreqs,
+                    spectrumEnabled = spectrumEnabled,
+                    spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
+                    unmaskingMode = unmaskingMode,
+                )
+                Text(
+                    text = "HPF %.0f Гц · Low %+.1f дБ · Mid %+.1f дБ @ %.0f Гц · High %+.1f дБ".format(
+                        eq.hpfFreqHz,
+                        eq.lowGainDb,
+                        eq.midGainDb,
+                        eq.midFreqHz,
+                        eq.highGainDb,
+                    ),
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                    modifier = Modifier.testTag("eq_fullscreen_values"),
+                )
+                if (dynamicEqBands.isNotEmpty()) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        dynamicEqBands.forEachIndexed { index, band ->
+                            val reduction = liveDynamicReductions.getOrElse(index) { 0f }
+                            Text(
+                                text = "Dynamic %.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · " +
+                                    "до %.1f дБ · сейчас %.1f дБ".format(
+                                    band.frequencyHz,
+                                    band.q,
+                                    band.thresholdDb,
+                                    band.ratio,
+                                    band.depthDb,
+                                    reduction,
+                                ),
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.StatusWarning,
+                                modifier = Modifier.testTag("eq_fullscreen_dynamic_$index"),
+                            )
+                        }
+                    }
+                }
+                if (unmaskBands.isNotEmpty() && unmaskingMode == "sidechain_dynamic") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        unmaskBands.forEachIndexed { index, band ->
+                            val reduction = liveUnmaskReductions.getOrElse(index) { 0f }
+                            Text(
+                                text = "Keys %.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · " +
+                                    "до %.1f дБ · сейчас %.1f дБ".format(
+                                    band.frequencyHz,
+                                    band.q,
+                                    band.thresholdDb,
+                                    band.ratio,
+                                    band.maxReductionDb,
+                                    reduction,
+                                ),
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.Solo,
+                                modifier = Modifier.testTag("eq_fullscreen_unmask_$index"),
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+            }
         }
     }
 }
@@ -405,11 +818,20 @@ private fun ChannelEqCurveCanvas(
     curveDb: FloatArray?,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    height: Dp = 130.dp,
+    dynamicEqBands: List<StyleBand> = emptyList(),
+    dynamicEqReductions: List<Float> = emptyList(),
+    unmaskBands: List<StyleUnmaskBand> = emptyList(),
+    unmaskReductions: List<Float> = emptyList(),
+    formantFreqs: List<Int> = emptyList(),
+    spectrumEnabled: Boolean = true,
+    spectrumPoints: List<Float> = emptyList(),
+    unmaskingMode: String = "sidechain_dynamic",
 ) {
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(130.dp)
+            .height(height)
             .background(StudioColors.Surface, RoundedCornerShape(6.dp))
             .testTag("eq_curve_canvas"),
     ) {
@@ -444,6 +866,95 @@ private fun ChannelEqCurveCanvas(
                 start = Offset(0f, y),
                 end = Offset(size.width, y),
                 strokeWidth = if (db == 0f) 1.5F else 1.dp.toPx(),
+            )
+        }
+
+        // Spec 014: overlay Dynamic EQ / unmasking bands from the applied style preset.
+        dynamicEqBands.forEach { band ->
+            val x = xForFreq(band.frequencyHz.toDouble())
+            drawLine(
+                color = StudioColors.StatusWarning.copy(alpha = 0.7f),
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = 1.5.dp.toPx(),
+            )
+        }
+        unmaskBands.forEach { band ->
+            val x = xForFreq(band.frequencyHz.toDouble())
+            drawLine(
+                color = StudioColors.Solo.copy(alpha = 0.7f),
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = 1.5.dp.toPx(),
+            )
+        }
+
+        // Spec 014: spectrum of the track signal. It is dBFS, so it gets its own
+        // auto-scaled vertical mapping instead of the ±15 dB EQ axis.
+        if (spectrumEnabled && spectrumPoints.isNotEmpty()) {
+            val spectrumMax = spectrumPoints.maxOrNull() ?: -120f
+            if (spectrumMax.isFinite() && spectrumMax > -110f) {
+                val path = Path()
+                var started = false
+                spectrumPoints.forEachIndexed { index, db ->
+                    val freq = EqCurveFreqsHz.getOrElse(index) { 1000.0 }
+                    val x = xForFreq(freq)
+                    val y = size.height * spectrumYFraction(db, spectrumMax)
+                    if (!started) {
+                        path.moveTo(x, y)
+                        started = true
+                    } else {
+                        path.lineTo(x, y)
+                    }
+                }
+                drawPath(
+                    path,
+                    StudioColors.TextMuted.copy(alpha = 0.5f),
+                    style = Stroke(width = 1.dp.toPx()),
+                )
+            }
+        }
+
+        // Spec 014: mask curve (current reduction per band) in a separate color.
+        if (dynamicEqBands.isNotEmpty() || unmaskBands.isNotEmpty()) {
+            val maskPath = Path()
+            var startedMask = false
+            EqCurveFreqsHz.forEachIndexed { index, freq ->
+                val x = xForFreq(freq)
+                var db = 0f
+                dynamicEqBands.forEachIndexed { bi, band ->
+                    val r = dynamicEqReductions.getOrElse(bi) { 0f }
+                    val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
+                    db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
+                }
+                unmaskBands.forEachIndexed { bi, band ->
+                    val r = if (unmaskingMode == "sidechain_dynamic") {
+                        unmaskReductions.getOrElse(bi) { 0f }
+                    } else {
+                        band.maxReductionDb
+                    }
+                    val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
+                    db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
+                }
+                val y = yForDb(db)
+                if (!startedMask) {
+                    maskPath.moveTo(x, y)
+                    startedMask = true
+                } else {
+                    maskPath.lineTo(x, y)
+                }
+            }
+            drawPath(maskPath, StudioColors.Solo, style = Stroke(width = 2.dp.toPx()))
+        }
+
+        // Spec 014: formant frequencies on Keys as thin vertical lines with labels.
+        formantFreqs.forEach { freq ->
+            val x = xForFreq(freq.toDouble())
+            drawLine(
+                color = StudioColors.TextMuted.copy(alpha = 0.6f),
+                start = Offset(x, 0f),
+                end = Offset(x, size.height),
+                strokeWidth = 1.dp.toPx(),
             )
         }
 
@@ -492,6 +1003,7 @@ fun MasterLimiterDialog(
     onEditEnd: () -> Unit,
     onCommit: (MasterLimiterUi) -> Unit,
     onDismiss: () -> Unit,
+    stylePresetName: String? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -505,6 +1017,13 @@ fun MasterLimiterDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (stylePresetName != null) {
+                    Text(
+                        text = "Стиль: $stylePresetName",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -537,6 +1056,11 @@ fun MasterLimiterDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "limiter_ceiling_slider",
+                    numericValue = limiter.ceilingDb,
+                    numericMin = -6f,
+                    numericMax = 0f,
+                    numericDecimals = 1,
+                    onNumericCommit = { v -> onCommit(limiter.copy(ceilingDb = v)) },
                 )
 
                 FxSlider(
@@ -552,6 +1076,11 @@ fun MasterLimiterDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "limiter_release_slider",
+                    numericValue = limiter.releaseMs,
+                    numericMin = 10f,
+                    numericMax = 500f,
+                    numericDecimals = 0,
+                    onNumericCommit = { v -> onCommit(limiter.copy(releaseMs = v)) },
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -585,6 +1114,7 @@ fun MasterReverbDialog(
     onEditEnd: () -> Unit,
     onCommit: (MasterReverbUi) -> Unit,
     onDismiss: () -> Unit,
+    stylePresetName: String? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -598,6 +1128,13 @@ fun MasterReverbDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (stylePresetName != null) {
+                    Text(
+                        text = "Стиль: $stylePresetName",
+                        style = StudioText.MonoSmall,
+                        color = StudioColors.TextMuted,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -648,6 +1185,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_room_slider",
+                    numericValue = reverb.roomSize,
+                    numericMin = 0f,
+                    numericMax = 1f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(roomSize = v)) },
                 )
 
                 FxSlider(
@@ -661,6 +1203,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_damping_slider",
+                    numericValue = reverb.damping,
+                    numericMin = 0f,
+                    numericMax = 1f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(damping = v)) },
                 )
 
                 FxSlider(
@@ -674,6 +1221,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_width_slider",
+                    numericValue = reverb.width,
+                    numericMin = 0f,
+                    numericMax = 1f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(width = v)) },
                 )
 
                 FxSlider(
@@ -687,6 +1239,11 @@ fun MasterReverbDialog(
                     onDragStart = onEditStart,
                     onDragEnd = onEditEnd,
                     testTag = "reverb_return_slider",
+                    numericValue = reverb.returnGain,
+                    numericMin = 0f,
+                    numericMax = 1.5f,
+                    numericDecimals = 2,
+                    onNumericCommit = { v -> onCommit(reverb.copy(returnGain = v)) },
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -704,4 +1261,40 @@ fun MasterReverbDialog(
             }
         },
     )
+}
+
+
+/**
+ * Transforms an LTAS spectrum (dB, size = fftSize/2 + 1) into [EqCurvePoints] curve points
+ * on the [EqCurveFreqsHz] grid by nearest-bin lookup.
+ */
+fun spectrumBinsToCurvePoints(
+    spectrum: FloatArray,
+    sampleRate: Int,
+    fftSize: Int,
+): List<Float> {
+    val bins = spectrum.size
+    val binSpacing = if (fftSize > 0) sampleRate.toDouble() / fftSize.toDouble() else 1.0
+    return List(EqCurvePoints) { i ->
+        val freq = EqCurveFreqsHz[i]
+        val idx = (freq / binSpacing).toInt().coerceIn(0, (bins - 1).coerceAtLeast(0))
+        if (bins == 0) 0f else spectrum.getOrElse(idx) { 0f }
+    }
+}
+
+/**
+ * Y fraction of a spectrum point inside [ChannelEqCurveCanvas] (0 = top, 1 = bottom).
+ *
+ * The spectrum is dBFS (roughly -20…-100 dB for music) and therefore must not be drawn
+ * on the EQ axis, which is clamped to ±15 dB: every bin would sit on the bottom edge.
+ * Instead the curve auto-scales to its own range — the loudest bin touches the top and
+ * [rangeDb] below it is the bottom.
+ */
+internal fun spectrumYFraction(db: Float, maxDb: Float, rangeDb: Float = 80f): Float {
+    if (!db.isFinite() || !maxDb.isFinite() || rangeDb <= 0f) {
+        return 1f
+    }
+    val floorDb = maxDb - rangeDb
+    val normalized = (db.coerceIn(floorDb, maxDb) - floorDb) / rangeDb
+    return (1f - normalized).coerceIn(0f, 1f)
 }

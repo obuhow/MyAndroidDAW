@@ -166,6 +166,7 @@ class ProjectStore(context: Context) {
                     pan = trackJson.optDouble("pan", 0.0).toFloat(),
                     eq = parseEq(trackJson.optJSONObject("eq")),
                     reverbSend = trackJson.optDouble("reverbSend", 0.0).toFloat().coerceIn(0f, 1f),
+                    role = parseRole(trackJson.optString("role", "OTHER")),
                 ),
             )
             val clipsJson = trackJson.optJSONArray("clips") ?: JSONArray()
@@ -206,6 +207,15 @@ class ProjectStore(context: Context) {
                 masterLimiter = parseLimiter(json.optJSONObject("masterLimiter")),
                 // Spec 009: legacy projects without `masterReverb` load with reverb off.
                 masterReverb = parseReverb(json.optJSONObject("masterReverb")),
+                // Spec 014: an applied style preset is stored by its display name.
+                stylePresetName = json.optString("stylePreset", "")
+                    .takeIf { it.isNotBlank() },
+                // Spec 014: legacy projects have no intensity and load at the authored 100%.
+                styleIntensity = json.optDouble("styleIntensity", 1.0).toFloat()
+                    .coerceIn(0f, 2f),
+                // Spec 014: the measured vocal analysis is optional; projects without it
+                // simply have no measured formants.
+                voiceAnalysis = VoiceAnalysisParser.fromJson(json.optJSONObject("voiceAnalysis")),
             ),
         )
     }
@@ -249,6 +259,15 @@ class ProjectStore(context: Context) {
                 .put("width", snapshot.masterReverb.width.toDouble())
                 .put("returnGain", snapshot.masterReverb.returnGain.toDouble()),
         )
+        // Spec 014: the applied style preset is re-applied when the project is opened.
+        snapshot.stylePresetName?.let { json.put("stylePreset", it) }
+        json.put("styleIntensity", snapshot.styleIntensity.toDouble())
+        // Spec 014: the measured vocal analysis travels with the project.
+        snapshot.voiceAnalysis?.let { analysis ->
+            val analysisJson = VoiceAnalysisParser.toJson(analysis)
+            analysisJson.put("clipId", analysis.clipId)
+            json.put("voiceAnalysis", analysisJson)
+        }
 
         val tracksJson = JSONArray()
         snapshot.tracks.forEach { track ->
@@ -262,6 +281,7 @@ class ProjectStore(context: Context) {
             trackJson.put("solo", track.solo)
             trackJson.put("armed", track.armed)
             trackJson.put("reverbSend", track.reverbSend.toDouble())
+            trackJson.put("role", track.role.name)
             // Spec 008: the channel EQ travels with its track. Older readers simply
             // ignore this object, so the schema stays backward compatible.
             trackJson.put(
@@ -298,6 +318,9 @@ class ProjectStore(context: Context) {
 
     private fun parseInput(name: String): TrackInput =
         TrackInput.entries.firstOrNull { it.name == name } ?: TrackInput.IN_1
+
+    private fun parseRole(name: String): TrackRole =
+        TrackRole.entries.firstOrNull { it.name == name } ?: TrackRole.OTHER
 
     /** EQ of a track; a missing object (legacy M2 projects) means "EQ off". */
     private fun parseEq(eqJson: JSONObject?): ChannelEqUi {

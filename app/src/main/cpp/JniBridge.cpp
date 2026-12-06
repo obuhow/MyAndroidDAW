@@ -1,7 +1,9 @@
 #include "AudioEngine.h"
 
+#include "dsp/FftAnalyzer.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/PitchTracker.h"
+#include "dsp/VoiceAnalyzer.h"
 #include "dsp/WavFile.h"
 #include "dsp/WavImporter.h"
 
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -35,6 +38,66 @@ std::string copyString(JNIEnv *env, jstring value) {
     std::string result(utf);
     env->ReleaseStringUTFChars(value, utf);
     return result;
+}
+
+// Compact JSON number formatting for the voice-analysis document.
+std::string jsonNumber(double value) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.6g", value);
+    return std::string(buf);
+}
+
+// Spec 014: serialises the voice analysis for the Kotlin side.
+std::string voiceAnalysisJson(const dsp::VoiceAnalysis &analysis, std::int32_t sampleRate) {
+    std::string out = "{";
+    out += "\"sampleRate\":" + jsonNumber(sampleRate);
+    out += ",\"formants\":[";
+    for (std::size_t i = 0; i < analysis.formants.size(); ++i) {
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"hz\":" + jsonNumber(analysis.formants[i].first) +
+               ",\"db\":" + jsonNumber(analysis.formants[i].second) + "}";
+    }
+    out += "],\"zones\":{";
+    out += "\"boom\":" + std::string(analysis.boom ? "true" : "false");
+    out += ",\"resonance\":" + std::string(analysis.resonance ? "true" : "false");
+    out += ",\"sibilance\":" + std::string(analysis.sibilance ? "true" : "false");
+    out += "},\"dynamicBands\":[";
+    for (std::size_t i = 0; i < analysis.dynamicBands.size(); ++i) {
+        const auto &b = analysis.dynamicBands[i];
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"frequencyHz\":" + jsonNumber(b.frequencyHz) + ",\"q\":" + jsonNumber(b.q) +
+               ",\"thresholdDb\":" + jsonNumber(b.thresholdDb) +
+               ",\"ratio\":" + jsonNumber(b.ratio) + ",\"attackMs\":" + jsonNumber(b.attackMs) +
+               ",\"releaseMs\":" + jsonNumber(b.releaseMs) +
+               ",\"depthDb\":" + jsonNumber(b.depthDb) + "}";
+    }
+    out += "],\"staticCarveBands\":[";
+    for (std::size_t i = 0; i < analysis.staticCarveBands.size(); ++i) {
+        const auto &b = analysis.staticCarveBands[i];
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"frequencyHz\":" + jsonNumber(b.frequencyHz) +
+               ",\"gainDb\":" + jsonNumber(b.gainDb) + ",\"q\":" + jsonNumber(b.q) + "}";
+    }
+    out += "],\"sidechainBands\":[";
+    for (std::size_t i = 0; i < analysis.sidechainBands.size(); ++i) {
+        const auto &b = analysis.sidechainBands[i];
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"frequencyHz\":" + jsonNumber(b.frequencyHz) + ",\"q\":" + jsonNumber(b.q) +
+               ",\"thresholdDb\":" + jsonNumber(b.thresholdDb) +
+               ",\"ratio\":" + jsonNumber(b.ratio) + ",\"attackMs\":" + jsonNumber(b.attackMs) +
+               ",\"releaseMs\":" + jsonNumber(b.releaseMs) +
+               ",\"maxReductionDb\":" + jsonNumber(b.maxReductionDb) + "}";
+    }
+    out += "]}";
+    return out;
 }
 } // namespace
 
@@ -122,6 +185,62 @@ Java_com_daw_audio_AudioEngineBridge_nativeAnalyzeClipPitch(JNIEnv *env, jobject
     }
     env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(totalFloats), packed.data());
     return arr;
+}
+
+// Spec 014: offline vocal analysis. The clip is read, mixed down to mono and analysed
+// with the core-dsp voice analyser (LTAS + formants + problem zones). The result is
+// returned as a JSON document; the call runs on a worker thread, never in the callback.
+extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeAnalyzeVoice(
+    JNIEnv *env, jobject, jstring wavPath, jlong trimStartFrames, jlong lengthFrames) {
+    if (wavPath == nullptr)
+        return nullptr;
+    const std::string path = copyString(env, wavPath);
+    if (path.empty())
+        return nullptr;
+
+    dsp::WavReader reader;
+    if (!reader.open(path))
+        return nullptr;
+    const std::uint32_t sr = reader.sampleRate();
+    const std::uint16_t ch = reader.channels();
+    const std::size_t total = reader.totalFrames();
+    if (sr == 0 || total == 0) {
+        reader.close();
+        return nullptr;
+    }
+    std::vector<float> interleaved(total * ch);
+    const std::size_t read = reader.readFrames(interleaved.data(), total);
+    reader.close();
+    if (read != total)
+        return nullptr;
+
+    std::vector<float> mono(total);
+    if (ch == 1) {
+        for (std::size_t i = 0; i < total; ++i)
+            mono[i] = interleaved[i];
+    } else {
+        for (std::size_t i = 0; i < total; ++i) {
+            mono[i] = 0.5f * (interleaved[i * ch] + interleaved[i * ch + 1]);
+        }
+    }
+
+    std::int64_t start = trimStartFrames;
+    std::int64_t len = lengthFrames;
+    if (len <= 0)
+        len = static_cast<std::int64_t>(total) - start;
+    if (start < 0)
+        start = 0;
+    if (start + len > static_cast<std::int64_t>(total))
+        len = static_cast<std::int64_t>(total) - start;
+    if (len <= 0)
+        return nullptr;
+
+    dsp::VoiceAnalyzer analyzer(static_cast<double>(sr));
+    const dsp::VoiceAnalysis analysis =
+        analyzer.analyze(mono.data() + start, static_cast<std::size_t>(len));
+
+    const std::string json = voiceAnalysisJson(analysis, static_cast<std::int32_t>(sr));
+    return env->NewStringUTF(json.c_str());
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCreate(JNIEnv *,
@@ -597,6 +716,289 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackRole(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jint role) {
+    if (auto *engine = fromHandle(handle)) {
+        dsp::TrackRole r = dsp::TrackRole::Other;
+        switch (role) {
+        case 0:
+            r = dsp::TrackRole::Vocal;
+            break;
+        case 1:
+            r = dsp::TrackRole::Synth;
+            break;
+        case 2:
+            r = dsp::TrackRole::Bass;
+            break;
+        case 3:
+            r = dsp::TrackRole::Drums;
+            break;
+        case 4:
+            r = dsp::TrackRole::Guitar;
+            break;
+        case 5:
+            r = dsp::TrackRole::Keys;
+            break;
+        default:
+            r = dsp::TrackRole::Other;
+            break;
+        }
+        engine->setTrackRole(static_cast<std::int32_t>(trackIndex), r);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeApplyStylePreset(
+    JNIEnv *env, jobject, jlong handle, jstring presetJson) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->applyStylePreset(copyString(env, presetJson));
+    }
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetUnmaskReductionDb(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle))
+        return engine->unmaskReductionDb();
+    return 0.0F;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleDynamicEq(
+    JNIEnv *env, jobject, jlong handle, jboolean enabled, jfloatArray freqs, jfloatArray qs,
+    jfloatArray thresholds, jfloatArray ratios, jfloatArray attacks, jfloatArray releases,
+    jfloatArray depths, jint count) {
+    if (auto *engine = fromHandle(handle)) {
+        std::vector<dsp::DynamicBandConfig> bands(count > 0 ? count : 0);
+        for (int i = 0; i < count && i < static_cast<int>(dsp::DynamicBiquadEQ::kMaxBands); ++i) {
+            dsp::DynamicBandConfig &b = bands[static_cast<std::size_t>(i)];
+            if (freqs) {
+                jfloat v;
+                env->GetFloatArrayRegion(freqs, i, 1, &v);
+                b.frequencyHz = v;
+            }
+            if (qs) {
+                jfloat v;
+                env->GetFloatArrayRegion(qs, i, 1, &v);
+                b.q = v;
+            }
+            if (thresholds) {
+                jfloat v;
+                env->GetFloatArrayRegion(thresholds, i, 1, &v);
+                b.thresholdDb = v;
+            }
+            if (ratios) {
+                jfloat v;
+                env->GetFloatArrayRegion(ratios, i, 1, &v);
+                b.ratio = v;
+            }
+            if (attacks) {
+                jfloat v;
+                env->GetFloatArrayRegion(attacks, i, 1, &v);
+                b.attackMs = v;
+            }
+            if (releases) {
+                jfloat v;
+                env->GetFloatArrayRegion(releases, i, 1, &v);
+                b.releaseMs = v;
+            }
+            if (depths) {
+                jfloat v;
+                env->GetFloatArrayRegion(depths, i, 1, &v);
+                b.depthDb = v;
+            }
+            b.isActive = true;
+        }
+        engine->setStyleDynamicEq(enabled == JNI_TRUE, bands.data(),
+                                  count > 0 ? static_cast<std::size_t>(count) : 0);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleUnmasking(
+    JNIEnv *env, jobject, jlong handle, jint mode, jfloatArray staticFreqs, jfloatArray staticGains,
+    jfloatArray staticQs, jint staticCount, jfloatArray sideFreqs, jfloatArray sideQs,
+    jfloatArray sideThresholds, jfloatArray sideRatios, jfloatArray sideAttacks,
+    jfloatArray sideReleases, jfloatArray sideMaxReductions, jint sideCount) {
+    if (auto *engine = fromHandle(handle)) {
+        std::vector<dsp::StaticCarveBand> staticBands(staticCount > 0 ? staticCount : 0);
+        for (int i = 0; i < staticCount && i < static_cast<int>(dsp::SidechainUnmasker::kMaxBands);
+             ++i) {
+            dsp::StaticCarveBand &b = staticBands[static_cast<std::size_t>(i)];
+            if (staticFreqs) {
+                jfloat v;
+                env->GetFloatArrayRegion(staticFreqs, i, 1, &v);
+                b.frequencyHz = v;
+            }
+            if (staticGains) {
+                jfloat v;
+                env->GetFloatArrayRegion(staticGains, i, 1, &v);
+                b.gainDb = v;
+            }
+            if (staticQs) {
+                jfloat v;
+                env->GetFloatArrayRegion(staticQs, i, 1, &v);
+                b.q = v;
+            }
+            b.isActive = true;
+        }
+        std::vector<dsp::SidechainBandConfig> sideBands(sideCount > 0 ? sideCount : 0);
+        for (int i = 0; i < sideCount && i < static_cast<int>(dsp::SidechainUnmasker::kMaxBands);
+             ++i) {
+            dsp::SidechainBandConfig &b = sideBands[static_cast<std::size_t>(i)];
+            if (sideFreqs) {
+                jfloat v;
+                env->GetFloatArrayRegion(sideFreqs, i, 1, &v);
+                b.frequencyHz = v;
+            }
+            if (sideQs) {
+                jfloat v;
+                env->GetFloatArrayRegion(sideQs, i, 1, &v);
+                b.q = v;
+            }
+            if (sideThresholds) {
+                jfloat v;
+                env->GetFloatArrayRegion(sideThresholds, i, 1, &v);
+                b.thresholdDb = v;
+            }
+            if (sideRatios) {
+                jfloat v;
+                env->GetFloatArrayRegion(sideRatios, i, 1, &v);
+                b.ratio = v;
+            }
+            if (sideAttacks) {
+                jfloat v;
+                env->GetFloatArrayRegion(sideAttacks, i, 1, &v);
+                b.attackMs = v;
+            }
+            if (sideReleases) {
+                jfloat v;
+                env->GetFloatArrayRegion(sideReleases, i, 1, &v);
+                b.releaseMs = v;
+            }
+            if (sideMaxReductions) {
+                jfloat v;
+                env->GetFloatArrayRegion(sideMaxReductions, i, 1, &v);
+                b.maxReductionDb = v;
+            }
+            b.isActive = true;
+        }
+        engine->setStyleUnmasking(
+            mode, staticBands.data(), staticCount > 0 ? static_cast<std::size_t>(staticCount) : 0,
+            sideBands.data(), sideCount > 0 ? static_cast<std::size_t>(sideCount) : 0);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleSmartReverb(
+    JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat wetHpfFreqHz, jfloat wetLpfFreqHz,
+    jfloat preDelayMs, jfloat duckThresholdDb, jfloat duckRatio, jfloat duckAttackMs,
+    jfloat duckReleaseMs, jfloat decayTime, jfloat damping, jfloat wetGainDb, jfloat dryGainDb) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setStyleSmartReverb(enabled == JNI_TRUE, wetHpfFreqHz, wetLpfFreqHz, preDelayMs,
+                                    duckThresholdDb, duckRatio, duckAttackMs, duckReleaseMs,
+                                    decayTime, damping, wetGainDb, dryGainDb);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleIntensity(
+    JNIEnv *, jobject, jlong handle, jfloat intensity) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setStyleIntensity(intensity);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleBypass(
+    JNIEnv *, jobject, jlong handle, jboolean bypass) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setStyleBypass(bypass == JNI_TRUE);
+    }
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetStyleDynamicReductions(JNIEnv *env, jobject,
+                                                                     jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        auto vals = engine->styleDynamicReductions();
+        jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
+        if (arr) {
+            env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(vals.size()), vals.data());
+        }
+        return arr;
+    }
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetStyleUnmaskReductions(JNIEnv *env, jobject,
+                                                                    jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        auto vals = engine->styleUnmaskReductions();
+        jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
+        if (arr) {
+            env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(vals.size()), vals.data());
+        }
+        return arr;
+    }
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeReadSpectrumSamples(
+    JNIEnv *env, jobject, jlong handle, jfloatArray buffer) {
+    if (!buffer)
+        return 0;
+    if (auto *engine = fromHandle(handle)) {
+        const jsize len = env->GetArrayLength(buffer);
+        std::vector<float> tmp(len);
+        const std::size_t read =
+            engine->readSpectrumSamples(tmp.data(), static_cast<std::size_t>(len));
+        env->SetFloatArrayRegion(buffer, 0, static_cast<jsize>(read), tmp.data());
+        return static_cast<jint>(read);
+    }
+    return 0;
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetAnalysisCounters(JNIEnv *env, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        const auto counters = engine->analysisCounters();
+        jlongArray arr = env->NewLongArray(static_cast<jsize>(counters.size()));
+        if (arr) {
+            env->SetLongArrayRegion(arr, 0, static_cast<jsize>(counters.size()), counters.data());
+        }
+        return arr;
+    }
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_nativeComputeSpectrum(
+    JNIEnv *env, jobject, jlong handle, jfloatArray samples, jint sampleRate) {
+    if (!samples)
+        return nullptr;
+    const jsize len = env->GetArrayLength(samples);
+    std::vector<float> input(len);
+    env->GetFloatArrayRegion(samples, 0, len, input.data());
+
+    // Downmix stereo interleaved to mono.
+    const std::size_t frames = static_cast<std::size_t>(len) / 2;
+    std::vector<float> mono(frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        mono[i] = 0.5f * (input[2 * i] + input[2 * i + 1]);
+    }
+
+    dsp::FftAnalyzer::Config cfg;
+    cfg.fftSize = 4096;
+    cfg.hopSize = 1024;
+    cfg.sampleRate = sampleRate > 0 ? sampleRate : 48000;
+    dsp::FftAnalyzer analyzer(cfg);
+    std::vector<float> spectrum = analyzer.computeLtas(mono.data(), mono.size());
+
+    if (auto *engine = fromHandle(handle)) {
+        engine->notifySpectrumComputed();
+    }
+
+    jfloatArray arr = env->NewFloatArray(static_cast<jsize>(spectrum.size()));
+    if (arr) {
+        env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(spectrum.size()), spectrum.data());
+    }
+    return arr;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterReverbParams(
     JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat roomSize, jfloat damping,
     jfloat width, jfloat returnGain) {
@@ -664,22 +1066,22 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_na
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeExportMixToWav(
-    JNIEnv *env, jobject, jlong, jobjectArray wavPaths, jlongArray startFrames,
+    JNIEnv *env, jobject, jlong handle, jobjectArray wavPaths, jlongArray startFrames,
     jlongArray trimStartFrames, jlongArray lengthFrames, jfloatArray gains, jfloatArray pans,
     jbooleanArray muted, jbooleanArray solo, jfloat masterGain, jstring outputWavPath,
     jint formatId, jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled, jfloatArray eqHpfFreqHz,
     jfloatArray eqLowGainDb, jfloatArray eqMidGainDb, jfloatArray eqMidFreqHz,
     jfloatArray eqHighGainDb, jboolean limiterEnabled, jfloat limiterCeilingDb,
-    jfloat limiterReleaseMs, jfloatArray reverbSends, jboolean reverbEnabled, jfloat reverbRoomSize,
-    jfloat reverbDamping, jfloat reverbWidth, jfloat reverbReturnGain, jlong exportStartFrame,
-    jlong exportEndFrame, jboolean autoRange) {
+    jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles, jboolean reverbEnabled,
+    jfloat reverbRoomSize, jfloat reverbDamping, jfloat reverbWidth, jfloat reverbReturnGain,
+    jlong exportStartFrame, jlong exportEndFrame, jboolean autoRange) {
     const auto jniError = [env](const std::string &message) {
         return env->NewStringUTF(("ERROR|" + message).c_str());
     };
 
     if (wavPaths == nullptr || startFrames == nullptr || trimStartFrames == nullptr ||
         lengthFrames == nullptr || gains == nullptr || pans == nullptr || muted == nullptr ||
-        solo == nullptr || outputWavPath == nullptr) {
+        solo == nullptr || outputWavPath == nullptr || trackRoles == nullptr) {
         return jniError("Missing export arguments");
     }
     if (formatId != 0 && formatId != 1) {
@@ -691,7 +1093,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         env->GetArrayLength(trimStartFrames) != count ||
         env->GetArrayLength(lengthFrames) != count || env->GetArrayLength(gains) != count ||
         env->GetArrayLength(pans) != count || env->GetArrayLength(muted) != count ||
-        env->GetArrayLength(solo) != count) {
+        env->GetArrayLength(solo) != count || env->GetArrayLength(trackRoles) != count) {
         return jniError("Export arrays must have the same non-zero length");
     }
 
@@ -703,6 +1105,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         std::vector<jfloat> panValues(static_cast<std::size_t>(count));
         std::vector<jboolean> mutedValues(static_cast<std::size_t>(count));
         std::vector<jboolean> soloValues(static_cast<std::size_t>(count));
+        std::vector<jint> roleValues(static_cast<std::size_t>(count));
+        env->GetIntArrayRegion(trackRoles, 0, count, roleValues.data());
         env->GetLongArrayRegion(startFrames, 0, count, starts.data());
         env->GetLongArrayRegion(trimStartFrames, 0, count, trims.data());
         env->GetLongArrayRegion(lengthFrames, 0, count, lengths.data());
@@ -784,6 +1188,11 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                 spec.eq.highGainDb = eqHighGainValues[slot];
             }
             spec.reverbSend = sendValues[slot];
+            const jint role = roleValues[slot];
+            spec.role = role >= static_cast<jint>(dsp::TrackRole::Vocal) &&
+                                role <= static_cast<jint>(dsp::TrackRole::Other)
+                            ? static_cast<dsp::TrackRole>(role)
+                            : dsp::TrackRole::Other;
             specs.push_back(std::move(spec));
         }
 
@@ -814,8 +1223,20 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         range.startFrame = std::max<std::int64_t>(0, static_cast<std::int64_t>(exportStartFrame));
         range.endFrame = std::max<std::int64_t>(0, static_cast<std::int64_t>(exportEndFrame));
 
-        const dsp::MixdownResult result = dsp::exportMixToWav(
-            specs, outputPath, format, masterGain, 1024, limiterParams, reverbParams, range);
+        // Spec 014: the export consumes the same roles, Dynamic EQ / unmasking bands and
+        // SmartReverb snapshot as the live callback. A legacy/unavailable handle stays a
+        // plain mixdown instead of silently applying a different processing chain.
+        dsp::SmartReverbParams smartReverbParams{};
+        smartReverbParams.reverb = reverbParams;
+        float styleIntensity = 1.0F;
+        if (auto *engine = fromHandle(handle)) {
+            engine->applyStyleToMixdown(specs, smartReverbParams);
+            styleIntensity = engine->styleIntensity();
+        }
+
+        const dsp::MixdownResult result =
+            dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024, limiterParams,
+                                reverbParams, range, smartReverbParams, styleIntensity);
         if (!result.ok) {
             return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
         }

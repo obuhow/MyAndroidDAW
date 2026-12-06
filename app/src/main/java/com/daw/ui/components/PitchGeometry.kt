@@ -153,14 +153,14 @@ object PitchGeometry {
         scrollX: Float,
         viewportWidthPx: Float,
         maxScrollX: Float,
-        bandFraction: Float = 0.3f,
+        bandFraction: Float = 0.2f,
     ): Float {
         if (viewportWidthPx <= 0f) return scrollX
         val band = (viewportWidthPx * bandFraction.coerceIn(0.05f, 0.5f)).coerceAtLeast(1f)
         val limit = maxScrollX.coerceAtLeast(0f)
         return when {
             playheadContentX < scrollX + band -> (playheadContentX - band).coerceIn(0f, limit)
-            playheadContentX > scrollX + viewportWidthPx - band -> (playheadContentX + band - viewportWidthPx).coerceIn(0f, limit)
+            playheadContentX > scrollX + viewportWidthPx - band -> (playheadContentX - band).coerceIn(0f, limit)
             else -> scrollX
         }
     }
@@ -174,7 +174,10 @@ object PitchGeometry {
         originFrame: Long,
         sampleRate: Int,
         pxPerSecond: Float,
-    ): Float = ((playheadFrames - originFrame) / sampleRate.toFloat()) * pxPerSecond
+    ): Float {
+        val value = ((playheadFrames - originFrame) / sampleRate.toFloat()) * pxPerSecond
+        return if (value < 0f) 0f else value
+    }
 
     /**
      * Reverse map a content-x position back to a transport frame (relative to project

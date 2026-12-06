@@ -1,9 +1,6 @@
 #pragma once
 
-#include "dsp/ChannelEq.h"
-#include "dsp/MasterLimiter.h"
-#include "dsp/Mixer.h"
-#include "dsp/StereoReverb.h"
+#include "dsp/SignalPath.h"
 #include "dsp/WavFile.h"
 
 #include <cstdint>
@@ -32,6 +29,17 @@ struct MixdownTrackSpec {
     // Post-fader reverb send (Spec 009), 0..1. Kept last so existing positional
     // aggregate initializers keep compiling; zero by default.
     float reverbSend = 0.0f;
+    // Spec 014: track role in the mix (default Other).
+    TrackRole role = TrackRole::Other;
+    // Spec 014: dynamic EQ bands (vocals).
+    DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
+    std::size_t dynamicEqBandCount = 0;
+    // Spec 014: unmasking mode/bands (keys).
+    UnmaskingMode unmaskMode = UnmaskingMode::Off;
+    StaticCarveBand staticCarveBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t staticCarveBandCount = 0;
+    SidechainBandConfig unmaskBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t unmaskBandCount = 0;
 };
 
 struct MixdownResult {
@@ -54,13 +62,16 @@ struct ExportRange {
     std::int64_t endFrame = 0;
 };
 
-// The master limiter parameter (Spec 007) and the master reverb parameters
-// (Spec 009) default to disabled, so every existing call site stays
-// source-compatible. The export range (Spec 013.1) defaults to auto.
+// The master limiter parameter (Spec 007), the master reverb parameters
+// (Spec 009) and the style intensity (Spec 014, 0..2) default to disabled,
+// so every existing call site stays source-compatible. The export range
+// (Spec 013.1) defaults to auto.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
                              const MasterLimiterParams &masterLimiter = {},
-                             const ReverbParams &reverb = {}, const ExportRange &range = {});
+                             const ReverbParams &reverb = {}, const ExportRange &range = {},
+                             const SmartReverbParams &smartReverb = {},
+                             float styleIntensity = 1.0f);
 
 } // namespace dsp

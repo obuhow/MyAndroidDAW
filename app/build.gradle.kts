@@ -80,5 +80,8 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("com.google.oboe:oboe:1.9.3")
     testImplementation("junit:junit:4.13.2")
+    // The Android stub of org.json throws "not mocked" in JVM unit tests: the real
+    // implementation is needed to cover the JSON parsing of the project files.
+    testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

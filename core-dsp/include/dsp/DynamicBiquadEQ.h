@@ -74,6 +74,19 @@ class DynamicBiquadEQ final {
         }
         setBands(bands, static_cast<std::size_t>(count));
     }
+    // Non-destructive counterpart of setBands: bands whose (clamped) configuration
+    // is unchanged keep their detector/envelope runtime state. Audio callbacks feed
+    // the same configuration on every block, so this is what keeps the detector
+    // from being reset before it can build up a reduction.
+    void updateBands(const std::vector<DynamicBandConfig> &bands) noexcept;
+    void updateBands(const DynamicBandConfig *bands, std::size_t count) noexcept;
+    template <typename N> void updateBands(const DynamicBandConfig *bands, N count) noexcept {
+        if (count <= 0) {
+            updateBands(bands, static_cast<std::size_t>(0));
+            return;
+        }
+        updateBands(bands, static_cast<std::size_t>(count));
+    }
     void setBand(std::size_t index, const DynamicBandConfig &band) noexcept;
     template <typename I> void setBand(I index, const DynamicBandConfig &band) noexcept {
         if (index < 0) {
@@ -90,6 +103,9 @@ class DynamicBiquadEQ final {
     std::int32_t getSampleRate() const noexcept { return sampleRate(); }
     std::int32_t getMaxChannels() const noexcept { return maxChannels(); }
     std::size_t getNumBands() const noexcept { return numBands(); }
+
+    // Last applied per-band gain reduction in dB (<= 0 for compression, 0 otherwise).
+    float lastBandReductionDb(std::size_t bandIndex) const noexcept;
 
     void process(float **channelBuffers, std::size_t numChannels, std::size_t frames) noexcept;
     template <typename N, typename F>
@@ -128,6 +144,7 @@ class DynamicBiquadEQ final {
         std::array<BiquadFilter, kMaxChannels> detectors{};
         std::array<BiquadFilter, kMaxChannels> eqs{};
         std::array<float, kMaxChannels> envelope{};
+        float lastGainDb = 0.0f;
         float attackCoeff = 0.0f;
         float releaseCoeff = 0.0f;
     };

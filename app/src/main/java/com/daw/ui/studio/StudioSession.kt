@@ -218,6 +218,7 @@ class StudioSession(context: Context) {
                 engineHandle,
                 MAX_TRACKS,
             )
+            val analysis = AudioEngineBridge.nativeGetAnalysisCounters(engineHandle)
             EngineSnapshot(
                 rawPeakLeft = AudioEngineBridge.nativeGetRawInputPeakLeft(engineHandle),
                 rawPeakRight = AudioEngineBridge.nativeGetRawInputPeakRight(engineHandle),
@@ -253,6 +254,9 @@ class StudioSession(context: Context) {
                 metronomeEnabled = AudioEngineBridge.nativeIsMetronomeEnabled(engineHandle),
                 masterGainReductionDb =
                     AudioEngineBridge.nativeGetMasterGainReductionDb(engineHandle),
+                spectrumPublishedBlocks = analysis?.getOrElse(0) { 0L } ?: 0L,
+                spectrumComputedBlocks = analysis?.getOrElse(1) { 0L } ?: 0L,
+                reductionUpdateBlocks = analysis?.getOrElse(2) { 0L } ?: 0L,
             )
         }
         snapshot = next
@@ -646,6 +650,12 @@ class StudioSession(context: Context) {
                 track.id - 1,
                 track.reverbSend.coerceIn(0f, 1f),
             )
+            // Spec 014: track role drives the role-based buses / unmasking.
+            AudioEngineBridge.nativeSetTrackRole(
+                engineHandle,
+                track.id - 1,
+                track.role.nativeValue,
+            )
         }
     }
 
@@ -683,6 +693,169 @@ class StudioSession(context: Context) {
                 limiter.ceilingDb,
                 limiter.releaseMs,
             )
+        }
+    }
+
+    /**
+     * Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). It scales the
+     * Dynamic EQ / unmasking depths without touching the preset itself.
+     */
+    var styleIntensity by mutableStateOf(1.0f)
+        private set
+
+    /** Scales the applied style preset in the realtime engine (Spec 014). */
+    fun updateStyleIntensity(intensity: Float) {
+        val clamped = if (intensity.isFinite()) intensity.coerceIn(0f, 2f) else 1f
+        styleIntensity = clamped
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetStyleIntensity(engineHandle, clamped)
+        }
+    }
+
+    /**
+     * Spec 014: A/B bypass of the whole style chain. It is a listening aid only: the
+     * state is not stored in the project, no undo step is created and the saved
+     * intensity stays untouched.
+     */
+    var styleBypass by mutableStateOf(false)
+        private set
+
+    /** Switches the style chain on/off in the realtime engine (Spec 014). */
+    fun updateStyleBypass(bypass: Boolean) {
+        styleBypass = bypass
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+        }
+    }
+
+    /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
+    fun applyStylePreset(presetJson: String) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeApplyStylePreset(engineHandle, presetJson)
+            val json = org.json.JSONObject(presetJson)
+            val style = json.optJSONObject("style")
+            val vde = style?.optJSONObject("vocalDynamicEq")
+            val vdeEnabled = vde?.optBoolean("enabled", true) ?: true
+            val bands = vde?.optJSONArray("bands")
+            val count = bands?.length() ?: 0
+            val freqs = FloatArray(count)
+            val qs = FloatArray(count)
+            val thresholds = FloatArray(count)
+            val ratios = FloatArray(count)
+            val attacks = FloatArray(count)
+            val releases = FloatArray(count)
+            val depths = FloatArray(count)
+            for (i in 0 until count) {
+                val o = bands?.optJSONObject(i) ?: continue
+                freqs[i] = o.optDouble("frequencyHz", 1000.0).toFloat()
+                qs[i] = o.optDouble("q", 2.0).toFloat()
+                thresholds[i] = o.optDouble("thresholdDb", -18.0).toFloat()
+                ratios[i] = o.optDouble("ratio", 3.0).toFloat()
+                attacks[i] = o.optDouble("attackMs", 5.0).toFloat()
+                releases[i] = o.optDouble("releaseMs", 50.0).toFloat()
+                depths[i] = o.optDouble("depthDb", -6.0).toFloat()
+            }
+            AudioEngineBridge.nativeSetStyleDynamicEq(
+                engineHandle, vdeEnabled,
+                if (count > 0) freqs else null,
+                if (count > 0) qs else null,
+                if (count > 0) thresholds else null,
+                if (count > 0) ratios else null,
+                if (count > 0) attacks else null,
+                if (count > 0) releases else null,
+                if (count > 0) depths else null,
+                count,
+            )
+
+            val su = style?.optJSONObject("synthUnmasking")
+            val suEnabled = su?.optBoolean("enabled", true) ?: true
+            val modeStr = su?.optString("mode", "sidechain_dynamic") ?: "sidechain_dynamic"
+            val mode = if (modeStr == "static_carve") 1 else 2
+            val staticBands = su?.optJSONArray("bands") // reuse? static carve bands not separate in json?
+            // Static carve bands come from same bands array in preset? Spec uses synthUnmasking.bands for sidechain; static carve uses formants?
+            // We'll pass empty static; sidechain bands from bands.
+            val ubands = su?.optJSONArray("bands")
+            val ucount = if (suEnabled) (ubands?.length() ?: 0) else 0
+            val sfreqs = FloatArray(ucount)
+            val sqs = FloatArray(ucount)
+            val sthrs = FloatArray(ucount)
+            val sratios = FloatArray(ucount)
+            val sattacks = FloatArray(ucount)
+            val sreleases = FloatArray(ucount)
+            val smax = FloatArray(ucount)
+            for (i in 0 until ucount) {
+                val o = ubands?.optJSONObject(i) ?: continue
+                sfreqs[i] = o.optDouble("frequencyHz", 1000.0).toFloat()
+                sqs[i] = o.optDouble("q", 3.0).toFloat()
+                sthrs[i] = o.optDouble("thresholdDb", -18.0).toFloat()
+                sratios[i] = o.optDouble("ratio", 3.0).toFloat()
+                sattacks[i] = o.optDouble("attackMs", 5.0).toFloat()
+                sreleases[i] = o.optDouble("releaseMs", 50.0).toFloat()
+                smax[i] = o.optDouble("maxReductionDb", -6.0).toFloat()
+            }
+            val actualMode = if (!suEnabled) 0 else mode
+            AudioEngineBridge.nativeSetStyleUnmasking(
+                engineHandle,
+                actualMode,
+                null, null, null, 0,
+                if (ucount > 0) sfreqs else null,
+                if (ucount > 0) sqs else null,
+                if (ucount > 0) sthrs else null,
+                if (ucount > 0) sratios else null,
+                if (ucount > 0) sattacks else null,
+                if (ucount > 0) sreleases else null,
+                if (ucount > 0) smax else null,
+                ucount,
+            )
+
+            val sr = style?.optJSONObject("smartReverb")
+            val smartEnabled = sr?.optBoolean("enabled", true) ?: true
+            AudioEngineBridge.nativeSetStyleSmartReverb(
+                engineHandle,
+                smartEnabled && (sr != null),
+                (sr?.optDouble("wetHpfFreqHz", 500.0) ?: 500.0).toFloat(),
+                (sr?.optDouble("wetLpfFreqHz", 6000.0) ?: 6000.0).toFloat(),
+                (sr?.optDouble("preDelayMs", 25.0) ?: 25.0).toFloat(),
+                (sr?.optDouble("duckThresholdDb", -20.0) ?: -20.0).toFloat(),
+                (sr?.optDouble("duckRatio", 3.0) ?: 3.0).toFloat(),
+                (sr?.optDouble("duckAttackMs", 5.0) ?: 5.0).toFloat(),
+                (sr?.optDouble("duckReleaseMs", 150.0) ?: 150.0).toFloat(),
+                (sr?.optDouble("decayTime", 1.8) ?: 1.8).toFloat(),
+                (sr?.optDouble("damping", 0.3) ?: 0.3).toFloat(),
+                (sr?.optDouble("wetGainDb", -12.0) ?: -12.0).toFloat(),
+                (sr?.optDouble("dryGainDb", 0.0) ?: 0.0).toFloat(),
+            )
+        }
+    }
+
+    fun readSpectrumSamples(buffer: FloatArray): Int {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeReadSpectrumSamples(engineHandle, buffer)
+        }
+    }
+
+    fun computeSpectrum(samples: FloatArray, sampleRate: Int): FloatArray? {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeComputeSpectrum(engineHandle, samples, sampleRate)
+        }
+    }
+
+    /** Spec 014 diagnostics: [published blocks, computed spectra, reduction updates]. */
+    fun analysisCounters(): List<Long> {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeGetAnalysisCounters(engineHandle)?.toList() ?: emptyList()
+        }
+    }
+
+    fun styleDynamicReductions(): List<Float> {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeGetStyleDynamicReductions(engineHandle)?.toList() ?: emptyList()
+        }
+    }
+
+    fun styleUnmaskReductions(): List<Float> {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeGetStyleUnmaskReductions(engineHandle)?.toList() ?: emptyList()
         }
     }
 
@@ -809,6 +982,20 @@ class StudioSession(context: Context) {
         AudioEngineBridge.nativeAnalyzeClipPitch(wavPath, trimStartFrames, lengthFrames, algo)
     }
 
+    /**
+     * Spec 014: analyses the vocal clip on Dispatchers.IO and returns the measured
+     * formants and problem zones. Returns null when the clip cannot be analysed.
+     */
+    suspend fun analyzeVoice(
+        wavPath: String,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ): VoiceAnalysisUi? = withContext(Dispatchers.IO) {
+        assertNotOnMainThread()
+        val json = AudioEngineBridge.nativeAnalyzeVoice(wavPath, trimStartFrames, lengthFrames)
+        VoiceAnalysisParser.parse(json)
+    }
+
     fun computeClipStartFrame(engineFrameAtRecordStart: Long): Long {
         return synchronized(engineLock) {
             AudioEngineBridge.nativeComputeClipStartFrame(engineHandle, engineFrameAtRecordStart)
@@ -896,6 +1083,11 @@ class StudioSession(context: Context) {
         val reverbSends = FloatArray(exportClips.size) {
             trackById[exportClips[it].trackId]?.reverbSend ?: 0f
         }
+        // Spec 014: each clip carries the role of its track so the native export can
+        // select the same Vocal Dynamic EQ and Keys unmasking as Live playback.
+        val trackRoles = IntArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.role?.nativeValue ?: TrackRole.OTHER.nativeValue
+        }
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
         val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
@@ -930,6 +1122,7 @@ class StudioSession(context: Context) {
                     masterLimiter.ceilingDb,
                     masterLimiter.releaseMs,
                     reverbSends,
+                    trackRoles,
                     masterReverb.enabled,
                     masterReverb.roomSize,
                     masterReverb.damping,

@@ -1,4 +1,5 @@
 #include "dsp/OfflineMixdown.h"
+#include "TemporaryPath.h"
 #include "dsp/StereoReverb.h"
 #include "dsp/WavFile.h"
 
@@ -19,23 +20,13 @@ namespace {
 
 class TemporaryWavFile {
   public:
-    TemporaryWavFile() {
-        static std::atomic<std::uint64_t> nextId{0};
-        path_ = std::filesystem::temp_directory_path() /
-                ("android_daw_mixdown_" + std::to_string(nextId.fetch_add(1)) + ".wav");
-        std::error_code error;
-        std::filesystem::remove(path_, error);
-    }
-
-    ~TemporaryWavFile() {
-        std::error_code error;
-        std::filesystem::remove(path_, error);
-    }
+    TemporaryWavFile() : directory_("android_daw_mixdown"), path_(directory_.path() / "file.wav") {}
 
     const std::filesystem::path &path() const noexcept { return path_; }
     std::string pathString() const { return path_.string(); }
 
   private:
+    dsp::test::UniqueTempDirectory directory_;
     std::filesystem::path path_;
 };
 
@@ -1055,4 +1046,179 @@ TEST(OfflineMixdownTest, ExportRangeCustomKeepsReverbTail) {
     // The tail is included in framesWritten but capped at +3 s.
     EXPECT_GT(result.framesWritten, 48000U);
     EXPECT_LE(result.framesWritten, 48000U + 3U * 48000U);
+}
+namespace {
+
+constexpr std::size_t kStyleFrames = 4096;
+
+std::vector<float> makeSine(float frequencyHz, float amplitude) {
+    std::vector<float> samples(kStyleFrames);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] =
+            amplitude * std::sin(2.0f * kPi * frequencyHz * static_cast<float>(i) / 48000.0f);
+    }
+    return samples;
+}
+
+dsp::DynamicBandConfig styleDynamicBand() {
+    dsp::DynamicBandConfig band;
+    band.frequencyHz = 1000.0f;
+    band.q = 2.0f;
+    band.thresholdDb = -60.0f;
+    band.ratio = 4.0f;
+    band.attackMs = 1.0f;
+    band.releaseMs = 20.0f;
+    band.depthDb = -12.0f;
+    return band;
+}
+
+dsp::SidechainBandConfig styleUnmaskBand() {
+    dsp::SidechainBandConfig band;
+    band.frequencyHz = 1300.0f;
+    band.q = 2.0f;
+    band.thresholdDb = -60.0f;
+    band.ratio = 4.0f;
+    band.attackMs = 1.0f;
+    band.releaseMs = 20.0f;
+    band.maxReductionDb = -8.0f;
+    return band;
+}
+
+dsp::MixdownTrackSpec styleTrackSpec(const std::string &path, dsp::TrackRole role) {
+    dsp::MixdownTrackSpec spec;
+    spec.wavPath = path;
+    spec.params = {1.0f, 0.0f, false, false};
+    spec.role = role;
+    spec.eq.enabled = true;
+    spec.eq.midGainDb = -12.0f;
+    spec.eq.midFreqHz = 1000.0f;
+    if (role == dsp::TrackRole::Vocal) {
+        spec.dynamicEqBands[0] = styleDynamicBand();
+        spec.dynamicEqBandCount = 1;
+    } else if (role == dsp::TrackRole::Keys) {
+        spec.unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+        spec.unmaskBands[0] = styleUnmaskBand();
+        spec.unmaskBandCount = 1;
+    }
+    return spec;
+}
+
+dsp::SignalPathTrack styleSignalTrack(const std::vector<float> &samples, dsp::TrackRole role) {
+    dsp::SignalPathTrack track{};
+    track.data = samples.data();
+    track.channels = 1;
+    track.numFrames = samples.size();
+    track.mix = {1.0f, 0.0f, false, false};
+    track.role = role;
+    track.eqActive = true;
+    track.eq.enabled = true;
+    track.eq.midGainDb = -12.0f;
+    track.eq.midFreqHz = 1000.0f;
+    if (role == dsp::TrackRole::Vocal) {
+        track.dynamicEqBands[0] = styleDynamicBand();
+        track.dynamicEqBandCount = 1;
+    } else if (role == dsp::TrackRole::Keys) {
+        track.unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+        track.unmaskBands[0] = styleUnmaskBand();
+        track.unmaskBandCount = 1;
+    }
+    return track;
+}
+
+} // namespace
+
+TEST(OfflineMixdownTest, LiveAndExportIdentical) {
+    TemporaryWavFile track1;
+    TemporaryWavFile track2;
+    TemporaryWavFile output;
+
+    // Both signals are deliberately above the Dynamic EQ and unmasking thresholds.
+    const std::vector<float> vocal = makeSine(1000.0f, 0.5f);
+    const std::vector<float> keys = makeSine(1300.0f, 0.5f);
+    writeMonoWav(track1.path(), 48000, vocal, dsp::WavFormat::Float32);
+    writeMonoWav(track2.path(), 48000, keys, dsp::WavFormat::Float32);
+
+    const std::vector<dsp::MixdownTrackSpec> tracks = {
+        styleTrackSpec(track1.pathString(), dsp::TrackRole::Vocal),
+        styleTrackSpec(track2.pathString(), dsp::TrackRole::Keys),
+    };
+
+    const auto result =
+        dsp::exportMixToWav(tracks, output.pathString(), dsp::WavFormat::Float32, 1.0f, 1024);
+    ASSERT_TRUE(result.ok) << result.error;
+
+    const std::vector<float> exported = readWavAllFrames(output.path());
+    ASSERT_EQ(exported.size(), 2 * kStyleFrames);
+
+    const std::array<dsp::SignalPathTrack, 2> liveTracks = {
+        styleSignalTrack(vocal, dsp::TrackRole::Vocal),
+        styleSignalTrack(keys, dsp::TrackRole::Keys),
+    };
+    dsp::SignalPath signalPath;
+    signalPath.prepare(48000.0);
+    dsp::MasterLimiterParams limiter{};
+    limiter.enabled = false;
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    reverb.reverb.enabled = false;
+
+    std::vector<float> live(2 * kStyleFrames, 0.0f);
+    constexpr std::size_t kLiveBlock = 256;
+    for (std::size_t off = 0; off < kStyleFrames; off += kLiveBlock) {
+        // Advance data pointers for this block.
+        std::array<dsp::SignalPathTrack, 2> blockTracks = liveTracks;
+        blockTracks[0].data = vocal.data() + off;
+        blockTracks[1].data = keys.data() + off;
+        blockTracks[0].numFrames = kLiveBlock;
+        blockTracks[1].numFrames = kLiveBlock;
+        signalPath.process(blockTracks, live.data() + 2 * off, kLiveBlock, 1.0f, limiter, reverb);
+    }
+
+    ASSERT_LT(signalPath.lastDynamicBandReductionDb(0), -0.5f);
+    ASSERT_LT(signalPath.lastUnmaskBandReductionDb(0), -0.5f);
+    ASSERT_EQ(live.size(), exported.size());
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        EXPECT_NEAR(live[i], exported[i], 1e-4f) << "at sample " << i;
+    }
+}
+
+TEST(OfflineMixdownTest, ExportWithStyleDiffersFromPlainExport) {
+    TemporaryWavFile vocalFile;
+    TemporaryWavFile keysFile;
+    TemporaryWavFile plainOutput;
+    TemporaryWavFile styleOutput;
+
+    const std::vector<float> vocal = makeSine(1000.0f, 0.5f);
+    const std::vector<float> keys = makeSine(1300.0f, 0.5f);
+    writeMonoWav(vocalFile.path(), 48000, vocal, dsp::WavFormat::Float32);
+    writeMonoWav(keysFile.path(), 48000, keys, dsp::WavFormat::Float32);
+
+    std::vector<dsp::MixdownTrackSpec> plainTracks = {
+        styleTrackSpec(vocalFile.pathString(), dsp::TrackRole::Vocal),
+        styleTrackSpec(keysFile.pathString(), dsp::TrackRole::Keys),
+    };
+    plainTracks[0].dynamicEqBandCount = 0;
+    plainTracks[1].unmaskMode = dsp::UnmaskingMode::Off;
+    plainTracks[1].unmaskBandCount = 0;
+
+    const std::vector<dsp::MixdownTrackSpec> styleTracks = {
+        styleTrackSpec(vocalFile.pathString(), dsp::TrackRole::Vocal),
+        styleTrackSpec(keysFile.pathString(), dsp::TrackRole::Keys),
+    };
+
+    ASSERT_TRUE(
+        dsp::exportMixToWav(plainTracks, plainOutput.pathString(), dsp::WavFormat::Float32).ok);
+    ASSERT_TRUE(
+        dsp::exportMixToWav(styleTracks, styleOutput.pathString(), dsp::WavFormat::Float32).ok);
+
+    const std::vector<float> plain = readWavAllFrames(plainOutput.path());
+    const std::vector<float> styled = readWavAllFrames(styleOutput.path());
+    ASSERT_EQ(plain.size(), styled.size());
+    ASSERT_FALSE(plain.empty());
+
+    float largestDifference = 0.0f;
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+        largestDifference = std::max(largestDifference, std::abs(plain[i] - styled[i]));
+    }
+    EXPECT_GT(largestDifference, 0.01f);
 }

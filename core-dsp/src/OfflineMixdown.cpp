@@ -12,22 +12,10 @@ namespace dsp {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979323846f;
-
 // Spec 009: the send bus applies the same equal-power pan law as the dry mix
 // (see Mixer.cpp computePanGains), minus the master gain: the send is tapped
 // post-fader, before the master stage. The wet return is multiplied by the
 // master gain after the reverb.
-struct SendPanGains {
-    float left;
-    float right;
-};
-
-inline SendPanGains computeSendPanGains(float pan) noexcept {
-    pan = std::clamp(pan, -1.0f, 1.0f);
-    const float theta = (pan + 1.0f) * kPi / 4.0f;
-    return {std::cos(theta), std::sin(theta)};
-}
 
 struct TrackReader {
     WavReader reader;
@@ -35,6 +23,7 @@ struct TrackReader {
     // Per-track channel EQ (Spec 007). Owned here so its filter state persists
     // across blocks. Allocated before the block loop, never inside it.
     ChannelEq eq;
+    ChannelEqParams eqParams{};
     bool eqActive = false;
     std::size_t startFrame = 0;
     // Frames of the trimmed region that are still to be read.
@@ -45,6 +34,14 @@ struct TrackReader {
     bool exhausted = false;
     // Post-fader reverb send (Spec 009), clamped to 0..1.
     float reverbSend = 0.0f;
+    TrackRole role = TrackRole::Other;
+    DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
+    std::size_t dynamicEqBandCount = 0;
+    UnmaskingMode unmaskMode = UnmaskingMode::Off;
+    StaticCarveBand staticCarveBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t staticCarveBandCount = 0;
+    SidechainBandConfig unmaskBands[SidechainUnmasker::kMaxBands]{};
+    std::size_t unmaskBandCount = 0;
 };
 
 } // namespace
@@ -53,7 +50,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain, std::size_t blockSize,
                              const MasterLimiterParams &masterLimiter, const ReverbParams &reverb,
-                             const ExportRange &range) {
+                             const ExportRange &range, const SmartReverbParams &smartReverb,
+                             float styleIntensity) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -82,6 +80,18 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         tr->startFrame = spec.startFrame;
         tr->reverbSend =
             std::isfinite(spec.reverbSend) ? std::clamp(spec.reverbSend, 0.0f, 1.0f) : 0.0f;
+        tr->role = spec.role;
+        tr->dynamicEqBandCount = std::min(spec.dynamicEqBandCount, DynamicBiquadEQ::kMaxBands);
+        for (std::size_t b = 0; b < tr->dynamicEqBandCount; ++b)
+            tr->dynamicEqBands[b] = spec.dynamicEqBands[b];
+        tr->unmaskMode = spec.unmaskMode;
+        tr->staticCarveBandCount =
+            std::min(spec.staticCarveBandCount, SidechainUnmasker::kMaxBands);
+        for (std::size_t b = 0; b < tr->staticCarveBandCount; ++b)
+            tr->staticCarveBands[b] = spec.staticCarveBands[b];
+        tr->unmaskBandCount = std::min(spec.unmaskBandCount, SidechainUnmasker::kMaxBands);
+        for (std::size_t b = 0; b < tr->unmaskBandCount; ++b)
+            tr->unmaskBands[b] = spec.unmaskBands[b];
 
         if (!tr->reader.open(spec.wavPath)) {
             result.error = "Failed to open input file: " + spec.wavPath;
@@ -101,6 +111,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         // loop. The filter state then persists across blocks and the block
         // loop performs no allocation.
         tr->eqActive = spec.eq.enabled;
+        tr->eqParams = spec.eq;
         if (tr->eqActive) {
             tr->eq.prepare(tr->reader.sampleRate());
             tr->eq.setParams(spec.eq);
@@ -199,7 +210,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     // Spec 009: the send bus is only active when the reverb is enabled and at
     // least one audible track sends something into it (muted tracks send
     // nothing, matching the real-time path).
-    bool reverbActive = reverb.enabled;
+    bool reverbActive = reverb.enabled || smartReverb.enabled;
     bool anySend = false;
     for (const auto &tr : readers) {
         const bool audible = anySolo ? tr->params.solo : !tr->params.muted;
@@ -210,10 +221,12 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     }
     reverbActive = reverbActive && anySend;
 
-    StereoReverb sendReverb;
-    if (reverbActive) {
-        sendReverb.prepare(static_cast<double>(commonSampleRate));
-        sendReverb.setParams(reverb);
+    SignalPath signalPath;
+    signalPath.prepare(static_cast<double>(commonSampleRate));
+
+    SmartReverbParams smartReverbParams = smartReverb;
+    if (!smartReverbParams.enabled) {
+        smartReverbParams.reverb = reverb;
     }
 
     WavWriter writer;
@@ -222,17 +235,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
-    Mixer mixer;
-    mixer.setMasterGain(masterGain);
-
-    // Spec 007: the master limiter runs after the mixer, before the peak is
-    // measured and the block is written out. Prepared once before the loop.
-    MasterLimiter limiter;
     const bool limiterActive = masterLimiter.enabled;
-    if (limiterActive) {
-        limiter.prepare(commonSampleRate);
-        limiter.setParams(masterLimiter);
-    }
+    (void)limiterActive;
 
     std::vector<TrackBufferView> trackViews;
     trackViews.resize(readers.size());
@@ -296,16 +300,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                 }
             }
 
-            // Spec 007: the channel EQ runs per track before the mixer, so the
-            // mono path never touches the panorama and the stereo path keeps
-            // its image. Mono buffers use the dedicated mono path.
-            if (tr->eqActive) {
-                if (tr->reader.channels() == 1) {
-                    tr->eq.processMonoInPlace(buffer.data(), framesThisBlock);
-                } else if (tr->reader.channels() == 2) {
-                    tr->eq.processStereoInPlace(buffer.data(), framesThisBlock);
-                }
-            }
+            // Channel EQ is applied by SignalPath (Spec 014).
 
             view.data = buffer.data();
             view.channels = tr->reader.channels();
@@ -314,92 +309,54 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             mixParams.push_back(tr->params);
         }
 
-        std::fill_n(sendBuffer.data(), 2 * framesThisBlock, 0.0f);
-        if (reverbActive) {
-            // Spec 009: accumulate the post-fader send bus. The mute / solo /
-            // gain / pan logic mirrors Mixer::mixBlock exactly (without the
-            // master gain), so the export stays sample-identical to the
-            // real-time engine path.
-            bool anySolo = false;
-            for (const auto &param : mixParams) {
-                if (param.solo) {
-                    anySolo = true;
-                    break;
-                }
-            }
+        // Reverb send bus is handled by SignalPath.
 
-            for (std::size_t trackIdx = 0; trackIdx < readers.size(); ++trackIdx) {
-                const auto &tr = readers[trackIdx];
-                const auto &param = mixParams[trackIdx];
-                const auto &view = trackViews[trackIdx];
-
-                if (view.data == nullptr || view.channels == 0 || view.channels > 2) {
-                    continue;
-                }
-
-                const bool isActive = anySolo ? param.solo : !param.muted;
-                if (!isActive) {
-                    continue;
-                }
-
-                const float trackGain =
-                    (param.gain >= 0.0f && std::isfinite(param.gain)) ? param.gain : 0.0f;
-                const float send = tr->reverbSend;
-                if (trackGain == 0.0f || send == 0.0f) {
-                    continue;
-                }
-
-                const auto gains = computeSendPanGains(param.pan);
-                const float gainLeft = trackGain * send * gains.left;
-                const float gainRight = trackGain * send * gains.right;
-
-                if (view.channels == 1) {
-                    for (std::size_t frame = 0; frame < framesThisBlock; ++frame) {
-                        const float sample = view.data[frame];
-                        const std::size_t idx = 2 * frame;
-                        sendBuffer[idx] += sample * gainLeft;
-                        sendBuffer[idx + 1] += sample * gainRight;
-                    }
-                } else if (view.channels == 2) {
-                    for (std::size_t frame = 0; frame < framesThisBlock; ++frame) {
-                        const std::size_t idx = 2 * frame;
-                        sendBuffer[idx] += view.data[idx] * gainLeft;
-                        sendBuffer[idx + 1] += view.data[idx + 1] * gainRight;
-                    }
-                }
-            }
-
-            // 100 % wet processing; the buffer is zeroed when disabled.
-            sendReverb.processWetStereoInPlace(sendBuffer.data(), framesThisBlock);
+        // Build SignalPath tracks.
+        std::vector<SignalPathTrack> spTracks(readers.size());
+        for (std::size_t i = 0; i < readers.size(); ++i) {
+            auto &tr = readers[i];
+            auto &spt = spTracks[i];
+            spt.trackIndex = i;
+            spt.data = trackViews[i].data;
+            spt.channels = static_cast<std::uint32_t>(trackViews[i].channels);
+            spt.numFrames = framesThisBlock;
+            spt.mix = mixParams[i];
+            spt.eq = tr->eqParams;
+            spt.eqActive = tr->eqActive;
+            spt.role = tr->role;
+            spt.reverbSend = tr->reverbSend;
+            spt.dynamicEqBandCount = tr->dynamicEqBandCount;
+            for (std::size_t b = 0; b < tr->dynamicEqBandCount; ++b)
+                spt.dynamicEqBands[b] = tr->dynamicEqBands[b];
+            spt.unmaskMode = tr->unmaskMode;
+            spt.staticCarveBandCount = tr->staticCarveBandCount;
+            for (std::size_t b = 0; b < tr->staticCarveBandCount; ++b)
+                spt.staticCarveBands[b] = tr->staticCarveBands[b];
+            spt.unmaskBandCount = tr->unmaskBandCount;
+            for (std::size_t b = 0; b < tr->unmaskBandCount; ++b)
+                spt.unmaskBands[b] = tr->unmaskBands[b];
         }
 
-        mixer.mixBlock(trackViews, mixParams, outputBuffer.data(), framesThisBlock);
+        signalPath.process(spTracks, outputBuffer.data(), framesThisBlock, masterGain,
+                           masterLimiter, smartReverbParams, styleIntensity);
 
-        // Spec 009: the wet return is scaled by the master gain and added to
-        // the dry mix before the limiter, exactly like the engine path.
+        // Tail handling: once clips are over, keep rendering until the reverb tail
+        // drops below threshold (or the 3 s cap).
         if (reverbActive) {
             float wetPeak = 0.0f;
             for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {
-                const float wet = sendBuffer[i] * masterGain;
-                outputBuffer[i] += wet;
-                const float absWet = std::abs(wet);
-                if (absWet > wetPeak) {
-                    wetPeak = absWet;
+                const float absVal = std::abs(outputBuffer[i]);
+                if (absVal > wetPeak) {
+                    wetPeak = absVal;
                 }
             }
-            // Once the clips are over, only the decaying tail is rendered.
-            if (framesProcessed >= maxFrames && wetPeak < tailThreshold) {
+            if (framesProcessed + framesThisBlock >= maxFrames && wetPeak < tailThreshold) {
                 tailFinished = true;
             }
         } else {
-            // No reverb: stop as soon as the clips are over.
-            if (framesProcessed >= maxFrames) {
+            if (framesProcessed + framesThisBlock >= maxFrames) {
                 tailFinished = true;
             }
-        }
-
-        if (limiterActive) {
-            limiter.processStereoInPlace(outputBuffer.data(), framesThisBlock);
         }
 
         for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {

@@ -9,6 +9,8 @@ import android.media.AudioManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,8 +18,10 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.ui.window.Dialog
@@ -55,6 +59,7 @@ import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.MasterLimiterDialog
 import com.daw.ui.components.MasterReverbDialog
+import com.daw.ui.components.NumericInputDialog
 import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
 import com.daw.ui.components.TopTransportBar
@@ -100,6 +105,14 @@ private data class ProjectSaveRequest(
     val snapshot: ProjectSnapshot,
 )
 
+/** Built-in author style presets (Spec 014). */
+private val STYLE_PRESET_FILES = listOf(
+    "intimate_vocal",
+    "wide_ambient",
+    "dry_punchy",
+    "vintage_warmth",
+)
+
 /**
  * Studio shell of the app: the Top Transport Bar, the Timeline / Mixer screens and the
  * Audio & USB Diagnostics sheet (docs/UI_DESIGN.md).
@@ -119,6 +132,7 @@ fun StudioApp() {
     var selectedTab by remember { mutableStateOf(StudioTab.TIMELINE) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
     var bpmDialogOpen by remember { mutableStateOf(false) }
+    var numericDialog by remember { mutableStateOf<NumericDialogSpec?>(null) }
     var jumpDialogOpen by remember { mutableStateOf(false) }
     var bringIntoViewRequest by remember { mutableStateOf<BringFrameIntoViewRequest?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
@@ -148,6 +162,14 @@ fun StudioApp() {
     var limiterDialogOpen by remember { mutableStateOf(false) }
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
+    var styleDialogOpen by remember { mutableStateOf(false) }
+    var appliedStylePresetName by remember { mutableStateOf<String?>(null) }
+    var appliedStylePreset by remember { mutableStateOf<com.daw.ui.studio.StylePreset?>(null) }
+    // Spec 014: the measured vocal analysis (formants + problem zones). It is produced
+    // by the native analyser on Dispatchers.IO and stored with the project.
+    var voiceAnalysis by remember { mutableStateOf<com.daw.ui.studio.VoiceAnalysisUi?>(null) }
+    var voiceAnalysisBusy by remember { mutableStateOf(false) }
+    var voiceAnalysisError by remember { mutableStateOf<String?>(null) }
     var pitchSheetOpen by remember { mutableStateOf(false) }
     var pitchAlgo by remember { mutableStateOf(1) } // 1=MPM,0=YIN
     // Spec 013 (M2): the loader owns the whole analysis lifecycle — one run per
@@ -244,7 +266,45 @@ fun StudioApp() {
         masterLimiter = session.masterLimiter,
         // Spec 009: the reverb participates in Undo / Redo and in the JSON save.
         masterReverb = session.masterReverb,
+        // Spec 014: the style preset is restored from its name on project open.
+        stylePresetName = appliedStylePresetName,
+        styleIntensity = session.styleIntensity,
+        // Spec 014: the measured vocal analysis travels with the project.
+        voiceAnalysis = voiceAnalysis,
     )
+
+    /** Loads a built-in style preset by display name; does asset I/O. */
+    fun loadStylePreset(name: String): Pair<String, com.daw.ui.studio.StylePreset>? {
+        STYLE_PRESET_FILES.forEach { file ->
+            val json = runCatching {
+                context.assets.open("presets/style/$file.json")
+                    .bufferedReader().use { it.readText() }
+            }.getOrNull() ?: return@forEach
+            val parsed = runCatching {
+                com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))
+            }.getOrNull() ?: return@forEach
+            if (parsed.presetName == name) return json to parsed
+        }
+        return null
+    }
+
+    /**
+     * Restores a saved style preset (Spec 014) into the UI and the engine.
+     *
+     * There is no "clear preset" native call, so a null name only drops the UI label;
+     * the last applied engine parameters stay in place until another preset is applied.
+     */
+    fun restoreStylePreset(name: String?) {
+        appliedStylePresetName = null
+        appliedStylePreset = null
+        if (name.isNullOrBlank()) return
+        scope.launch {
+            val found = withContext(Dispatchers.IO) { loadStylePreset(name) } ?: return@launch
+            session.applyStylePreset(found.first)
+            appliedStylePresetName = found.second.presetName
+            appliedStylePreset = found.second
+        }
+    }
 
     /** Records the state before an action, so the action can be undone. */
     fun pushUndoStep() {
@@ -260,6 +320,39 @@ fun StudioApp() {
         saveRequests.trySend(
             ProjectSaveRequest(projectId, projectName, currentSnapshot()),
         )
+    }
+
+    /**
+     * Spec 014: analyses the vocal clip and stores the measured formants.
+     *
+     * The analysis runs on Dispatchers.IO (the native analyser reads the WAV and
+     * computes the LTAS); the UI only shows its state.
+     */
+    fun analyzeVoice() {
+        val vocalTrack = tracks.firstOrNull { it.role == com.daw.ui.studio.TrackRole.VOCAL }
+        val clip = clips.firstOrNull {
+            it.trackId == vocalTrack?.id && !it.wavPath.isNullOrBlank()
+        }
+        if (vocalTrack == null || clip == null || clip.wavPath.isNullOrBlank()) {
+            voiceAnalysisError = "Нет вокальной дорожки с записью"
+            return
+        }
+        voiceAnalysisBusy = true
+        voiceAnalysisError = null
+        scope.launch {
+            val result = session.analyzeVoice(
+                clip.wavPath,
+                clip.trimStartFrames,
+                clip.lengthFrames,
+            )
+            voiceAnalysisBusy = false
+            if (result == null) {
+                voiceAnalysisError = "Голос не проанализирован: нет формант"
+            } else {
+                voiceAnalysis = result.copy(clipId = clip.id.toString())
+                persistProject()
+            }
+        }
     }
 
     // --- Spec 013.1: WAV import through SAF ----------------------------------------------
@@ -324,6 +417,11 @@ fun StudioApp() {
         session.updateMasterLimiter(state.masterLimiter)
         // Spec 009: the reverb is resynchronised as well.
         session.updateMasterReverb(state.masterReverb)
+        // Spec 014: Undo / Redo also restores the applied style preset.
+        restoreStylePreset(state.stylePresetName)
+        session.updateStyleIntensity(state.styleIntensity)
+        // ... and the measured vocal analysis.
+        voiceAnalysis = state.voiceAnalysis
         scope.launch { session.syncTracks(state.tracks, state.clips) }
     }
 
@@ -378,6 +476,14 @@ fun StudioApp() {
             session.updateMasterLimiter(file.snapshot.masterLimiter)
             // Spec 009: restore the saved master reverb as well.
             session.updateMasterReverb(file.snapshot.masterReverb)
+            // Spec 014: restore the applied style preset (dynamic EQ / unmasking / reverb).
+            restoreStylePreset(file.snapshot.stylePresetName)
+            session.updateStyleIntensity(file.snapshot.styleIntensity)
+            // Spec 014: restore the measured vocal analysis.
+            voiceAnalysis = file.snapshot.voiceAnalysis
+            // The A/B bypass is a live-only audition switch and is not stored: a freshly
+            // opened project always starts with the style audible.
+            session.updateStyleBypass(false)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
@@ -771,10 +877,24 @@ fun StudioApp() {
                     }
                 },
                 onBpmClick = {
-                    // The tempo dialog is one continuous gesture: the snapshot is taken
-                    // when it opens and becomes an undo step when it closes.
+                    // A tap opens the full Tempo dialog (Tap Tempo + time signature).
                     pendingTempoSnapshot = currentSnapshot()
                     bpmDialogOpen = true
+                },
+                onBpmLongClick = {
+                    // Numeric BPM entry stays available as its own explicit action.
+                    numericDialog = NumericDialogSpec(
+                        title = "BPM",
+                        initial = session.bpm.toFloat(),
+                        min = 20f,
+                        max = 300f,
+                        decimals = 1,
+                        onCommit = { v ->
+                            pushUndoStep()
+                            session.updateBpm(v.toDouble())
+                            persistProject()
+                        },
+                    )
                 },
                 onPositionClick = { jumpDialogOpen = true },
                 onMetronomeToggle = { session.updateMetronomeEnabled(it) },
@@ -884,6 +1004,9 @@ fun StudioApp() {
                         onOpenTrackEq = { trackId -> eqSheetTrackId = trackId },
                         onOpenMasterLimiter = { limiterDialogOpen = true },
                         onOpenMasterReverb = { reverbDialogOpen = true },
+                        onOpenStyle = { styleDialogOpen = true },
+                        stylePresetApplied = appliedStylePreset != null,
+                        activeStylePresetName = appliedStylePresetName,
                         onMixEditStart = { pushUndoStep() },
                         onMixEditEnd = { persistProject() },
                         onTrackInputChange = { trackId, input ->
@@ -892,6 +1015,11 @@ fun StudioApp() {
                             if (trackId == tracks.firstOrNull { it.armed }?.id) {
                                 session.selectedSource = input.toInputSource()
                             }
+                            persistProject()
+                        },
+                        onTrackRoleChange = { trackId, role ->
+                            pushUndoStep()
+                            updateTrack(trackId) { it.copy(role = role) }
                             persistProject()
                         },
                         onToggleArm = { trackId ->
@@ -1054,6 +1182,51 @@ fun StudioApp() {
                     )
                 },
                 onDismiss = { eqSheetTrackId = null },
+                dynamicEqBands = if (eqTrack.role == com.daw.ui.studio.TrackRole.VOCAL) {
+                    appliedStylePreset?.vocalDynamicEqBands ?: emptyList()
+                } else emptyList(),
+                dynamicEqReductions = emptyList(),
+                unmaskBands = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                    appliedStylePreset?.unmaskingBands ?: emptyList()
+                } else emptyList(),
+                unmaskReductions = emptyList(),
+                formantFreqs = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                    // Spec 014: the measured formants win over the preset hints.
+                    val measured = voiceAnalysis?.formants?.map { it.toInt() } ?: emptyList()
+                    if (measured.isNotEmpty()) measured else (appliedStylePreset?.vocalFormants ?: emptyList())
+                } else emptyList(),
+                formantsMeasured = voiceAnalysis?.formants?.isNotEmpty() == true,
+                transportActive = snapshot.transportActive,
+                reductionUpdateBlocks = snapshot.reductionUpdateBlocks,
+                stylePresetName = appliedStylePresetName,
+                unmaskingMode = appliedStylePreset?.unmaskingMode ?: "sidechain_dynamic",
+                trackSolo = eqTrack.solo,
+                onToggleSolo = {
+                    pushUndoStep()
+                    updateTrack(trackId) { it.copy(solo = !it.solo) }
+                    persistProject()
+                },
+                styleIntensity = session.styleIntensity,
+                onStyleIntensityChange = { session.updateStyleIntensity(it) },
+                styleBypass = session.styleBypass,
+                onStyleBypassChange = { session.updateStyleBypass(it) },
+                spectrumReader = {
+                    val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
+                    val buf = FloatArray(8192)
+                    val read = session.readSpectrumSamples(buf)
+                    if (read <= 0) emptyList() else {
+                        val samples = buf.copyOf(read)
+                        val spec = session.computeSpectrum(samples, sr) ?: FloatArray(0)
+                        // transform spectrum bins to 64 curve points
+                        com.daw.ui.components.spectrumBinsToCurvePoints(spec, sr, 4096)
+                    }
+                },
+                dynamicReductionReader = {
+                    session.styleDynamicReductions().take((appliedStylePreset?.vocalDynamicEqBands?.size ?: 0))
+                },
+                unmaskReductionReader = {
+                    session.styleUnmaskReductions().take((appliedStylePreset?.unmaskingBands?.size ?: 0))
+                },
             )
         }
     }
@@ -1066,6 +1239,211 @@ fun StudioApp() {
             onEditEnd = { persistProject() },
             onCommit = { commitMasterLimiter(it) },
             onDismiss = { limiterDialogOpen = false },
+            stylePresetName = appliedStylePresetName,
+        )
+    }
+
+    if (reverbDialogOpen) {
+        MasterReverbDialog(
+            reverb = session.masterReverb,
+            onReverbChange = { session.updateMasterReverb(it) },
+            onEditStart = { pushUndoStep() },
+            onEditEnd = { persistProject() },
+            onCommit = { commitMasterReverb(it) },
+            onDismiss = { reverbDialogOpen = false },
+            stylePresetName = appliedStylePresetName,
+        )
+    }
+
+    if (styleDialogOpen) {
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val presetFiles = STYLE_PRESET_FILES
+        val parsedPresets = remember {
+            presetFiles.mapNotNull { file ->
+                runCatching {
+                    val json = context.assets.open("presets/style/$file.json")
+                        .bufferedReader().use { it.readText() }
+                    com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))?.let { it to file }
+                }.getOrNull()
+            }
+        }
+        var error by remember { mutableStateOf<String?>(null) }
+        val hasKeys = tracks.any { it.role == com.daw.ui.studio.TrackRole.KEYS }
+        // Spec 014: the preset whose expected formants fit the measured voice best.
+        val recommendedPreset = com.daw.ui.studio.matchStylePreset(
+            voiceAnalysis,
+            parsedPresets.map { it.first },
+        )
+        // Spec 014: the dialog is a custom surface instead of an AlertDialog: the
+        // Material alert clips its content on a tablet in landscape, so the presets
+        // were cut off. The surface now has a fixed width, the safe drawing insets
+        // and a scrollable body without clipping.
+        Dialog(
+            onDismissRequest = { styleDialogOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .widthIn(max = 640.dp)
+                    .heightIn(max = 640.dp)
+                    .background(
+                        com.daw.ui.theme.StudioColors.SurfaceElevated,
+                        androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                    )
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .testTag("style_dialog"),
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                ) {
+                    androidx.compose.material3.Text(
+                        text = "Стиль",
+                        style = com.daw.ui.theme.StudioText.Mono,
+                        color = com.daw.ui.theme.StudioColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.TextButton(
+                        onClick = { styleDialogOpen = false },
+                        modifier = Modifier.testTag("style_dialog_close"),
+                    ) {
+                        androidx.compose.material3.Text("Закрыть")
+                    }
+                }
+                androidx.compose.foundation.layout.Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!hasKeys) {
+                        androidx.compose.material3.Text(
+                            "нет дорожки клавиш",
+                            modifier = Modifier.testTag("style_no_keys"),
+                        )
+                    }
+                    // Spec 014: the measured voice and the preset that fits it best.
+                    androidx.compose.foundation.layout.Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                    ) {
+                        androidx.compose.material3.Text(
+                            text = voiceAnalysis?.summary() ?: "Голос не проанализирован",
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("voice_analysis_summary"),
+                        )
+                        androidx.compose.material3.TextButton(
+                            onClick = { analyzeVoice() },
+                            enabled = !voiceAnalysisBusy,
+                            modifier = Modifier.testTag("voice_analyze_button"),
+                        ) {
+                            androidx.compose.material3.Text(
+                                if (voiceAnalysisBusy) "Анализ…" else "Анализ голоса",
+                            )
+                        }
+                    }
+                    recommendedPreset?.let { recommended ->
+                        androidx.compose.material3.Text(
+                            text = "Подходит по формантам: ${recommended.presetName}",
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.testTag("style_voice_match"),
+                        )
+                    }
+                    voiceAnalysisError?.let { message ->
+                        androidx.compose.material3.Text(
+                            text = message,
+                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("voice_analysis_error"),
+                        )
+                    }
+                    error?.let {
+                        androidx.compose.material3.Text(
+                            it,
+                            modifier = Modifier.testTag("style_error"),
+                        )
+                    }
+                    parsedPresets.forEach { (preset, file) ->
+                        val isApplied = appliedStylePresetName == preset.presetName
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                try {
+                                    val json = context.assets.open("presets/style/$file.json")
+                                        .bufferedReader().use { it.readText() }
+                                    val parsed = com.daw.ui.studio.StylePresetParser.parse(
+                                        org.json.JSONObject(json),
+                                    )
+                                    if (parsed == null) {
+                                        error = "Невалидный пресет"
+                                    } else {
+                                        pushUndoStep()
+                                        session.applyStylePreset(json)
+                                        // A freshly applied preset starts at its authored 100%.
+                                        session.updateStyleIntensity(1f)
+                                        // ... and is audible: the A/B bypass is reset.
+                                        session.updateStyleBypass(false)
+                                        appliedStylePresetName = parsed.presetName
+                                        appliedStylePreset = parsed
+                                        persistProject()
+                                        error = null
+                                        styleDialogOpen = false
+                                    }
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Ошибка"
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("style_preset_$file"),
+                        ) {
+                            androidx.compose.foundation.layout.Column {
+                                androidx.compose.material3.Text(
+                                    text = (if (isApplied) "✓ " else "") + preset.presetName,
+                                    style = com.daw.ui.theme.StudioText.Mono,
+                                    color = com.daw.ui.theme.StudioColors.TextPrimary,
+                                )
+                                if (preset.description.isNotBlank()) {
+                                    androidx.compose.material3.Text(
+                                        text = preset.description,
+                                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                        color = com.daw.ui.theme.StudioColors.TextMuted,
+                                    )
+                                }
+                                preset.processingLines().forEach { line ->
+                                    androidx.compose.material3.Text(
+                                        text = line,
+                                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                        color = com.daw.ui.theme.StudioColors.TextMuted,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    numericDialog?.let { spec ->
+        NumericInputDialog(
+            title = spec.title,
+            initialValue = spec.initial,
+            minValue = spec.min,
+            maxValue = spec.max,
+            decimals = spec.decimals,
+            onCommit = { v ->
+                spec.onCommit(v)
+                numericDialog = null
+            },
+            onDismiss = { numericDialog = null },
         )
     }
 
@@ -1270,3 +1648,12 @@ private fun TrackInput.toInputSource(): InputSource = when (this) {
     TrackInput.IN_2 -> InputSource.MONO_IN_2
     TrackInput.STEREO -> InputSource.STEREO_IN_1_2
 }
+
+private data class NumericDialogSpec(
+    val title: String,
+    val initial: Float,
+    val min: Float,
+    val max: Float,
+    val decimals: Int,
+    val onCommit: (Float) -> Unit,
+)

@@ -21,7 +21,9 @@ add_library(core_dsp STATIC
     src/OverdubEngine.cpp
     src/SidechainUnmasker.cpp
     src/SmartReverb.cpp
+    src/SignalPath.cpp
     src/PitchTracker.cpp
+    src/VoiceAnalyzer.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -61,8 +63,10 @@ if(CORE_DSP_BUILD_TESTS)
         tests/DynamicBiquadEQTest.cpp
         tests/OverdubEngineTest.cpp
         tests/SidechainUnmaskerTest.cpp
+        tests/SignalPathTest.cpp
         tests/SmartReverbTest.cpp
         tests/PitchTrackerTest.cpp
+        tests/VoiceAnalyzerTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

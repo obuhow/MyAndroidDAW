@@ -20,8 +20,10 @@
 #include "dsp/MasterLimiter.h"
 #include "dsp/Metronome.h"
 #include "dsp/Mixer.h"
+#include "dsp/OfflineMixdown.h"
 #include "dsp/OverdubEngine.h"
 #include "dsp/RingBuffer.h"
+#include "dsp/SignalPath.h"
 #include "dsp/StereoReverb.h"
 #include "dsp/TempoGrid.h"
 
@@ -90,6 +92,40 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // limiter parameters; the reverb tail is reset on requestFxReset().
     void setTrackReverbSend(std::int32_t trackIndex, float send) noexcept;
     void setMasterReverbParams(const dsp::ReverbParams &params) noexcept;
+    // Spec 014: track role + style preset application (control thread only).
+    void setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept;
+    void applyStylePreset(const std::string &presetJson) noexcept;
+    void setStyleDynamicEq(bool enabled, const dsp::DynamicBandConfig *bands,
+                           std::size_t count) noexcept;
+    void setStyleUnmasking(std::int32_t mode, const dsp::StaticCarveBand *staticBands,
+                           std::size_t staticCount, const dsp::SidechainBandConfig *sideBands,
+                           std::size_t sideCount) noexcept;
+    void setStyleSmartReverb(bool enabled, float wetHpfFreqHz, float wetLpfFreqHz, float preDelayMs,
+                             float duckThresholdDb, float duckRatio, float duckAttackMs,
+                             float duckReleaseMs, float decayTime, float damping, float wetGainDb,
+                             float dryGainDb) noexcept;
+    // Spec 014: "выраженность" 0..2 (0 = style bypass, 1 = preset, 2 = double depth).
+    void setStyleIntensity(float intensity) noexcept;
+    [[nodiscard]] float styleIntensity() const noexcept;
+    // Spec 014: A/B bypass of the whole style chain for listening. It is a live-only
+    // audition switch: it is not stored in the project and does not change the saved
+    // intensity. The core ramps the style amount, so the switch is click-free.
+    void setStyleBypass(bool bypass) noexcept;
+    [[nodiscard]] bool styleBypass() const noexcept;
+    // Applies the currently published style to an offline render. Called on the control
+    // thread only; Live and Export therefore consume the same bands and reverb mode.
+    void applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
+                             dsp::SmartReverbParams &reverb) const noexcept;
+    [[nodiscard]] std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
+    styleDynamicReductions() const noexcept;
+    [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>
+    styleUnmaskReductions() const noexcept;
+    [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
+    // Spec 014 diagnostics: [0] spectrum blocks published by the callback,
+    // [1] spectra computed on the analysis thread, [2] reduction updates published.
+    [[nodiscard]] std::array<std::int64_t, 3> analysisCounters() const noexcept;
+    void notifySpectrumComputed() noexcept;
+    [[nodiscard]] float unmaskReductionDb() const noexcept;
     [[nodiscard]] float masterGainReductionDb() const noexcept;
     // Requests a filter/limiter state reset on the next audio block (lock-free; used
     // by rewind and seek so no resonant filter tail survives the jump).
@@ -323,7 +359,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // the parameters are exchanged with the control thread through lock-free atomics.
     // fxResetRequested_ is set by stopTransport()/rewind/seek and consumed at the next
     // block boundary, so a seek never leaves a filter tail behind.
-    std::array<dsp::ChannelEq, dsp::kMaxTracks> trackEq_{};
+    // (ChannelEq instances now live inside SignalPath; per-track state persists there.)
     std::array<std::atomic<bool>, dsp::kMaxTracks> eqEnabled_{};
     std::array<std::atomic<bool>, dsp::kMaxTracks> eqHpfEnabled_{};
     std::array<std::atomic<float>, dsp::kMaxTracks> eqHpfFreqHz_{};
@@ -348,7 +384,44 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> reverbWidth_{1.0F};
     std::atomic<float> reverbReturnGain_{0.50F};
     std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
+    std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackRole_{};
+    std::atomic<float> unmaskReductionDb_{0.0F};
+    std::string lastStylePresetJson_;
+
+    std::atomic<bool> styleDynamicEqEnabled_{false};
+    std::array<dsp::DynamicBandConfig, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicEqBands_{};
+    std::atomic<std::size_t> styleDynamicEqBandCount_{0};
+
+    std::atomic<std::int32_t> styleUnmaskMode_{0};
+    std::array<dsp::StaticCarveBand, dsp::SidechainUnmasker::kMaxBands> styleStaticCarveBands_{};
+    std::atomic<std::size_t> styleStaticCarveBandCount_{0};
+    std::array<dsp::SidechainBandConfig, dsp::SidechainUnmasker::kMaxBands> styleUnmaskBands_{};
+    std::atomic<std::size_t> styleUnmaskBandCount_{0};
+
+    std::atomic<bool> styleSmartReverbEnabled_{false};
+    std::atomic<float> styleIntensity_{1.0F};
+    std::atomic<bool> styleBypass_{false};
+    std::atomic<float> styleWetHpfFreqHz_{500.0F};
+    std::atomic<float> styleWetLpfFreqHz_{6000.0F};
+    std::atomic<float> stylePreDelayMs_{25.0F};
+    std::atomic<float> styleDuckThresholdDb_{-20.0F};
+    std::atomic<float> styleDuckRatio_{3.0F};
+    std::atomic<float> styleDuckAttackMs_{5.0F};
+    std::atomic<float> styleDuckReleaseMs_{150.0F};
+    std::atomic<float> styleDecayTime_{1.8F};
+    std::atomic<float> styleDamping_{0.3F};
+    std::atomic<float> styleWetGainDb_{-12.0F};
+    std::atomic<float> styleDryGainDb_{0.0F};
+
+    std::array<std::atomic<float>, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
+    std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
+
+    dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};
+    std::atomic<std::uint64_t> spectrumPublishedBlocks_{0};
+    std::atomic<std::uint64_t> spectrumComputedBlocks_{0};
+    std::atomic<std::uint64_t> reductionUpdateBlocks_{0};
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
+    dsp::SignalPath signalPath_{};
 
     // Spec 013: lock-free reference tone generator state.
     std::atomic<float> refToneFreqHz_{0.0F};

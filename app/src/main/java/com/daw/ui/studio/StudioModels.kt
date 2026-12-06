@@ -87,6 +87,13 @@ enum class TrackInput(val label: String) {
     STEREO("St"),
 }
 
+/** Role of a track in the mix (Spec 014). Drives the role-based buses and unmasking. */
+enum class TrackRole(val label: String, val nativeValue: Int) {
+    VOCAL("Vocal", 0),
+    KEYS("Keys", 5),
+    OTHER("Other", 6),
+}
+
 data class TimeSignatureUi(val numerator: Int, val denominator: Int) {
     val label: String get() = "$numerator/$denominator"
 }
@@ -104,6 +111,8 @@ data class TrackUi(
     val eq: ChannelEqUi = ChannelEqUi(),
     /** Post-fader reverb send (Spec 009), `0f..1f`. */
     val reverbSend: Float = 0f,
+    /** Role of the track in the mix (Spec 014). */
+    val role: TrackRole = TrackRole.OTHER,
 )
 
 data class ClipUi(
@@ -286,6 +295,12 @@ data class ProjectSnapshot(
     val masterGainDb: Float,
     val masterLimiter: MasterLimiterUi = MasterLimiterUi(),
     val masterReverb: MasterReverbUi = MasterReverbUi(),
+    /** Spec 014: display name of the applied style preset, if any. */
+    val stylePresetName: String? = null,
+    /** Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). */
+    val styleIntensity: Float = 1.0f,
+    /** Spec 014: the measured vocal analysis (formants + problem zones) of the project. */
+    val voiceAnalysis: VoiceAnalysisUi? = null,
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */
@@ -331,6 +346,9 @@ data class EngineSnapshot(
     val bpm: Double = 120.0,
     val metronomeEnabled: Boolean = false,
     val masterGainReductionDb: Float = 0f,
+    val spectrumPublishedBlocks: Long = 0L,
+    val spectrumComputedBlocks: Long = 0L,
+    val reductionUpdateBlocks: Long = 0L,
 ) {
     val hasOpenStream: Boolean
         get() = streamDiagnostics.isNotBlank() && streamDiagnostics != "Input stream not opened"

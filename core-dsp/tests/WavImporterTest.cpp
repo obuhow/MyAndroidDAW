@@ -1,4 +1,5 @@
 #include "dsp/WavImporter.h"
+#include "TemporaryPath.h"
 #include "dsp/WavFile.h"
 
 #include <algorithm>
@@ -19,22 +20,12 @@ namespace {
 
 class TemporaryPath {
   public:
-    explicit TemporaryPath(const std::string &suffix) {
-        static std::atomic<std::uint64_t> nextId{0};
-        path_ = std::filesystem::temp_directory_path() /
-                ("android_daw_import_" + std::to_string(nextId.fetch_add(1)) + suffix);
-        std::error_code error;
-        std::filesystem::remove(path_, error);
-        std::filesystem::remove(std::filesystem::path(path_.string() + ".tmp"), error);
-    }
-    ~TemporaryPath() {
-        std::error_code error;
-        std::filesystem::remove(path_, error);
-        std::filesystem::remove(std::filesystem::path(path_.string() + ".tmp"), error);
-    }
+    explicit TemporaryPath(const std::string &suffix)
+        : directory_("android_daw_import"), path_(directory_.path() / ("file" + suffix)) {}
     const std::filesystem::path &path() const noexcept { return path_; }
 
   private:
+    dsp::test::UniqueTempDirectory directory_;
     std::filesystem::path path_;
 };
 

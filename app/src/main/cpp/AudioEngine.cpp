@@ -186,6 +186,10 @@ AudioEngine::AudioEngine() {
     for (auto &send : trackReverbSend_) {
         send.store(0.0F, std::memory_order_relaxed);
     }
+    for (auto &role : trackRole_) {
+        role.store(static_cast<std::uint8_t>(dsp::TrackRole::Other), std::memory_order_relaxed);
+    }
+    unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
 }
 
 AudioEngine::~AudioEngine() {
@@ -565,15 +569,12 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
                                     : static_cast<double>(kDefaultOutputSampleRate);
     metronome_.prepare(preparedRate);
     tempoGrid_.setSampleRate(preparedRate);
-    // Spec 008: prepare every EQ and the master limiter for the actual stream rate, so
-    // the coefficients are built before the first realtime block (never on the thread).
-    for (auto &eq : trackEq_) {
-        eq.prepare(preparedRate);
-    }
+    // Spec 008: prepare the master limiter for the actual stream rate.
     masterLimiter_.prepare(preparedRate);
     // Spec 009: the reverb delay buffers are allocated before the stream starts, never
     // inside the realtime callback.
     sendReverb_.prepare(preparedRate);
+    signalPath_.prepare(preparedRate);
     fxResetRequested_.store(false, std::memory_order_relaxed);
     isPlaying_.store(true, std::memory_order_release);
     if (outputStream_->requestStart() != oboe::Result::OK) {
@@ -869,6 +870,200 @@ float AudioEngine::masterGainReductionDb() const noexcept {
     return masterGainReductionDb_.load(std::memory_order_relaxed);
 }
 
+void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return;
+    }
+    trackRole_[static_cast<std::size_t>(trackIndex)].store(static_cast<std::uint8_t>(role),
+                                                           std::memory_order_relaxed);
+}
+
+void AudioEngine::applyStylePreset(const std::string &presetJson) noexcept {
+    lastStylePresetJson_ = presetJson;
+}
+
+void AudioEngine::setStyleDynamicEq(bool enabled, const dsp::DynamicBandConfig *bands,
+                                    std::size_t count) noexcept {
+    styleDynamicEqEnabled_.store(enabled, std::memory_order_relaxed);
+    const std::size_t n = std::min(count, dsp::DynamicBiquadEQ::kMaxBands);
+    styleDynamicEqBandCount_.store(n, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < dsp::DynamicBiquadEQ::kMaxBands; ++i) {
+        styleDynamicEqBands_[i] = dsp::DynamicBandConfig{};
+    }
+    if (bands != nullptr) {
+        for (std::size_t i = 0; i < n; ++i) {
+            styleDynamicEqBands_[i] = bands[i];
+        }
+    }
+}
+
+void AudioEngine::setStyleUnmasking(std::int32_t mode, const dsp::StaticCarveBand *staticBands,
+                                    std::size_t staticCount,
+                                    const dsp::SidechainBandConfig *sideBands,
+                                    std::size_t sideCount) noexcept {
+    styleUnmaskMode_.store(mode, std::memory_order_relaxed);
+    std::size_t sc = std::min(staticCount, dsp::SidechainUnmasker::kMaxBands);
+    const std::size_t si = std::min(sideCount, dsp::SidechainUnmasker::kMaxBands);
+    styleStaticCarveBandCount_.store(sc, std::memory_order_relaxed);
+    styleUnmaskBandCount_.store(si, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < dsp::SidechainUnmasker::kMaxBands; ++i) {
+        styleStaticCarveBands_[i] = dsp::StaticCarveBand{};
+        styleUnmaskBands_[i] = dsp::SidechainBandConfig{};
+    }
+    if (staticBands != nullptr) {
+        for (std::size_t i = 0; i < sc; ++i) {
+            styleStaticCarveBands_[i] = staticBands[i];
+        }
+    } else if (mode == static_cast<std::int32_t>(dsp::UnmaskingMode::StaticCarve) &&
+               sideBands != nullptr) {
+        // Schema v4 describes both unmasking modes with the same band list. A static
+        // carve is the sidechain band's maximum reduction applied without a key.
+        sc = si;
+        for (std::size_t i = 0; i < si; ++i) {
+            styleStaticCarveBands_[i] = {sideBands[i].frequencyHz, sideBands[i].maxReductionDb,
+                                         sideBands[i].q, sideBands[i].isActive};
+        }
+        styleStaticCarveBandCount_.store(sc, std::memory_order_relaxed);
+    }
+    if (sideBands != nullptr) {
+        for (std::size_t i = 0; i < si; ++i) {
+            styleUnmaskBands_[i] = sideBands[i];
+        }
+    }
+}
+
+void AudioEngine::setStyleSmartReverb(bool enabled, float wetHpfFreqHz, float wetLpfFreqHz,
+                                      float preDelayMs, float duckThresholdDb, float duckRatio,
+                                      float duckAttackMs, float duckReleaseMs, float decayTime,
+                                      float damping, float wetGainDb, float dryGainDb) noexcept {
+    styleSmartReverbEnabled_.store(enabled, std::memory_order_relaxed);
+    styleWetHpfFreqHz_.store(wetHpfFreqHz, std::memory_order_relaxed);
+    styleWetLpfFreqHz_.store(wetLpfFreqHz, std::memory_order_relaxed);
+    stylePreDelayMs_.store(preDelayMs, std::memory_order_relaxed);
+    styleDuckThresholdDb_.store(duckThresholdDb, std::memory_order_relaxed);
+    styleDuckRatio_.store(duckRatio, std::memory_order_relaxed);
+    styleDuckAttackMs_.store(duckAttackMs, std::memory_order_relaxed);
+    styleDuckReleaseMs_.store(duckReleaseMs, std::memory_order_relaxed);
+    styleDecayTime_.store(decayTime, std::memory_order_relaxed);
+    styleDamping_.store(damping, std::memory_order_relaxed);
+    styleWetGainDb_.store(wetGainDb, std::memory_order_relaxed);
+    styleDryGainDb_.store(dryGainDb, std::memory_order_relaxed);
+}
+
+void AudioEngine::setStyleIntensity(float intensity) noexcept {
+    const float clamped = std::isfinite(intensity) ? std::clamp(intensity, 0.0F, 2.0F) : 1.0F;
+    styleIntensity_.store(clamped, std::memory_order_relaxed);
+}
+
+float AudioEngine::styleIntensity() const noexcept {
+    return styleIntensity_.load(std::memory_order_relaxed);
+}
+
+void AudioEngine::setStyleBypass(bool bypass) noexcept {
+    styleBypass_.store(bypass, std::memory_order_relaxed);
+}
+
+bool AudioEngine::styleBypass() const noexcept {
+    return styleBypass_.load(std::memory_order_relaxed);
+}
+
+void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
+                                      dsp::SmartReverbParams &reverb) const noexcept {
+    const bool dynamicEnabled = styleDynamicEqEnabled_.load(std::memory_order_relaxed);
+    const std::size_t dynamicCount = std::min(
+        styleDynamicEqBandCount_.load(std::memory_order_relaxed), dsp::DynamicBiquadEQ::kMaxBands);
+    const auto unmaskMode =
+        static_cast<dsp::UnmaskingMode>(styleUnmaskMode_.load(std::memory_order_relaxed));
+    const std::size_t staticCount =
+        std::min(styleStaticCarveBandCount_.load(std::memory_order_relaxed),
+                 dsp::SidechainUnmasker::kMaxBands);
+    const std::size_t sideCount = std::min(styleUnmaskBandCount_.load(std::memory_order_relaxed),
+                                           dsp::SidechainUnmasker::kMaxBands);
+
+    for (auto &track : tracks) {
+        if (track.role == dsp::TrackRole::Vocal && dynamicEnabled) {
+            track.dynamicEqBandCount = dynamicCount;
+            for (std::size_t i = 0; i < dynamicCount; ++i) {
+                track.dynamicEqBands[i] = styleDynamicEqBands_[i];
+            }
+        }
+        if (track.role != dsp::TrackRole::Keys && track.role != dsp::TrackRole::Synth) {
+            continue;
+        }
+        track.unmaskMode = unmaskMode;
+        if (unmaskMode == dsp::UnmaskingMode::StaticCarve) {
+            track.staticCarveBandCount = staticCount;
+            for (std::size_t i = 0; i < staticCount; ++i) {
+                track.staticCarveBands[i] = styleStaticCarveBands_[i];
+            }
+        } else if (unmaskMode == dsp::UnmaskingMode::SidechainDynamic) {
+            track.unmaskBandCount = sideCount;
+            for (std::size_t i = 0; i < sideCount; ++i) {
+                track.unmaskBands[i] = styleUnmaskBands_[i];
+            }
+        }
+    }
+
+    if (styleSmartReverbEnabled_.load(std::memory_order_relaxed)) {
+        reverb.enabled = true;
+        reverb.wetHpfFreqHz = styleWetHpfFreqHz_.load(std::memory_order_relaxed);
+        reverb.wetLpfFreqHz = styleWetLpfFreqHz_.load(std::memory_order_relaxed);
+        reverb.preDelayMs = stylePreDelayMs_.load(std::memory_order_relaxed);
+        reverb.duckThresholdDb = styleDuckThresholdDb_.load(std::memory_order_relaxed);
+        reverb.duckRatio = styleDuckRatio_.load(std::memory_order_relaxed);
+        reverb.duckAttackMs = styleDuckAttackMs_.load(std::memory_order_relaxed);
+        reverb.duckReleaseMs = styleDuckReleaseMs_.load(std::memory_order_relaxed);
+        reverb.duckingEnabled = true;
+        // The nested stereo reverb carries the style's tone: the export must map the
+        // same values as the live callback, otherwise Live and Export diverge.
+        reverb.reverb.enabled = true;
+        reverb.reverb.roomSize =
+            std::clamp(styleDecayTime_.load(std::memory_order_relaxed) / 4.0F, 0.0F, 1.0F);
+        reverb.reverb.damping = styleDamping_.load(std::memory_order_relaxed);
+        reverb.reverb.width = 1.0F;
+        reverb.reverb.returnGain = std::clamp(
+            std::pow(10.0F, styleWetGainDb_.load(std::memory_order_relaxed) / 20.0F), 0.0F, 1.5F);
+    }
+}
+
+std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
+AudioEngine::styleDynamicReductions() const noexcept {
+    std::array<float, dsp::DynamicBiquadEQ::kMaxBands> out{};
+    for (std::size_t i = 0; i < dsp::DynamicBiquadEQ::kMaxBands; ++i) {
+        out[i] = styleDynamicReductionDb_[i].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
+std::array<float, dsp::SidechainUnmasker::kMaxBands>
+AudioEngine::styleUnmaskReductions() const noexcept {
+    std::array<float, dsp::SidechainUnmasker::kMaxBands> out{};
+    for (std::size_t i = 0; i < dsp::SidechainUnmasker::kMaxBands; ++i) {
+        out[i] = styleUnmaskReductionDb_[i].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
+std::size_t AudioEngine::readSpectrumSamples(float *dest, std::size_t max) noexcept {
+    return spectrumBuffer_.read(dest, max);
+}
+
+std::array<std::int64_t, 3> AudioEngine::analysisCounters() const noexcept {
+    return {
+        static_cast<std::int64_t>(spectrumPublishedBlocks_.load(std::memory_order_relaxed)),
+        static_cast<std::int64_t>(spectrumComputedBlocks_.load(std::memory_order_relaxed)),
+        static_cast<std::int64_t>(reductionUpdateBlocks_.load(std::memory_order_relaxed)),
+    };
+}
+
+void AudioEngine::notifySpectrumComputed() noexcept {
+    spectrumComputedBlocks_.fetch_add(1, std::memory_order_relaxed);
+}
+
+float AudioEngine::unmaskReductionDb() const noexcept {
+    return unmaskReductionDb_.load(std::memory_order_relaxed);
+}
+
 void AudioEngine::requestFxReset() noexcept {
     // Lock-free flag consumed at the next block boundary: the audio thread resets the
     // EQ and limiter states itself, so the control thread never touches the DSP objects.
@@ -1108,12 +1303,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         // Spec 008: consume a pending FX reset at the block boundary. All DSP objects live
         // on this thread, so the reset is lock-free flag exchange only (no locks, no I/O).
         if (fxResetRequested_.exchange(false, std::memory_order_acq_rel)) {
-            for (auto &eq : trackEq_) {
-                eq.reset();
-            }
             masterLimiter_.reset();
             // Spec 009: no reverb tail survives a stop/rewind/seek/project switch.
             sendReverb_.reset();
+            signalPath_.reset();
         }
 
         // Spec 008: latch the FX parameters once per block (relaxed loads; the DSP setters
@@ -1128,7 +1321,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             params.midGainDb = eqMidGainDb_[track].load(std::memory_order_relaxed);
             params.midFreqHz = eqMidFreqHz_[track].load(std::memory_order_relaxed);
             params.highGainDb = eqHighGainDb_[track].load(std::memory_order_relaxed);
-            trackEq_[track].setParams(params);
         }
         dsp::MasterLimiterParams limiterParams{};
         limiterParams.enabled = limiterEnabled_.load(std::memory_order_relaxed);
@@ -1145,7 +1337,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         reverbParams.width = reverbWidth_.load(std::memory_order_relaxed);
         reverbParams.returnGain = reverbReturnGain_.load(std::memory_order_relaxed);
         sendReverb_.setParams(reverbParams);
-        const bool reverbActive = reverbParams.enabled;
+        const bool reverbActive = false; // unused (SignalPath handles reverb)
+        (void)reverbActive;
 
         const bool recording = recordingActive_.load(std::memory_order_acquire);
         const std::int32_t recordingTrack = recordingTrackIndex_.load(std::memory_order_relaxed);
@@ -1163,8 +1356,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         std::array<dsp::TrackBufferView, dsp::kMaxTracks> views{};
         std::array<dsp::TrackMixParams, dsp::kMaxTracks> mixParams{};
         std::array<float, dsp::kMaxTracks> peaks{};
-        dsp::Mixer mixer;
-        mixer.setMasterGain(masterGain);
+        std::array<dsp::SignalPathTrack, dsp::kMaxTracks> spTracks{};
 
         std::size_t offset = 0;
         // The audio thread announces that it reads the clip payloads. The counter and the
@@ -1265,7 +1457,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 params.muted = trackMuted_[track].load(std::memory_order_relaxed);
                 params.solo = trackSolo_[track].load(std::memory_order_relaxed);
 
-                if (trackIsAudible(params, anySolo) && params.gain > 0.0F) {
+                const bool audible = trackIsAudible(params, anySolo);
+                if (audible && params.gain > 0.0F) {
                     const auto [panLeft, panRight] = panGains(params.pan);
                     float trackPeak = peaks[track];
                     // The scratch buffer is always stereo-interleaved (mono clips were
@@ -1279,59 +1472,90 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                     peaks[track] = trackPeak;
                 }
 
-                // Spec 008: per-channel EQ before the mixer sums the track. processStereo
-                // InPlace is an instantaneous bypass while the EQ is disabled, so a track
-                // without FX keeps the previous behaviour bit-exactly.
-                trackEq_[track].processStereoInPlace(scratch.data(), chunkFrames);
+                // The global solo state is known on the audio thread, but a soloed track
+                // without an overlapping clip is absent from this block's span. Normalise
+                // solo into mute so SignalPath still silences every other track then.
+                params.muted = !audible;
+                params.solo = false;
 
-                // Spec 009: post-fader send into the reverb bus. The send is tapped after
-                // the EQ and the fader gain/pan, before the master gain (the wet return is
-                // scaled by the master gain after the reverb, like the export path). The
-                // armed recording track is skipped above, so it cannot send anything.
-                if (reverbActive && trackIsAudible(params, anySolo)) {
-                    const float send = trackReverbSend_[track].load(std::memory_order_relaxed);
-                    if (params.gain > 0.0F && send > 0.0F) {
-                        const auto [panLeft, panRight] = panGains(params.pan);
-                        const float gainLeft = params.gain * send * panLeft;
-                        const float gainRight = params.gain * send * panRight;
-                        for (std::size_t frame = 0; frame < chunkFrames; ++frame) {
-                            reverbSendBuffer_[frame * 2] += scratch[frame * 2] * gainLeft;
-                            reverbSendBuffer_[frame * 2 + 1] += scratch[frame * 2 + 1] * gainRight;
+                // Spec 014: hand the track to SignalPath (EQ, role, reverb send). The
+                // scratch buffer is always stereo-interleaved.
+                views[activeTracks] = dsp::TrackBufferView{scratch.data(), 2, chunkFrames};
+                mixParams[activeTracks] = params;
+                auto &spt = spTracks[activeTracks];
+                spt.trackIndex = track;
+                spt.data = scratch.data();
+                spt.channels = 2;
+                spt.numFrames = chunkFrames;
+                spt.mix = params;
+                spt.eq = eqParams[track];
+                spt.eqActive = eqEnabled_[track].load(std::memory_order_relaxed);
+                spt.role =
+                    static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
+                spt.reverbSend = trackReverbSend_[track].load(std::memory_order_relaxed);
+                spt.dynamicEqBandCount = 0;
+                spt.unmaskBandCount = 0;
+                spt.staticCarveBandCount = 0;
+
+                // Spec 014: apply the active style preset's bands based on track role.
+                if (spt.role == dsp::TrackRole::Vocal &&
+                    styleDynamicEqEnabled_.load(std::memory_order_relaxed)) {
+                    const std::size_t n = styleDynamicEqBandCount_.load(std::memory_order_relaxed);
+                    spt.dynamicEqBandCount = n;
+                    for (std::size_t b = 0; b < n; ++b) {
+                        spt.dynamicEqBands[b] = styleDynamicEqBands_[b];
+                    }
+                }
+                if (spt.role == dsp::TrackRole::Keys) {
+                    const std::int32_t mode = styleUnmaskMode_.load(std::memory_order_relaxed);
+                    if (mode == 1) {
+                        spt.unmaskMode = dsp::UnmaskingMode::StaticCarve;
+                        const std::size_t n =
+                            styleStaticCarveBandCount_.load(std::memory_order_relaxed);
+                        spt.staticCarveBandCount = n;
+                        for (std::size_t b = 0; b < n; ++b) {
+                            spt.staticCarveBands[b] = styleStaticCarveBands_[b];
+                        }
+                    } else if (mode == 2) {
+                        spt.unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+                        const std::size_t n = styleUnmaskBandCount_.load(std::memory_order_relaxed);
+                        spt.unmaskBandCount = n;
+                        for (std::size_t b = 0; b < n; ++b) {
+                            spt.unmaskBands[b] = styleUnmaskBands_[b];
                         }
                     }
                 }
 
-                // The scratch buffer is always stereo-interleaved (mono clips were duplicated
-                // into L/R above), so the mixer view must always declare 2 channels. A mono
-                // view over the interleaved scratch made dsp::Mixer read L/R pairs as a flat
-                // mono sample array: every mono take played back as half-rate duplicated
-                // samples (heavy crackle), while the offline mixdown stayed clean because it
-                // feeds the mixer real mono buffers.
-                views[activeTracks] = dsp::TrackBufferView{scratch.data(), 2, chunkFrames};
-                mixParams[activeTracks] = params;
                 ++activeTracks;
             }
 
-            mixer.mixBlock(std::span<const dsp::TrackBufferView>(views.data(), activeTracks),
-                           std::span<const dsp::TrackMixParams>(mixParams.data(), activeTracks),
-                           chunkOutput, chunkFrames);
+            // Spec 014: one shared signal path.
+            dsp::SmartReverbParams smartReverbParams{};
+            smartReverbParams.enabled = styleSmartReverbEnabled_.load(std::memory_order_relaxed);
+            smartReverbParams.reverb.enabled = smartReverbParams.enabled;
+            smartReverbParams.reverb.roomSize =
+                std::clamp(styleDecayTime_.load(std::memory_order_relaxed) / 4.0F, 0.0F, 1.0F);
+            smartReverbParams.reverb.damping = styleDamping_.load(std::memory_order_relaxed);
+            smartReverbParams.reverb.width = 1.0F;
+            const float wetGain = styleWetGainDb_.load(std::memory_order_relaxed);
+            smartReverbParams.reverb.returnGain =
+                std::clamp(std::pow(10.0F, wetGain / 20.0F), 0.0F, 1.5F);
+            smartReverbParams.wetHpfFreqHz = styleWetHpfFreqHz_.load(std::memory_order_relaxed);
+            smartReverbParams.wetLpfFreqHz = styleWetLpfFreqHz_.load(std::memory_order_relaxed);
+            smartReverbParams.preDelayMs = stylePreDelayMs_.load(std::memory_order_relaxed);
+            smartReverbParams.duckingEnabled = true;
+            smartReverbParams.duckThresholdDb =
+                styleDuckThresholdDb_.load(std::memory_order_relaxed);
+            smartReverbParams.duckRatio = styleDuckRatio_.load(std::memory_order_relaxed);
+            smartReverbParams.duckAttackMs = styleDuckAttackMs_.load(std::memory_order_relaxed);
+            smartReverbParams.duckReleaseMs = styleDuckReleaseMs_.load(std::memory_order_relaxed);
+            signalPath_.process(
+                std::span<const dsp::SignalPathTrack>(spTracks.data(), activeTracks), chunkOutput,
+                chunkFrames, masterGain, limiterParams, smartReverbParams,
+                styleIntensity_.load(std::memory_order_relaxed),
+                styleBypass_.load(std::memory_order_relaxed));
 
-            // Spec 009: the reverb return is 100 % wet, scaled by the master gain and added
-            // into the dry mix before the limiter, exactly like dsp::OfflineMixdown.
-            if (reverbActive) {
-                sendReverb_.processWetStereoInPlace(reverbSendBuffer_.data(), chunkFrames);
-                const float wetGain = reverbParams.returnGain * masterGain;
-                for (std::size_t sample = 0; sample < chunkFrames * 2; ++sample) {
-                    chunkOutput[sample] += reverbSendBuffer_[sample] * wetGain;
-                }
-                std::fill_n(reverbSendBuffer_.data(), chunkFrames * 2, 0.0F);
-            }
-
-            // Spec 008: the master limiter runs on the summed mix BEFORE the metronome is
-            // mixed in, so the click can never cause limiter pumping and the export path
-            // (dsp::OfflineMixdown) stays bit-identical to the live playback. The GR value
-            // of the last block is published for the master meter.
-            masterLimiter_.processStereoInPlace(chunkOutput, chunkFrames);
+            // Spec 008: GR published later.
 
             // 3. Sample-accurate metronome click, generated on the exact transport frames.
             metronome_.mixIntoStereo(chunkOutput, chunkFrames, currentPlayhead);
@@ -1391,10 +1615,21 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     // Spec 008: publish the limiter gain reduction of the last block (<= 0 dB; 0 dB
     // when the limiter is off or nothing was limited).
     if (transportActive) {
-        masterGainReductionDb_.store(masterLimiter_.lastGainReductionDb(),
+        masterGainReductionDb_.store(signalPath_.lastMasterGainReductionDb(),
                                      std::memory_order_relaxed);
+        unmaskReductionDb_.store(signalPath_.lastUnmaskReductionDb(), std::memory_order_relaxed);
+        for (std::size_t b = 0; b < dsp::DynamicBiquadEQ::kMaxBands; ++b) {
+            styleDynamicReductionDb_[b].store(signalPath_.lastDynamicBandReductionDb(b),
+                                              std::memory_order_relaxed);
+        }
+        for (std::size_t b = 0; b < dsp::SidechainUnmasker::kMaxBands; ++b) {
+            styleUnmaskReductionDb_[b].store(signalPath_.lastUnmaskBandReductionDb(b),
+                                             std::memory_order_relaxed);
+        }
+        reductionUpdateBlocks_.fetch_add(1, std::memory_order_relaxed);
     } else {
         masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
+        unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
     }
 
     // 5. Publish the per-track and master peaks for the UI meters.
@@ -1411,6 +1646,14 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     }
     masterPeakLeft_.store(peakLeft, std::memory_order_relaxed);
     masterPeakRight_.store(peakRight, std::memory_order_relaxed);
+
+    // Spec 014: publish the master output block for background spectrum analysis.
+    if (transportActive) {
+        const std::size_t written = spectrumBuffer_.write(output, totalFrames * 2);
+        if (written == totalFrames * 2) {
+            spectrumPublishedBlocks_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 
     // 6. The audio thread does not read the clip payloads any more: the control thread
     //    may free the retired ones now.

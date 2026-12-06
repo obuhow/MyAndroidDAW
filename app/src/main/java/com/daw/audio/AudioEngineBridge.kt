@@ -169,6 +169,89 @@ object AudioEngineBridge {
         returnGain: Float,
     )
 
+    /** Spec 014: role of a track in the mix (0=Vocal..6=Other). */
+    external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int)
+
+    /** Spec 014: apply an author style preset (JSON string) outside the audio callback. */
+    external fun nativeApplyStylePreset(handle: Long, presetJson: String)
+
+    /** Spec 014: published unmasking attenuation for the UI (dB, <= 0). */
+    external fun nativeGetUnmaskReductionDb(handle: Long): Float
+
+    /** Spec 014: style dynamic EQ bands for the realtime engine. */
+    external fun nativeSetStyleDynamicEq(
+        handle: Long,
+        enabled: Boolean,
+        freqs: FloatArray?,
+        qs: FloatArray?,
+        thresholds: FloatArray?,
+        ratios: FloatArray?,
+        attacks: FloatArray?,
+        releases: FloatArray?,
+        depths: FloatArray?,
+        count: Int,
+    )
+
+    /** Spec 014: style unmasking bands for the realtime engine. */
+    external fun nativeSetStyleUnmasking(
+        handle: Long,
+        mode: Int,
+        staticFreqs: FloatArray?,
+        staticGains: FloatArray?,
+        staticQs: FloatArray?,
+        staticCount: Int,
+        sideFreqs: FloatArray?,
+        sideQs: FloatArray?,
+        sideThresholds: FloatArray?,
+        sideRatios: FloatArray?,
+        sideAttacks: FloatArray?,
+        sideReleases: FloatArray?,
+        sideMaxReductions: FloatArray?,
+        sideCount: Int,
+    )
+
+    /** Spec 014: style smart reverb parameters for the realtime engine. */
+    external fun nativeSetStyleSmartReverb(
+        handle: Long,
+        enabled: Boolean,
+        wetHpfFreqHz: Float,
+        wetLpfFreqHz: Float,
+        preDelayMs: Float,
+        duckThresholdDb: Float,
+        duckRatio: Float,
+        duckAttackMs: Float,
+        duckReleaseMs: Float,
+        decayTime: Float,
+        damping: Float,
+        wetGainDb: Float,
+        dryGainDb: Float,
+    )
+
+    /** Spec 014: style intensity 0..2 (1 = preset, 0 = bypass). */
+    external fun nativeSetStyleIntensity(handle: Long, intensity: Float)
+
+    /** Spec 014: A/B bypass of the style chain (listening only, not stored in a project). */
+    external fun nativeSetStyleBypass(handle: Long, bypass: Boolean)
+
+    /** Spec 014: published per-band dynamic EQ reductions (dB, <= 0). */
+    external fun nativeGetStyleDynamicReductions(handle: Long): FloatArray?
+
+    /** Spec 014: published per-band unmasking reductions (dB, <= 0). */
+    external fun nativeGetStyleUnmaskReductions(handle: Long): FloatArray?
+
+    /** Spec 014: read captured spectrum samples (stereo interleaved) from the SPSC tap. */
+    external fun nativeReadSpectrumSamples(handle: Long, buffer: FloatArray): Int
+
+    /** Spec 014: compute LTAS spectrum (dB) from captured samples (stereo interleaved). */
+    external fun nativeComputeSpectrum(
+        handle: Long,
+        samples: FloatArray,
+        sampleRate: Int,
+    ): FloatArray?
+
+    /** Spec 014 diagnostics: published blocks, computed spectra, reduction updates. */
+    external fun nativeGetAnalysisCounters(handle: Long): LongArray?
+
     /**
      * Exact analytic magnitude response of a [com.daw.ui.studio.ChannelEqUi] configuration
      * in dB, computed by the real `dsp::ChannelEq::magnitudeDbAt` (the RBJ biquad math is
@@ -216,6 +299,7 @@ object AudioEngineBridge {
         limiterCeilingDb: Float,
         limiterReleaseMs: Float,
         reverbSends: FloatArray?,
+        trackRoles: IntArray,
         reverbEnabled: Boolean,
         reverbRoomSize: Float,
         reverbDamping: Float,
@@ -256,4 +340,14 @@ object AudioEngineBridge {
         lengthFrames: Long,
         algo: Int,
     ): FloatArray
+
+    /**
+     * Spec 014: offline vocal analysis (formants + problem zones + suggested bands).
+     * Returns a JSON document, or null when the clip cannot be analysed.
+     */
+    external fun nativeAnalyzeVoice(
+        wavPath: String,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+    ): String?
 }

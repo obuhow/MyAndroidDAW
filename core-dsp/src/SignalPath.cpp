@@ -39,6 +39,11 @@ void SignalPath::prepare(double sampleRate) {
         eq.prepare(kMaxFrames);
     }
 
+    for (auto &eq : channelEq_) {
+        eq.prepare(sampleRate);
+    }
+    channelEqHasParams_.fill(false);
+
     for (auto &buf : trackScratch_) {
         buf.assign(2 * kMaxFrames, 0.0f);
     }
@@ -70,6 +75,10 @@ void SignalPath::reset() noexcept {
     for (auto &eq : vocalEq_) {
         eq.reset();
     }
+    for (auto &eq : channelEq_) {
+        eq.reset();
+    }
+    channelEqHasParams_.fill(false);
     // The next block snaps the gates to their targets instead of fading from stale
     // state left by the previous transport run.
     trackGateGain_.fill(1.0f);
@@ -181,11 +190,25 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
 
-        // ChannelEq.
-        if (t.eqActive) {
-            ChannelEq eq;
-            eq.prepare(sampleRate_);
-            eq.setParams(t.eq);
+        // ChannelEq: state persists across blocks, bound to a stable track index.
+        std::size_t eqTrackIndex = t.trackIndex;
+        if (eqTrackIndex == static_cast<std::size_t>(-1))
+            eqTrackIndex = t.trackId;
+        if (eqTrackIndex == static_cast<std::size_t>(-1))
+            eqTrackIndex = t.trackSlot;
+        if (eqTrackIndex == static_cast<std::size_t>(-1))
+            eqTrackIndex = t.stableTrackIndex;
+        if (eqTrackIndex == static_cast<std::size_t>(-1))
+            eqTrackIndex = t.id;
+        if (eqTrackIndex == static_cast<std::size_t>(-1))
+            eqTrackIndex = i;
+        if (eqTrackIndex < kMaxTracks && t.eqActive) {
+            auto &eq = channelEq_[eqTrackIndex];
+            if (!channelEqHasParams_[eqTrackIndex] || channelEqLastParams_[eqTrackIndex] != t.eq) {
+                eq.setParams(t.eq);
+                channelEqLastParams_[eqTrackIndex] = t.eq;
+                channelEqHasParams_[eqTrackIndex] = true;
+            }
             if (ch == 1) {
                 eq.processMonoInPlace(scratch.data(), numFrames);
             } else {

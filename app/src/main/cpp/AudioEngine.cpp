@@ -884,70 +884,105 @@ void AudioEngine::applyStylePreset(const std::string &presetJson) noexcept {
 
 void AudioEngine::setStyleDynamicEq(bool enabled, const dsp::DynamicBandConfig *bands,
                                     std::size_t count) noexcept {
-    styleDynamicEqEnabled_.store(enabled, std::memory_order_relaxed);
+    currentStyleSnapshot_.dynamicEqEnabled = enabled;
+    currentStyleSnapshot_.styleDynamicEqEnabled = enabled;
     const std::size_t n = std::min(count, dsp::DynamicBiquadEQ::kMaxBands);
-    styleDynamicEqBandCount_.store(n, std::memory_order_relaxed);
+    currentStyleSnapshot_.dynamicEqBandCount = n;
+    currentStyleSnapshot_.styleDynamicEqBandCount = n;
     for (std::size_t i = 0; i < dsp::DynamicBiquadEQ::kMaxBands; ++i) {
-        styleDynamicEqBands_[i] = dsp::DynamicBandConfig{};
+        currentStyleSnapshot_.dynamicEqBands[i] = dsp::DynamicBandConfig{};
+        currentStyleSnapshot_.styleDynamicEqBands[i] = dsp::DynamicBandConfig{};
     }
     if (bands != nullptr) {
         for (std::size_t i = 0; i < n; ++i) {
-            styleDynamicEqBands_[i] = bands[i];
+            currentStyleSnapshot_.dynamicEqBands[i] = bands[i];
+            currentStyleSnapshot_.styleDynamicEqBands[i] = bands[i];
         }
     }
+    styleSnapshot_.publish(currentStyleSnapshot_);
 }
 
 void AudioEngine::setStyleUnmasking(std::int32_t mode, const dsp::StaticCarveBand *staticBands,
                                     std::size_t staticCount,
                                     const dsp::SidechainBandConfig *sideBands,
                                     std::size_t sideCount) noexcept {
-    styleUnmaskMode_.store(mode, std::memory_order_relaxed);
+    currentStyleSnapshot_.unmaskMode = mode;
+    currentStyleSnapshot_.mode = mode;
+    currentStyleSnapshot_.unmaskingMode = mode;
+    currentStyleSnapshot_.styleUnmaskMode = mode;
     std::size_t sc = std::min(staticCount, dsp::SidechainUnmasker::kMaxBands);
     const std::size_t si = std::min(sideCount, dsp::SidechainUnmasker::kMaxBands);
-    styleStaticCarveBandCount_.store(sc, std::memory_order_relaxed);
-    styleUnmaskBandCount_.store(si, std::memory_order_relaxed);
+    currentStyleSnapshot_.staticCarveBandCount = sc;
+    currentStyleSnapshot_.styleStaticCarveBandCount = sc;
+    currentStyleSnapshot_.unmaskBandCount = si;
+    currentStyleSnapshot_.styleUnmaskBandCount = si;
     for (std::size_t i = 0; i < dsp::SidechainUnmasker::kMaxBands; ++i) {
-        styleStaticCarveBands_[i] = dsp::StaticCarveBand{};
-        styleUnmaskBands_[i] = dsp::SidechainBandConfig{};
+        currentStyleSnapshot_.staticCarveBands[i] = dsp::StaticCarveBand{};
+        currentStyleSnapshot_.styleStaticCarveBands[i] = dsp::StaticCarveBand{};
+        currentStyleSnapshot_.unmaskBands[i] = dsp::SidechainBandConfig{};
+        currentStyleSnapshot_.styleUnmaskBands[i] = dsp::SidechainBandConfig{};
+        currentStyleSnapshot_.sidechainBands[i] = dsp::SidechainBandConfig{};
+        currentStyleSnapshot_.sideBands[i] = dsp::SidechainBandConfig{};
     }
     if (staticBands != nullptr) {
         for (std::size_t i = 0; i < sc; ++i) {
-            styleStaticCarveBands_[i] = staticBands[i];
+            currentStyleSnapshot_.staticCarveBands[i] = staticBands[i];
+            currentStyleSnapshot_.styleStaticCarveBands[i] = staticBands[i];
         }
     } else if (mode == static_cast<std::int32_t>(dsp::UnmaskingMode::StaticCarve) &&
                sideBands != nullptr) {
-        // Schema v4 describes both unmasking modes with the same band list. A static
-        // carve is the sidechain band's maximum reduction applied without a key.
         sc = si;
         for (std::size_t i = 0; i < si; ++i) {
-            styleStaticCarveBands_[i] = {sideBands[i].frequencyHz, sideBands[i].maxReductionDb,
-                                         sideBands[i].q, sideBands[i].isActive};
+            currentStyleSnapshot_.staticCarveBands[i] = {sideBands[i].frequencyHz,
+                                                         sideBands[i].maxReductionDb,
+                                                         sideBands[i].q, sideBands[i].isActive};
+            currentStyleSnapshot_.styleStaticCarveBands[i] =
+                currentStyleSnapshot_.staticCarveBands[i];
         }
-        styleStaticCarveBandCount_.store(sc, std::memory_order_relaxed);
+        currentStyleSnapshot_.staticCarveBandCount = sc;
+        currentStyleSnapshot_.styleStaticCarveBandCount = sc;
     }
     if (sideBands != nullptr) {
         for (std::size_t i = 0; i < si; ++i) {
-            styleUnmaskBands_[i] = sideBands[i];
+            currentStyleSnapshot_.unmaskBands[i] = sideBands[i];
+            currentStyleSnapshot_.styleUnmaskBands[i] = sideBands[i];
+            currentStyleSnapshot_.sidechainBands[i] = sideBands[i];
+            currentStyleSnapshot_.sideBands[i] = sideBands[i];
         }
     }
+    styleSnapshot_.publish(currentStyleSnapshot_);
 }
 
 void AudioEngine::setStyleSmartReverb(bool enabled, float wetHpfFreqHz, float wetLpfFreqHz,
                                       float preDelayMs, float duckThresholdDb, float duckRatio,
                                       float duckAttackMs, float duckReleaseMs, float decayTime,
                                       float damping, float wetGainDb, float dryGainDb) noexcept {
-    styleSmartReverbEnabled_.store(enabled, std::memory_order_relaxed);
-    styleWetHpfFreqHz_.store(wetHpfFreqHz, std::memory_order_relaxed);
-    styleWetLpfFreqHz_.store(wetLpfFreqHz, std::memory_order_relaxed);
-    stylePreDelayMs_.store(preDelayMs, std::memory_order_relaxed);
-    styleDuckThresholdDb_.store(duckThresholdDb, std::memory_order_relaxed);
-    styleDuckRatio_.store(duckRatio, std::memory_order_relaxed);
-    styleDuckAttackMs_.store(duckAttackMs, std::memory_order_relaxed);
-    styleDuckReleaseMs_.store(duckReleaseMs, std::memory_order_relaxed);
-    styleDecayTime_.store(decayTime, std::memory_order_relaxed);
-    styleDamping_.store(damping, std::memory_order_relaxed);
-    styleWetGainDb_.store(wetGainDb, std::memory_order_relaxed);
-    styleDryGainDb_.store(dryGainDb, std::memory_order_relaxed);
+    currentStyleSnapshot_.smartReverbEnabled = enabled;
+    currentStyleSnapshot_.reverbEnabled = enabled;
+    currentStyleSnapshot_.styleSmartReverbEnabled = enabled;
+    currentStyleSnapshot_.wetHpfFreqHz = wetHpfFreqHz;
+    currentStyleSnapshot_.styleWetHpfFreqHz = wetHpfFreqHz;
+    currentStyleSnapshot_.wetLpfFreqHz = wetLpfFreqHz;
+    currentStyleSnapshot_.styleWetLpfFreqHz = wetLpfFreqHz;
+    currentStyleSnapshot_.preDelayMs = preDelayMs;
+    currentStyleSnapshot_.stylePreDelayMs = preDelayMs;
+    currentStyleSnapshot_.duckThresholdDb = duckThresholdDb;
+    currentStyleSnapshot_.styleDuckThresholdDb = duckThresholdDb;
+    currentStyleSnapshot_.duckRatio = duckRatio;
+    currentStyleSnapshot_.styleDuckRatio = duckRatio;
+    currentStyleSnapshot_.duckAttackMs = duckAttackMs;
+    currentStyleSnapshot_.styleDuckAttackMs = duckAttackMs;
+    currentStyleSnapshot_.duckReleaseMs = duckReleaseMs;
+    currentStyleSnapshot_.styleDuckReleaseMs = duckReleaseMs;
+    currentStyleSnapshot_.decayTime = decayTime;
+    currentStyleSnapshot_.styleDecayTime = decayTime;
+    currentStyleSnapshot_.damping = damping;
+    currentStyleSnapshot_.styleDamping = damping;
+    currentStyleSnapshot_.wetGainDb = wetGainDb;
+    currentStyleSnapshot_.styleWetGainDb = wetGainDb;
+    currentStyleSnapshot_.dryGainDb = dryGainDb;
+    currentStyleSnapshot_.styleDryGainDb = dryGainDb;
+    styleSnapshot_.publish(currentStyleSnapshot_);
 }
 
 void AudioEngine::setStyleIntensity(float intensity) noexcept {
@@ -969,22 +1004,21 @@ bool AudioEngine::styleBypass() const noexcept {
 
 void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
                                       dsp::SmartReverbParams &reverb) const noexcept {
-    const bool dynamicEnabled = styleDynamicEqEnabled_.load(std::memory_order_relaxed);
-    const std::size_t dynamicCount = std::min(
-        styleDynamicEqBandCount_.load(std::memory_order_relaxed), dsp::DynamicBiquadEQ::kMaxBands);
-    const auto unmaskMode =
-        static_cast<dsp::UnmaskingMode>(styleUnmaskMode_.load(std::memory_order_relaxed));
+    const auto style = styleSnapshot_.load();
+    const bool dynamicEnabled = style.dynamicEqEnabled;
+    const std::size_t dynamicCount =
+        std::min(style.dynamicEqBandCount, dsp::DynamicBiquadEQ::kMaxBands);
+    const auto unmaskMode = static_cast<dsp::UnmaskingMode>(style.unmaskMode);
     const std::size_t staticCount =
-        std::min(styleStaticCarveBandCount_.load(std::memory_order_relaxed),
-                 dsp::SidechainUnmasker::kMaxBands);
-    const std::size_t sideCount = std::min(styleUnmaskBandCount_.load(std::memory_order_relaxed),
-                                           dsp::SidechainUnmasker::kMaxBands);
+        std::min(style.staticCarveBandCount, dsp::SidechainUnmasker::kMaxBands);
+    const std::size_t sideCount =
+        std::min(style.unmaskBandCount, dsp::SidechainUnmasker::kMaxBands);
 
     for (auto &track : tracks) {
         if (track.role == dsp::TrackRole::Vocal && dynamicEnabled) {
             track.dynamicEqBandCount = dynamicCount;
             for (std::size_t i = 0; i < dynamicCount; ++i) {
-                track.dynamicEqBands[i] = styleDynamicEqBands_[i];
+                track.dynamicEqBands[i] = style.dynamicEqBands[i];
             }
         }
         if (track.role != dsp::TrackRole::Keys && track.role != dsp::TrackRole::Synth) {
@@ -994,35 +1028,31 @@ void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
         if (unmaskMode == dsp::UnmaskingMode::StaticCarve) {
             track.staticCarveBandCount = staticCount;
             for (std::size_t i = 0; i < staticCount; ++i) {
-                track.staticCarveBands[i] = styleStaticCarveBands_[i];
+                track.staticCarveBands[i] = style.staticCarveBands[i];
             }
         } else if (unmaskMode == dsp::UnmaskingMode::SidechainDynamic) {
             track.unmaskBandCount = sideCount;
             for (std::size_t i = 0; i < sideCount; ++i) {
-                track.unmaskBands[i] = styleUnmaskBands_[i];
+                track.unmaskBands[i] = style.unmaskBands[i];
             }
         }
     }
 
-    if (styleSmartReverbEnabled_.load(std::memory_order_relaxed)) {
+    if (style.smartReverbEnabled) {
         reverb.enabled = true;
-        reverb.wetHpfFreqHz = styleWetHpfFreqHz_.load(std::memory_order_relaxed);
-        reverb.wetLpfFreqHz = styleWetLpfFreqHz_.load(std::memory_order_relaxed);
-        reverb.preDelayMs = stylePreDelayMs_.load(std::memory_order_relaxed);
-        reverb.duckThresholdDb = styleDuckThresholdDb_.load(std::memory_order_relaxed);
-        reverb.duckRatio = styleDuckRatio_.load(std::memory_order_relaxed);
-        reverb.duckAttackMs = styleDuckAttackMs_.load(std::memory_order_relaxed);
-        reverb.duckReleaseMs = styleDuckReleaseMs_.load(std::memory_order_relaxed);
+        reverb.wetHpfFreqHz = style.wetHpfFreqHz;
+        reverb.wetLpfFreqHz = style.wetLpfFreqHz;
+        reverb.preDelayMs = style.preDelayMs;
+        reverb.duckThresholdDb = style.duckThresholdDb;
+        reverb.duckRatio = style.duckRatio;
+        reverb.duckAttackMs = style.duckAttackMs;
+        reverb.duckReleaseMs = style.duckReleaseMs;
         reverb.duckingEnabled = true;
-        // The nested stereo reverb carries the style's tone: the export must map the
-        // same values as the live callback, otherwise Live and Export diverge.
         reverb.reverb.enabled = true;
-        reverb.reverb.roomSize =
-            std::clamp(styleDecayTime_.load(std::memory_order_relaxed) / 4.0F, 0.0F, 1.0F);
-        reverb.reverb.damping = styleDamping_.load(std::memory_order_relaxed);
+        reverb.reverb.roomSize = std::clamp(style.decayTime / 4.0F, 0.0F, 1.0F);
+        reverb.reverb.damping = style.damping;
         reverb.reverb.width = 1.0F;
-        reverb.reverb.returnGain = std::clamp(
-            std::pow(10.0F, styleWetGainDb_.load(std::memory_order_relaxed) / 20.0F), 0.0F, 1.5F);
+        reverb.reverb.returnGain = std::clamp(std::pow(10.0F, style.wetGainDb / 20.0F), 0.0F, 1.5F);
     }
 }
 
@@ -1364,6 +1394,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         // (and keeps the retired payload alive) or the callback sees the cleared slot pointer
         // (and never touches the freed payload).
         audioReaders_.fetch_add(1, std::memory_order_seq_cst);
+        const auto styleSnapshot = styleSnapshot_.load();
         while (offset < totalFrames) {
             const std::size_t chunkFrames = std::min(kMaxCallbackFrames, totalFrames - offset);
             float *chunkOutput = output + offset * 2;
@@ -1498,30 +1529,28 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 spt.staticCarveBandCount = 0;
 
                 // Spec 014: apply the active style preset's bands based on track role.
-                if (spt.role == dsp::TrackRole::Vocal &&
-                    styleDynamicEqEnabled_.load(std::memory_order_relaxed)) {
-                    const std::size_t n = styleDynamicEqBandCount_.load(std::memory_order_relaxed);
+                if (spt.role == dsp::TrackRole::Vocal && styleSnapshot.dynamicEqEnabled) {
+                    const std::size_t n = styleSnapshot.dynamicEqBandCount;
                     spt.dynamicEqBandCount = n;
                     for (std::size_t b = 0; b < n; ++b) {
-                        spt.dynamicEqBands[b] = styleDynamicEqBands_[b];
+                        spt.dynamicEqBands[b] = styleSnapshot.dynamicEqBands[b];
                     }
                 }
                 if (spt.role == dsp::TrackRole::Keys) {
-                    const std::int32_t mode = styleUnmaskMode_.load(std::memory_order_relaxed);
+                    const std::int32_t mode = styleSnapshot.unmaskMode;
                     if (mode == 1) {
                         spt.unmaskMode = dsp::UnmaskingMode::StaticCarve;
-                        const std::size_t n =
-                            styleStaticCarveBandCount_.load(std::memory_order_relaxed);
+                        const std::size_t n = styleSnapshot.staticCarveBandCount;
                         spt.staticCarveBandCount = n;
                         for (std::size_t b = 0; b < n; ++b) {
-                            spt.staticCarveBands[b] = styleStaticCarveBands_[b];
+                            spt.staticCarveBands[b] = styleSnapshot.staticCarveBands[b];
                         }
                     } else if (mode == 2) {
                         spt.unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
-                        const std::size_t n = styleUnmaskBandCount_.load(std::memory_order_relaxed);
+                        const std::size_t n = styleSnapshot.unmaskBandCount;
                         spt.unmaskBandCount = n;
                         for (std::size_t b = 0; b < n; ++b) {
-                            spt.unmaskBands[b] = styleUnmaskBands_[b];
+                            spt.unmaskBands[b] = styleSnapshot.unmaskBands[b];
                         }
                     }
                 }
@@ -1531,24 +1560,23 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
             // Spec 014: one shared signal path.
             dsp::SmartReverbParams smartReverbParams{};
-            smartReverbParams.enabled = styleSmartReverbEnabled_.load(std::memory_order_relaxed);
+            smartReverbParams.enabled = styleSnapshot.smartReverbEnabled;
             smartReverbParams.reverb.enabled = smartReverbParams.enabled;
             smartReverbParams.reverb.roomSize =
-                std::clamp(styleDecayTime_.load(std::memory_order_relaxed) / 4.0F, 0.0F, 1.0F);
-            smartReverbParams.reverb.damping = styleDamping_.load(std::memory_order_relaxed);
+                std::clamp(styleSnapshot.decayTime / 4.0F, 0.0F, 1.0F);
+            smartReverbParams.reverb.damping = styleSnapshot.damping;
             smartReverbParams.reverb.width = 1.0F;
-            const float wetGain = styleWetGainDb_.load(std::memory_order_relaxed);
+            const float wetGain = styleSnapshot.wetGainDb;
             smartReverbParams.reverb.returnGain =
                 std::clamp(std::pow(10.0F, wetGain / 20.0F), 0.0F, 1.5F);
-            smartReverbParams.wetHpfFreqHz = styleWetHpfFreqHz_.load(std::memory_order_relaxed);
-            smartReverbParams.wetLpfFreqHz = styleWetLpfFreqHz_.load(std::memory_order_relaxed);
-            smartReverbParams.preDelayMs = stylePreDelayMs_.load(std::memory_order_relaxed);
+            smartReverbParams.wetHpfFreqHz = styleSnapshot.wetHpfFreqHz;
+            smartReverbParams.wetLpfFreqHz = styleSnapshot.wetLpfFreqHz;
+            smartReverbParams.preDelayMs = styleSnapshot.preDelayMs;
             smartReverbParams.duckingEnabled = true;
-            smartReverbParams.duckThresholdDb =
-                styleDuckThresholdDb_.load(std::memory_order_relaxed);
-            smartReverbParams.duckRatio = styleDuckRatio_.load(std::memory_order_relaxed);
-            smartReverbParams.duckAttackMs = styleDuckAttackMs_.load(std::memory_order_relaxed);
-            smartReverbParams.duckReleaseMs = styleDuckReleaseMs_.load(std::memory_order_relaxed);
+            smartReverbParams.duckThresholdDb = styleSnapshot.duckThresholdDb;
+            smartReverbParams.duckRatio = styleSnapshot.duckRatio;
+            smartReverbParams.duckAttackMs = styleSnapshot.duckAttackMs;
+            smartReverbParams.duckReleaseMs = styleSnapshot.duckReleaseMs;
             signalPath_.process(
                 std::span<const dsp::SignalPathTrack>(spTracks.data(), activeTracks), chunkOutput,
                 chunkFrames, masterGain, limiterParams, smartReverbParams,

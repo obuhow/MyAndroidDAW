@@ -25,6 +25,7 @@
 #include "dsp/RingBuffer.h"
 #include "dsp/SignalPath.h"
 #include "dsp/StereoReverb.h"
+#include "dsp/StyleSnapshot.h"
 #include "dsp/TempoGrid.h"
 
 namespace daw {
@@ -388,30 +389,13 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> unmaskReductionDb_{0.0F};
     std::string lastStylePresetJson_;
 
-    std::atomic<bool> styleDynamicEqEnabled_{false};
-    std::array<dsp::DynamicBandConfig, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicEqBands_{};
-    std::atomic<std::size_t> styleDynamicEqBandCount_{0};
+    // Spec 014 style preset parameters are published as one atomic POD snapshot
+    // (double-buffered) instead of many loose atomics/arrays.
+    dsp::StyleSnapshot styleSnapshot_;
+    dsp::StyleSnapshotData currentStyleSnapshot_{};
 
-    std::atomic<std::int32_t> styleUnmaskMode_{0};
-    std::array<dsp::StaticCarveBand, dsp::SidechainUnmasker::kMaxBands> styleStaticCarveBands_{};
-    std::atomic<std::size_t> styleStaticCarveBandCount_{0};
-    std::array<dsp::SidechainBandConfig, dsp::SidechainUnmasker::kMaxBands> styleUnmaskBands_{};
-    std::atomic<std::size_t> styleUnmaskBandCount_{0};
-
-    std::atomic<bool> styleSmartReverbEnabled_{false};
     std::atomic<float> styleIntensity_{1.0F};
     std::atomic<bool> styleBypass_{false};
-    std::atomic<float> styleWetHpfFreqHz_{500.0F};
-    std::atomic<float> styleWetLpfFreqHz_{6000.0F};
-    std::atomic<float> stylePreDelayMs_{25.0F};
-    std::atomic<float> styleDuckThresholdDb_{-20.0F};
-    std::atomic<float> styleDuckRatio_{3.0F};
-    std::atomic<float> styleDuckAttackMs_{5.0F};
-    std::atomic<float> styleDuckReleaseMs_{150.0F};
-    std::atomic<float> styleDecayTime_{1.8F};
-    std::atomic<float> styleDamping_{0.3F};
-    std::atomic<float> styleWetGainDb_{-12.0F};
-    std::atomic<float> styleDryGainDb_{0.0F};
 
     std::array<std::atomic<float>, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
     std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};

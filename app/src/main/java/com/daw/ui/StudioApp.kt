@@ -1171,6 +1171,10 @@ fun StudioApp() {
 
     eqSheetTrackId?.let { trackId ->
         tracks.firstOrNull { it.id == trackId }?.let { eqTrack ->
+            // Peak of the same track whose post-EQ signal feeds the spectrum tap.
+            val trackPeakDb = snapshot.trackPeaks.getOrNull(trackId - 1)
+                ?.takeIf { it > 0f }
+                ?.let { 20f * log10(it) }
             ChannelEqSheet(
                 trackName = eqTrack.name,
                 eq = eqTrack.eq,
@@ -1236,6 +1240,7 @@ fun StudioApp() {
                 unmaskReductionReader = {
                     session.styleUnmaskReductions().take((appliedStylePreset?.unmaskingBands?.size ?: 0))
                 },
+                trackPeakDb = trackPeakDb,
             )
         }
     }

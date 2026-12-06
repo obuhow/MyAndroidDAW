@@ -2,6 +2,7 @@
 
 #include "dsp/DynamicBiquadEQ.h"
 #include "dsp/SidechainUnmasker.h"
+#include "dsp/StereoReverb.h"
 
 #include <array>
 #include <atomic>
@@ -76,6 +77,9 @@ struct StyleSnapshotData {
     // Intensity / bypass (style amount).
     float styleIntensity = 1.0f;
     bool styleBypass = false;
+
+    // Master stereo reverb (ordinary reverb, not the style SmartReverb).
+    ReverbParams masterReverb{};
 
     // Version index.
     std::uint64_t version = 0;

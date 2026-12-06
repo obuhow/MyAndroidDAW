@@ -502,4 +502,50 @@ object StylePresetParser {
             dryGainDb = readFloat(o, "dryGainDb", 0f, errors, "$path.dryGainDb", -60f..12f),
         )
     }
+
+    /**
+     * Applies [json] only when it parses into a valid preset. Returns a non-null
+     * error message (in the UI form "Пресет не применён: <name>. <reason>")
+     * when the preset is invalid; in that case [applier] is never called and
+     * [onSuccess] is not invoked, so the caller's state stays unchanged.
+     */
+    fun applyIfValid(
+        json: String,
+        applier: (String) -> Unit,
+        onSuccess: ((StylePreset) -> Unit)? = null,
+    ): String? {
+        val attemptedName = runCatching { JSONObject(json).optString("presetName", "") }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: "пресет"
+        val result = parse(json)
+        val preset = result.preset
+        if (preset == null) {
+            val reason = result.errors.firstOrNull() ?: "невалидный пресет"
+            return "Пресет не применён: $attemptedName. $reason"
+        }
+        applier(json)
+        onSuccess?.invoke(preset)
+        return null
+    }
+
+    /** Alias kept for callers that name the operation differently. */
+    fun applyStylePresetIfValid(
+        json: String,
+        applier: (String) -> Unit,
+        onSuccess: ((StylePreset) -> Unit)? = null,
+    ): String? = applyIfValid(json, applier, onSuccess)
+
+    /** Top-level style of application: returns error text or null on success. */
+    fun applyPreset(
+        json: String,
+        applier: (String) -> Unit,
+        onSuccess: ((StylePreset) -> Unit)? = null,
+    ): String? = applyIfValid(json, applier, onSuccess)
 }
+
+
+/** Top-level helper for applying a preset only when it is valid. */
+fun applyStylePresetIfValid(
+    json: String,
+    applier: (String) -> Unit,
+    onSuccess: ((com.daw.ui.studio.StylePreset) -> Unit)? = null,
+): String? = com.daw.ui.studio.StylePresetParser.applyIfValid(json, applier, onSuccess)

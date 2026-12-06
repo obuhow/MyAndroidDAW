@@ -469,6 +469,20 @@ fun ChannelEqSheet(
                 unmaskingMode = unmaskingMode,
             )
 
+            // Spec 014: the numeric values of the channel EQ, always visible.
+            Text(
+                text = "HPF %.0f Гц · Low %+.1f дБ · Mid %+.1f дБ @ %.0f Гц · High %+.1f дБ".format(
+                    eq.hpfFreqHz,
+                    eq.lowGainDb,
+                    eq.midGainDb,
+                    eq.midFreqHz,
+                    eq.highGainDb,
+                ),
+                style = StudioText.MonoSmall,
+                color = StudioColors.TextMuted,
+                modifier = Modifier.testTag("eq_values_summary"),
+            )
+
             // Spec 014: the formants are either measured from the recording or taken
             // from the preset; the note says which one is on screen.
             if (formantFreqs.isNotEmpty()) {
@@ -517,6 +531,19 @@ fun ChannelEqSheet(
                             color = StudioColors.StatusWarning,
                             modifier = Modifier.testTag("dynamic_eq_reduction_$index"),
                         )
+                        // Spec 014: the numeric parameters of the band.
+                        Text(
+                            text = "%.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · до %.1f дБ".format(
+                                band.frequencyHz,
+                                band.q,
+                                band.thresholdDb,
+                                band.ratio,
+                                band.depthDb,
+                            ),
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                            modifier = Modifier.testTag("dynamic_eq_band_$index"),
+                        )
                     }
                 }
             }
@@ -533,6 +560,19 @@ fun ChannelEqSheet(
                             style = StudioText.MonoLarge,
                             color = StudioColors.Solo,
                             modifier = Modifier.testTag("unmask_reduction_$index"),
+                        )
+                        // Spec 014: the numeric parameters of the band.
+                        Text(
+                            text = "%.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · до %.1f дБ".format(
+                                band.frequencyHz,
+                                band.q,
+                                band.thresholdDb,
+                                band.ratio,
+                                band.maxReductionDb,
+                            ),
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                            modifier = Modifier.testTag("unmask_band_$index"),
                         )
                     }
                 }

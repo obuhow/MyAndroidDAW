@@ -184,6 +184,77 @@ TEST_F(LiveExportParityTest, T3OverlappingClipsSumBeforeProcessing) {
     near(live(grouped.size() / 2), grouped);
 }
 
+TEST_F(LiveExportParityTest, OverlappingClipsSumBeforeDynamicEq) {
+    constexpr auto offset = rate / 2;
+    constexpr auto frames = rate + offset;
+    constexpr auto steadyBegin = rate * 3 / 4;
+    add(tone(0.1f), dsp::TrackRole::Vocal);
+    add(inputs.front(), dsp::TrackRole::Vocal);
+    specs[1].startFrame = offset;
+    for (auto &spec : specs) {
+        spec.trackIndex = 0;
+        spec.dynamicEqBandCount = 1;
+        auto &band = spec.dynamicEqBands[0];
+        band.thresholdDb = -19.0f; // Between the single and summed detector levels.
+        band.ratio = 10.0f;
+        band.attackMs = 1.0f;
+        band.depthDb = -12.0f;
+    }
+    const auto exported = offline();
+    ASSERT_EQ(exported.size(), frames * 2);
+
+    Samples sum(frames);
+    for (std::size_t i = 0; i < rate; ++i) {
+        sum[i] += inputs[0][i];
+        sum[offset + i] += inputs[1][i];
+    }
+
+    const auto second = specs[1];
+    const auto secondInput = inputs[1];
+    specs.resize(1);
+    inputs.resize(1);
+    auto independent = live(frames);
+    auto independentDry = live(frames, {}, true);
+    specs[0] = second;
+    inputs[0] = secondInput;
+    const auto secondProcessed = live(frames);
+    const auto secondDry = live(frames, {}, true);
+    for (std::size_t i = 0; i < independent.size(); ++i) {
+        independent[i] += secondProcessed[i];
+        independentDry[i] += secondDry[i];
+    }
+
+    specs[0].startFrame = 0;
+    inputs[0] = std::move(sum);
+    const auto summed = live(frames);
+    const auto summedDry = live(frames, {}, true);
+    const Samples *outputs[] = {&exported, &summed, &independent, &summedDry, &independentDry};
+    for (const auto *pcm : outputs) {
+        ASSERT_TRUE(std::all_of(pcm->begin(), pcm->end(),
+                                [](float sample) { return std::isfinite(sample); }));
+    }
+    // Below threshold the independent inserts are transparent; the summed insert must cut.
+    near(independent, independentDry);
+    near(independentDry, summedDry);
+    const auto maxDelta = [](const Samples &a, const Samples &b) {
+        float result = 0;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            result = std::max(result, std::abs(a[i] - b[i]));
+        return result;
+    };
+    const auto aRms = rms(exported, steadyBegin, rate);
+    const auto bRms = rms(summed, steadyBegin, rate);
+    const auto cRms = rms(independent, steadyBegin, rate);
+    ASSERT_GT(bRms, 0.0);
+    const auto reductionDb = db(cRms / bRms);
+    const auto ab = maxDelta(exported, summed);
+    std::cout << "Overlap RMS A=" << aRms << " B=" << bRms << " C=" << cRms
+              << "; max PCM delta A/B=" << ab << " A/C=" << maxDelta(exported, independent)
+              << " B/C=" << maxDelta(summed, independent) << "; C/B=" << reductionDb << " dB\n";
+    EXPECT_LE(ab, 2e-6f);
+    EXPECT_GE(reductionDb, 1.0);
+}
+
 TEST_F(LiveExportParityTest, T4StyleBypassMatchesLive) {
     add(tone(0.2f), dsp::TrackRole::Keys);
     specs[0].unmaskMode = dsp::UnmaskingMode::StaticCarve;

@@ -436,6 +436,9 @@ fun StudioApp() {
             // Spec 014: restore the applied style preset (dynamic EQ / unmasking / reverb).
             restoreStylePreset(file.snapshot.stylePresetName)
             session.updateStyleIntensity(file.snapshot.styleIntensity)
+            // The A/B bypass is a live-only audition switch and is not stored: a freshly
+            // opened project always starts with the style audible.
+            session.updateStyleBypass(false)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
@@ -1157,6 +1160,8 @@ fun StudioApp() {
                 },
                 styleIntensity = session.styleIntensity,
                 onStyleIntensityChange = { session.updateStyleIntensity(it) },
+                styleBypass = session.styleBypass,
+                onStyleBypassChange = { session.updateStyleBypass(it) },
                 spectrumReader = {
                     val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
                     val buf = FloatArray(8192)
@@ -1257,6 +1262,8 @@ fun StudioApp() {
                                         session.applyStylePreset(json)
                                         // A freshly applied preset starts at its authored 100%.
                                         session.updateStyleIntensity(1f)
+                                        // ... and is audible: the A/B bypass is reset.
+                                        session.updateStyleBypass(false)
                                         appliedStylePresetName = parsed.presetName
                                         appliedStylePreset = parsed
                                         persistProject()

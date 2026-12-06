@@ -963,6 +963,14 @@ float AudioEngine::styleIntensity() const noexcept {
     return styleIntensity_.load(std::memory_order_relaxed);
 }
 
+void AudioEngine::setStyleBypass(bool bypass) noexcept {
+    styleBypass_.store(bypass, std::memory_order_relaxed);
+}
+
+bool AudioEngine::styleBypass() const noexcept {
+    return styleBypass_.load(std::memory_order_relaxed);
+}
+
 void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
                                       dsp::SmartReverbParams &reverb) const noexcept {
     const bool dynamicEnabled = styleDynamicEqEnabled_.load(std::memory_order_relaxed);
@@ -1551,7 +1559,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             signalPath_.process(
                 std::span<const dsp::SignalPathTrack>(spTracks.data(), activeTracks), chunkOutput,
                 chunkFrames, masterGain, limiterParams, smartReverbParams,
-                styleIntensity_.load(std::memory_order_relaxed));
+                styleIntensity_.load(std::memory_order_relaxed),
+                styleBypass_.load(std::memory_order_relaxed));
 
             // Spec 008: GR published later.
 

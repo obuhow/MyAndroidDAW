@@ -107,6 +107,11 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Spec 014: "выраженность" 0..2 (0 = style bypass, 1 = preset, 2 = double depth).
     void setStyleIntensity(float intensity) noexcept;
     [[nodiscard]] float styleIntensity() const noexcept;
+    // Spec 014: A/B bypass of the whole style chain for listening. It is a live-only
+    // audition switch: it is not stored in the project and does not change the saved
+    // intensity. The core ramps the style amount, so the switch is click-free.
+    void setStyleBypass(bool bypass) noexcept;
+    [[nodiscard]] bool styleBypass() const noexcept;
     // Applies the currently published style to an offline render. Called on the control
     // thread only; Live and Export therefore consume the same bands and reverb mode.
     void applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
@@ -395,6 +400,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     std::atomic<bool> styleSmartReverbEnabled_{false};
     std::atomic<float> styleIntensity_{1.0F};
+    std::atomic<bool> styleBypass_{false};
     std::atomic<float> styleWetHpfFreqHz_{500.0F};
     std::atomic<float> styleWetLpfFreqHz_{6000.0F};
     std::atomic<float> stylePreDelayMs_{25.0F};

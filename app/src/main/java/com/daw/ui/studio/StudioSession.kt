@@ -712,6 +712,22 @@ class StudioSession(context: Context) {
         }
     }
 
+    /**
+     * Spec 014: A/B bypass of the whole style chain. It is a listening aid only: the
+     * state is not stored in the project, no undo step is created and the saved
+     * intensity stays untouched.
+     */
+    var styleBypass by mutableStateOf(false)
+        private set
+
+    /** Switches the style chain on/off in the realtime engine (Spec 014). */
+    fun updateStyleBypass(bypass: Boolean) {
+        styleBypass = bypass
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+        }
+    }
+
     /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
     fun applyStylePreset(presetJson: String) {
         synchronized(engineLock) {

@@ -35,19 +35,16 @@ TEST(SignalPathTest, MixesTwoTracks) {
 TEST(SignalPathTest, RoleDefaultOther) { EXPECT_EQ(static_cast<int>(dsp::TrackRole::Other), 6); }
 
 namespace {
-void runStyleChain(float intensity, float &dynamicDb, float &unmaskDb) {
-    constexpr std::size_t n = 4096;
-    std::vector<float> sine(n * 2, 0.0f);
+void configureStyleTracks(std::vector<float> &sine, std::vector<dsp::SignalPathTrack> &tracks,
+                          std::size_t n) {
+    sine.assign(n * 2, 0.0f);
     for (std::size_t i = 0; i < n; ++i) {
         const float v = std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
         sine[2 * i] = v;
         sine[2 * i + 1] = v;
     }
 
-    dsp::SignalPath sp;
-    sp.prepare(48000.0);
-
-    std::vector<dsp::SignalPathTrack> tracks(2);
+    tracks.assign(2, dsp::SignalPathTrack{});
     tracks[0].data = sine.data();
     tracks[0].channels = 2;
     tracks[0].numFrames = n;
@@ -74,12 +71,22 @@ void runStyleChain(float intensity, float &dynamicDb, float &unmaskDb) {
     tracks[1].unmaskBands[0].ratio = 3.0f;
     tracks[1].unmaskBands[0].maxReductionDb = -6.0f;
     tracks[1].unmaskBands[0].isActive = true;
+}
+
+void runStyleChain(float intensity, float &dynamicDb, float &unmaskDb, bool bypass = false) {
+    constexpr std::size_t n = 4096;
+    std::vector<float> sine;
+    std::vector<dsp::SignalPathTrack> tracks;
+    configureStyleTracks(sine, tracks, n);
+
+    dsp::SignalPath sp;
+    sp.prepare(48000.0);
 
     std::vector<float> out(n * 2, 0.0f);
     dsp::MasterLimiterParams lp{};
     dsp::SmartReverbParams rp{};
     rp.enabled = false;
-    sp.process(tracks, out.data(), n, 1.0f, lp, rp, intensity);
+    sp.process(tracks, out.data(), n, 1.0f, lp, rp, intensity, bypass);
     dynamicDb = sp.lastDynamicBandReductionDb(0);
     unmaskDb = sp.lastUnmaskReductionDb();
 }
@@ -105,6 +112,154 @@ TEST(SignalPathTest, StyleIntensityScalesPresetCuts) {
     EXPECT_LT(unm100, -1.0f);
     EXPECT_LT(dyn200, dyn100 - 1.0f);
     EXPECT_LT(unm200, unm100 - 1.0f);
+}
+
+// Spec 014: the A/B bypass silences the whole style chain (Dynamic EQ, unmasking,
+// SmartReverb) in one tap. It is a listening aid only: the saved intensity is not
+// touched by the core, the bypass just targets a style amount of 0.
+TEST(SignalPathTest, StyleBypassDisablesPresetCuts) {
+    float dyn = 0.0f;
+    float unm = 0.0f;
+
+    runStyleChain(1.0f, dyn, unm, true);
+
+    EXPECT_FLOAT_EQ(dyn, 0.0f);
+    EXPECT_FLOAT_EQ(unm, 0.0f);
+}
+
+// The bypass is smoothed (one-pole 10 ms) so switching it cannot step the signal:
+// the style amount approaches the target instead of jumping to it.
+TEST(SignalPathTest, StyleBypassRampsInsteadOfStepping) {
+    constexpr std::size_t n = 256;
+    std::vector<float> sine;
+    std::vector<dsp::SignalPathTrack> tracks;
+    configureStyleTracks(sine, tracks, n);
+
+    dsp::SignalPath sp;
+    sp.prepare(48000.0);
+
+    std::vector<float> out(n * 2, 0.0f);
+    dsp::MasterLimiterParams lp{};
+    dsp::SmartReverbParams rp{};
+    rp.enabled = false;
+
+    sp.process(tracks, out.data(), n, 1.0f, lp, rp, 1.0f, false);
+    EXPECT_FLOAT_EQ(sp.styleAmount(), 1.0f);
+
+    sp.process(tracks, out.data(), n, 1.0f, lp, rp, 1.0f, true);
+    EXPECT_GT(sp.styleAmount(), 0.0f);
+    EXPECT_LT(sp.styleAmount(), 1.0f);
+
+    // The ramp converges to a full bypass.
+    for (int i = 0; i < 20; ++i) {
+        sp.process(tracks, out.data(), n, 1.0f, lp, rp, 1.0f, true);
+    }
+    EXPECT_FLOAT_EQ(sp.styleAmount(), 0.0f);
+}
+
+// The bypass belongs to the style chain only: the user's Channel EQ keeps working.
+TEST(SignalPathTest, StyleBypassKeepsChannelEq) {
+    constexpr std::size_t n = 512;
+    std::vector<float> sine(n * 2, 0.0f);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float v = std::sin(2.0f * 3.14159265f * 1000.0f * static_cast<float>(i) / 48000.0f);
+        sine[2 * i] = v;
+        sine[2 * i + 1] = v;
+    }
+
+    std::vector<dsp::SignalPathTrack> tracks(1);
+    tracks[0].data = sine.data();
+    tracks[0].channels = 2;
+    tracks[0].numFrames = n;
+    tracks[0].mix.gain = 1.0f;
+    tracks[0].eqActive = true;
+    tracks[0].eq.enabled = true;
+    tracks[0].eq.midGainDb = -6.0f;
+    tracks[0].eq.midFreqHz = 1000.0f;
+
+    std::vector<float> outA(n * 2, 0.0f);
+    std::vector<float> outB(n * 2, 0.0f);
+    dsp::MasterLimiterParams lp{};
+    dsp::SmartReverbParams rp{};
+    rp.enabled = false;
+
+    dsp::SignalPath spA;
+    spA.prepare(48000.0);
+    spA.process(tracks, outA.data(), n, 1.0f, lp, rp, 1.0f, false);
+
+    dsp::SignalPath spB;
+    spB.prepare(48000.0);
+    spB.process(tracks, outB.data(), n, 1.0f, lp, rp, 1.0f, true);
+
+    bool equal = true;
+    for (std::size_t i = 0; i < outA.size(); ++i) {
+        if (std::abs(outA[i] - outB[i]) > 1e-6f) {
+            equal = false;
+            break;
+        }
+    }
+    EXPECT_TRUE(equal);
+}
+
+// The SmartReverb belongs to the style: the A/B bypass fades its wet to silence,
+// while the plain master stereo reverb (Spec 009) keeps its level.
+TEST(SignalPathTest, StyleBypassSilencesSmartReverbOnly) {
+    constexpr std::size_t n = 4096;
+    std::vector<float> impulse(n * 2, 0.0f);
+    impulse[0] = 1.0f;
+    impulse[1] = 1.0f;
+
+    std::vector<dsp::SignalPathTrack> tracks(1);
+    tracks[0].data = impulse.data();
+    tracks[0].channels = 2;
+    tracks[0].numFrames = n;
+    tracks[0].mix.gain = 1.0f;
+    tracks[0].reverbSend = 1.0f;
+
+    dsp::MasterLimiterParams lp{};
+    dsp::SmartReverbParams smart{};
+    smart.enabled = true;
+    smart.reverb.enabled = true;
+    smart.reverb.roomSize = 0.5f;
+    smart.reverb.returnGain = 0.5f;
+
+    std::vector<float> outWet(n * 2, 0.0f);
+    std::vector<float> outBypass(n * 2, 0.0f);
+
+    dsp::SignalPath wet;
+    wet.prepare(48000.0);
+    wet.process(tracks, outWet.data(), n, 1.0f, lp, smart, 1.0f, false);
+
+    dsp::SignalPath bypass;
+    bypass.prepare(48000.0);
+    bypass.process(tracks, outBypass.data(), n, 1.0f, lp, smart, 1.0f, true);
+
+    float wetTail = 0.0f;
+    float bypassTail = 0.0f;
+    for (std::size_t i = 1000 * 2; i < outWet.size(); ++i) {
+        wetTail += std::abs(outWet[i]);
+        bypassTail += std::abs(outBypass[i]);
+    }
+    EXPECT_GT(wetTail, 1e-4f);
+    EXPECT_LT(bypassTail, wetTail * 0.05f);
+
+    // The master stereo reverb is not a style module: the bypass keeps it audible.
+    dsp::SmartReverbParams stereo{};
+    stereo.enabled = false;
+    stereo.reverb.enabled = true;
+    stereo.reverb.roomSize = 0.5f;
+    stereo.reverb.returnGain = 0.5f;
+
+    std::vector<float> outMaster(n * 2, 0.0f);
+    dsp::SignalPath master;
+    master.prepare(48000.0);
+    master.process(tracks, outMaster.data(), n, 1.0f, lp, stereo, 1.0f, true);
+
+    float masterTail = 0.0f;
+    for (std::size_t i = 1000 * 2; i < outMaster.size(); ++i) {
+        masterTail += std::abs(outMaster[i]);
+    }
+    EXPECT_GT(masterTail, 1e-4f);
 }
 
 TEST(SignalPathTest, StereoReverbRespondsToImpulse) {

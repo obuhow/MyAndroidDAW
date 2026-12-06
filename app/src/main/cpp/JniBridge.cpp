@@ -785,6 +785,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleBypass(
+    JNIEnv *, jobject, jlong handle, jboolean bypass) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setStyleBypass(bypass == JNI_TRUE);
+    }
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetStyleDynamicReductions(JNIEnv *env, jobject,
                                                                      jlong handle) {

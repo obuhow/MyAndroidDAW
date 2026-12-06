@@ -71,10 +71,16 @@ class SignalPath {
     // Обработка одного блока. [tracks] — входные дорожки, [outStereo] — выход
     // (2 * numFrames float, interleaved). Параметры мастер-шины передаются
     // снимком. [styleIntensity] (0..2) масштабирует глубину всех вырезов стиля
-    // (Dynamic EQ, Static Carve, Sidechain unmasking); 0 — полный bypass стиля.
+    // (Dynamic EQ, Static Carve, Sidechain unmasking, SmartReverb); 0 — полный
+    // bypass стиля. [styleBypass] — мгновенный A/B-bypass для прослушивания:
+    // эквивалентен intensity 0, но не меняет сохранённую «выраженность».
     void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
                  float masterGain, const MasterLimiterParams &limiterParams,
-                 const SmartReverbParams &reverbParams, float styleIntensity = 1.0f) noexcept;
+                 const SmartReverbParams &reverbParams, float styleIntensity = 1.0f,
+                 bool styleBypass = false) noexcept;
+
+    // Текущая сглаженная «выраженность» стиля (диагностика и тесты).
+    [[nodiscard]] float styleAmount() const noexcept { return styleAmount_; }
 
     [[nodiscard]] float lastMasterGainReductionDb() const noexcept {
         return lastMasterGainReductionDb_;
@@ -108,6 +114,15 @@ class SignalPath {
     std::array<bool, kMaxTracks> trackGatePresent_{};
     float gateRampStep_ = 1.0f;
     bool gatePrimed_ = false;
+
+    // Spec 014: style amount (0 = bypass, 1 = preset, 2 = double depth). It is smoothed
+    // with a one-pole 10 ms so an A/B switch or an intensity jump cannot step the cuts.
+    float styleAmount_ = 1.0f;
+    bool styleAmountPrimed_ = false;
+    // SmartReverb wet is additionally ramped per sample; a block-rate step on the wet
+    // return is audible even when the EQ cuts are already smooth.
+    float reverbStyleGain_ = 1.0f;
+    float reverbRampCoeff_ = 1.0f;
 
     float lastMasterGainReductionDb_ = 0.0f;
     float lastUnmaskReductionDb_ = 0.0f;

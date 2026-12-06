@@ -53,6 +53,12 @@ void SignalPath::prepare(double sampleRate) {
     trackGatePresent_.fill(false);
     gatePrimed_ = false;
 
+    // One-pole coefficient for the per-sample SmartReverb wet ramp (10 ms).
+    reverbRampCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.010 * safeRate)));
+    reverbStyleGain_ = 1.0f;
+    styleAmount_ = 1.0f;
+    styleAmountPrimed_ = false;
+
     prepared_ = true;
 }
 
@@ -69,12 +75,15 @@ void SignalPath::reset() noexcept {
     trackGateGain_.fill(1.0f);
     trackGatePresent_.fill(false);
     gatePrimed_ = false;
+    reverbStyleGain_ = 1.0f;
+    styleAmountPrimed_ = false;
 }
 
 void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outStereo,
                          std::size_t numFrames, float masterGain,
                          const MasterLimiterParams &limiterParams,
-                         const SmartReverbParams &reverbParams, float styleIntensity) noexcept {
+                         const SmartReverbParams &reverbParams, float styleIntensity,
+                         bool styleBypass) noexcept {
     if (outStereo == nullptr || numFrames == 0) {
         return;
     }
@@ -87,10 +96,27 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 
     const std::size_t nTracks = tracks.size();
     const std::size_t n = std::min(nTracks, kMaxTracks);
-    // Style intensity is a block-rate control: it scales every preset cut and is applied
-    // here, at the block boundary, without touching the detector/envelope state.
-    const float intensity =
+    // Style amount is a block-rate control: it scales every preset cut and is applied
+    // here, at the block boundary, without touching the detector/envelope state. A/B
+    // bypass simply targets 0; both paths are smoothed with a one-pole 10 ms so a
+    // switch never steps the signal. The first block after prepare/reset snaps to the
+    // target (the same block-exact behaviour as the intensity scaling before).
+    const float clampedIntensity =
         std::isfinite(styleIntensity) ? std::clamp(styleIntensity, 0.0f, 2.0f) : 1.0f;
+    const float styleTarget = styleBypass ? 0.0f : clampedIntensity;
+    if (!styleAmountPrimed_) {
+        styleAmount_ = styleTarget;
+        styleAmountPrimed_ = true;
+    } else {
+        const double safeRate = sampleRate_ > 0.0 ? sampleRate_ : 48000.0;
+        const float blockSeconds = static_cast<float>(static_cast<double>(numFrames) / safeRate);
+        const float coeff = 1.0f - std::exp(-blockSeconds / 0.010f);
+        styleAmount_ += (styleTarget - styleAmount_) * std::clamp(coeff, 0.0f, 1.0f);
+        if (std::abs(styleTarget - styleAmount_) < 1.0e-4f) {
+            styleAmount_ = styleTarget;
+        }
+    }
+    const float intensity = styleAmount_;
 
     std::fill(vocalKey_.begin(), vocalKey_.begin() + 2 * numFrames, 0.0f);
     lastUnmaskReductionDb_ = 0.0f;
@@ -300,10 +326,15 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     }
     lastUnmaskReductionDb_ = unmaskReduction;
 
-    // Reverb mode.
+    // Reverb mode. The SmartReverb belongs to the style preset; the plain stereo
+    // reverb is the master FX of Spec 009 and stays audible when the style is
+    // bypassed. Only the style bus follows the style amount.
     const bool smartMode = reverbParams.enabled;
     const bool stereoMode = (!smartMode) && reverbParams.reverb.enabled;
     const bool reverbActive = smartMode || stereoMode;
+    // The wet target follows the smoothed style amount, so the A/B switch and the
+    // intensity slider fade the style reverb instead of stepping it.
+    const float styleWetTarget = std::clamp(intensity, 0.0f, 1.0f);
 
     std::fill(sendBuffer_.begin(), sendBuffer_.begin() + 2 * numFrames, 0.0f);
     bool anySend = false;
@@ -364,8 +395,31 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 
     // Reverb return.
     if (reverbBusActive) {
-        for (std::size_t i = 0; i < 2 * numFrames; ++i) {
-            outStereo[i] += sendBuffer_[i] * masterGain;
+        if (smartMode) {
+            // The style wet fades with a one-pole (10 ms) so the A/B switch and the
+            // intensity slider never step the reverb return.
+            float gain = reverbStyleGain_;
+            const float coeff = reverbRampCoeff_;
+            for (std::size_t i = 0; i < 2 * numFrames; ++i) {
+                gain += (styleWetTarget - gain) * coeff;
+                outStereo[i] += sendBuffer_[i] * masterGain * gain;
+            }
+            reverbStyleGain_ = gain;
+        } else {
+            for (std::size_t i = 0; i < 2 * numFrames; ++i) {
+                outStereo[i] += sendBuffer_[i] * masterGain;
+            }
+        }
+    } else if (smartMode) {
+        // No send this block: keep the ramp state current so the next wet block does
+        // not start from a stale level.
+        const double frames = static_cast<double>(2 * numFrames);
+        const double decay =
+            std::exp(-frames / (0.010 * (sampleRate_ > 0.0 ? sampleRate_ : 48000.0)));
+        reverbStyleGain_ =
+            styleWetTarget + (reverbStyleGain_ - styleWetTarget) * static_cast<float>(decay);
+        if (std::abs(styleWetTarget - reverbStyleGain_) < 1.0e-4f) {
+            reverbStyleGain_ = styleWetTarget;
         }
     }
 

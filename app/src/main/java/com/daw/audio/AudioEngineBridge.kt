@@ -230,6 +230,9 @@ object AudioEngineBridge {
     /** Spec 014: style intensity 0..2 (1 = preset, 0 = bypass). */
     external fun nativeSetStyleIntensity(handle: Long, intensity: Float)
 
+    /** Spec 014: A/B bypass of the style chain (listening only, not stored in a project). */
+    external fun nativeSetStyleBypass(handle: Long, bypass: Boolean)
+
     /** Spec 014: published per-band dynamic EQ reductions (dB, <= 0). */
     external fun nativeGetStyleDynamicReductions(handle: Long): FloatArray?
 

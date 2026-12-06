@@ -296,6 +296,9 @@ fun ChannelEqSheet(
     /** Spec 014: style intensity 0..2 (1 = preset as authored, 0 = bypass). */
     styleIntensity: Float = 1f,
     onStyleIntensityChange: ((Float) -> Unit)? = null,
+    /** Spec 014: A/B bypass of the style chain (listening only). */
+    styleBypass: Boolean = false,
+    onStyleBypassChange: ((Boolean) -> Unit)? = null,
     spectrumReader: (suspend () -> List<Float>)? = null,
     dynamicReductionReader: (suspend () -> List<Float>)? = null,
     unmaskReductionReader: (suspend () -> List<Float>)? = null,
@@ -423,6 +426,31 @@ fun ChannelEqSheet(
                         onDragEnd = onEditEnd,
                         testTag = "style_intensity_slider",
                     )
+                }
+                // Spec 014: A/B bypass of the whole style chain. Listening aid only:
+                // the saved intensity is untouched and no undo step is created.
+                if (onStyleBypassChange != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FxToggle(
+                            label = if (styleBypass) "A/B: стиль выкл" else "A/B: стиль вкл",
+                            checked = styleBypass,
+                            testTag = "eq_bypass_toggle",
+                            onCheckedChange = { onStyleBypassChange(!styleBypass) },
+                        )
+                        Text(
+                            text = if (styleBypass) {
+                                "Стиль приглушён, остальная цепочка работает"
+                            } else {
+                                "Нажми для сравнения со стилем"
+                            },
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                        )
+                    }
                 }
             }
 

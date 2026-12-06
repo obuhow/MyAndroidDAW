@@ -294,6 +294,9 @@ fun ChannelEqSheet(
     /** Spec 014: true when [formantFreqs] were measured from the recording. */
     formantsMeasured: Boolean = false,
     transportActive: Boolean = false,
+    transportPlayheadFrames: Long = 0L,
+    sampleRate: Int = 48000,
+    spectrumFrameStampReader: (suspend () -> Long)? = null,
     /** Monotonic engine counter: advances every time reductions are republished. */
     reductionUpdateBlocks: Long = 0L,
     stylePresetName: String? = null,
@@ -317,6 +320,7 @@ fun ChannelEqSheet(
     // Spec 014: the full-screen graph mode (the sheet stays open underneath).
     var fullscreen by remember { mutableStateOf(false) }
     var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
+    var lastSpectrumFrameStamp by remember { mutableStateOf(0L) }
     var liveDynamicReductions by remember { mutableStateOf(dynamicEqReductions) }
     var liveUnmaskReductions by remember { mutableStateOf(unmaskReductions) }
     // Spec 014: true when the reduction publication counter has not advanced for >1 s
@@ -329,14 +333,25 @@ fun ChannelEqSheet(
         curveDb = runCatching { sampleCurve(eq) }.getOrNull()
     }
 
-    LaunchedEffect(spectrumEnabled, transportActive, spectrumReader) {
+    LaunchedEffect(spectrumEnabled, transportActive, spectrumReader, spectrumFrameStampReader) {
         while (isActive && spectrumEnabled) {
             if (transportActive && spectrumReader != null) {
-                spectrumPoints = spectrumReader()
-            } else if (transportActive) {
-                spectrumPoints = emptyList()
+                val stamp = spectrumFrameStampReader?.invoke() ?: 0L
+                val sr = if (sampleRate > 0) sampleRate else 48000
+                val ageMs = if (stamp > 0L && transportPlayheadFrames >= stamp) {
+                    (transportPlayheadFrames - stamp) * 1000.0 / sr.toDouble()
+                } else 0.0
+                val fresh = stamp <= 0L || ageMs <= 200.0
+                val newer = stamp <= 0L || stamp >= lastSpectrumFrameStamp
+                if (fresh && newer) {
+                    spectrumPoints = spectrumReader()
+                    if (stamp > 0L) lastSpectrumFrameStamp = stamp
+                } else {
+                    spectrumPoints = emptyList()
+                }
             } else {
                 spectrumPoints = emptyList()
+                lastSpectrumFrameStamp = 0L
             }
             delay(34)
         }

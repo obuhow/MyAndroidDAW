@@ -252,6 +252,21 @@ object AudioEngineBridge {
     /** Spec 014 diagnostics: published blocks, computed spectra, reduction updates. */
     external fun nativeGetAnalysisCounters(handle: Long): LongArray?
 
+    /** Spec 014 T4: selected track index for spectrum tap (-1 disables analysis). */
+    external fun nativeSetSpectrumTrackIndex(handle: Long, trackIndex: Int)
+
+    external fun nativeSetAnalysisTrackIndex(handle: Long, trackIndex: Int)
+
+    /** Spec 014 T4: engine frame stamp of the latest spectrum block. */
+    external fun nativeGetSpectrumFrameStamp(handle: Long): Long
+
+    external fun nativeGetSpectrumFrameNumber(handle: Long): Long
+
+    /** Spec 014 T4: number of spectrum blocks dropped due to queue overflow. */
+    external fun nativeGetSpectrumDropCount(handle: Long): Long
+
+    external fun nativeResetSpectrumBuffer(handle: Long)
+
     /**
      * Exact analytic magnitude response of a [com.daw.ui.studio.ChannelEqUi] configuration
      * in dB, computed by the real `dsp::ChannelEq::magnitudeDbAt` (the RBJ biquad math is

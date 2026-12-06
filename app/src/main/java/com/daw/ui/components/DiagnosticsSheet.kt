@@ -158,6 +158,7 @@ fun DiagnosticsSheet(
             TelemetryRow("Spectrum blocks", snapshot.spectrumPublishedBlocks.toString())
             TelemetryRow("Spectra computed", snapshot.spectrumComputedBlocks.toString())
             TelemetryRow("Reduction updates", snapshot.reductionUpdateBlocks.toString())
+            TelemetryRow("Spectrum drops", snapshot.spectrumDroppedBlocks.toString())
 
             SectionTitle("Oboe telemetry")
             TelemetryRow("API", telemetry["API"] ?: "n/a")

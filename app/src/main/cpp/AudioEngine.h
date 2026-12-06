@@ -121,6 +121,11 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>
     styleUnmaskReductions() const noexcept;
     [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
+    void setSpectrumTrackIndex(std::int32_t trackIndex) noexcept;
+    void setAnalysisTrackIndex(std::int32_t trackIndex) noexcept;
+    [[nodiscard]] std::int64_t spectrumFrameStamp() const noexcept;
+    [[nodiscard]] std::uint64_t spectrumDropCount() const noexcept;
+    void requestSpectrumReset() noexcept;
     // Spec 014 diagnostics: [0] spectrum blocks published by the callback,
     // [1] spectra computed on the analysis thread, [2] reduction updates published.
     [[nodiscard]] std::array<std::int64_t, 3> analysisCounters() const noexcept;
@@ -417,6 +422,11 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
 
     dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};
+    std::atomic<std::int32_t> analysisTrackIndex_{-1};
+    std::atomic<std::int64_t> spectrumFrameStamp_{0};
+    std::atomic<std::uint64_t> spectrumDroppedBlocks_{0};
+    std::atomic<bool> spectrumResetRequested_{false};
+    std::array<float, kMaxCallbackFrames * 2> analysisTrackBuffer_{};
     std::atomic<std::uint64_t> spectrumPublishedBlocks_{0};
     std::atomic<std::uint64_t> spectrumComputedBlocks_{0};
     std::atomic<std::uint64_t> reductionUpdateBlocks_{0};

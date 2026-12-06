@@ -40,6 +40,7 @@ struct SignalPathTrack {
     bool eqActive = false;
 
     TrackRole role = TrackRole::Other;
+    std::int32_t sourceTrackIndex = -1;
     float reverbSend = 0.0f;
 
     // DynamicBiquadEQ (insert, только vocals).
@@ -67,6 +68,12 @@ class SignalPath {
 
     void prepare(double sampleRate);
     void reset() noexcept;
+
+    void setTapBuffer(float *buffer, std::size_t trackIndex) noexcept {
+        tapBuffer_ = buffer;
+        tapTrackIndex_ = trackIndex;
+    }
+    [[nodiscard]] std::size_t tappedFrames() const noexcept { return tapFrames_; }
 
     // Обработка одного блока. [tracks] — входные дорожки, [outStereo] — выход
     // (2 * numFrames float, interleaved). Параметры мастер-шины передаются
@@ -103,6 +110,9 @@ class SignalPath {
     static constexpr std::size_t kMaxFrames = 4096;
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
     std::vector<float> sendBuffer_;
+    float *tapBuffer_ = nullptr;
+    std::size_t tapTrackIndex_ = static_cast<std::size_t>(-1);
+    std::size_t tapFrames_ = 0;
     std::vector<float> vocalKey_;
 
     std::array<TrackBufferView, kMaxTracks> views_{};

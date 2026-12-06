@@ -257,6 +257,7 @@ class StudioSession(context: Context) {
                 spectrumPublishedBlocks = analysis?.getOrElse(0) { 0L } ?: 0L,
                 spectrumComputedBlocks = analysis?.getOrElse(1) { 0L } ?: 0L,
                 reductionUpdateBlocks = analysis?.getOrElse(2) { 0L } ?: 0L,
+                spectrumDroppedBlocks = spectrumDropCount(),
             )
         }
         snapshot = next
@@ -831,6 +832,42 @@ class StudioSession(context: Context) {
     fun readSpectrumSamples(buffer: FloatArray): Int {
         synchronized(engineLock) {
             return AudioEngineBridge.nativeReadSpectrumSamples(engineHandle, buffer)
+        }
+    }
+
+    fun setSpectrumTrackIndex(trackIndex: Int) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetSpectrumTrackIndex(engineHandle, trackIndex)
+        }
+    }
+
+    fun setAnalysisTrackIndex(trackIndex: Int) {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetAnalysisTrackIndex(engineHandle, trackIndex)
+        }
+    }
+
+    fun spectrumFrameStamp(): Long {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeGetSpectrumFrameStamp(engineHandle)
+        }
+    }
+
+    fun spectrumFrameNumber(): Long {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeGetSpectrumFrameNumber(engineHandle)
+        }
+    }
+
+    fun spectrumDropCount(): Long {
+        synchronized(engineLock) {
+            return AudioEngineBridge.nativeGetSpectrumDropCount(engineHandle)
+        }
+    }
+
+    fun resetSpectrumBuffer() {
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeResetSpectrumBuffer(engineHandle)
         }
     }
 

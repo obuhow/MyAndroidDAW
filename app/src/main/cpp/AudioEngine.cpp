@@ -522,6 +522,10 @@ void AudioEngine::stopTransportLocked() {
     // Spec 008: the GR meter reads 0 dB while the transport is stopped.
     masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
     requestFxReset();
+    // Spec 014 T4: clear the spectrum buffer once the stream is stopped.
+    spectrumBuffer_.reset();
+    spectrumFrameStamp_.store(0, std::memory_order_relaxed);
+    spectrumResetRequested_.store(false, std::memory_order_relaxed);
 }
 
 void AudioEngine::rewindTransportLocked() {
@@ -530,6 +534,8 @@ void AudioEngine::rewindTransportLocked() {
     metronome_.reset();
     // Spec 008: drop the EQ/limiter tails on the next audio block.
     requestFxReset();
+    // Spec 014 T4: clear stale spectrum data on rewind.
+    requestSpectrumReset();
 }
 
 bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
@@ -1052,6 +1058,30 @@ std::size_t AudioEngine::readSpectrumSamples(float *dest, std::size_t max) noexc
     return spectrumBuffer_.read(dest, max);
 }
 
+void AudioEngine::setSpectrumTrackIndex(std::int32_t trackIndex) noexcept {
+    const std::int32_t previous =
+        analysisTrackIndex_.exchange(trackIndex, std::memory_order_relaxed);
+    if (previous != trackIndex) {
+        requestSpectrumReset();
+    }
+}
+
+void AudioEngine::setAnalysisTrackIndex(std::int32_t trackIndex) noexcept {
+    setSpectrumTrackIndex(trackIndex);
+}
+
+std::int64_t AudioEngine::spectrumFrameStamp() const noexcept {
+    return spectrumFrameStamp_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t AudioEngine::spectrumDropCount() const noexcept {
+    return spectrumDroppedBlocks_.load(std::memory_order_relaxed);
+}
+
+void AudioEngine::requestSpectrumReset() noexcept {
+    spectrumResetRequested_.store(true, std::memory_order_relaxed);
+}
+
 std::array<std::int64_t, 3> AudioEngine::analysisCounters() const noexcept {
     return {
         static_cast<std::int64_t>(spectrumPublishedBlocks_.load(std::memory_order_relaxed)),
@@ -1315,6 +1345,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             sendReverb_.reset();
             signalPath_.reset();
         }
+        if (spectrumResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+            spectrumBuffer_.reset();
+            spectrumFrameStamp_.store(0, std::memory_order_relaxed);
+        }
 
         // Spec 008: latch the FX parameters once per block (relaxed loads; the DSP setters
         // recompute coefficients only when a value actually changed).
@@ -1367,6 +1401,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         std::array<dsp::SignalPathTrack, dsp::kMaxTracks> spTracks{};
 
         std::size_t offset = 0;
+        const std::int32_t selectedAnalysisTrack =
+            analysisTrackIndex_.load(std::memory_order_relaxed);
+        signalPath_.setTapBuffer(
+            selectedAnalysisTrack >= 0 ? analysisTrackBuffer_.data() : nullptr,
+            static_cast<std::size_t>(selectedAnalysisTrack >= 0 ? selectedAnalysisTrack : -1));
+
         // The audio thread announces that it reads the clip payloads. The counter and the
         // payload pointers use seq_cst, so the control thread either sees a running callback
         // (and keeps the retired payload alive) or the callback sees the cleared slot pointer
@@ -1494,6 +1534,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 spt.data = scratch.data();
                 spt.channels = 2;
                 spt.numFrames = chunkFrames;
+                spt.sourceTrackIndex = static_cast<std::int32_t>(track);
                 spt.mix = params;
                 spt.eq = eqParams[track];
                 spt.eqActive = eqEnabled_[track].load(std::memory_order_relaxed);
@@ -1561,6 +1602,22 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 chunkFrames, masterGain, limiterParams, smartReverbParams,
                 styleIntensity_.load(std::memory_order_relaxed),
                 styleBypass_.load(std::memory_order_relaxed));
+
+            // Spec 014 T4: publish the selected track's post-EQ signal for spectrum analysis.
+            if (transportActive && selectedAnalysisTrack >= 0 &&
+                signalPath_.tappedFrames() == chunkFrames) {
+                const std::size_t sampleCount = chunkFrames * 2;
+                std::size_t dropped = 0;
+                const std::size_t written = spectrumBuffer_.writeOverwrite(
+                    analysisTrackBuffer_.data(), sampleCount, dropped);
+                if (dropped > 0) {
+                    spectrumDroppedBlocks_.fetch_add(1, std::memory_order_relaxed);
+                }
+                spectrumFrameStamp_.store(currentPlayhead, std::memory_order_relaxed);
+                if (written == sampleCount) {
+                    spectrumPublishedBlocks_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
 
             // Spec 008: GR published later.
 
@@ -1654,13 +1711,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     masterPeakLeft_.store(peakLeft, std::memory_order_relaxed);
     masterPeakRight_.store(peakRight, std::memory_order_relaxed);
 
-    // Spec 014: publish the master output block for background spectrum analysis.
-    if (transportActive) {
-        const std::size_t written = spectrumBuffer_.write(output, totalFrames * 2);
-        if (written == totalFrames * 2) {
-            spectrumPublishedBlocks_.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    // Spec 014 T4: spectrum now taps the selected track, not the master mix.
+    (void)transportActive;
 
     // 6. The audio thread does not read the clip payloads any more: the control thread
     //    may free the retired ones now.

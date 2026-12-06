@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 TEST(SignalPathTest, MixesTwoTracks) {
@@ -445,6 +447,277 @@ TEST(SignalPathTest, ChunkedProcessingSustainsReductionsAcrossBlocks) {
 
     EXPECT_LT(minDynamic, -1.0f);
     EXPECT_LT(minUnmask, -1.0f);
+}
+
+namespace {
+
+constexpr double kTestPi = 3.14159265358979323846;
+constexpr double kTestSr = 48000.0;
+
+// Continuous sine across block boundaries: a per-block generator would restart the
+// phase and look like a discontinuity to the measurement.
+void fillContinuousSine(std::vector<float> &buffer, double freqHz, double dbfs) {
+    const double amp = std::pow(10.0, dbfs / 20.0);
+    const std::size_t frames = buffer.size() / 2;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const float s = static_cast<float>(
+            amp * std::sin(2.0 * kTestPi * freqHz * static_cast<double>(i) / kTestSr));
+        buffer[2 * i] = s;
+        buffer[2 * i + 1] = s;
+    }
+}
+
+void fillWhiteNoise(std::vector<float> &buffer, double dbfs, std::uint32_t seed) {
+    // Uniform noise has a crest factor of sqrt(3); scale so its RMS equals dbfs.
+    const double amp = std::pow(10.0, dbfs / 20.0) * std::sqrt(3.0);
+    std::uint32_t state = seed;
+    const std::size_t frames = buffer.size() / 2;
+    for (std::size_t i = 0; i < frames; ++i) {
+        state = state * 1664525u + 1013904223u;
+        const float n =
+            (static_cast<float>(state >> 8) / 8388607.5f - 1.0f) * static_cast<float>(amp);
+        buffer[2 * i] = n;
+        buffer[2 * i + 1] = n;
+    }
+}
+
+// Fundamental amplitude of the left channel over the last blocks, measured by
+// projection on the 1 kHz quadrature pair.
+double measureFundamental(const std::vector<float> &interleaved, double freqHz) {
+    const std::size_t frames = interleaved.size() / 2;
+    double sSin = 0.0;
+    double sCos = 0.0;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double phase = 2.0 * kTestPi * freqHz * static_cast<double>(i) / kTestSr;
+        sSin += static_cast<double>(interleaved[2 * i]) * std::sin(phase);
+        sCos += static_cast<double>(interleaved[2 * i]) * std::cos(phase);
+    }
+    return 2.0 * std::hypot(sSin, sCos) / static_cast<double>(frames);
+}
+
+double measureResidual(const std::vector<float> &interleaved, double freqHz) {
+    const std::size_t frames = interleaved.size() / 2;
+    double sSin = 0.0;
+    double sCos = 0.0;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double phase = 2.0 * kTestPi * freqHz * static_cast<double>(i) / kTestSr;
+        sSin += static_cast<double>(interleaved[2 * i]) * std::sin(phase);
+        sCos += static_cast<double>(interleaved[2 * i]) * std::cos(phase);
+    }
+    const double aSin = 2.0 * sSin / static_cast<double>(frames);
+    const double aCos = 2.0 * sCos / static_cast<double>(frames);
+    double energy = 0.0;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double phase = 2.0 * kTestPi * freqHz * static_cast<double>(i) / kTestSr;
+        const double fit = aSin * std::sin(phase) + aCos * std::cos(phase);
+        const double r = static_cast<double>(interleaved[2 * i]) - fit;
+        energy += r * r;
+    }
+    return std::sqrt(energy / static_cast<double>(frames));
+}
+
+} // namespace
+
+// Item 1a: a +12 dB band on a pure sine must stay a pure sine at +12 dB. The biquad
+// is linear, so any harmonic content here would mean a real defect in the path.
+TEST(SignalPathTest, EqBoostKeepsSineCleanAndAddsTwelveDb) {
+    constexpr std::size_t kBlock = 512;
+    constexpr std::size_t kBlocks = 120;
+    const std::size_t total = kBlock * kBlocks;
+    std::vector<float> input(total * 2);
+    fillContinuousSine(input, 1000.0, -18.0);
+
+    auto run = [&](float midGainDb) {
+        dsp::SignalPath sp;
+        sp.prepare(kTestSr);
+        dsp::SignalPathTrack track;
+        track.data = input.data();
+        track.channels = 2;
+        track.numFrames = kBlock;
+        track.mix.gain = 1.0f;
+        track.mix.pan = 0.0f;
+        track.eqActive = true;
+        track.eq.enabled = true;
+        track.eq.midGainDb = midGainDb;
+        track.eq.midFreqHz = 1000.0f;
+        dsp::MasterLimiterParams limiter{};
+        dsp::SmartReverbParams reverb{};
+        reverb.enabled = false;
+        std::vector<float> blockOut(kBlock * 2);
+        std::vector<float> measured;
+        for (std::size_t b = 0; b < kBlocks; ++b) {
+            track.data = input.data() + b * kBlock * 2;
+            sp.process(std::span<const dsp::SignalPathTrack>(&track, 1), blockOut.data(), kBlock,
+                       1.0f, limiter, reverb);
+            if (b >= kBlocks - 20) {
+                measured.insert(measured.end(), blockOut.begin(), blockOut.end());
+            }
+        }
+        return std::make_pair(measureFundamental(measured, 1000.0),
+                              measureResidual(measured, 1000.0));
+    };
+
+    const auto flat = run(0.0f);
+    const auto boosted = run(12.0f);
+    const double gainDb = 20.0 * std::log10(boosted.first / flat.first);
+    EXPECT_NEAR(gainDb, 12.0, 0.1);
+    // Residual is float32 noise for a linear biquad; a distorted sine would be far higher.
+    EXPECT_LT(boosted.second / boosted.first, 1.0e-3);
+}
+
+// Item 1b: with a +12 dB band the limiter starts working around -9.3 dBFS input
+// (center pan costs 3 dB); -6 dBFS is already 3 dB over full scale before it.
+TEST(SignalPathTest, LimiterOnsetWithTwelveDbBoost) {
+    constexpr std::size_t kBlock = 512;
+    constexpr std::size_t kBlocks = 40;
+
+    auto measure = [&](double inputDbfs, bool limiterEnabled) {
+        std::vector<float> input(kBlock * 2);
+        fillContinuousSine(input, 1000.0, inputDbfs);
+        dsp::SignalPath sp;
+        sp.prepare(kTestSr);
+        dsp::SignalPathTrack track;
+        track.data = input.data();
+        track.channels = 2;
+        track.numFrames = kBlock;
+        track.mix.gain = 1.0f;
+        track.mix.pan = 0.0f;
+        track.eqActive = true;
+        track.eq.enabled = true;
+        track.eq.midGainDb = 12.0f;
+        track.eq.midFreqHz = 1000.0f;
+        dsp::MasterLimiterParams limiter{};
+        limiter.enabled = limiterEnabled;
+        limiter.ceilingDb = -0.3f;
+        dsp::SmartReverbParams reverb{};
+        reverb.enabled = false;
+        std::vector<float> out(kBlock * 2);
+        float peak = 0.0f;
+        float minGr = 0.0f;
+        for (std::size_t b = 0; b < kBlocks; ++b) {
+            sp.process(std::span<const dsp::SignalPathTrack>(&track, 1), out.data(), kBlock, 1.0f,
+                       limiter, reverb);
+            if (b >= kBlocks - 10) {
+                for (float v : out) {
+                    peak = std::max(peak, std::abs(v));
+                }
+                minGr = std::min(minGr, sp.lastMasterGainReductionDb());
+            }
+        }
+        return std::make_pair(peak, minGr);
+    };
+
+    const auto preLimited = measure(-6.0, false);
+    const auto limited = measure(-6.0, true);
+    EXPECT_GT(20.0 * std::log10(preLimited.first), 2.5); // about +3 dBFS before the limiter
+    EXPECT_LE(limited.first, 0.967f);                    // ceiling -0.3 dBFS
+    EXPECT_LT(limited.second, -3.0f);
+
+    // Below the onset the limiter is transparent; 1.5 dB above it, it is not.
+    EXPECT_FLOAT_EQ(measure(-10.0, true).second, 0.0f);
+    EXPECT_LT(measure(-8.0, true).second, -1.0f);
+}
+
+// Item 1c: the dynamic band follows the sine, while the -60 dBFS noise floor alone
+// never opens it.
+TEST(SignalPathTest, DynamicDetectorFollowsSineNotNoise) {
+    constexpr std::size_t kBlock = 512;
+    constexpr std::size_t kBlocks = 120;
+
+    auto run = [&](bool withSine, bool withNoise) {
+        std::vector<float> sine(kBlock * 2, 0.0f);
+        std::vector<float> noise(kBlock * 2, 0.0f);
+        if (withSine) {
+            fillContinuousSine(sine, 1000.0, -18.0);
+        }
+        if (withNoise) {
+            fillWhiteNoise(noise, -60.0, 7u);
+        }
+        std::vector<float> input(kBlock * 2);
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            input[i] = sine[i] + noise[i];
+        }
+
+        dsp::SignalPath sp;
+        sp.prepare(kTestSr);
+        dsp::SignalPathTrack track;
+        track.data = input.data();
+        track.channels = 2;
+        track.numFrames = kBlock;
+        track.mix.gain = 1.0f;
+        track.role = dsp::TrackRole::Vocal;
+        track.dynamicEqBandCount = 1;
+        track.dynamicEqBands[0].frequencyHz = 1000.0f;
+        track.dynamicEqBands[0].q = 2.0f;
+        track.dynamicEqBands[0].thresholdDb = -30.0f;
+        track.dynamicEqBands[0].ratio = 4.0f;
+        track.dynamicEqBands[0].depthDb = -12.0f;
+        track.dynamicEqBands[0].isActive = true;
+        dsp::MasterLimiterParams limiter{};
+        dsp::SmartReverbParams reverb{};
+        reverb.enabled = false;
+        std::vector<float> out(kBlock * 2);
+        float minReduction = 0.0f;
+        for (std::size_t b = 0; b < kBlocks; ++b) {
+            sp.process(std::span<const dsp::SignalPathTrack>(&track, 1), out.data(), kBlock, 1.0f,
+                       limiter, reverb);
+            minReduction = std::min(minReduction, sp.lastDynamicBandReductionDb(0));
+        }
+        return minReduction;
+    };
+
+    EXPECT_FLOAT_EQ(run(false, true), 0.0f);
+    EXPECT_LT(run(true, false), -1.0f);
+    EXPECT_LT(run(true, true), -1.0f);
+    EXPECT_NEAR(run(true, true), run(true, false), 0.5f);
+}
+
+// Item 3: below the -50 dBFS silence threshold neither a sine nor noise may produce
+// band attenuation, even with a band threshold far below them. Above it, the same
+// band does work.
+TEST(SignalPathTest, SilenceThresholdBlocksBandReduction) {
+    constexpr std::size_t kBlock = 512;
+    constexpr std::size_t kBlocks = 120;
+
+    auto run = [&](bool sine, double dbfs) {
+        std::vector<float> input(kBlock * 2);
+        if (sine) {
+            fillContinuousSine(input, 1000.0, dbfs);
+        } else {
+            fillWhiteNoise(input, dbfs, 11u);
+        }
+        dsp::SignalPath sp;
+        sp.prepare(kTestSr);
+        EXPECT_FLOAT_EQ(sp.silenceThresholdDb(), -50.0f);
+        dsp::SignalPathTrack track;
+        track.data = input.data();
+        track.channels = 2;
+        track.numFrames = kBlock;
+        track.mix.gain = 1.0f;
+        track.role = dsp::TrackRole::Vocal;
+        track.dynamicEqBandCount = 1;
+        track.dynamicEqBands[0].frequencyHz = 1000.0f;
+        track.dynamicEqBands[0].q = 2.0f;
+        track.dynamicEqBands[0].thresholdDb = -80.0f;
+        track.dynamicEqBands[0].ratio = 4.0f;
+        track.dynamicEqBands[0].depthDb = -12.0f;
+        track.dynamicEqBands[0].isActive = true;
+        dsp::MasterLimiterParams limiter{};
+        dsp::SmartReverbParams reverb{};
+        reverb.enabled = false;
+        std::vector<float> out(kBlock * 2);
+        float minReduction = 0.0f;
+        for (std::size_t b = 0; b < kBlocks; ++b) {
+            sp.process(std::span<const dsp::SignalPathTrack>(&track, 1), out.data(), kBlock, 1.0f,
+                       limiter, reverb);
+            minReduction = std::min(minReduction, sp.lastDynamicBandReductionDb(0));
+        }
+        return minReduction;
+    };
+
+    EXPECT_FLOAT_EQ(run(true, -60.0), 0.0f);
+    EXPECT_FLOAT_EQ(run(false, -60.0), 0.0f);
+    EXPECT_LT(run(true, -30.0), -1.0f);
 }
 
 // Spec 014: switching Solo must not step the waveform. The non-soloed track fades out

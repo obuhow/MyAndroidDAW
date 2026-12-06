@@ -1332,6 +1332,20 @@ fun StudioApp() {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
                 ) {
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            pushUndoStep()
+                            restoreStylePreset(null)
+                            persistProject()
+                            styleDialogOpen = false
+                        },
+                        enabled = appliedStylePreset != null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("style_clear"),
+                    ) {
+                        androidx.compose.material3.Text("Без стиля")
+                    }
                     if (!hasKeys) {
                         androidx.compose.material3.Text(
                             "нет дорожки клавиш",

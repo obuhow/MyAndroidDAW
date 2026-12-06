@@ -1009,10 +1009,16 @@ void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
         reverb.duckRatio = styleDuckRatio_.load(std::memory_order_relaxed);
         reverb.duckAttackMs = styleDuckAttackMs_.load(std::memory_order_relaxed);
         reverb.duckReleaseMs = styleDuckReleaseMs_.load(std::memory_order_relaxed);
-        reverb.decayTime = styleDecayTime_.load(std::memory_order_relaxed);
-        reverb.damping = styleDamping_.load(std::memory_order_relaxed);
-        reverb.wetGainDb = styleWetGainDb_.load(std::memory_order_relaxed);
-        reverb.dryGainDb = styleDryGainDb_.load(std::memory_order_relaxed);
+        reverb.duckingEnabled = true;
+        // The nested stereo reverb carries the style's tone: the export must map the
+        // same values as the live callback, otherwise Live and Export diverge.
+        reverb.reverb.enabled = true;
+        reverb.reverb.roomSize =
+            std::clamp(styleDecayTime_.load(std::memory_order_relaxed) / 4.0F, 0.0F, 1.0F);
+        reverb.reverb.damping = styleDamping_.load(std::memory_order_relaxed);
+        reverb.reverb.width = 1.0F;
+        reverb.reverb.returnGain = std::clamp(
+            std::pow(10.0F, styleWetGainDb_.load(std::memory_order_relaxed) / 20.0F), 0.0F, 1.5F);
     }
 }
 

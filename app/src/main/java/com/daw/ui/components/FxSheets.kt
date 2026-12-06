@@ -11,12 +11,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -47,7 +50,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.StyleBand
 import com.daw.ui.studio.StyleUnmaskBand
@@ -308,6 +314,8 @@ fun ChannelEqSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var curveDb by remember { mutableStateOf<FloatArray?>(null) }
     var spectrumEnabled by remember { mutableStateOf(true) }
+    // Spec 014: the full-screen graph mode (the sheet stays open underneath).
+    var fullscreen by remember { mutableStateOf(false) }
     var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
     var liveDynamicReductions by remember { mutableStateOf(dynamicEqReductions) }
     var liveUnmaskReductions by remember { mutableStateOf(unmaskReductions) }
@@ -402,6 +410,12 @@ fun ChannelEqSheet(
                     label = "Reset",
                     testTag = "eq_reset",
                     onClick = { onCommit(DefaultChannelEq) },
+                )
+                // Spec 014: the graph can be opened full screen for a detailed look.
+                StudioToolButton(
+                    label = "⛶",
+                    testTag = "eq_expand_button",
+                    onClick = { fullscreen = true },
                 )
                 StudioToolButton(
                     label = "✕",
@@ -688,6 +702,110 @@ fun ChannelEqSheet(
             Spacer(modifier = Modifier.height(4.dp))
         }
     }
+
+    // Spec 014: the full-screen graph. The sheet stays open underneath, so every
+    // live value (curve, spectrum, reductions) keeps updating.
+    if (fullscreen) {
+        Dialog(
+            onDismissRequest = { fullscreen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(StudioColors.SurfaceElevated)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "$trackName · EQ",
+                        style = StudioText.Mono,
+                        color = StudioColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    StudioToolButton(
+                        label = "✕",
+                        testTag = "eq_fullscreen_close",
+                        onClick = { fullscreen = false },
+                    )
+                }
+                ChannelEqCurveCanvas(
+                    curveDb = curveDb,
+                    enabled = eq.enabled,
+                    height = 320.dp,
+                    dynamicEqBands = dynamicEqBands,
+                    dynamicEqReductions = liveDynamicReductions,
+                    unmaskBands = unmaskBands,
+                    unmaskReductions = liveUnmaskReductions,
+                    formantFreqs = formantFreqs,
+                    spectrumEnabled = spectrumEnabled,
+                    spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
+                    unmaskingMode = unmaskingMode,
+                )
+                Text(
+                    text = "HPF %.0f Гц · Low %+.1f дБ · Mid %+.1f дБ @ %.0f Гц · High %+.1f дБ".format(
+                        eq.hpfFreqHz,
+                        eq.lowGainDb,
+                        eq.midGainDb,
+                        eq.midFreqHz,
+                        eq.highGainDb,
+                    ),
+                    style = StudioText.MonoSmall,
+                    color = StudioColors.TextMuted,
+                    modifier = Modifier.testTag("eq_fullscreen_values"),
+                )
+                if (dynamicEqBands.isNotEmpty()) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        dynamicEqBands.forEachIndexed { index, band ->
+                            val reduction = liveDynamicReductions.getOrElse(index) { 0f }
+                            Text(
+                                text = "Dynamic %.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · " +
+                                    "до %.1f дБ · сейчас %.1f дБ".format(
+                                    band.frequencyHz,
+                                    band.q,
+                                    band.thresholdDb,
+                                    band.ratio,
+                                    band.depthDb,
+                                    reduction,
+                                ),
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.StatusWarning,
+                                modifier = Modifier.testTag("eq_fullscreen_dynamic_$index"),
+                            )
+                        }
+                    }
+                }
+                if (unmaskBands.isNotEmpty() && unmaskingMode == "sidechain_dynamic") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        unmaskBands.forEachIndexed { index, band ->
+                            val reduction = liveUnmaskReductions.getOrElse(index) { 0f }
+                            Text(
+                                text = "Keys %.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · " +
+                                    "до %.1f дБ · сейчас %.1f дБ".format(
+                                    band.frequencyHz,
+                                    band.q,
+                                    band.thresholdDb,
+                                    band.ratio,
+                                    band.maxReductionDb,
+                                    reduction,
+                                ),
+                                style = StudioText.MonoSmall,
+                                color = StudioColors.Solo,
+                                modifier = Modifier.testTag("eq_fullscreen_unmask_$index"),
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+            }
+        }
+    }
 }
 
 /**
@@ -700,6 +818,7 @@ private fun ChannelEqCurveCanvas(
     curveDb: FloatArray?,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    height: Dp = 130.dp,
     dynamicEqBands: List<StyleBand> = emptyList(),
     dynamicEqReductions: List<Float> = emptyList(),
     unmaskBands: List<StyleUnmaskBand> = emptyList(),
@@ -712,7 +831,7 @@ private fun ChannelEqCurveCanvas(
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(130.dp)
+            .height(height)
             .background(StudioColors.Surface, RoundedCornerShape(6.dp))
             .testTag("eq_curve_canvas"),
     ) {

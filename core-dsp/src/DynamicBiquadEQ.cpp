@@ -20,6 +20,12 @@ inline bool sameBandConfig(const DynamicBandConfig &a, const DynamicBandConfig &
            a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
            a.depthDb == b.depthDb && a.isActive == b.isActive;
 }
+inline bool sameBandConfigExceptDepth(const DynamicBandConfig &a,
+                                      const DynamicBandConfig &b) noexcept {
+    return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
+           a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
+           a.isActive == b.isActive;
+}
 } // namespace
 
 DynamicBiquadEQ::DynamicBiquadEQ() noexcept : DynamicBiquadEQ(48000, 2) {}
@@ -173,6 +179,11 @@ void DynamicBiquadEQ::updateBands(const DynamicBandConfig *bands, std::size_t co
         }
         if (sameBandConfig(bands_[i], cfg)) {
             continue; // keep detector / envelope state
+        }
+        if (sameBandConfigExceptDepth(bands_[i], cfg)) {
+            // Only the depth limit changed: keep filter/detector/envelope state.
+            bands_[i].depthDb = cfg.depthDb;
+            continue;
         }
         bands_[i] = cfg;
         configureBand(i); // resets only this band's runtime state

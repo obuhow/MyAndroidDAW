@@ -966,6 +966,51 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetAnalysisCounters(JNIEnv *env, jobj
     return nullptr;
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetSpectrumTrackIndex(
+    JNIEnv *, jobject, jlong handle, jint trackIndex) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setSpectrumTrackIndex(static_cast<std::int32_t>(trackIndex));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetAnalysisTrackIndex(
+    JNIEnv *, jobject, jlong handle, jint trackIndex) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->setAnalysisTrackIndex(static_cast<std::int32_t>(trackIndex));
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumFrameStamp(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        return static_cast<jlong>(engine->spectrumFrameStamp());
+    }
+    return 0;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumFrameNumber(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        return static_cast<jlong>(engine->spectrumFrameStamp());
+    }
+    return 0;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumDropCount(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        return static_cast<jlong>(engine->spectrumDropCount());
+    }
+    return 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeResetSpectrumBuffer(JNIEnv *, jobject, jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->requestSpectrumReset();
+    }
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_nativeComputeSpectrum(
     JNIEnv *env, jobject, jlong handle, jfloatArray samples, jint sampleRate) {
     if (!samples)

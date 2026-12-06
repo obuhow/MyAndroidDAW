@@ -349,6 +349,7 @@ data class EngineSnapshot(
     val spectrumPublishedBlocks: Long = 0L,
     val spectrumComputedBlocks: Long = 0L,
     val reductionUpdateBlocks: Long = 0L,
+    val spectrumDroppedBlocks: Long = 0L,
 ) {
     val hasOpenStream: Boolean
         get() = streamDiagnostics.isNotBlank() && streamDiagnostics != "Input stream not opened"

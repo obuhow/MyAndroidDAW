@@ -103,6 +103,8 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         numFrames = kMaxFrames;
     }
 
+    tapFrames_ = 0;
+
     const std::size_t nTracks = tracks.size();
     const std::size_t n = std::min(nTracks, kMaxTracks);
     // Style amount is a block-rate control: it scales every preset cut and is applied
@@ -212,6 +214,22 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             } else {
                 eq.processStereoInPlace(scratch.data(), numFrames);
             }
+        }
+
+        // Tap the post-EQ track signal for spectrum analysis (before gain/pan).
+        if (tapBuffer_ != nullptr && t.sourceTrackIndex >= 0 &&
+            static_cast<std::size_t>(t.sourceTrackIndex) == tapTrackIndex_) {
+            if (ch == 1) {
+                for (std::size_t f = 0; f < numFrames; ++f) {
+                    tapBuffer_[2 * f] = scratch[f];
+                    tapBuffer_[2 * f + 1] = scratch[f];
+                }
+            } else {
+                for (std::size_t f = 0; f < numFrames * 2; ++f) {
+                    tapBuffer_[f] = scratch[f];
+                }
+            }
+            tapFrames_ = numFrames;
         }
 
         // Mute/solo gate, smoothed sample by sample. A track that just (re)appeared in

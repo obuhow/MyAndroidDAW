@@ -1165,6 +1165,10 @@ fun StudioApp() {
 
     // --- Spec 008: FX panels ------------------------------------------------------------
 
+    LaunchedEffect(eqSheetTrackId) {
+        session.setSpectrumTrackIndex(eqSheetTrackId?.let { it - 1 } ?: -1)
+    }
+
     eqSheetTrackId?.let { trackId ->
         tracks.firstOrNull { it.id == trackId }?.let { eqTrack ->
             ChannelEqSheet(
@@ -1197,6 +1201,9 @@ fun StudioApp() {
                 } else emptyList(),
                 formantsMeasured = voiceAnalysis?.formants?.isNotEmpty() == true,
                 transportActive = snapshot.transportActive,
+                transportPlayheadFrames = snapshot.playheadFrames,
+                sampleRate = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000,
+                spectrumFrameStampReader = { session.spectrumFrameStamp() },
                 reductionUpdateBlocks = snapshot.reductionUpdateBlocks,
                 stylePresetName = appliedStylePresetName,
                 unmaskingMode = appliedStylePreset?.unmaskingMode ?: "sidechain_dynamic",
@@ -1211,14 +1218,16 @@ fun StudioApp() {
                 styleBypass = session.styleBypass,
                 onStyleBypassChange = { session.updateStyleBypass(it) },
                 spectrumReader = {
-                    val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
-                    val buf = FloatArray(8192)
-                    val read = session.readSpectrumSamples(buf)
-                    if (read <= 0) emptyList() else {
-                        val samples = buf.copyOf(read)
-                        val spec = session.computeSpectrum(samples, sr) ?: FloatArray(0)
-                        // transform spectrum bins to 64 curve points
-                        com.daw.ui.components.spectrumBinsToCurvePoints(spec, sr, 4096)
+                    withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
+                        val buf = FloatArray(8192)
+                        val read = session.readSpectrumSamples(buf)
+                        if (read <= 0) emptyList() else {
+                            val samples = buf.copyOf(read)
+                            val spec = session.computeSpectrum(samples, sr) ?: FloatArray(0)
+                            // transform spectrum bins to 64 curve points
+                            com.daw.ui.components.spectrumBinsToCurvePoints(spec, sr, 4096)
+                        }
                     }
                 },
                 dynamicReductionReader = {

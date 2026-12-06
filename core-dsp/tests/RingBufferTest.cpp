@@ -192,3 +192,15 @@ TEST(SpscRingBufferTest, PublishesSignalBlockForAnalysis) {
         EXPECT_FLOAT_EQ(v, 0.5f);
     }
 }
+
+TEST(SpscRingBufferTest, ResetClearsPreviouslyWrittenData) {
+    dsp::SpscRingBuffer<int> buffer(8);
+    const std::array<int, 3> input{1, 2, 3};
+    ASSERT_EQ(buffer.write(input.data(), input.size()), input.size());
+
+    buffer.reset();
+
+    std::array<int, 3> output{};
+    EXPECT_EQ(buffer.read(output.data(), output.size()), 0U);
+    EXPECT_EQ(buffer.availableToRead(), 0U);
+}

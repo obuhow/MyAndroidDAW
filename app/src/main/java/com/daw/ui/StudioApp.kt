@@ -280,9 +280,8 @@ fun StudioApp() {
                 context.assets.open("presets/style/$file.json")
                     .bufferedReader().use { it.readText() }
             }.getOrNull() ?: return@forEach
-            val parsed = runCatching {
-                com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))
-            }.getOrNull() ?: return@forEach
+            val parsed = com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json)).preset
+                ?: return@forEach
             if (parsed.presetName == name) return json to parsed
         }
         return null
@@ -1277,7 +1276,7 @@ fun StudioApp() {
                 runCatching {
                     val json = context.assets.open("presets/style/$file.json")
                         .bufferedReader().use { it.readText() }
-                    com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))?.let { it to file }
+                    com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json)).preset?.let { it to file }
                 }.getOrNull()
             }
         }
@@ -1392,11 +1391,16 @@ fun StudioApp() {
                                 try {
                                     val json = context.assets.open("presets/style/$file.json")
                                         .bufferedReader().use { it.readText() }
-                                    val parsed = com.daw.ui.studio.StylePresetParser.parse(
+                                    val result = com.daw.ui.studio.StylePresetParser.parse(
                                         org.json.JSONObject(json),
                                     )
+                                    val parsed = result.preset
+                                    val attemptedName = runCatching {
+                                        org.json.JSONObject(json).optString("presetName", file)
+                                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: file
                                     if (parsed == null) {
-                                        error = "Невалидный пресет"
+                                        val reason = result.errors.firstOrNull() ?: "невалидный пресет"
+                                        error = "Пресет не применён: $attemptedName. $reason"
                                     } else {
                                         pushUndoStep()
                                         session.applyStylePreset(json)

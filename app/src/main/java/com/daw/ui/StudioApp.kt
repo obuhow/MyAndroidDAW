@@ -287,16 +287,14 @@ fun StudioApp() {
         return null
     }
 
-    /**
-     * Restores a saved style preset (Spec 014) into the UI and the engine.
-     *
-     * There is no "clear preset" native call, so a null name only drops the UI label;
-     * the last applied engine parameters stay in place until another preset is applied.
-     */
+    /** Restores a saved style preset (Spec 014), or clears style-only DSP state. */
     fun restoreStylePreset(name: String?) {
         appliedStylePresetName = null
         appliedStylePreset = null
-        if (name.isNullOrBlank()) return
+        if (name.isNullOrBlank()) {
+            session.clearStylePreset()
+            return
+        }
         scope.launch {
             val found = withContext(Dispatchers.IO) { loadStylePreset(name) } ?: return@launch
             session.applyStylePreset(found.first)

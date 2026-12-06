@@ -100,6 +100,21 @@ data class StylePreset(
 }
 
 /**
+ * Control-path commands used when a project has no author style.
+ *
+ * This deliberately excludes master reverb and style intensity: both belong to the
+ * target project and are restored independently.
+ */
+internal data class ClearStyleCommands(
+    val dynamicEqEnabled: Boolean = false,
+    val unmaskingMode: Int = 0,
+    val smartReverbEnabled: Boolean = false,
+    val styleBypass: Boolean = false,
+)
+
+internal fun clearStyleCommands(): ClearStyleCommands = ClearStyleCommands()
+
+/**
  * Result of parsing a style preset JSON document.
  *
  * `preset` is non-null only when the document is fully valid. `errors` contains

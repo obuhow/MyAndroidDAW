@@ -829,6 +829,25 @@ class StudioSession(context: Context) {
         }
     }
 
+    /** Clears only style-owned DSP state; project reverb and intensity are independent. */
+    fun clearStylePreset() {
+        val commands = clearStyleCommands()
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetStyleDynamicEq(engineHandle, commands.dynamicEqEnabled,
+                null, null, null, null, null, null, null, 0)
+            AudioEngineBridge.nativeSetStyleUnmasking(
+                engineHandle, commands.unmaskingMode,
+                null, null, null, 0, null, null, null, null, null, null, null, 0,
+            )
+            AudioEngineBridge.nativeSetStyleSmartReverb(
+                engineHandle, commands.smartReverbEnabled,
+                500f, 6000f, 25f, -20f, 3f, 5f, 150f, 1.8f, 0.3f, -12f, 0f,
+            )
+            styleBypass = commands.styleBypass
+            AudioEngineBridge.nativeSetStyleBypass(engineHandle, commands.styleBypass)
+        }
+    }
+
     fun readSpectrumSamples(buffer: FloatArray): Int {
         synchronized(engineLock) {
             return AudioEngineBridge.nativeReadSpectrumSamples(engineHandle, buffer)

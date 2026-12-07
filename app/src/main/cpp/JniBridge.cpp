@@ -608,6 +608,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCle
         engine->clearTrackClips(static_cast<std::int32_t>(trackIndex));
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRetireTrack(
+    JNIEnv *, jobject, jlong handle, jint trackIndex) {
+    if (auto *engine = fromHandle(handle)) {
+        engine->retireTrack(static_cast<std::int32_t>(trackIndex));
+    }
+}
+
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeAddTrackClip(
     JNIEnv *env, jobject, jlong handle, jint trackIndex, jlong clipId, jstring filePath,
     jlong startFrame, jlong trimStartFrames, jlong lengthFrames) {

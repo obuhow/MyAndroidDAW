@@ -116,8 +116,8 @@ class LiveExportParityTest : public testing::Test {
         return samples;
     }
 
-    Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {},
-                 bool bypass = false) {
+    Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
+                 bool compact = false) {
         dsp::SignalPath path;
         path.prepare(rate);
         Samples out(frames * 2);
@@ -125,9 +125,15 @@ class LiveExportParityTest : public testing::Test {
         std::vector<dsp::SignalPathTrack> tracks(specs.size());
         for (std::size_t offset = 0; offset < frames; offset += block) {
             const auto count = std::min(block, frames - offset);
+            std::size_t activeTracks = 0;
             for (std::size_t i = 0; i < specs.size(); ++i) {
                 const auto &s = specs[i];
-                auto &t = tracks[i];
+                if (compact &&
+                    (offset + count <= s.startFrame || offset >= s.startFrame + inputs[i].size())) {
+                    continue;
+                }
+                auto &t = tracks[activeTracks++];
+                t.trackIndex = i;
                 std::fill(buffers[i].begin(), buffers[i].end(), 0);
                 for (std::size_t f = 0; f < count; ++f)
                     if (offset + f >= s.startFrame && offset + f - s.startFrame < inputs[i].size())
@@ -148,7 +154,8 @@ class LiveExportParityTest : public testing::Test {
                 t.staticCarveBandCount = s.staticCarveBandCount;
                 std::copy_n(s.staticCarveBands, s.staticCarveBandCount, t.staticCarveBands);
             }
-            path.process(tracks, out.data() + offset * 2, count, 1.0f, {}, reverb, 1.0f, bypass);
+            path.process(std::span(tracks).first(activeTracks), out.data() + offset * 2, count,
+                         1.0f, {}, reverb, 1.0f, bypass);
         }
         return out;
     }
@@ -165,6 +172,21 @@ class LiveExportParityTest : public testing::Test {
         EXPECT_LE(error, 2e-6f);
     }
 };
+
+TEST_F(LiveExportParityTest, VocalStateSurvivesLiveListCompaction) {
+    auto shortVocal = tone(0.45f, 1000.0f);
+    shortVocal.resize(32 * block);
+    add(std::move(shortVocal), dsp::TrackRole::Vocal);
+    add(tone(0.10f, 700.0f), dsp::TrackRole::Vocal);
+    for (auto &spec : specs) {
+        spec.dynamicEqBandCount = 1;
+        spec.dynamicEqBands[0] = {1000.0f, 1.2f, -32.0f, 4.0f, 35.0f, 150.0f, -15.0f, true};
+    }
+    specs[1].eq.enabled = true;
+    specs[1].eq.midGainDb = 5.0f;
+    const auto exported = offline();
+    near(live(rate, {}, false, true), exported, "Live compaction vs export");
+}
 
 TEST_F(LiveExportParityTest, Bounded397HzToneDoesNotOverloadOrdinaryReverb) {
     constexpr float send = 0.5f;

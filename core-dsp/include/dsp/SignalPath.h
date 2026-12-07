@@ -51,11 +51,11 @@ struct SignalPathTrack {
     std::uint32_t channels = 2;
     std::size_t numFrames = 0;
 
-    // Стабильный индекс дорожки (0..kMaxTracks-1). Используется для привязки
-    // состояния ChannelEq (и других per-track объектов) к дорожке, а не к
-    // позиции в списке активных дорожек. Значение по умолчанию SIZE_MAX
-    // означает «использовать позицию в span» (обратная совместимость).
+    // Stable DSP slot (0..kMaxTracks-1), unique within each block. Legacy callers
+    // may omit it and use an index alias below or their fixed position in the span.
     std::size_t trackIndex = static_cast<std::size_t>(-1);
+    // With an explicit trackIndex, this identifies its owner (or generation).
+    // Change it on slot reuse, never on clip edits or temporary absence.
     std::size_t trackId = static_cast<std::size_t>(-1);
     std::size_t trackSlot = static_cast<std::size_t>(-1);
     std::size_t stableTrackIndex = static_cast<std::size_t>(-1);
@@ -145,10 +145,18 @@ class SignalPath {
     SmartReverb smartReverb_{};
     StereoReverb stereoReverb_{};
     SidechainUnmasker unmasker_{};
-    std::array<DynamicBiquadEQ, kMaxTracks> vocalEq_{};
-    std::array<ChannelEq, kMaxTracks> channelEq_{};
-    std::array<ChannelEqParams, kMaxTracks> channelEqLastParams_{};
-    std::array<bool, kMaxTracks> channelEqHasParams_{};
+    struct TrackState {
+        DynamicBiquadEQ vocalEq{};
+        ChannelEq channelEq{};
+        ChannelEqParams lastEqParams{};
+        std::size_t owner = static_cast<std::size_t>(-1);
+        float gateGain = 1.0f;
+        bool hasEqParams = false;
+        bool wasPresent = false;
+
+        void reset(std::size_t newOwner) noexcept;
+    };
+    std::array<TrackState, kMaxTracks> trackStates_{};
 
     static constexpr std::size_t kMaxFrames = 4096;
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
@@ -164,10 +172,7 @@ class SignalPath {
 
     // Spec 014: mute/solo gate. The target is computed once per block and approached
     // sample by sample, so switching solo or mute never steps the waveform.
-    std::array<float, kMaxTracks> trackGateGain_{};
-    std::array<bool, kMaxTracks> trackGatePresent_{};
     float gateRampStep_ = 1.0f;
-    bool gatePrimed_ = false;
 
     // Spec 014: style amount (0 = bypass, 1 = preset, 2 = double depth). It is smoothed
     // with a one-pole 10 ms so an A/B switch or an intensity jump cannot step the cuts.

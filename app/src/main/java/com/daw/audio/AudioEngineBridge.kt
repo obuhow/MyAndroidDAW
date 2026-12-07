@@ -103,6 +103,7 @@ object AudioEngineBridge {
     // A track holds up to 16 clips. The WAV files are decoded on the control thread, the
     // realtime callback only reads the published PCM.
     external fun nativeClearTrackClips(handle: Long, trackIndex: Int)
+    external fun nativeRetireTrack(handle: Long, trackIndex: Int)
 
     /** Returns false when the WAV file is missing (the clip slot stays silent). */
     external fun nativeAddTrackClip(

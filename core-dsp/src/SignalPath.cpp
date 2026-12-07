@@ -9,6 +9,17 @@ namespace dsp {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr auto kUnspecifiedTrack = static_cast<std::size_t>(-1);
+
+std::size_t stateIndex(const SignalPathTrack &track, std::size_t position) noexcept {
+    for (const auto index :
+         {track.trackIndex, track.trackId, track.trackSlot, track.stableTrackIndex, track.id}) {
+        if (index != kUnspecifiedTrack) {
+            return index;
+        }
+    }
+    return position;
+}
 
 struct PanGains {
     float left;
@@ -44,15 +55,11 @@ void SignalPath::prepare(double sampleRate) {
     stereoReverb_.prepare(sampleRate);
     unmasker_.prepare(sampleRate);
 
-    for (auto &eq : vocalEq_) {
-        eq.setSampleRate(sampleRate);
-        eq.prepare(kMaxFrames);
+    for (auto &state : trackStates_) {
+        state.vocalEq.prepare(sampleRate, kMaxFrames);
+        state.channelEq.prepare(sampleRate);
+        state.reset(kUnspecifiedTrack);
     }
-
-    for (auto &eq : channelEq_) {
-        eq.prepare(sampleRate);
-    }
-    channelEqHasParams_.fill(false);
 
     for (auto &buf : trackScratch_) {
         buf.assign(2 * kMaxFrames, 0.0f);
@@ -68,9 +75,6 @@ void SignalPath::prepare(double sampleRate) {
     // immediate. The step is per sample and is recomputed only on prepare().
     const double safeRate = sampleRate > 0.0 ? sampleRate : 48000.0;
     gateRampStep_ = static_cast<float>(1.0 / (0.010 * safeRate));
-    trackGateGain_.fill(1.0f);
-    trackGatePresent_.fill(false);
-    gatePrimed_ = false;
 
     // One-pole coefficient for the per-sample SmartReverb wet ramp (10 ms).
     reverbRampCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.010 * safeRate)));
@@ -88,24 +92,25 @@ void SignalPath::setSilenceThresholdDb(float db) noexcept {
     silenceThresholdDb_ = std::clamp(db, -120.0f, 0.0f);
 }
 
+void SignalPath::TrackState::reset(std::size_t newOwner) noexcept {
+    vocalEq.setBands(nullptr, 0);
+    vocalEq.reset();
+    channelEq.reset();
+    hasEqParams = false;
+    owner = newOwner;
+    gateGain = 1.0f;
+    wasPresent = false;
+}
+
 void SignalPath::reset() noexcept {
     vocalKeyFrames_ = 0;
     limiter_.reset();
     smartReverb_.reset();
     stereoReverb_.reset();
     unmasker_.reset();
-    for (auto &eq : vocalEq_) {
-        eq.reset();
+    for (auto &state : trackStates_) {
+        state.reset(kUnspecifiedTrack);
     }
-    for (auto &eq : channelEq_) {
-        eq.reset();
-    }
-    channelEqHasParams_.fill(false);
-    // The next block snaps the gates to their targets instead of fading from stale
-    // state left by the previous transport run.
-    trackGateGain_.fill(1.0f);
-    trackGatePresent_.fill(false);
-    gatePrimed_ = false;
     reverbStyleGain_ = 1.0f;
     styleAmountPrimed_ = false;
 }
@@ -183,6 +188,15 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     std::array<bool, kMaxTracks> presentNow{};
     for (std::size_t i = 0; i < n; ++i) {
         const auto &t = tracks[i];
+        const auto slot = stateIndex(t, i);
+        if (slot >= kMaxTracks) {
+            continue;
+        }
+        auto &state = trackStates_[slot];
+        const auto owner = t.trackIndex == kUnspecifiedTrack ? kUnspecifiedTrack : t.trackId;
+        if (state.owner != owner) {
+            state.reset(owner);
+        }
         std::uint32_t ch = t.channels;
         if (ch == 0)
             ch = 2;
@@ -237,38 +251,26 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 scaledBands[b] = t.dynamicEqBands[b];
                 scaledBands[b].depthDb *= intensity;
             }
-            vocalEq_[i].updateBands(scaledBands.data(), bandCount);
+            state.vocalEq.updateBands(scaledBands.data(), bandCount);
             if (ch == 1) {
-                vocalEq_[i].processMonoInPlace(scratch.data(), numFrames);
+                state.vocalEq.processMonoInPlace(scratch.data(), numFrames);
             } else {
-                vocalEq_[i].processStereoInPlace(scratch.data(), numFrames);
+                state.vocalEq.processStereoInPlace(scratch.data(), numFrames);
             }
             for (std::size_t b = 0; b < bandCount; ++b) {
-                const float r = vocalEq_[i].lastBandReductionDb(b);
+                const float r = state.vocalEq.lastBandReductionDb(b);
                 if (r < lastDynamicReductionDb_[b]) {
                     lastDynamicReductionDb_[b] = r;
                 }
             }
         }
 
-        // ChannelEq: state persists across blocks, bound to a stable track index.
-        std::size_t eqTrackIndex = t.trackIndex;
-        if (eqTrackIndex == static_cast<std::size_t>(-1))
-            eqTrackIndex = t.trackId;
-        if (eqTrackIndex == static_cast<std::size_t>(-1))
-            eqTrackIndex = t.trackSlot;
-        if (eqTrackIndex == static_cast<std::size_t>(-1))
-            eqTrackIndex = t.stableTrackIndex;
-        if (eqTrackIndex == static_cast<std::size_t>(-1))
-            eqTrackIndex = t.id;
-        if (eqTrackIndex == static_cast<std::size_t>(-1))
-            eqTrackIndex = i;
-        if (eqTrackIndex < kMaxTracks && t.eqActive) {
-            auto &eq = channelEq_[eqTrackIndex];
-            if (!channelEqHasParams_[eqTrackIndex] || channelEqLastParams_[eqTrackIndex] != t.eq) {
+        if (t.eqActive) {
+            auto &eq = state.channelEq;
+            if (!state.hasEqParams || state.lastEqParams != t.eq) {
                 eq.setParams(t.eq);
-                channelEqLastParams_[eqTrackIndex] = t.eq;
-                channelEqHasParams_[eqTrackIndex] = true;
+                state.lastEqParams = t.eq;
+                state.hasEqParams = true;
             }
             if (ch == 1) {
                 eq.processMonoInPlace(scratch.data(), numFrames);
@@ -297,10 +299,10 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         // the block snaps to its target instead of fading in: a muted clip must not
         // leak its attack through a stale gate state.
         const float gateTarget = audible ? 1.0f : 0.0f;
-        if (!gatePrimed_ || !trackGatePresent_[i]) {
-            trackGateGain_[i] = gateTarget;
+        if (!state.wasPresent) {
+            state.gateGain = gateTarget;
         }
-        float gate = trackGateGain_[i];
+        float gate = state.gateGain;
         if (gate != gateTarget) {
             for (std::size_t f = 0; f < numFrames; ++f) {
                 gate += std::clamp(gateTarget - gate, -gateRampStep_, gateRampStep_);
@@ -311,14 +313,14 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                     scratch[2 * f + 1] *= gate;
                 }
             }
-            trackGateGain_[i] = gate;
+            state.gateGain = gate;
         } else if (gate != 1.0f) {
             const std::size_t count = (ch == 1) ? numFrames : numFrames * 2;
             for (std::size_t f = 0; f < count; ++f) {
                 scratch[f] *= gate;
             }
         }
-        presentNow[i] = true;
+        presentNow[slot] = true;
 
         // The preset is shared across Keys tracks. Use the first configured
         // snapshot for the entire bus, even if that track currently has no audio.
@@ -355,8 +357,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
     }
-    trackGatePresent_ = presentNow;
-    gatePrimed_ = true;
+    for (std::size_t slot = 0; slot < trackStates_.size(); ++slot) {
+        trackStates_[slot].wasPresent = presentNow[slot];
+    }
 
     if (keysStyle != nullptr) {
         const auto &t = *keysStyle;

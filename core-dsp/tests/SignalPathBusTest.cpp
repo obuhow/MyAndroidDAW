@@ -6,6 +6,7 @@
 #include <iostream>
 #include <numbers>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -15,6 +16,151 @@ constexpr double rate = 48000.0;
 constexpr std::size_t block = 256;
 constexpr std::size_t frames = 12 * block;
 using Samples = std::vector<float>;
+
+using PcmBlock = std::array<float, block * 2>;
+
+enum class TrackInsert { None, Dynamic, Channel, Both };
+
+struct VocalPair {
+    std::array<PcmBlock, 2> pcm{};
+    std::array<dsp::SignalPathTrack, 2> tracks{};
+
+    explicit VocalPair(TrackInsert insert) {
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            auto &track = tracks[i];
+            track.trackIndex = i + 4;
+            track.trackId = i + 20;
+            track.role = dsp::TrackRole::Vocal;
+            track.data = pcm[i].data();
+            track.numFrames = block;
+            track.dynamicEqBandCount =
+                insert == TrackInsert::Dynamic || insert == TrackInsert::Both ? 1 : 0;
+            // Same style settings across vocals, different detector histories.
+            track.dynamicEqBands[0] = {937.5f, 1.2f, -28.0f, 4.0f, 35.0f, 150.0f, -15.0f, true};
+            track.eqActive = insert == TrackInsert::Channel || insert == TrackInsert::Both;
+            track.eq.enabled = true;
+            track.eq.hpfEnabled = true;
+            track.eq.hpfFreqHz = 180.0f;
+            track.eq.midGainDb = 7.0f;
+        }
+    }
+
+    void fill(std::size_t blockIndex) {
+        for (std::size_t f = 0; f < block; ++f) {
+            const double phase = 2.0 * std::numbers::pi * (blockIndex * block + f) / rate;
+            pcm[0][2 * f] = pcm[0][2 * f + 1] = 0.65f * std::sin(937.5 * phase + 0.3);
+            pcm[1][2 * f] = pcm[1][2 * f + 1] = 0.08f * std::sin(562.5 * phase + 0.8);
+        }
+    }
+};
+
+PcmBlock render(dsp::SignalPath &path, std::span<const dsp::SignalPathTrack> tracks) {
+    PcmBlock out{};
+    dsp::MasterLimiterParams limiter{};
+    limiter.enabled = false;
+    path.process(tracks, out.data(), block, 1.0f, limiter, {});
+    return out;
+}
+
+void expectSamePcm(std::string_view stage, const PcmBlock &actual, const PcmBlock &expected) {
+    float maxAbsError = 0.0f;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(actual[i]) && std::isfinite(expected[i]));
+        maxAbsError = std::max(maxAbsError, std::abs(actual[i] - expected[i]));
+    }
+    std::cout << stage << ": maxAbsError PCM=" << maxAbsError << '\n';
+    EXPECT_LE(maxAbsError, 2e-6f) << stage;
+}
+
+TEST(SignalPathBusTest, TrackStateSurvivesActiveListCompaction) {
+    for (const auto &[name, insert] : {std::pair{"Dynamic EQ", TrackInsert::Dynamic},
+                                       {"ChannelEq", TrackInsert::Channel},
+                                       {"gate", TrackInsert::None},
+                                       {"combined", TrackInsert::Both}}) {
+        SCOPED_TRACE(name);
+        std::cout << name << '\n';
+        dsp::SignalPath actual;
+        dsp::SignalPath control;
+        actual.prepare(rate);
+        control.prepare(rate);
+        VocalPair input(insert);
+        auto &[a, b] = input.tracks;
+        a.mix.gain = 0.0f; // Train A's inserts but isolate B's post-gate PCM.
+        b.mix.muted = insert == TrackInsert::None || insert == TrackInsert::Both;
+        for (std::size_t i = 0; i < 32; ++i) {
+            input.fill(i);
+            render(actual, input.tracks);
+            render(control, input.tracks);
+        }
+        input.fill(32);
+        a.mix.muted = true;
+        b.mix.muted = false;
+        expectSamePcm("mute / compact", render(actual, std::span(input.tracks).last(1)),
+                      render(control, input.tracks));
+
+        input.fill(33);
+        a.mix.muted = false;
+        b.mix.solo = true;
+        expectSamePcm("solo / reorder", render(actual, std::array{b, a}),
+                      render(control, input.tracks));
+
+        input.fill(34);
+        expectSamePcm("solo / compact", render(actual, std::span(input.tracks).last(1)),
+                      render(control, input.tracks));
+
+        // Freeze B's insert clocks in both paths: Dynamic EQ skips silence;
+        // ChannelEq must also be bypassed in the silent control.
+        auto silentB = b;
+        silentB.data = nullptr;
+        silentB.eqActive = false;
+        silentB.mix.solo = false;
+        b.mix.solo = false;
+        for (std::size_t i = 35; i < 38; ++i) {
+            input.fill(i);
+            render(actual, std::span(input.tracks).first(1));
+            render(control, std::array{a, silentB});
+        }
+        input.fill(38);
+        expectSamePcm("return after gap", render(actual, std::array{b, a}),
+                      render(control, input.tracks));
+    }
+}
+
+TEST(SignalPathBusTest, ReusedTrackSlotDoesNotInheritDspState) {
+    for (const auto &[name, insert] : {std::pair{"Dynamic EQ", TrackInsert::Dynamic},
+                                       {"ChannelEq", TrackInsert::Channel},
+                                       {"gate", TrackInsert::None},
+                                       {"combined", TrackInsert::Both}}) {
+        SCOPED_TRACE(name);
+        std::cout << name << '\n';
+        dsp::SignalPath reused;
+        dsp::SignalPath clean;
+        reused.prepare(rate);
+        clean.prepare(rate);
+        VocalPair input(insert);
+        auto &[a, b] = input.tracks;
+        b.trackIndex = a.trackIndex;
+        // A and B use the same insert settings; only the owner and PCM change.
+        a.mix.muted = insert == TrackInsert::None || insert == TrackInsert::Both;
+        for (std::size_t i = 0; i < 32; ++i) {
+            input.fill(i);
+            render(reused, std::span(input.tracks).first(1));
+        }
+        // No observable empty block is required between deletion and replacement.
+        for (std::size_t i = 32; i < 512; ++i) {
+            input.fill(i);
+            const auto active = std::span(input.tracks).last(1);
+            const auto actual = render(reused, active);
+            const auto expected = render(clean, active);
+            if (i == 32) {
+                expectSamePcm("replacement first block", actual, expected);
+            }
+            if (i == 511) {
+                expectSamePcm("replacement settled", actual, expected);
+            }
+        }
+    }
+}
 
 Samples renderKeysPartition(const Samples &vocal, const Samples &keys, std::span<const float> gains,
                             dsp::UnmaskingMode mode) {

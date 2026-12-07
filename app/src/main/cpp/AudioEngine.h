@@ -70,6 +70,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // The clips are addressed by their id (the id of the project model), not by their
     // position: a reordering of the timeline cannot move the audio to another clip.
     void clearTrackClips(std::int32_t trackIndex);
+    void retireTrack(std::int32_t trackIndex);
     bool addTrackClip(std::int32_t trackIndex, std::int64_t clipId, const std::string &wavPath,
                       std::int64_t startFrame, std::int64_t trimStartFrames,
                       std::int64_t lengthFrames);
@@ -344,6 +345,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // The geometry is atomic (live Move / Trim), the PCM payload is published through an
     // atomic pointer and is retired through retiredPayloads_.
     std::array<TrackClipSlots, dsp::kMaxTracks> trackClips_{};
+    static_assert(std::atomic<std::size_t>::is_always_lock_free);
+    std::array<std::atomic<std::size_t>, dsp::kMaxTracks> trackGeneration_{};
     // Payloads that the audio thread may still read. They are freed as soon as no
     // callback holds a reference any more.
     std::vector<std::shared_ptr<const ClipPayload>> retiredPayloads_;

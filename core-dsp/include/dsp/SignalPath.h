@@ -131,6 +131,12 @@ class SignalPath {
     [[nodiscard]] float lastDynamicBandReductionDb(std::size_t band) const noexcept;
     [[nodiscard]] float lastUnmaskBandReductionDb(std::size_t band) const noexcept;
 
+    // Last processed dry Vocal key, stereo interleaved. Read on the processing thread
+    // before the next process(), reset() or prepare().
+    [[nodiscard]] std::span<const float> lastDryVocalKey() const noexcept {
+        return {vocalKey_.data(), 2 * vocalKeyFrames_};
+    }
+
   private:
     double sampleRate_ = 48000.0;
     bool prepared_ = false;
@@ -154,6 +160,7 @@ class SignalPath {
     std::size_t tapTrackIndex_ = static_cast<std::size_t>(-1);
     std::size_t tapFrames_ = 0;
     std::vector<float> vocalKey_;
+    std::size_t vocalKeyFrames_ = 0;
 
     // Spec 014: mute/solo gate. The target is computed once per block and approached
     // sample by sample, so switching solo or mute never steps the waveform.

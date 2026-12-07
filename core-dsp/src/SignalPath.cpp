@@ -62,6 +62,7 @@ void SignalPath::prepare(double sampleRate) {
     otherBus_.assign(2 * kMaxFrames, 0.0f);
     sendBuffer_.assign(2 * kMaxFrames, 0.0f);
     vocalKey_.assign(2 * kMaxFrames, 0.0f);
+    vocalKeyFrames_ = 0;
 
     // 10 ms linear gate: long enough to hide a solo/mute step, short enough to feel
     // immediate. The step is per sample and is recomputed only on prepare().
@@ -88,6 +89,7 @@ void SignalPath::setSilenceThresholdDb(float db) noexcept {
 }
 
 void SignalPath::reset() noexcept {
+    vocalKeyFrames_ = 0;
     limiter_.reset();
     smartReverb_.reset();
     stereoReverb_.reset();
@@ -152,13 +154,13 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     const float intensity = styleAmount_;
 
     std::fill_n(vocalKey_.data(), sampleCount, 0.0f);
+    vocalKeyFrames_ = numFrames;
     std::fill_n(vocalBus_.data(), sampleCount, 0.0f);
     std::fill_n(keysBus_.data(), sampleCount, 0.0f);
     std::fill_n(otherBus_.data(), sampleCount, 0.0f);
     lastUnmaskReductionDb_ = 0.0f;
     lastDynamicReductionDb_.fill(0.0f);
     lastUnmaskReductionDbPerBand_.fill(0.0f);
-    bool hasVocal = false;
     const SignalPathTrack *keysStyle = nullptr;
 
     // The active reverb still receives zero blocks between clips or when sends are off.
@@ -188,6 +190,25 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             ch = 2;
 
         const float *src = t.data;
+        const bool audible = anySolo ? t.mix.solo : !t.mix.muted;
+        const float trackGain =
+            (t.mix.gain >= 0.0f && std::isfinite(t.mix.gain)) ? t.mix.gain : 0.0f;
+
+        // Clip-summed Vocal before either insert. Use the effective mute/solo target
+        // and fader gain; the audio gate ramp and pan belong to the audible mix.
+        if (t.role == TrackRole::Vocal && audible && trackGain > 0.0f && src != nullptr) {
+            if (ch == 1) {
+                for (std::size_t f = 0; f < numFrames; ++f) {
+                    const float sample = src[f] * trackGain;
+                    vocalKey_[2 * f] += sample;
+                    vocalKey_[2 * f + 1] += sample;
+                }
+            } else {
+                for (std::size_t f = 0; f < sampleCount; ++f) {
+                    vocalKey_[f] += src[f] * trackGain;
+                }
+            }
+        }
 
         // raw -> scratch
         auto &scratch = trackScratch_[i];
@@ -275,7 +296,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         // Mute/solo gate, smoothed sample by sample. A track that just (re)appeared in
         // the block snaps to its target instead of fading in: a muted clip must not
         // leak its attack through a stale gate state.
-        const bool audible = anySolo ? t.mix.solo : !t.mix.muted;
         const float gateTarget = audible ? 1.0f : 0.0f;
         if (!gatePrimed_ || !trackGatePresent_[i]) {
             trackGateGain_[i] = gateTarget;
@@ -300,22 +320,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
         presentNow[i] = true;
 
-        // dry tap vocal (before dynamic eq / channel eq): raw src.
-        if (t.role == TrackRole::Vocal && src != nullptr) {
-            hasVocal = true;
-            if (ch == 1) {
-                for (std::size_t f = 0; f < numFrames; ++f) {
-                    const float s = src[f];
-                    vocalKey_[2 * f] += s;
-                    vocalKey_[2 * f + 1] += s;
-                }
-            } else {
-                for (std::size_t f = 0; f < numFrames * 2; ++f) {
-                    vocalKey_[f] += src[f];
-                }
-            }
-        }
-
         // The preset is shared across Keys tracks. Use the first configured
         // snapshot for the entire bus, even if that track currently has no audio.
         if (t.role == TrackRole::Keys && keysStyle == nullptr &&
@@ -323,8 +327,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             keysStyle = &t;
         }
 
-        const float trackGain =
-            (t.mix.gain >= 0.0f && std::isfinite(t.mix.gain)) ? t.mix.gain : 0.0f;
         if (trackGain == 0.0f) {
             continue;
         }
@@ -402,8 +404,8 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 std::copy_n(target, sampleCount, outStereo);
                 target = outStereo;
             }
-            unmasker_.processStereoInPlace(hasVocal ? vocalKey_.data() : nullptr, target,
-                                           numFrames);
+            // With no audible Vocal the same key is zero, allowing normal release.
+            unmasker_.processStereoInPlace(vocalKey_.data(), target, numFrames);
             if (aboveSilence && unmasker_.mode() == UnmaskingMode::SidechainDynamic) {
                 for (std::size_t b = 0; b < sideCount; ++b) {
                     const float reduction = unmasker_.lastBandReductionDb(b);

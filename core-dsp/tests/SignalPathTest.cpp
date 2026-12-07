@@ -1,4 +1,5 @@
 #include "dsp/SignalPath.h"
+#include "dsp/ReductionPublication.h"
 
 #include <gtest/gtest.h>
 
@@ -524,6 +525,50 @@ TEST(SignalPathTest, ReductionTelemetryDoesNotSurviveSlotReuse) {
 }
 
 namespace {
+TEST(ReductionPublicationTest, ReductionPublicationRejectsStaleOwner) {
+    dsp::ReductionPublication publication;
+    const auto epoch = publication.epoch();
+    dsp::ReductionFrame a{};
+    a.trackIndex = 2;
+    a.trackId = 41;
+    a.dynamic[0] = -9.0F;
+    publication.publish(epoch, a);
+    dsp::ReductionFrame result{};
+    ASSERT_TRUE(publication.read(2, 41, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], -9.0F);
+
+    dsp::ReductionFrame b{};
+    b.trackIndex = 2;
+    b.trackId = 42;
+    publication.publish(epoch, b);
+    a.dynamic[0] = -12.0F;
+    publication.publish(epoch, a); // late old owner
+    EXPECT_FALSE(publication.read(2, 41, result));
+    ASSERT_TRUE(publication.read(2, 42, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], 0.0F);
+}
+
+TEST(ReductionPublicationTest, ReductionPublicationRejectsStoppedEpoch) {
+    dsp::ReductionPublication publication;
+    const auto blockEpoch = publication.epoch(); // latched before processing starts
+    dsp::ReductionFrame old{};
+    old.trackIndex = 1;
+    old.trackId = 7;
+    old.dynamic[0] = -6.0F;
+    publication.invalidate();             // Stop
+    publication.publish(blockEpoch, old); // callback completes the old block
+    dsp::ReductionFrame result{};
+    EXPECT_FALSE(publication.read(1, 7, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], 0.0F);
+
+    const auto restartEpoch = publication.invalidate();
+    old.epoch = restartEpoch;
+    old.dynamic[0] = -3.0F;
+    publication.publish(restartEpoch, old);
+    ASSERT_TRUE(publication.read(1, 7, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], -3.0F);
+}
+
 void configureStaticCarveTrack(std::vector<float> &keys, dsp::SignalPathTrack &track,
                                std::size_t n) {
     keys.resize(n * 2);

@@ -72,14 +72,12 @@ void SidechainUnmasker::reset() noexcept {
         staticRuntime_[i].sideFilter.reset();
         staticRuntime_[i].envelope = 0.0f;
         staticRuntime_[i].lastReductionDb = 0.0f;
-        staticRuntime_[i].lastAppliedDb = 0.0f;
         staticRuntime_[i].updateCounter = 0;
 
         sideRuntime_[i].carveFilter.reset();
         sideRuntime_[i].sideFilter.reset();
         sideRuntime_[i].envelope = 0.0f;
         sideRuntime_[i].lastReductionDb = 0.0f;
-        sideRuntime_[i].lastAppliedDb = 0.0f;
         sideRuntime_[i].updateCounter = 0;
     }
 }

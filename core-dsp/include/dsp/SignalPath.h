@@ -33,8 +33,7 @@ inline ReverbMode effectiveReverbMode(const SmartReverbParams &params, bool styl
     return stereoReverbParams(params).enabled ? ReverbMode::Stereo : ReverbMode::Off;
 }
 
-// Роль дорожки в миксе (Spec 014). Используется для шин по ролям и для
-// Vocal–Synth unmasking: дорожки с ролью Vocal становятся ключом для синтезаторов.
+// Роль дорожки в миксе (Spec 014). Dry Vocal служит ключом для шины Keys.
 enum class TrackRole : std::uint8_t {
     Vocal = 0,
     Synth = 1,
@@ -52,11 +51,11 @@ struct SignalPathTrack {
     std::uint32_t channels = 2;
     std::size_t numFrames = 0;
 
-    // Стабильный индекс дорожки (0..kMaxTracks-1). Используется для привязки
-    // состояния ChannelEq (и других per-track объектов) к дорожке, а не к
-    // позиции в списке активных дорожек. Значение по умолчанию SIZE_MAX
-    // означает «использовать позицию в span» (обратная совместимость).
+    // Stable DSP slot (0..kMaxTracks-1), unique within each block. Legacy callers
+    // may omit it and use an index alias below or their fixed position in the span.
     std::size_t trackIndex = static_cast<std::size_t>(-1);
+    // With an explicit trackIndex, this identifies its owner (or generation).
+    // Change it on slot reuse, never on clip edits or temporary absence.
     std::size_t trackId = static_cast<std::size_t>(-1);
     std::size_t trackSlot = static_cast<std::size_t>(-1);
     std::size_t stableTrackIndex = static_cast<std::size_t>(-1);
@@ -74,7 +73,7 @@ struct SignalPathTrack {
     DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
     std::size_t dynamicEqBandCount = 0;
 
-    // Unmasking.
+    // Снимок общего стиля шины Keys; Live и Export копируют его в Keys-дорожки.
     UnmaskingMode unmaskMode = UnmaskingMode::Off;
     StaticCarveBand staticCarveBands[SidechainUnmasker::kMaxBands]{};
     std::size_t staticCarveBandCount = 0;
@@ -83,7 +82,7 @@ struct SignalPathTrack {
 };
 
 // Общий сигнальный тракт (Spec 014): микширование дорожек с учётом ролей,
-// Vocal–Synth unmasking, send-шина реверберации, суммирование с лимитером.
+// unmasking шины Keys, send-шина реверберации, суммирование с лимитером.
 // AudioEngine и OfflineMixdown вызывают только этот класс.
 class SignalPath {
   public:
@@ -108,7 +107,8 @@ class SignalPath {
     // (Dynamic EQ, Static Carve, Sidechain unmasking, SmartReverb); 0 — полный
     // bypass стиля. [styleBypass] — мгновенный A/B-bypass для прослушивания:
     // отключает SmartReverb, оставляя доступным обычный мастер-реверб.
-    // Пустой [tracks] или нулевые посылы не прерывают хвост активной реверберации.
+    // Требует prepare(). Пустой [tracks] или нулевые посылы не прерывают хвост
+    // активной реверберации.
     void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
                  float masterGain, const MasterLimiterParams &limiterParams,
                  const SmartReverbParams &reverbParams, float styleIntensity = 1.0f,
@@ -131,37 +131,48 @@ class SignalPath {
     [[nodiscard]] float lastDynamicBandReductionDb(std::size_t band) const noexcept;
     [[nodiscard]] float lastUnmaskBandReductionDb(std::size_t band) const noexcept;
 
+    // Last processed dry Vocal key, stereo interleaved. Read on the processing thread
+    // before the next process(), reset() or prepare().
+    [[nodiscard]] std::span<const float> lastDryVocalKey() const noexcept {
+        return {vocalKey_.data(), 2 * vocalKeyFrames_};
+    }
+
   private:
     double sampleRate_ = 48000.0;
     bool prepared_ = false;
 
-    Mixer mixer_{};
     MasterLimiter limiter_{};
     SmartReverb smartReverb_{};
     StereoReverb stereoReverb_{};
     SidechainUnmasker unmasker_{};
-    std::array<DynamicBiquadEQ, kMaxTracks> vocalEq_{};
-    std::array<ChannelEq, kMaxTracks> channelEq_{};
-    std::array<ChannelEqParams, kMaxTracks> channelEqLastParams_{};
-    std::array<bool, kMaxTracks> channelEqHasParams_{};
+    struct TrackState {
+        DynamicBiquadEQ vocalEq{};
+        ChannelEq channelEq{};
+        ChannelEqParams lastEqParams{};
+        std::size_t owner = static_cast<std::size_t>(-1);
+        float gateGain = 1.0f;
+        bool hasEqParams = false;
+        bool wasPresent = false;
+
+        void reset(std::size_t newOwner) noexcept;
+    };
+    std::array<TrackState, kMaxTracks> trackStates_{};
 
     static constexpr std::size_t kMaxFrames = 4096;
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
+    std::vector<float> vocalBus_;
+    std::vector<float> keysBus_;
+    std::vector<float> otherBus_;
     std::vector<float> sendBuffer_;
     float *tapBuffer_ = nullptr;
     std::size_t tapTrackIndex_ = static_cast<std::size_t>(-1);
     std::size_t tapFrames_ = 0;
     std::vector<float> vocalKey_;
-
-    std::array<TrackBufferView, kMaxTracks> views_{};
-    std::array<TrackMixParams, kMaxTracks> mixParams_{};
+    std::size_t vocalKeyFrames_ = 0;
 
     // Spec 014: mute/solo gate. The target is computed once per block and approached
     // sample by sample, so switching solo or mute never steps the waveform.
-    std::array<float, kMaxTracks> trackGateGain_{};
-    std::array<bool, kMaxTracks> trackGatePresent_{};
     float gateRampStep_ = 1.0f;
-    bool gatePrimed_ = false;
 
     // Spec 014: style amount (0 = bypass, 1 = preset, 2 = double depth). It is smoothed
     // with a one-pole 10 ms so an A/B switch or an intensity jump cannot step the cuts.

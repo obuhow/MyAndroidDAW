@@ -65,6 +65,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/DynamicBiquadEQTest.cpp
         tests/OverdubEngineTest.cpp
         tests/SidechainUnmaskerTest.cpp
+        tests/SignalPathBusTest.cpp
         tests/SignalPathTest.cpp
         tests/SmartReverbTest.cpp
         tests/PitchTrackerTest.cpp

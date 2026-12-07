@@ -480,7 +480,7 @@ fun StudioApp() {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
             }
             clips = clips.map { clip -> clip.copy(waveformPeaks = peaks[clip.id].orEmpty()) }
-            session.syncTracks(tracks, clips)
+            session.syncTracks(tracks, clips, replaceProject = true)
             projectStore.setLastProjectId(projectId)
             session.updateStatus("Project opened: ${file.name}")
             projectsDialogOpen = false
@@ -1486,7 +1486,7 @@ fun StudioApp() {
                 // the fresh track reaches the engine through syncTracks below.
                 session.updateMasterLimiter(MasterLimiterUi())
                 eqSheetTrackId = null
-                scope.launch { session.syncTracks(tracks, clips) }
+                scope.launch { session.syncTracks(tracks, clips, replaceProject = true) }
                 persistProject()
                 refreshProjectList()
                 projectsDialogOpen = false
@@ -1525,7 +1525,7 @@ fun StudioApp() {
                     selectedClipId = null
                     session.updateMasterLimiter(MasterLimiterUi())
                     session.updateMasterReverb(MasterReverbUi())
-                    scope.launch { session.syncTracks(tracks, clips) }
+                    scope.launch { session.syncTracks(tracks, clips, replaceProject = true) }
                     session.updateStatus("Project deleted")
                 }
                 refreshProjectList()

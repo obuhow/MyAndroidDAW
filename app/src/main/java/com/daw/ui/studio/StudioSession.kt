@@ -101,6 +101,7 @@ class StudioSession(context: Context) {
      * engine stay in sync.
      */
     private val commandMutex = Mutex()
+    private var syncedTrackIds: Set<Int> = emptySet()
 
     val engineHandle: Long = AudioEngineBridge.nativeCreate()
 
@@ -278,10 +279,23 @@ class StudioSession(context: Context) {
     }
 
     /** Prepares every UI track clip and mixes into the native engine before transport. */
-    suspend fun syncTracks(tracks: List<TrackUi>, clips: List<ClipUi>) =
+    suspend fun syncTracks(
+        tracks: List<TrackUi>,
+        clips: List<ClipUi>,
+        replaceProject: Boolean = false,
+    ) =
         withContext(Dispatchers.IO) {
             commandMutex.withLock {
                 synchronized(engineLock) {
+                    val incomingIds = tracks.mapTo(mutableSetOf()) { it.id }
+                    for (id in 1..MAX_TRACKS) {
+                        if (replaceProject || (id in syncedTrackIds && id !in incomingIds)) {
+                            AudioEngineBridge.nativeRetireTrack(engineHandle, id - 1)
+                        } else if (id !in incomingIds) {
+                            AudioEngineBridge.nativeClearTrackClips(engineHandle, id - 1)
+                        }
+                    }
+                    syncedTrackIds = incomingIds
                     tracks.forEach { track ->
                         val engineIndex = track.id - 1
                         if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
@@ -302,9 +316,6 @@ class StudioSession(context: Context) {
                             engineIndex,
                             track.reverbSend.coerceIn(0f, 1f),
                         )
-                    }
-                    for (index in tracks.size until MAX_TRACKS) {
-                        AudioEngineBridge.nativeClearTrackClips(engineHandle, index)
                     }
                 }
             }

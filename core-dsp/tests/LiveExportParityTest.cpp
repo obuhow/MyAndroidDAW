@@ -116,8 +116,8 @@ class LiveExportParityTest : public testing::Test {
         return samples;
     }
 
-    Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {},
-                 bool bypass = false) {
+    Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
+                 bool compact = false) {
         dsp::SignalPath path;
         path.prepare(rate);
         Samples out(frames * 2);
@@ -125,9 +125,15 @@ class LiveExportParityTest : public testing::Test {
         std::vector<dsp::SignalPathTrack> tracks(specs.size());
         for (std::size_t offset = 0; offset < frames; offset += block) {
             const auto count = std::min(block, frames - offset);
+            std::size_t activeTracks = 0;
             for (std::size_t i = 0; i < specs.size(); ++i) {
                 const auto &s = specs[i];
-                auto &t = tracks[i];
+                if (compact &&
+                    (offset + count <= s.startFrame || offset >= s.startFrame + inputs[i].size())) {
+                    continue;
+                }
+                auto &t = tracks[activeTracks++];
+                t.trackIndex = i;
                 std::fill(buffers[i].begin(), buffers[i].end(), 0);
                 for (std::size_t f = 0; f < count; ++f)
                     if (offset + f >= s.startFrame && offset + f - s.startFrame < inputs[i].size())
@@ -148,7 +154,8 @@ class LiveExportParityTest : public testing::Test {
                 t.staticCarveBandCount = s.staticCarveBandCount;
                 std::copy_n(s.staticCarveBands, s.staticCarveBandCount, t.staticCarveBands);
             }
-            path.process(tracks, out.data() + offset * 2, count, 1.0f, {}, reverb, 1.0f, bypass);
+            path.process(std::span(tracks).first(activeTracks), out.data() + offset * 2, count,
+                         1.0f, {}, reverb, 1.0f, bypass);
         }
         return out;
     }
@@ -165,6 +172,21 @@ class LiveExportParityTest : public testing::Test {
         EXPECT_LE(error, 2e-6f);
     }
 };
+
+TEST_F(LiveExportParityTest, VocalStateSurvivesLiveListCompaction) {
+    auto shortVocal = tone(0.45f, 1000.0f);
+    shortVocal.resize(32 * block);
+    add(std::move(shortVocal), dsp::TrackRole::Vocal);
+    add(tone(0.10f, 700.0f), dsp::TrackRole::Vocal);
+    for (auto &spec : specs) {
+        spec.dynamicEqBandCount = 1;
+        spec.dynamicEqBands[0] = {1000.0f, 1.2f, -32.0f, 4.0f, 35.0f, 150.0f, -15.0f, true};
+    }
+    specs[1].eq.enabled = true;
+    specs[1].eq.midGainDb = 5.0f;
+    const auto exported = offline();
+    near(live(rate, {}, false, true), exported, "Live compaction vs export");
+}
 
 TEST_F(LiveExportParityTest, Bounded397HzToneDoesNotOverloadOrdinaryReverb) {
     constexpr float send = 0.5f;
@@ -665,6 +687,242 @@ TEST_F(LiveExportParityTest, T5KeysSidechainMatchesLive) {
               << " with=" << rms(with, rate / 2, rate, 1) << '\n';
     EXPECT_LT(rms(with, rate / 2, rate, 1), rms(without, rate / 2, rate, 1) * 0.8);
 }
+
+TEST_F(LiveExportParityTest, SharedDryKeyIgnoresVocalInsert) {
+    constexpr std::size_t muteFrame = 100 * block;
+    constexpr std::size_t steady = muteFrame - 20 * block;
+    add(tone(0.24f), dsp::TrackRole::Vocal);
+    add(noise(), dsp::TrackRole::Keys);
+    specs[0].params.gain = 0.75f;
+    specs[0].params.pan = -1.0f;
+    specs[0].reverbSend = 0;
+    specs[1].params.pan = 1.0f;
+    specs[1].reverbSend = 0.5f;
+    specs[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    specs[1].unmaskBandCount = 1;
+    specs[1].unmaskBands[0] = {1000.0f, 2.0f, -36.0f, 1.5f, 2.0f, 50.0f, -18.0f, true};
+    auto snapshot = vintageWarmthReverb();
+    snapshot.duckThresholdDb = -30.0f;
+    snapshot.duckRatio = 2.0f;
+    snapshot.duckReleaseMs = 60.0f;
+    const auto reverb = dsp::reverbParamsFromSnapshot(snapshot);
+    auto withoutDucking = reverb;
+    withoutDucking.duckingEnabled = false;
+
+    struct Render {
+        Samples pcm;
+        Samples key;
+        Samples reduction;
+    };
+    const auto render = [&](std::size_t frames, const dsp::SmartReverbParams &settings,
+                            std::size_t muteAt) {
+        dsp::SignalPath path;
+        path.prepare(rate);
+        std::array<dsp::SignalPathTrack, 2> tracks{};
+        std::array<std::array<float, 2 * block>, 2> buffers{};
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto &s = specs[i];
+            auto &t = tracks[i];
+            t.trackIndex = i;
+            t.data = buffers[i].data();
+            t.role = s.role;
+            t.mix = s.params;
+            t.eq = s.eq;
+            t.eqActive = s.eq.enabled;
+            t.reverbSend = s.reverbSend;
+            t.dynamicEqBandCount = s.dynamicEqBandCount;
+            t.dynamicEqBands[0] = s.dynamicEqBands[0];
+            t.unmaskMode = s.unmaskMode;
+            t.unmaskBandCount = s.unmaskBandCount;
+            t.unmaskBands[0] = s.unmaskBands[0];
+        }
+
+        Render out;
+        out.pcm.resize(2 * frames);
+        for (std::size_t offset = 0; offset < frames; offset += block) {
+            const auto count = std::min(block, frames - offset);
+            tracks[0].mix.muted = specs[0].params.muted || offset >= muteAt;
+            for (std::size_t i = 0; i < tracks.size(); ++i) {
+                tracks[i].numFrames = count;
+                for (std::size_t f = 0; f < count; ++f) {
+                    const float sample = offset + f < rate ? inputs[i][offset + f] : 0.0f;
+                    buffers[i][2 * f] = buffers[i][2 * f + 1] = sample;
+                }
+            }
+            path.process(tracks, out.pcm.data() + 2 * offset, count, 1.0f, {}, settings);
+            const auto key = path.lastDryVocalKey();
+            out.key.insert(out.key.end(), key.begin(), key.end());
+            out.reduction.push_back(path.lastUnmaskReductionDb());
+        }
+        return out;
+    };
+    const auto wetOnly = [](std::span<const float> mix, const Samples &dry) {
+        Samples wet(mix.begin(), mix.end());
+        for (std::size_t i = 0; i < wet.size(); ++i)
+            wet[i] -= dry[i];
+        return wet;
+    };
+    const auto renderWithParity = [&](std::string_view label) {
+        const auto exported = offline(reverb);
+        EXPECT_GT(exported.size(), 2 * rate); // Include the tail in the parity check.
+        auto played = render(exported.size() / 2, reverb, exported.size() / 2);
+        near(played.pcm, exported, label);
+        return played;
+    };
+
+    const auto plain = renderWithParity("Live/Float32 Export, plain Vocal");
+    ASSERT_GE(plain.pcm.size(), 2 * rate);
+    const auto plainDry = render(rate, {}, rate);
+    const auto plainWet = wetOnly(std::span(plain.pcm).first(2 * rate), plainDry.pcm);
+
+    auto &vocal = specs[0];
+    vocal.dynamicEqBandCount = 1;
+    vocal.dynamicEqBands[0] = {1000.0f, 2.0f, -40.0f, 4.0f, 2.0f, 50.0f, -9.0f, true};
+    vocal.eq.enabled = true;
+    vocal.eq.midFreqHz = 1000.0f;
+    vocal.eq.midGainDb = -9.0f;
+    const auto inserted = renderWithParity("Live/Float32 Export, both Vocal inserts");
+    ASSERT_GE(inserted.pcm.size(), 2 * rate);
+    const auto insertDry = render(rate, {}, rate);
+    const auto insertWet = wetOnly(std::span(inserted.pcm).first(2 * rate), insertDry.pcm);
+    EXPECT_LT(rms(insertDry.pcm, steady, muteFrame), 0.5 * rms(plainDry.pcm, steady, muteFrame));
+    near(plain.key, inserted.key, "Dry-key PCM, plain vs inserts");
+    EXPECT_EQ(plain.reduction, inserted.reduction);
+    std::cout << "Plain/inserts key RMS=" << rms(plain.key, steady, muteFrame) << '/'
+              << rms(inserted.key, steady, muteFrame)
+              << ", Keys reduction=" << plain.reduction[steady / block] << '/'
+              << inserted.reduction[steady / block] << " dB\n";
+    EXPECT_LT(inserted.reduction[steady / block], -2.0f);
+    near(plainWet, insertWet, "Ducked wet PCM, plain vs inserts");
+
+    const auto muted = render(rate, reverb, muteFrame);
+    const auto mutedDry = render(rate, {}, muteFrame);
+    const auto mutedWet = wetOnly(muted.pcm, mutedDry.pcm);
+    const auto unduckedWet = wetOnly(render(rate, withoutDucking, muteFrame).pcm, mutedDry.pcm);
+    const auto duckDb = [&](const Samples &wet, std::size_t begin, std::size_t end) {
+        const auto reference = rms(unduckedWet, begin, end, 1);
+        EXPECT_GT(reference, 1e-5);
+        return db(rms(wet, begin, end, 1) / reference);
+    };
+    const double before = duckDb(mutedWet, steady, muteFrame);
+    const double early = duckDb(mutedWet, muteFrame, muteFrame + block);
+    const double released = duckDb(mutedWet, rate - 20 * block, rate);
+    std::cout << "Ducking dB, plain=" << duckDb(plainWet, steady, muteFrame)
+              << " inserts=" << duckDb(insertWet, steady, muteFrame) << " before mute=" << before
+              << " first muted block=" << early << " after release=" << released << '\n';
+    EXPECT_LT(before, -2.0);
+    EXPECT_LT(early, -1.0); // The detector must not reset at mute.
+    EXPECT_EQ(rms(muted.key, muteFrame, rate), 0.0);
+    EXPECT_NEAR(released, 0.0, 0.001);
+
+    vocal.params.muted = true;
+    const auto alwaysMuted = renderWithParity("Live/Float32 Export, muted Vocal");
+    EXPECT_EQ(rms(alwaysMuted.key, 0, rate), 0.0);
+}
+
+TEST_F(LiveExportParityTest, UnmaskingAffectsOnlyKeysBus) {
+    add(tone(0.24f, 187.5f), dsp::TrackRole::Vocal);
+    add(tone(0.19f, 937.5f), dsp::TrackRole::Keys);
+    add(tone(0.16f, 984.375f), dsp::TrackRole::Keys);
+    add(tone(0.12f, 1343.75f), dsp::TrackRole::Other);
+    const std::array gains{0.41f, 0.65f, 0.82f, 0.69f};
+    const std::array pans{-0.56f, -0.21f, 0.72f, 0.32f};
+    const dsp::SidechainBandConfig band{937.5f, 1.6f, -36.0f, 4.0f, 16.0f, 50.0f, -12.0f, true};
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        specs[i].params.gain = gains[i];
+        specs[i].params.pan = pans[i];
+        // Even if the preset bands are supplied for non-Keys tracks, their audio
+        // must stay dry. Each Keys track carries the same style snapshot.
+        specs[i].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+        specs[i].unmaskBandCount = 1;
+        specs[i].unmaskBands[0] = band;
+    }
+    specs[2].eq.enabled = true;
+    specs[2].eq.midFreqHz = 984.375f;
+    specs[2].eq.midGainDb = 5.0f;
+
+    auto eqKeys = inputs[2];
+    dsp::ChannelEq eq;
+    eq.prepare(rate);
+    eq.setParams(specs[2].eq);
+    eq.processMonoInPlace(eqKeys.data(), rate);
+
+    const dsp::Mixer mixer;
+    Samples dryKeys(rate * 2);
+    Samples dryNonKeys(rate * 2);
+    const std::array keysViews{dsp::TrackBufferView{inputs[1].data(), 1, rate},
+                               dsp::TrackBufferView{eqKeys.data(), 1, rate}};
+    const std::array nonKeysViews{dsp::TrackBufferView{inputs[0].data(), 1, rate},
+                                  dsp::TrackBufferView{inputs[3].data(), 1, rate}};
+    mixer.mixBlock(keysViews, std::array{specs[1].params, specs[2].params}, dryKeys.data(), rate);
+    mixer.mixBlock(nonKeysViews, std::array{specs[0].params, specs[3].params}, dryNonKeys.data(),
+                   rate);
+
+    dsp::SidechainUnmasker reference;
+    reference.prepare(rate);
+    reference.setMode(dsp::UnmaskingMode::SidechainDynamic);
+    reference.updateSidechainBands(&band, 1);
+    auto carvedKeys = dryKeys;
+    for (std::size_t offset = 0; offset < rate; offset += block) {
+        const auto count = std::min(block, rate - offset);
+        std::array<float, 2 * block> vocalKey{};
+        for (std::size_t f = 0; f < count; ++f) {
+            vocalKey[2 * f] = vocalKey[2 * f + 1] = inputs[0][offset + f] * gains[0];
+        }
+        reference.processStereoInPlace(vocalKey.data(), carvedKeys.data() + offset * 2, count);
+    }
+    const auto withVocalAndOther = [&dryNonKeys](Samples keys) {
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            keys[i] += dryNonKeys[i];
+        return keys;
+    };
+    const auto dryMaster = withVocalAndOther(dryKeys);
+    const auto expected = withVocalAndOther(carvedKeys);
+    const auto rendered = live(rate);
+    const auto exported = offline();
+    near(live(rate, {}, true), dryMaster, "Live bypass vs dry master");
+    near(offline({}, true), dryMaster, "Export bypass vs dry master");
+    near(rendered, expected, "Live vs summed Keys reference");
+    near(exported, expected, "Export vs summed Keys reference");
+    near(rendered, exported, "Live vs Export");
+
+    for (std::size_t i = 1; i <= 2; ++i)
+        specs[i].params.gain = 0.0f;
+    near(live(rate), dryNonKeys, "Live Vocal + Other");
+    near(offline(), dryNonKeys, "Export Vocal + Other");
+    for (std::size_t channel = 0; channel < 2; ++channel) {
+        const auto keysRms = [&](Samples master) {
+            for (std::size_t i = 0; i < master.size(); ++i)
+                master[i] -= dryNonKeys[i];
+            return rms(master, rate / 2, rate, channel);
+        };
+        const double dry = rms(dryKeys, rate / 2, rate, channel);
+        const double liveRms = keysRms(rendered);
+        const double exportRms = keysRms(exported);
+        std::cout << "Keys channel " << channel << " RMS: dry=" << dry
+                  << ", reference=" << rms(carvedKeys, rate / 2, rate, channel)
+                  << ", Live=" << liveRms << ", Export=" << exportRms << '\n';
+        EXPECT_LT(liveRms, 0.8 * dry);
+        EXPECT_LT(exportRms, 0.8 * dry);
+    }
+
+    // Rev leaves each track at its post-fader tap, before the dry Keys bus.
+    specs[1].params.gain = gains[1];
+    specs[2].params.gain = gains[2];
+    specs[1].reverbSend = 0.35f;
+    specs[2].reverbSend = 0.8f;
+    dsp::SmartReverbParams reverb;
+    reverb.masterReverb.enabled = true;
+    auto wetWithUnmasking = live(rate, reverb);
+    auto wetWithoutUnmasking = live(rate, reverb, true);
+    for (std::size_t i = 0; i < rendered.size(); ++i) {
+        wetWithUnmasking[i] -= rendered[i];
+        wetWithoutUnmasking[i] -= dryMaster[i];
+    }
+    EXPECT_GT(rms(wetWithoutUnmasking, rate / 2, rate), 1e-4);
+    near(wetWithUnmasking, wetWithoutUnmasking, "Rev return with vs without unmasking");
+}
+
 TEST_F(LiveExportParityTest, FactorySmartReverbPresetsHaveCalibratedWetLevels) {
     struct FactoryPreset {
         std::string_view name;

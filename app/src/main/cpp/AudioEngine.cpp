@@ -745,6 +745,16 @@ void AudioEngine::clearTrackClips(std::int32_t trackIndex) {
     clearTrackClipsLocked(trackIndex);
 }
 
+void AudioEngine::retireTrack(std::int32_t trackIndex) {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    clearTrackClipsLocked(trackIndex);
+    // Publish retirement after unpublishing old clips and before publishing new clips.
+    trackGeneration_[static_cast<std::size_t>(trackIndex)].fetch_add(1);
+}
+
 bool AudioEngine::addTrackClip(std::int32_t trackIndex, std::int64_t clipId,
                                const std::string &wavPath, std::int64_t startFrame,
                                std::int64_t trimStartFrames, std::int64_t lengthFrames) {
@@ -1409,6 +1419,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 if (recording && static_cast<std::int32_t>(track) == recordingTrack) {
                     continue;
                 }
+                const auto generation = trackGeneration_[track].load();
                 const auto &slots = trackClips_[track];
 
                 // Cheap pre-scan: a track without an overlapping clip is not mixed at all.
@@ -1486,6 +1497,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                     }
                 }
 
+                // Drop a clip scan that raced with retirement before touching DSP state.
+                if (trackGeneration_[track].load() != generation) {
+                    continue;
+                }
+
                 dsp::TrackMixParams params;
                 params.gain = trackGain_[track].load(std::memory_order_relaxed);
                 params.pan = trackPan_[track].load(std::memory_order_relaxed);
@@ -1519,6 +1535,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 mixParams[activeTracks] = params;
                 auto &spt = spTracks[activeTracks];
                 spt.trackIndex = track;
+                spt.trackId = generation;
                 spt.data = scratch.data();
                 spt.channels = 2;
                 spt.numFrames = chunkFrames;

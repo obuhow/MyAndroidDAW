@@ -76,10 +76,8 @@ class DynamicBiquadEQ final {
         }
         setBands(bands, static_cast<std::size_t>(count));
     }
-    // Non-destructive counterpart of setBands: bands whose (clamped) configuration
-    // is unchanged keep their detector/envelope runtime state. Audio callbacks feed
-    // the same configuration on every block, so this is what keeps the detector
-    // from being reset before it can build up a reduction.
+    // Newly active bands start with fresh state. Existing bands keep their runtime
+    // state across unchanged configurations and updates to depth or reduction scale.
     void updateBands(const std::vector<DynamicBandConfig> &bands) noexcept;
     void updateBands(const DynamicBandConfig *bands, std::size_t count) noexcept;
     template <typename N> void updateBands(const DynamicBandConfig *bands, N count) noexcept {

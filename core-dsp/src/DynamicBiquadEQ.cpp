@@ -21,8 +21,8 @@ inline bool sameBandConfig(const DynamicBandConfig &a, const DynamicBandConfig &
            a.depthDb == b.depthDb && a.reductionScale == b.reductionScale &&
            a.isActive == b.isActive;
 }
-inline bool sameBandConfigExceptDepth(const DynamicBandConfig &a,
-                                      const DynamicBandConfig &b) noexcept {
+inline bool sameBandConfigExceptReduction(const DynamicBandConfig &a,
+                                          const DynamicBandConfig &b) noexcept {
     return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
            a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
            a.isActive == b.isActive;
@@ -184,14 +184,20 @@ void DynamicBiquadEQ::updateBands(const DynamicBandConfig *bands, std::size_t co
             }
             continue;
         }
-        if (sameBandConfig(bands_[i], cfg)) {
-            continue; // keep detector / envelope state
-        }
-        if (sameBandConfigExceptDepth(bands_[i], cfg)) {
-            // Only the depth limit changed: keep filter/detector/envelope state.
+        const bool wasPresent = i < numBands_;
+        if (wasPresent && sameBandConfigExceptReduction(bands_[i], cfg)) {
+            // Keep filter/detector/envelope state when only reduction controls change.
             bands_[i].depthDb = cfg.depthDb;
             bands_[i].reductionScale = cfg.reductionScale;
             continue;
+        }
+        if (cfg.isActive && (!wasPresent || !bands_[i].isActive)) {
+            BandRuntime &rt = runtime_[i];
+            for (std::size_t ch = 0; ch < static_cast<std::size_t>(maxChannels_); ++ch) {
+                rt.detectors[ch].reset();
+                rt.eqs[ch].reset();
+            }
+            rt.lastGainDb.fill(0.0f);
         }
         bands_[i] = cfg;
         configureBand(i); // resets only this band's runtime state
@@ -202,6 +208,9 @@ void DynamicBiquadEQ::updateBands(const DynamicBandConfig *bands, std::size_t co
 void DynamicBiquadEQ::setBand(std::size_t index, const DynamicBandConfig &band) noexcept {
     if (index >= kMaxBands) {
         return;
+    }
+    for (std::size_t i = numBands_; i < index; ++i) {
+        configureBand(i);
     }
     bands_[index] = band;
     configureBand(index);

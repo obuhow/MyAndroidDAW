@@ -2,11 +2,102 @@
 #include "dsp/BiquadFilter.h"
 #include "dsp/FftAnalyzer.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <numeric>
 #include <vector>
 
 using namespace dsp;
+
+TEST(SidechainUnmaskerTest, SidechainInitializesDefaultBand) {
+    constexpr double sampleRate = 48000.0;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr std::size_t frames = 256;
+    for (float scale : {0.5f, 1.0f}) {
+        SidechainUnmasker um;
+        um.prepare(sampleRate);
+        um.setMode(UnmaskingMode::SidechainDynamic);
+        std::array<SidechainBandConfig, 2> bands{};
+        if (scale != 1.0f) {
+            bands[0].reductionScale = scale;
+        }
+
+        std::array<float, frames> vocal{}, keys{}, output{};
+        std::size_t frame = 0;
+        const auto processBlock = [&](std::size_t bandCount) {
+            for (std::size_t i = 0; i < frames; ++i, ++frame) {
+                const double phase = 2.0 * pi * bands[0].frequencyHz * frame / sampleRate;
+                vocal[i] = static_cast<float>(std::pow(10.0, -6.0 / 20.0) * std::sin(phase));
+                keys[i] = static_cast<float>(0.25 * std::cos(phase));
+            }
+            output = keys;
+            um.updateSidechainBands(bands.data(), bandCount);
+            um.processMonoInPlace(vocal.data(), output.data(), frames);
+        };
+        for (std::size_t block = 0; block < 96; ++block) {
+            processBlock(1);
+        }
+
+        const float detector = um.lastBandDetectorDb(0);
+        const float gain = um.lastBandAppliedGainDb(0);
+        const double inputEnergy = std::inner_product(keys.begin(), keys.end(), keys.begin(), 0.0);
+        const double outputEnergy =
+            std::inner_product(output.begin(), output.end(), output.begin(), 0.0);
+        const double pcmGain = 10.0 * std::log10(outputEnergy / inputEnergy);
+        const auto metrics = (::testing::Message() << "scale=" << scale << " detector=" << detector
+                                                   << " gain=" << gain << " PCM gain=" << pcmGain)
+                                 .GetString();
+        SCOPED_TRACE(metrics);
+        RecordProperty(scale == 0.5f ? "half_scale" : "full_scale", metrics);
+        EXPECT_GT(detector, bands[0].thresholdDb + 8.0f);
+        const auto expectedGain = [&](float level, float reductionScale) {
+            return std::max(bands[0].maxReductionDb, (level - bands[0].thresholdDb) *
+                                                         (1.0f / bands[0].ratio - 1.0f) *
+                                                         reductionScale);
+        };
+        EXPECT_NEAR(gain, expectedGain(detector, scale), 0.05f);
+        EXPECT_NEAR(pcmGain, gain, 0.15);
+
+        bands[0].reductionScale = scale == 0.5f ? 1.0f : 0.5f;
+        um.updateSidechainBands(bands.data(), 1);
+        EXPECT_EQ(um.lastBandDetectorDb(0), detector);
+        EXPECT_EQ(um.lastBandAppliedGainDb(0), gain);
+        processBlock(1);
+        EXPECT_NEAR(um.lastBandDetectorDb(0), detector, 0.15f);
+        EXPECT_NEAR(um.lastBandAppliedGainDb(0),
+                    expectedGain(um.lastBandDetectorDb(0), bands[0].reductionScale), 0.05f);
+
+        um.updateSidechainBands(bands.data(), 2);
+        EXPECT_TRUE(std::isnan(um.lastBandDetectorDb(1)));
+        processBlock(2);
+        EXPECT_GT(um.lastBandDetectorDb(1), -30.0f);
+        EXPECT_NEAR(um.lastBandDetectorDb(0), detector, 0.15f);
+        for (std::size_t block = 0; block < 96; ++block) {
+            processBlock(2);
+        }
+        EXPECT_NEAR(um.lastBandAppliedGainDb(1), expectedGain(um.lastBandDetectorDb(1), 1.0f),
+                    0.05f);
+        EXPECT_LT(um.lastBandAppliedGainDb(1), -5.0f);
+
+        for (std::size_t disabledCount : {1u, 2u}) {
+            bands[1].isActive = false;
+            um.updateSidechainBands(bands.data(), disabledCount);
+            EXPECT_TRUE(std::isnan(um.lastBandDetectorDb(1)));
+            bands[1].isActive = true;
+            um.updateSidechainBands(bands.data(), 2);
+            EXPECT_TRUE(std::isnan(um.lastBandDetectorDb(1)));
+            EXPECT_EQ(um.lastBandAppliedGainDb(1), 0.0f);
+            processBlock(2);
+            EXPECT_GT(um.lastBandDetectorDb(1), -30.0f);
+            EXPECT_LT(um.lastBandDetectorDb(1), detector - 3.0f);
+            for (std::size_t block = 0; block < 96; ++block) {
+                processBlock(2);
+            }
+        }
+    }
+}
 
 TEST(SidechainUnmaskerTest, BuildStaticCarveFromFormants) {
     FftAnalyzer::ProblemZones zones;

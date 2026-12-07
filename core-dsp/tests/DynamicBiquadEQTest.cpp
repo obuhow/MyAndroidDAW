@@ -1,7 +1,10 @@
 #include "dsp/DynamicBiquadEQ.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <numeric>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -12,6 +15,56 @@ constexpr double kSampleRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
 
 } // namespace
+
+TEST(DynamicBiquadEQTest, DynamicEqInitializesDefaultBand) {
+    constexpr std::size_t frames = 256;
+    for (float scale : {0.5f, 1.0f}) {
+        dsp::DynamicBiquadEQ eq(kSampleRate, 1);
+        eq.prepare(frames);
+        dsp::DynamicBandConfig band{};
+        if (scale != 1.0f) {
+            band.reductionScale = scale;
+        }
+
+        std::array<float, frames> input{}, output{};
+        for (std::size_t block = 0; block < 96; ++block) {
+            for (std::size_t i = 0; i < frames; ++i) {
+                const double phase = 2.0 * kPi * band.frequencyHz * (block * frames + i);
+                input[i] =
+                    static_cast<float>(std::pow(10.0, -6.0 / 20.0) * std::sin(phase / kSampleRate));
+            }
+            output = input;
+            eq.updateBands(&band, 1);
+            eq.processMonoInPlace(output.data(), frames);
+        }
+
+        const float detector = eq.lastBandDetectorDb(0, 0);
+        const float gain = eq.lastBandReductionDb(0);
+        const double inputEnergy =
+            std::inner_product(input.begin(), input.end(), input.begin(), 0.0);
+        const double outputEnergy =
+            std::inner_product(output.begin(), output.end(), output.begin(), 0.0);
+        const double pcmGain = 10.0 * std::log10(outputEnergy / inputEnergy);
+        const auto metrics = (::testing::Message() << "scale=" << scale << " detector=" << detector
+                                                   << " gain=" << gain << " PCM gain=" << pcmGain)
+                                 .GetString();
+        SCOPED_TRACE(metrics);
+        RecordProperty(scale == 0.5f ? "half_scale" : "full_scale", metrics);
+        EXPECT_GT(detector, band.thresholdDb + 10.0f);
+        const float expectedGain = std::max(band.depthDb, (detector - band.thresholdDb) *
+                                                              (1.0f / band.ratio - 1.0f) * scale);
+        EXPECT_NEAR(gain, expectedGain, 0.01f);
+        EXPECT_NEAR(pcmGain, gain, 0.15);
+
+        band.depthDb = -1.0f;
+        eq.updateBands(&band, 1);
+        EXPECT_EQ(eq.lastBandDetectorDb(0, 0), detector);
+        EXPECT_EQ(eq.lastBandReductionDb(0), gain);
+        output = input;
+        eq.processMonoInPlace(output.data(), frames);
+        EXPECT_NEAR(eq.lastBandReductionDb(0), -1.0f, 0.01f);
+    }
+}
 
 TEST(DynamicBiquadEQTest, BasicProcessingFinite) {
     dsp::DynamicBiquadEQ eq(48000, 2);

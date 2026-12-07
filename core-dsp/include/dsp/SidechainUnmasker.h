@@ -66,6 +66,8 @@ class SidechainUnmasker {
     // there would reset the detector before it can reach a reduction.
     void updateStaticBands(const StaticCarveBand *bands, std::size_t count) noexcept;
     void updateStaticBands(const std::vector<StaticCarveBand> &bands) noexcept;
+    // Newly active sidechain bands start fresh; reduction limit and scale updates
+    // preserve the runtime state of existing bands.
     void updateSidechainBands(const SidechainBandConfig *bands, std::size_t count) noexcept;
     void updateSidechainBands(const std::vector<SidechainBandConfig> &bands) noexcept;
 

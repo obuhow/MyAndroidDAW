@@ -34,8 +34,8 @@ inline bool sameSidechainConfig(const SidechainBandConfig &a,
            a.maxReductionDb == b.maxReductionDb && a.reductionScale == b.reductionScale &&
            a.isActive == b.isActive;
 }
-inline bool sameSidechainConfigExceptMaxReduction(const SidechainBandConfig &a,
-                                                  const SidechainBandConfig &b) noexcept {
+inline bool sameSidechainConfigExceptReduction(const SidechainBandConfig &a,
+                                               const SidechainBandConfig &b) noexcept {
     return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
            a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
            a.isActive == b.isActive;
@@ -197,10 +197,7 @@ void SidechainUnmasker::updateSidechainBands(const SidechainBandConfig *bands,
             }
             continue;
         }
-        if (sameSidechainConfig(sideBands_[i], cfg)) {
-            continue; // keep detector / envelope state
-        }
-        if (sameSidechainConfigExceptMaxReduction(sideBands_[i], cfg)) {
+        if (i < sideCount_ && sameSidechainConfigExceptReduction(sideBands_[i], cfg)) {
             // Reduction controls changed: keep detector/envelope/filter state.
             sideBands_[i].maxReductionDb = cfg.maxReductionDb;
             sideBands_[i].reductionScale = cfg.reductionScale;

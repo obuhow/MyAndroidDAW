@@ -16,6 +16,26 @@ constexpr double kPi = 3.14159265358979323846;
 
 } // namespace
 
+TEST(DynamicBiquadEQTest, LegacyBandAggregateInitializationPreservesIsActive) {
+    const dsp::DynamicBandConfig band{1000.0f, 2.0f, -40.0f, 4.0f, 2.0f, 50.0f, -9.0f, false};
+    EXPECT_FALSE(band.isActive);
+    EXPECT_FLOAT_EQ(band.reductionScale, 1.0f);
+
+    constexpr std::size_t frames = 480;
+    dsp::DynamicBiquadEQ eq(kSampleRate, 1);
+    eq.prepare(frames);
+    eq.setBands(&band, 1);
+    std::array<float, frames> dry{};
+    for (std::size_t i = 0; i < frames; ++i) {
+        dry[i] = static_cast<float>(0.5 * std::sin(2.0 * kPi * band.frequencyHz * i / kSampleRate));
+    }
+    auto wet = dry;
+    eq.processMonoInPlace(wet.data(), frames);
+    EXPECT_EQ(wet, dry);
+    EXPECT_EQ(eq.lastBandReductionDb(0), 0.0f);
+    EXPECT_TRUE(std::isnan(eq.lastBandDetectorDb(0, 0)));
+}
+
 TEST(DynamicBiquadEQTest, DynamicEqInitializesDefaultBand) {
     constexpr std::size_t frames = 256;
     for (float scale : {0.5f, 1.0f}) {

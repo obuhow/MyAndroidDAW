@@ -18,8 +18,8 @@ struct DynamicBandConfig {
     float attackMs = 10.0f;
     float releaseMs = 100.0f;
     float depthDb = -6.0f;
-    float reductionScale = 1.0f;
     bool isActive = true;
+    float reductionScale = 1.0f;
 };
 
 class DynamicBiquadEQ final {

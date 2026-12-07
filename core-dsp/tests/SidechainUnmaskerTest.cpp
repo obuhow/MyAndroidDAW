@@ -11,6 +11,29 @@
 
 using namespace dsp;
 
+TEST(SidechainUnmaskerTest, LegacyBandAggregateInitializationPreservesIsActive) {
+    const SidechainBandConfig band{1000.0f, 2.0f, -40.0f, 4.0f, 2.0f, 50.0f, -9.0f, false};
+    EXPECT_FALSE(band.isActive);
+    EXPECT_FLOAT_EQ(band.reductionScale, 1.0f);
+
+    constexpr double sampleRate = 48000.0;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr std::size_t frames = 480;
+    SidechainUnmasker unmasker;
+    unmasker.prepare(sampleRate);
+    unmasker.setMode(UnmaskingMode::SidechainDynamic);
+    unmasker.setSidechainBands(&band, 1);
+    std::array<float, frames> dry{};
+    for (std::size_t i = 0; i < frames; ++i) {
+        dry[i] = static_cast<float>(0.5 * std::sin(2.0 * pi * band.frequencyHz * i / sampleRate));
+    }
+    auto wet = dry;
+    unmasker.processMonoInPlace(dry.data(), wet.data(), frames);
+    EXPECT_EQ(wet, dry);
+    EXPECT_EQ(unmasker.lastBandAppliedGainDb(0), 0.0f);
+    EXPECT_TRUE(std::isnan(unmasker.lastBandDetectorDb(0)));
+}
+
 TEST(SidechainUnmaskerTest, SidechainInitializesDefaultBand) {
     constexpr double sampleRate = 48000.0;
     constexpr double pi = 3.14159265358979323846;

@@ -22,7 +22,7 @@ def fixture(name, directory):
     for band in eq["bands"] if eq["enabled"] else []:
         fields = ("frequencyHz", "q", "thresholdDb", "ratio", "attackMs", "releaseMs",
                   "depthDb", "isActive")
-        values = ", ".join(cpp(band[key]) for key in fields)
+        values = ", ".join(f".{key} = {cpp(band[key])}" for key in fields)
         yield f"    preset.vocal.dynamicEqBands[preset.vocal.dynamicEqBandCount++] = {{{values}}};"
     yield "}"
 

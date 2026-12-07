@@ -50,13 +50,6 @@ class StereoReverb final {
     void processWetStereoInPlace(float *stereoInterleaved, std::size_t numFrames) noexcept;
 
   private:
-    friend class SmartReverb;
-
-    enum class DiffuserFeedback { Fixed, MatchComb };
-
-    explicit StereoReverb(DiffuserFeedback diffuserFeedback) noexcept
-        : diffuserFeedbackMode_(diffuserFeedback) {}
-
     struct Comb {
         std::vector<float> buffer;
         std::size_t index = 0;
@@ -78,9 +71,7 @@ class StereoReverb final {
     Allpass allpassesL_[kAllpassesPerChannel];
     Allpass allpassesR_[kAllpassesPerChannel];
 
-    const DiffuserFeedback diffuserFeedbackMode_ = DiffuserFeedback::Fixed;
     float combFeedback_ = 0.0f;
-    float diffuserFeedback_ = 0.0f;
     float damp1_ = 0.0f;
     float wet1_ = 0.5f;
     float wet2_ = 0.5f;

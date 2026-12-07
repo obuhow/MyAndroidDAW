@@ -107,9 +107,6 @@ void StereoReverb::setParams(const ReverbParams &params) noexcept {
     params_.returnGain = returnGain;
 
     combFeedback_ = std::min(roomSize * kScaleRoom + kOffsetRoom, kFeedbackCap);
-    diffuserFeedback_ = diffuserFeedbackMode_ == DiffuserFeedback::MatchComb
-                            ? combFeedback_
-                            : kFixedDiffuserFeedback;
     damp1_ = damping * kScaleDamp;
     const float wet = returnGain;
     // Width cross-blend: width = 0 collapses to mono, width = 1 keeps the full
@@ -153,7 +150,7 @@ void StereoReverb::processChannel(float input, float &outputL, float &outputR) n
 
         const float bufOutL = apL.buffer[apL.index];
         const float apInL = outL;
-        apL.buffer[apL.index] = apInL + bufOutL * diffuserFeedback_;
+        apL.buffer[apL.index] = apInL + bufOutL * kFixedDiffuserFeedback;
         if (++apL.index >= apL.buffer.size()) {
             apL.index = 0;
         }
@@ -161,7 +158,7 @@ void StereoReverb::processChannel(float input, float &outputL, float &outputR) n
 
         const float bufOutR = apR.buffer[apR.index];
         const float apInR = outR;
-        apR.buffer[apR.index] = apInR + bufOutR * diffuserFeedback_;
+        apR.buffer[apR.index] = apInR + bufOutR * kFixedDiffuserFeedback;
         if (++apR.index >= apR.buffer.size()) {
             apR.index = 0;
         }

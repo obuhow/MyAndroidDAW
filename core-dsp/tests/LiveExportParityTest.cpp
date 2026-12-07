@@ -246,6 +246,73 @@ TEST_F(LiveExportParityTest, Bounded397HzToneDoesNotOverloadOrdinaryReverb) {
     }
 }
 
+TEST_F(LiveExportParityTest, SmartReverbDiffuserFeedbackDoesNotOverload) {
+    // T5-R1d: one second of seed-42 noise, then silence while the reverb drains.
+    add(noise());
+    specs[0].reverbSend = 0.5f;
+    dsp::SmartReverbParams reverb;
+    reverb.enabled = true;
+    reverb.reverb = {true, 1.0f, 0.45f, 1.0f, 0.5f};
+    reverb.wetEqEnabled = false;
+    reverb.preDelayMs = 0.0f;
+    reverb.duckingEnabled = false;
+
+    const auto rendered = live(rate * 2, reverb);
+    const auto dry = live(rate * 2);
+    Samples wet(rendered.size());
+    for (std::size_t i = 0; i < wet.size(); ++i)
+        wet[i] = rendered[i] - dry[i];
+    expectFiniteAndWithinFullScale(wet, "SmartReverb wet");
+    expectFiniteAndWithinFullScale(rendered, "SignalPath master");
+}
+
+TEST_F(LiveExportParityTest, SmartReverbPreservesWetAndTail) {
+    add(tone(0.2f, 100), dsp::TrackRole::Vocal);
+    specs[0].reverbSend = 1.0f;
+    dsp::StyleSnapshotData snapshot;
+    snapshot.smartReverbEnabled = true;
+    snapshot.decayTime = 3.5f;
+    snapshot.damping = 0.25f;
+    snapshot.preDelayMs = 35.0f;
+    snapshot.wetHpfFreqHz = 400.0f;
+    snapshot.wetLpfFreqHz = 7000.0f;
+    snapshot.wetGainDb = -12.0f;
+    snapshot.duckThresholdDb = -22.0f;
+    snapshot.duckRatio = 2.0f;
+    snapshot.duckAttackMs = 5.0f;
+    snapshot.duckReleaseMs = 200.0f;
+    const auto reverb = dsp::reverbParamsFromSnapshot(snapshot);
+    const auto outPath = directory.path() / "smart-export.wav";
+    const auto result = dsp::exportMixToWav(specs, outPath.string(), dsp::WavFormat::Float32, 1.0f,
+                                            1024, {}, {}, {}, reverb);
+    ASSERT_TRUE(result.ok) << result.error;
+    Samples exported;
+    ASSERT_NO_FATAL_FAILURE(readRawStereoFloatWav(outPath, exported));
+    ASSERT_EQ(exported.size(), result.framesWritten * 2);
+    ASSERT_GE(result.framesWritten, rate + rate / 4);
+
+    const auto rendered = live(result.framesWritten, reverb);
+    near(rendered, exported);
+    expectFiniteAndWithinFullScale(exported, "raw Float32 export");
+    const auto dry = live(result.framesWritten);
+    auto withoutDucking = reverb;
+    withoutDucking.duckingEnabled = false;
+    const auto unducked = live(result.framesWritten, withoutDucking);
+    auto withoutEq = withoutDucking;
+    withoutEq.wetEqEnabled = false;
+    const auto unfiltered = live(result.framesWritten, withoutEq);
+    const auto wetRms = [&dry](Samples mix) {
+        for (std::size_t i = 0; i < mix.size(); ++i)
+            mix[i] -= dry[i];
+        return rms(mix, rate / 2, rate);
+    };
+    const double wet = wetRms(rendered);
+    EXPECT_GT(wet, 1e-5);
+    EXPECT_LT(wet, 0.9 * wetRms(unducked));
+    EXPECT_LT(wetRms(unducked), 0.25 * wetRms(unfiltered));
+    EXPECT_GT(rms(rendered, rate, rate + rate / 4), 1e-5);
+}
+
 TEST_F(LiveExportParityTest, T1ThreeTracksWithMasterReverb) {
     add(tone(0.1f), dsp::TrackRole::Vocal);
     add(tone(0.15f, 440), dsp::TrackRole::Keys);

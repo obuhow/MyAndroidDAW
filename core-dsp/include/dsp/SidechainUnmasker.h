@@ -27,6 +27,7 @@ struct SidechainBandConfig {
     float attackMs = 5.0f;
     float releaseMs = 50.0f;
     float maxReductionDb = -6.0f;
+    float reductionScale = 1.0f;
     bool isActive = true;
 };
 

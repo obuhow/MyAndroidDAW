@@ -263,7 +263,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
             for (std::size_t b = 0; b < bandCount; ++b) {
                 scaledBands[b] = t.dynamicEqBands[b];
-                scaledBands[b].depthDb *= intensity;
+                scaledBands[b].reductionScale = intensity;
             }
             state.vocalEq.updateBands(scaledBands.data(), bandCount);
             if (ch == 1) {
@@ -394,7 +394,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
             for (std::size_t b = 0; b < sideCount; ++b) {
                 scaledSide[b] = t.unmaskBands[b];
-                scaledSide[b].maxReductionDb *= intensity;
+                scaledSide[b].reductionScale = intensity;
             }
         }
         if (intensity > 0.0f) {

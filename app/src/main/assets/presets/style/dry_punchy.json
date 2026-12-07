@@ -20,7 +20,7 @@
         {
           "frequencyHz": 3000,
           "q": 2.0,
-          "thresholdDb": -18,
+          "thresholdDb": -20,
           "ratio": 4.0,
           "attackMs": 3,
           "releaseMs": 40,
@@ -36,7 +36,7 @@
         {
           "frequencyHz": 720,
           "q": 3.0,
-          "thresholdDb": -16,
+          "thresholdDb": -20,
           "ratio": 4.0,
           "attackMs": 2,
           "releaseMs": 30,

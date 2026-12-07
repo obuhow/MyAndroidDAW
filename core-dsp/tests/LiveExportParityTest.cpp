@@ -8,12 +8,15 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <numbers>
 #include <span>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -997,6 +1000,122 @@ TEST_F(LiveExportParityTest, FactorySmartReverbPresetsHaveCalibratedWetLevels) {
         EXPECT_NEAR(afterDb - beforeDb, calibration.afterDb - calibration.beforeDb, 0.1);
     }
 }
+TEST_F(LiveExportParityTest, FactoryStyleThresholdsRespondAtNominalInputLevel) {
+    const auto script =
+        std::filesystem::path(__FILE__).parent_path() / "FactorySmartReverbPresets.py";
+    std::string command = "python3 '";
+    for (const char ch : script.string()) {
+        if (ch == '\'')
+            command += "'\\''";
+        else
+            command += ch;
+    }
+    command += "' --threshold-bands";
+    std::unique_ptr<std::FILE, decltype(&pclose)> pipe(popen(command.c_str(), "r"), pclose);
+    ASSERT_NE(pipe, nullptr);
+    std::string rows;
+    std::array<char, 256> line{};
+    while (std::fgets(line.data(), line.size(), pipe.get()))
+        rows += line.data();
+    ASSERT_EQ(pclose(pipe.release()), 0);
+
+    struct Expected {
+        std::string_view preset;
+        std::string_view section;
+        float frequency;
+        float oldThreshold;
+        double pcmGain;
+    };
+    constexpr Expected targets[]{
+        {"intimate_vocal", "vocalDynamicEq", 7500, -18, -1.047},
+        {"dry_punchy", "vocalDynamicEq", 3000, -18, -0.758},
+        {"intimate_vocal", "synthUnmasking", 720, -18, -1.230},
+        {"intimate_vocal", "synthUnmasking", 1240, -18, -1.107},
+        {"dry_punchy", "synthUnmasking", 720, -16, -0.819},
+    };
+    std::istringstream input(rows);
+    std::string preset, section;
+    float frequency, q, threshold, ratio, attack, release, limit;
+    std::array<int, std::size(targets)> matched{};
+    while (input >> preset >> section >> frequency >> q >> threshold >> ratio >> attack >>
+           release >> limit) {
+        for (std::size_t index = 0; index < std::size(targets); ++index) {
+            const auto &target = targets[index];
+            if (preset != target.preset || section != target.section ||
+                frequency != target.frequency)
+                continue;
+            ++matched[index];
+            SCOPED_TRACE(::testing::Message() << preset << ' ' << section << ' ' << frequency);
+            const bool isEq = section == "vocalDynamicEq";
+            const auto measure = [&](float testThreshold, int peakDb) {
+                dsp::DynamicBiquadEQ eq(static_cast<double>(rate), 1);
+                eq.prepare(block);
+                const dsp::DynamicBandConfig eqBand{frequency, q,       testThreshold, ratio,
+                                                    attack,    release, limit};
+                eq.setBands(&eqBand, 1);
+                dsp::SidechainUnmasker unmasker;
+                unmasker.prepare(rate);
+                unmasker.setMode(dsp::UnmaskingMode::SidechainDynamic);
+                const dsp::SidechainBandConfig sideBand{frequency, q,       testThreshold, ratio,
+                                                        attack,    release, limit};
+                unmasker.setSidechainBands(&sideBand, 1);
+                constexpr int warmup = 500;
+                constexpr int measurement = 16;
+                const double amplitude = std::pow(10.0, peakDb / 20.0);
+                const double step = 2.0 * std::numbers::pi * frequency / rate;
+                double dryEnergy = 0.0, wetEnergy = 0.0;
+                for (int b = 0; b < warmup + measurement; ++b) {
+                    std::array<float, block> mono{};
+                    std::array<float, 2 * block> vocal{}, keys{};
+                    for (std::size_t frame = 0; frame < block; ++frame) {
+                        const auto position = b * block + frame;
+                        const double phase = step * (isEq ? position : position % rate);
+                        mono[frame] = static_cast<float>(amplitude * std::sin(phase));
+                        vocal[2 * frame] = vocal[2 * frame + 1] = mono[frame];
+                        keys[2 * frame] = keys[2 * frame + 1] =
+                            static_cast<float>(0.25 * std::cos(phase));
+                        if (b >= warmup) {
+                            const double dry = isEq ? mono[frame] : keys[2 * frame];
+                            dryEnergy += dry * dry;
+                        }
+                    }
+                    if (isEq)
+                        eq.processMonoInPlace(mono.data(), block);
+                    else
+                        unmasker.processStereoInPlace(vocal.data(), keys.data(), block);
+                    const float applied =
+                        isEq ? eq.lastBandReductionDb(0) : unmasker.lastBandAppliedGainDb(0);
+                    if (!(applied >= limit && applied <= 0.0f)) {
+                        ADD_FAILURE() << "Gain outside protective interval: " << applied;
+                        break;
+                    }
+                    if (b >= warmup) {
+                        for (std::size_t frame = 0; frame < block; ++frame) {
+                            const double wet = isEq ? mono[frame] : keys[2 * frame];
+                            wetEnergy += wet * wet;
+                        }
+                    }
+                }
+                return 10.0 * std::log10(wetEnergy / dryEnergy);
+            };
+            const double nominal = measure(threshold, -18);
+            const double previous = measure(target.oldThreshold, -18);
+            const double quiet = measure(threshold, -36);
+            const double stress = measure(threshold, 0);
+            std::cout << preset << ' ' << section << ' ' << frequency << " Hz: nominal=" << nominal
+                      << " dB, old=" << previous << " dB, quiet=" << quiet
+                      << " dB, stress=" << stress << " dB\n";
+            EXPECT_NEAR(nominal, target.pcmGain, 0.1);
+            EXPECT_NEAR(previous, 0.0, 0.01);
+            EXPECT_NEAR(quiet, 0.0, 0.01);
+            EXPECT_NEAR(stress, limit, 0.01);
+        }
+    }
+    ASSERT_TRUE(input.eof());
+    for (const int count : matched)
+        EXPECT_EQ(count, 1);
+}
+
 TEST(StyleSnapshotPublicationTest, ConcurrentMasterReverbSnapshotsStayCoherent) {
     dsp::StyleSnapshot publisher;
     std::atomic<bool> done{false};

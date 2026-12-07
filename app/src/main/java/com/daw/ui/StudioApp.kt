@@ -1186,11 +1186,9 @@ fun StudioApp() {
                 dynamicEqBands = if (eqTrack.role == com.daw.ui.studio.TrackRole.VOCAL) {
                     appliedStylePreset?.vocalDynamicEqBands ?: emptyList()
                 } else emptyList(),
-                dynamicEqReductions = emptyList(),
                 unmaskBands = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
                     appliedStylePreset?.unmaskingBands ?: emptyList()
                 } else emptyList(),
-                unmaskReductions = emptyList(),
                 formantFreqs = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
                     // Spec 014: the measured formants win over the preset hints.
                     val measured = voiceAnalysis?.formants?.map { it.toInt() } ?: emptyList()
@@ -1227,16 +1225,12 @@ fun StudioApp() {
                         }
                     }
                 },
-                dynamicReductionReader = {
-                    if (eqTrack.role == com.daw.ui.studio.TrackRole.VOCAL) {
-                        session.trackStyleDynamicReductions(trackId - 1)
-                            ?: emptyList()
-                    } else emptyList()
-                },
-                unmaskReductionReader = {
-                    if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
-                        session.keysBusUnmaskReductions()
-                    } else emptyList()
+                styleTelemetryReader = {
+                    when (eqTrack.role) {
+                        com.daw.ui.studio.TrackRole.VOCAL -> session.trackStyleDynamicTelemetry(trackId - 1)
+                        com.daw.ui.studio.TrackRole.KEYS -> session.keysBusUnmaskTelemetry()
+                        else -> null
+                    }
                 },
                 trackPeakDb = trackPeakDb,
                 selectedTrackRole = eqTrack.role.name,

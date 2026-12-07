@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,8 +66,12 @@ import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.StyleBand
 import com.daw.ui.studio.StyleUnmaskBand
 import com.daw.ui.studio.DefaultChannelEq
-import com.daw.ui.studio.reductionChannels
+import com.daw.ui.studio.EqDetectorBand
+import com.daw.ui.studio.EqTelemetrySample
 import com.daw.ui.studio.appliedStyleBandAtFrequency
+import com.daw.ui.studio.currentEqTelemetry
+import com.daw.ui.studio.eqDetectorBand
+import com.daw.ui.studio.eqDetectorMeterFraction
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
 import com.daw.ui.theme.StudioColors
@@ -296,9 +301,7 @@ fun ChannelEqSheet(
     sampleCurve: suspend (ChannelEqUi) -> FloatArray,
     onDismiss: () -> Unit,
     dynamicEqBands: List<StyleBand> = emptyList(),
-    dynamicEqReductions: List<Float> = emptyList(),
     unmaskBands: List<StyleUnmaskBand> = emptyList(),
-    unmaskReductions: List<Float> = emptyList(),
     formantFreqs: List<Int> = emptyList(),
     /** Spec 014: true when [formantFreqs] were measured from the recording. */
     formantsMeasured: Boolean = false,
@@ -320,8 +323,7 @@ fun ChannelEqSheet(
     styleBypass: Boolean = false,
     onToggleStyleBypass: (() -> Unit)? = null,
     spectrumReader: (suspend () -> List<Float>)? = null,
-    dynamicReductionReader: (suspend () -> List<Float>)? = null,
-    unmaskReductionReader: (suspend () -> List<Float>)? = null,
+    styleTelemetryReader: (suspend () -> FloatArray?)? = null,
     /** Peak of the selected track in dBFS; null while the transport is stopped. */
     trackPeakDb: Float? = null,
     selectedTrackRole: String = "",
@@ -339,21 +341,28 @@ fun ChannelEqSheet(
     var fullscreen by remember { mutableStateOf(false) }
     var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
     var lastSpectrumFrameStamp by remember { mutableStateOf(0L) }
-    var liveDynamicReductions by remember { mutableStateOf(dynamicEqReductions) }
-    var liveUnmaskReductions by remember { mutableStateOf(unmaskReductions) }
+    var telemetrySample by remember(selectedTrackKey, selectedTrackRole, transportActive, stylePresetName) {
+        mutableStateOf<EqTelemetrySample?>(null)
+    }
     val currentSpectrumReader by rememberUpdatedState(spectrumReader)
     val currentSpectrumFrameStampReader by rememberUpdatedState(spectrumFrameStampReader)
-    val currentDynamicReductionReader by rememberUpdatedState(dynamicReductionReader)
-    val currentUnmaskReductionReader by rememberUpdatedState(unmaskReductionReader)
+    val currentStyleTelemetryReader by rememberUpdatedState(styleTelemetryReader)
     val currentPlayheadFrames by rememberUpdatedState(transportPlayheadFrames)
     val currentSampleRate by rememberUpdatedState(sampleRate)
     // Spec 014: true when the reduction publication counter has not advanced for >1 s
     // while the transport runs. A frozen value must not be shown as a live 0,0 dB.
     var reductionsStale by remember { mutableStateOf(false) }
-    val visibleDynamicReductions =
-        if (transportActive && !reductionsStale) liveDynamicReductions else emptyList()
-    val visibleUnmaskReductions =
-        if (transportActive && !reductionsStale) liveUnmaskReductions else emptyList()
+    val frame = currentEqTelemetry(telemetrySample, selectedTrackKey, transportActive, reductionsStale)
+    val staticCarve = unmaskingMode == "static_carve"
+    val dynamicReadouts = dynamicEqBands.mapIndexed { index, band ->
+        eqDetectorBand(frame, index, band.frequencyHz, band.thresholdDb, stereo = true, bypass = styleBypass)
+    }
+    val unmaskReadouts = unmaskBands.mapIndexed { index, band ->
+        eqDetectorBand(
+            frame, index, band.frequencyHz, band.thresholdDb,
+            stereo = false, bypass = styleBypass, staticCarve = staticCarve,
+        )
+    }
 
     // The curve re-samples on every parameter change (64 analytic magnitude evaluations
     // through the JNI bridge - microseconds of work, safe even at drag rate).
@@ -386,23 +395,18 @@ fun ChannelEqSheet(
                 spectrumPoints = emptyList()
                 lastSpectrumFrameStamp = 0L
             }
-            delay(33)
+            delay(34)
         }
         spectrumPoints = emptyList()
     }
 
-    LaunchedEffect(selectedTrackKey, selectedTrackRole, transportActive) {
-        liveDynamicReductions = emptyList()
-        liveUnmaskReductions = emptyList()
+    LaunchedEffect(selectedTrackKey, selectedTrackRole, transportActive, stylePresetName) {
+        if (!transportActive) return@LaunchedEffect
         while (isActive) {
-            if (transportActive) {
-                liveDynamicReductions = currentDynamicReductionReader?.invoke() ?: emptyList()
-                liveUnmaskReductions = currentUnmaskReductionReader?.invoke() ?: emptyList()
-            } else {
-                liveDynamicReductions = emptyList()
-                liveUnmaskReductions = emptyList()
+            telemetrySample = currentStyleTelemetryReader?.invoke()?.let {
+                EqTelemetrySample(selectedTrackKey, it)
             }
-            delay(33)
+            delay(34)
         }
     }
 
@@ -535,13 +539,12 @@ fun ChannelEqSheet(
                 curveDb = curveDb,
                 enabled = eq.enabled,
                 dynamicEqBands = dynamicEqBands,
-                dynamicEqReductions = visibleDynamicReductions,
+                dynamicReadouts = dynamicReadouts,
                 unmaskBands = unmaskBands,
-                unmaskReductions = visibleUnmaskReductions,
+                unmaskReadouts = unmaskReadouts,
                 formantFreqs = formantFreqs,
                 spectrumEnabled = spectrumEnabled,
                 spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
-                unmaskingMode = unmaskingMode,
                 unsafeBands = unsafeBands,
                 silent = silent,
             )
@@ -555,15 +558,10 @@ fun ChannelEqSheet(
             }
             EqGraphNotes(
                 eq = eq,
-                dynamicEqBands = dynamicEqBands,
-                dynamicEqReductions = visibleDynamicReductions,
-                unmaskBands = unmaskBands,
-                unmaskReductions = visibleUnmaskReductions,
-                unmaskingMode = unmaskingMode,
                 unsafeBands = unsafeBands,
                 silent = silent,
-                selectedTrackRole = selectedTrackRole,
             )
+            EqDetectorReadouts(dynamicReadouts, unmaskReadouts, staticCarve, styleBypass)
             // Spec 014: the numeric values of the channel EQ, always visible.
             Text(
                 text = "HPF %.0f Гц · Low %+.1f дБ · Mid %+.1f дБ @ %.0f Гц · High %+.1f дБ".format(
@@ -609,68 +607,6 @@ fun ChannelEqSheet(
                     testTag = "eq_spectrum_toggle",
                     onClick = { spectrumEnabled = !spectrumEnabled },
                 )
-            }
-
-            // Spec 014: live per-band reduction readouts (large font), each on its own line.
-            if (dynamicEqBands.isNotEmpty()) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    dynamicEqBands.forEachIndexed { index, band ->
-                        val reduction = formatAppliedReduction(visibleDynamicReductions, dynamicEqBands.size, index)
-                        Text(
-                            text = if (reductionsStale || reduction == null) {
-                                "${band.frequencyHz.toInt()} Гц: нет данных"
-                            } else {
-                                "${band.frequencyHz.toInt()} Гц: $reduction"
-                            },
-                            style = StudioText.MonoLarge,
-                            color = StudioColors.StatusWarning,
-                            modifier = Modifier.testTag("dynamic_eq_reduction_$index"),
-                        )
-                        // Spec 014: the numeric parameters of the band.
-                        Text(
-                            text = "%.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · до %.1f дБ".format(
-                                band.frequencyHz,
-                                band.q,
-                                band.thresholdDb,
-                                band.ratio,
-                                band.depthDb,
-                            ),
-                            style = StudioText.MonoSmall,
-                            color = StudioColors.TextMuted,
-                            modifier = Modifier.testTag("dynamic_eq_band_$index"),
-                        )
-                    }
-                }
-            }
-            if (unmaskBands.isNotEmpty()) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    unmaskBands.forEachIndexed { index, band ->
-                        val reduction = formatAppliedReduction(visibleUnmaskReductions, unmaskBands.size, index)
-                        Text(
-                            text = if (reductionsStale || reduction == null) {
-                                "${band.frequencyHz.toInt()} Гц: нет данных"
-                            } else {
-                                "${band.frequencyHz.toInt()} Гц: $reduction"
-                            },
-                            style = StudioText.MonoLarge,
-                            color = StudioColors.Solo,
-                            modifier = Modifier.testTag("unmask_reduction_$index"),
-                        )
-                        // Spec 014: the numeric parameters of the band.
-                        Text(
-                            text = "%.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · до %.1f дБ".format(
-                                band.frequencyHz,
-                                band.q,
-                                band.thresholdDb,
-                                band.ratio,
-                                band.maxReductionDb,
-                            ),
-                            style = StudioText.MonoSmall,
-                            color = StudioColors.TextMuted,
-                            modifier = Modifier.testTag("unmask_band_$index"),
-                        )
-                    }
-                }
             }
 
             // HPF: toggle + logarithmic frequency slider (20..300 Hz, default 80 Hz).
@@ -830,26 +766,19 @@ fun ChannelEqSheet(
                     modifier = Modifier.weight(1f),
                     height = null,
                     dynamicEqBands = dynamicEqBands,
-                    dynamicEqReductions = visibleDynamicReductions,
+                    dynamicReadouts = dynamicReadouts,
                     unmaskBands = unmaskBands,
-                    unmaskReductions = visibleUnmaskReductions,
+                    unmaskReadouts = unmaskReadouts,
                     formantFreqs = formantFreqs,
                     spectrumEnabled = spectrumEnabled,
                     spectrumPoints = if (spectrumEnabled) spectrumPoints else emptyList(),
-                    unmaskingMode = unmaskingMode,
                     unsafeBands = unsafeBands,
                     silent = silent,
                 )
                 EqGraphNotes(
                     eq = eq,
-                    dynamicEqBands = dynamicEqBands,
-                    dynamicEqReductions = visibleDynamicReductions,
-                    unmaskBands = unmaskBands,
-                    unmaskReductions = visibleUnmaskReductions,
-                    unmaskingMode = unmaskingMode,
                     unsafeBands = unsafeBands,
                     silent = silent,
-                    selectedTrackRole = selectedTrackRole,
                 )
                 if (spectrumSourceDescription.isNotBlank()) {
                     Text(
@@ -871,46 +800,10 @@ fun ChannelEqSheet(
                     color = StudioColors.TextMuted,
                     modifier = Modifier.testTag("eq_fullscreen_values"),
                 )
-                if (dynamicEqBands.isNotEmpty()) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        dynamicEqBands.forEachIndexed { index, band ->
-                            val reduction = formatAppliedReduction(
-                                visibleDynamicReductions, dynamicEqBands.size, index,
-                            ) ?: "нет текущей телеметрии"
-                            Text(
-                                text = "Dynamic · конфигурация %.0f Гц · Q %.1f · порог %.0f дБ · ratio %.1f · " +
-                                    "применяется %s".format(
-                                    band.frequencyHz,
-                                    band.q,
-                                    band.thresholdDb,
-                                    band.ratio,
-                                    reduction,
-                                ),
-                                style = StudioText.MonoSmall,
-                                color = StudioColors.StatusWarning,
-                                modifier = Modifier.testTag("eq_fullscreen_dynamic_$index"),
-                            )
-                        }
-                    }
-                }
-                if (unmaskBands.isNotEmpty()) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        unmaskBands.forEachIndexed { index, band ->
-                            val reduction = formatAppliedReduction(
-                                visibleUnmaskReductions, unmaskBands.size, index,
-                            ) ?: "нет текущей телеметрии"
-                            Text(
-                                text = "Unmask · конфигурация %.0f Гц · применяется %s".format(
-                                    band.frequencyHz,
-                                    reduction,
-                                ),
-                                style = StudioText.MonoSmall,
-                                color = StudioColors.Solo,
-                                modifier = Modifier.testTag("eq_fullscreen_unmask_$index"),
-                            )
-                        }
-                    }
-                }
+                EqDetectorReadouts(
+                    dynamicReadouts, unmaskReadouts, staticCarve, styleBypass,
+                    modifier = Modifier.heightIn(max = 112.dp).verticalScroll(rememberScrollState()),
+                )
                 Spacer(modifier = Modifier.height(4.dp))
             }
         }
@@ -930,13 +823,12 @@ private fun ChannelEqCurveCanvas(
     modifier: Modifier = Modifier,
     height: Dp? = 130.dp,
     dynamicEqBands: List<StyleBand> = emptyList(),
-    dynamicEqReductions: List<Float> = emptyList(),
+    dynamicReadouts: List<EqDetectorBand> = emptyList(),
     unmaskBands: List<StyleUnmaskBand> = emptyList(),
-    unmaskReductions: List<Float> = emptyList(),
+    unmaskReadouts: List<EqDetectorBand> = emptyList(),
     formantFreqs: List<Int> = emptyList(),
     spectrumEnabled: Boolean = true,
     spectrumPoints: List<Float> = emptyList(),
-    unmaskingMode: String = "sidechain_dynamic",
     unsafeBands: List<EqBandWarning> = emptyList(),
     silent: Boolean = false,
 ) {
@@ -1124,25 +1016,17 @@ private fun ChannelEqCurveCanvas(
 
             // Current dynamic reduction. Below the silence threshold the native path
             // does not attenuate, so the curve is not drawn at all (item 3).
-            if (!silent && (dynamicEqBands.isNotEmpty() || unmaskBands.isNotEmpty())) {
+            val appliedBands = (dynamicReadouts + unmaskReadouts).filter { it.left.appliedGainDb != null }
+            if (!silent && appliedBands.isNotEmpty()) {
                 val maskPath = Path()
                 var startedMask = false
                 EqCurveFreqsHz.forEach { freq ->
                     val x = eqGraphXForFreq(freq, width, axisLeft, axisRight)
                     var db = 0f
-                    dynamicEqBands.forEachIndexed { bi, band ->
-                        val r = dynamicEqReductions.getOrElse(bi) { 0f }
-                        val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
-                        db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
-                    }
-                    unmaskBands.forEachIndexed { bi, band ->
-                        // Static mode still has live applied telemetry (including smoothing
-                        // and A/B bypass); preset depth is not the currently applied gain.
-                        db += appliedStyleBandAtFrequency(
-                            freq,
-                            band.frequencyHz.toDouble(),
-                            unmaskReductions.getOrElse(bi) { 0f },
-                        )
+                    appliedBands.forEach { band ->
+                        band.left.appliedGainDb?.let { gain ->
+                            db += appliedStyleBandAtFrequency(freq, band.frequencyHz.toDouble(), gain)
+                        }
                     }
                     val y = eqGraphYForDb(db, heightPx, axisTop, axisBottom)
                     if (!startedMask) {
@@ -1217,14 +1101,8 @@ private fun ChannelEqCurveCanvas(
 @Composable
 private fun EqGraphNotes(
     eq: ChannelEqUi,
-    dynamicEqBands: List<StyleBand>,
-    dynamicEqReductions: List<Float>,
-    unmaskBands: List<StyleUnmaskBand>,
-    unmaskReductions: List<Float>,
-    unmaskingMode: String,
     unsafeBands: List<EqBandWarning>,
     silent: Boolean,
-    selectedTrackRole: String,
 ) {
     if (eq.enabled) {
         val parts = buildList {
@@ -1242,40 +1120,6 @@ private fun EqGraphNotes(
                 modifier = Modifier.testTag("eq_band_legend"),
             )
         }
-    }
-    if (dynamicEqBands.isNotEmpty()) {
-        val count = dynamicEqBands.size
-        Text(
-            text = if (dynamicEqReductions.size < count * 2) {
-                "Dynamic EQ · конфигурация полос, текущая телеметрия недоступна"
-            } else {
-                "Dynamic · " + dynamicEqBands.mapIndexed { index, band ->
-                    "${formatEqFrequency(band.frequencyHz.toDouble())} Гц " +
-                        formatAppliedReduction(dynamicEqReductions, count, index)
-                }.joinToString(" · ")
-            },
-            style = StudioText.MonoSmall,
-            color = StudioColors.StatusWarning,
-            modifier = Modifier.testTag("eq_dynamic_legend"),
-        )
-    }
-    if (unmaskBands.isNotEmpty()) {
-        val count = unmaskBands.size
-        Text(
-            text = if (unmaskReductions.size < count * 2) {
-                (if (selectedTrackRole == "KEYS") "Unmasking: общая шина Keys · " else "Unmask · ") +
-                    "конфигурация полос, текущая телеметрия недоступна"
-            } else {
-                (if (selectedTrackRole == "KEYS") "Unmasking: общая шина Keys · " else "Unmask · ") +
-                    unmaskBands.mapIndexed { index, band ->
-                        "${formatEqFrequency(band.frequencyHz.toDouble())} Гц " +
-                            formatAppliedReduction(unmaskReductions, count, index)
-                    }.joinToString(" · ")
-            },
-            style = StudioText.MonoSmall,
-            color = StudioColors.Solo,
-            modifier = Modifier.testTag("eq_unmask_legend"),
-        )
     }
     if (unsafeBands.isNotEmpty()) {
         val parts = unsafeBands.joinToString(" · ") {
@@ -1300,18 +1144,65 @@ private fun EqGraphNotes(
     }
 }
 
-private fun formatAppliedReduction(
-    values: List<Float>,
-    bandCount: Int,
-    bandIndex: Int,
-): String? {
-    if (bandCount <= 0 || values.size < bandCount * 2) return null
-    val (left, right) = reductionChannels(values, bandCount, bandIndex)
-    return if (kotlin.math.abs(left - right) > 0.05f) {
-        "L ${formatEqGainDb(left)} / R ${formatEqGainDb(right)}"
-    } else {
-        formatEqGainDb(left)
+@Composable
+private fun EqDetectorReadouts(
+    dynamicBands: List<EqDetectorBand>,
+    unmaskBands: List<EqDetectorBand>,
+    staticCarve: Boolean,
+    bypass: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (dynamicBands.isEmpty() && unmaskBands.isEmpty()) return
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (bypass) EqDetectorText("A/B: стиль выкл")
+        if (dynamicBands.isNotEmpty()) {
+            EqDetectorText("Dynamic EQ", Modifier.testTag("eq_dynamic_legend"))
+            dynamicBands.forEach { EqDetectorBandReadout(it, "Детектор") }
+        }
+        if (unmaskBands.isNotEmpty()) {
+            EqDetectorText("Unmasking: общая шина Keys", Modifier.testTag("eq_unmask_legend"))
+            if (staticCarve) EqDetectorText("Статический вырез")
+            unmaskBands.forEach { EqDetectorBandReadout(it, if (staticCarve) null else "Vocal key") }
+        }
     }
+}
+
+@Composable
+private fun EqDetectorBandReadout(band: EqDetectorBand, detectorLabel: String?) {
+    Column {
+        EqDetectorText(band.title)
+        band.channels.forEach { (channel, reading) ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val threshold = eqDetectorMeterFraction(band.thresholdDbfs)
+                if (threshold != null) {
+                    val level = eqDetectorMeterFraction(reading.detectorDbfs)
+                    Canvas(Modifier.width(64.dp).height(8.dp)) {
+                        val center = size.height / 2
+                        val trackWidth = size.width - 2.dp.toPx()
+                        val start = 1.dp.toPx()
+                        drawLine(StudioColors.Border, Offset(start, center), Offset(start + trackWidth, center))
+                        if (level != null) {
+                            drawLine(
+                                StudioColors.TextMuted, Offset(start, center),
+                                Offset(start + level * trackWidth, center), strokeWidth = 3.dp.toPx(),
+                            )
+                        }
+                        val marker = start + threshold * trackWidth
+                        drawLine(StudioColors.TextPrimary, Offset(marker, 0f), Offset(marker, size.height))
+                    }
+                }
+                EqDetectorText(reading.label(channel, detectorLabel))
+            }
+        }
+    }
+}
+
+@Composable
+private fun EqDetectorText(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier = modifier, style = StudioText.MonoSmall, color = StudioColors.TextMuted)
 }
 
 // --- Master limiter dialog --------------------------------------------------------------

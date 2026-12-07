@@ -265,8 +265,9 @@ object AudioEngineBridge {
     ): FloatArray?
 
     /**
-     * One frame for this slot and generation: L bands then R bands, each as a
-     * [detector dBFS, applied gain dB] pair. NaN detector means no measurement.
+     * One frame for this slot and generation: fixed-capacity L bands then
+     * fixed-capacity R bands, each as a [detector dBFS, applied gain dB] pair.
+     * NaN detector means no measurement.
      * Returns null when no current frame exists (including after Stop or owner change).
      */
     external fun nativeGetTrackStyleDynamicTelemetry(

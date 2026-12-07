@@ -926,14 +926,14 @@ class StudioSession(context: Context) {
     }
 
     /** Reads one owner's dynamic-EQ frame; a slot replacement during the read invalidates it. */
-    fun trackStyleDynamicReductions(trackIndex: Int): List<Float>? =
+    fun trackStyleDynamicTelemetry(trackIndex: Int): FloatArray? =
         synchronized(engineLock) {
             val generation = AudioEngineBridge.nativeGetTrackTelemetryGeneration(
                 engineHandle, trackIndex,
             )
-            val values = AudioEngineBridge.nativeGetTrackStyleDynamicReductions(
+            val values = AudioEngineBridge.nativeGetTrackStyleDynamicTelemetry(
                 engineHandle, trackIndex, generation,
-            )?.toList() ?: return@synchronized null
+            ) ?: return@synchronized null
             stableTrackReductionFrame(
                 generation,
                 values,
@@ -942,9 +942,8 @@ class StudioSession(context: Context) {
         }
 
     /** The Keys display is sourced from the shared bus, not an individual Keys track. */
-    fun keysBusUnmaskReductions(): List<Float> = synchronized(engineLock) {
-        AudioEngineBridge.nativeGetStyleUnmaskChannelReductions(engineHandle)?.toList()
-            ?: emptyList()
+    fun keysBusUnmaskTelemetry(): FloatArray? = synchronized(engineLock) {
+        AudioEngineBridge.nativeGetKeysStyleUnmaskTelemetry(engineHandle)
     }
 
     /** Pushes the master reverb parameters to the realtime engine (Spec 009). */

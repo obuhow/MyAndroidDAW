@@ -256,8 +256,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         const bool aboveSilence = trackLevelDb >= silenceThresholdDb_;
 
         // DynamicBiquadEQ (insert, only vocals).
-        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0 && intensity > 0.0f &&
-            aboveSilence) {
+        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0 && aboveSilence) {
             const std::size_t bandCount =
                 std::min(t.dynamicEqBandCount, DynamicBiquadEQ::kMaxBands);
             std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
@@ -387,35 +386,31 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         const std::size_t sideCount = std::min(t.unmaskBandCount, SidechainUnmasker::kMaxBands);
         std::array<StaticCarveBand, SidechainUnmasker::kMaxBands> scaledStatic{};
         std::array<SidechainBandConfig, SidechainUnmasker::kMaxBands> scaledSide{};
-        if (intensity > 0.0f) {
-            for (std::size_t b = 0; b < staticCount; ++b) {
-                scaledStatic[b] = t.staticCarveBands[b];
-                scaledStatic[b].gainDb *= intensity;
-            }
-            for (std::size_t b = 0; b < sideCount; ++b) {
-                scaledSide[b] = t.unmaskBands[b];
-                scaledSide[b].reductionScale = intensity;
-            }
+        for (std::size_t b = 0; b < staticCount; ++b) {
+            scaledStatic[b] = t.staticCarveBands[b];
+            scaledStatic[b].gainDb *= intensity;
         }
-        if (intensity > 0.0f) {
-            if (t.unmaskMode == UnmaskingMode::StaticCarve && staticCount > 0) {
-                unmasker_.setMode(UnmaskingMode::StaticCarve);
-                unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
-            } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && sideCount > 0) {
-                unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-                unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
-            } else if (sideCount > 0) {
-                unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-                unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
-            } else if (staticCount > 0) {
-                unmasker_.setMode(UnmaskingMode::StaticCarve);
-                unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
-            } else {
-                unmasker_.setMode(UnmaskingMode::Off);
-            }
+        for (std::size_t b = 0; b < sideCount; ++b) {
+            scaledSide[b] = t.unmaskBands[b];
+            scaledSide[b].reductionScale = intensity;
+        }
+        if (t.unmaskMode == UnmaskingMode::StaticCarve && staticCount > 0) {
+            unmasker_.setMode(UnmaskingMode::StaticCarve);
+            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
+        } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && sideCount > 0) {
+            unmasker_.setMode(UnmaskingMode::SidechainDynamic);
+            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+        } else if (sideCount > 0) {
+            unmasker_.setMode(UnmaskingMode::SidechainDynamic);
+            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+        } else if (staticCount > 0) {
+            unmasker_.setMode(UnmaskingMode::StaticCarve);
+            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
+        } else {
+            unmasker_.setMode(UnmaskingMode::Off);
         }
 
-        if (intensity > 0.0f && unmasker_.mode() != UnmaskingMode::Off) {
+        if (unmasker_.mode() != UnmaskingMode::Off) {
             const bool aboveSilence =
                 blockPeakDb(keysBus_.data(), numFrames, 2) >= silenceThresholdDb_;
             float *target = keysBus_.data();

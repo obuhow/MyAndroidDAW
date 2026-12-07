@@ -1023,6 +1023,69 @@ TEST(SignalPathTest, DynamicDetectorFollowsSineNotNoise) {
     EXPECT_NEAR(run(true, true), run(true, false), 0.5f);
 }
 
+TEST(SignalPathTest, DynamicDetectorTracksThroughZeroIntensity) {
+    constexpr std::size_t kBlock = 256;
+    constexpr std::size_t kWarmupBlocks = 40;
+    constexpr std::size_t kTransitionBlocks = 20;
+    std::vector<float> vocal(kBlock * 2);
+    std::vector<float> keys(kBlock * 2, 0.2f);
+    std::vector<float> out(kBlock * 2);
+    fillContinuousSine(vocal, 1000.0, -12.0);
+    dsp::SignalPath path;
+    path.prepare(kTestSr);
+    dsp::SignalPathTrack tracks[2]{};
+    tracks[0].data = vocal.data();
+    tracks[0].channels = 2;
+    tracks[0].role = dsp::TrackRole::Vocal;
+    tracks[0].dynamicEqBandCount = 1;
+    tracks[0].dynamicEqBands[0].frequencyHz = 1000.0f;
+    tracks[0].dynamicEqBands[0].thresholdDb = -30.0f;
+    tracks[0].dynamicEqBands[0].ratio = 4.0f;
+    tracks[0].dynamicEqBands[0].depthDb = -12.0f;
+    tracks[1].data = keys.data();
+    tracks[1].channels = 2;
+    tracks[1].role = dsp::TrackRole::Keys;
+    tracks[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    tracks[1].unmaskBandCount = 1;
+    tracks[1].unmaskBands[0].frequencyHz = 1000.0f;
+    tracks[1].unmaskBands[0].thresholdDb = -30.0f;
+    tracks[1].unmaskBands[0].ratio = 4.0f;
+    tracks[1].unmaskBands[0].maxReductionDb = -12.0f;
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    auto run = [&](float intensity, std::size_t blocks) {
+        for (std::size_t b = 0; b < blocks; ++b) {
+            path.process(tracks, out.data(), kBlock, 1.0f, limiter, reverb, intensity);
+        }
+    };
+    run(1.0f, kWarmupBlocks);
+    const float eqWarm = path.lastDynamicBandReductionDb(0);
+    const float sideWarm = path.lastUnmaskReductionDb();
+    ASSERT_LT(eqWarm, -1.0f);
+    ASSERT_LT(sideWarm, -1.0f);
+
+    for (const float intensity : {0.5f, 1.5f, 2.0f, 1.0f}) {
+        run(intensity, kTransitionBlocks);
+    }
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(0), eqWarm, 0.75f);
+    EXPECT_NEAR(path.lastUnmaskReductionDb(), sideWarm, 0.75f);
+
+    run(0.0f, kTransitionBlocks);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(0), 0.0f, 1e-4f);
+    EXPECT_NEAR(path.lastUnmaskReductionDb(), 0.0f, 1e-4f);
+
+    // Exercise detector release below threshold, then its attack back above threshold
+    // while stylized gain is zero. The renewed reduction must follow live input.
+    std::fill(vocal.begin(), vocal.end(), 0.0f);
+    run(0.0f, kTransitionBlocks);
+    fillContinuousSine(vocal, 1000.0, -12.0);
+    run(0.0f, kTransitionBlocks);
+    run(1.0f, kTransitionBlocks);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(0), eqWarm, 0.75f);
+    EXPECT_NEAR(path.lastUnmaskReductionDb(), sideWarm, 0.75f);
+}
+
 // Item 3: below the -50 dBFS silence threshold neither a sine nor noise may produce
 // band attenuation, even with a band threshold far below them. Above it, the same
 // band does work.

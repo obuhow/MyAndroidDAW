@@ -79,6 +79,7 @@ void DynamicBiquadEQ::reset() noexcept {
             runtime_[b].eqs[static_cast<std::size_t>(ch)].reset();
         }
         runtime_[b].envelope.fill(0.0f);
+        runtime_[b].lastDetectorDb.fill(std::numeric_limits<float>::quiet_NaN());
     }
 }
 
@@ -119,6 +120,7 @@ void DynamicBiquadEQ::configureBand(std::size_t index) noexcept {
     DynamicBandConfig &cfg = bands_[index];
     clampConfig(cfg);
     BandRuntime &rt = runtime_[index];
+    rt.lastDetectorDb.fill(std::numeric_limits<float>::quiet_NaN());
 
     const float attackMs = cfg.attackMs;
     const float releaseMs = cfg.releaseMs;
@@ -242,6 +244,7 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
                 envDb = -120.0f;
             }
         }
+        rt.lastDetectorDb[ci] = envDb;
         const float overDb = envDb - cfg.thresholdDb;
         float gainDb = 0.0f;
         if (overDb > 0.0f) {
@@ -270,6 +273,15 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
 
 float DynamicBiquadEQ::lastBandReductionDb(std::size_t bandIndex) const noexcept {
     return lastBandReductionDb(bandIndex, 0);
+}
+
+float DynamicBiquadEQ::lastBandDetectorDb(std::size_t bandIndex,
+                                          std::size_t channel) const noexcept {
+    if (bandIndex >= numBands_ || channel >= static_cast<std::size_t>(maxChannels_) ||
+        !bands_[bandIndex].isActive) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    return runtime_[bandIndex].lastDetectorDb[channel];
 }
 
 float DynamicBiquadEQ::lastBandReductionDb(std::size_t bandIndex,

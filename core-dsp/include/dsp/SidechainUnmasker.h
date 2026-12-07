@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace dsp {
@@ -74,6 +75,7 @@ class SidechainUnmasker {
                             std::size_t numFrames) noexcept;
 
     float lastBandReductionDb(std::size_t bandIndex) const noexcept;
+    float lastBandDetectorDb(std::size_t bandIndex) const noexcept;
     float lastBandAppliedGainDb(std::size_t bandIndex) const noexcept;
 
   private:
@@ -84,6 +86,7 @@ class SidechainUnmasker {
         float attackCoeff = 0.0f;
         float releaseCoeff = 0.0f;
         float lastReductionDb = 0.0f;
+        float lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
         float lastAppliedDb = 0.0f;
         std::size_t updateCounter = 0;
     };

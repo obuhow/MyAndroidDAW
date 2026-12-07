@@ -127,6 +127,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     styleUnmaskChannelReductions() const noexcept;
     [[nodiscard]] std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
     trackDynamicReductions(std::int32_t trackIndex, std::uint64_t trackId) const noexcept;
+    [[nodiscard]] bool readTrackReductionFrame(std::int32_t trackIndex, std::uint64_t trackId,
+                                               dsp::ReductionFrame &frame) const noexcept;
+    [[nodiscard]] bool readKeysReductionFrame(dsp::ReductionFrame &frame) const noexcept;
     [[nodiscard]] std::uint64_t trackTelemetryGeneration(std::int32_t trackIndex) const noexcept;
     [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
     void setSpectrumTrackIndex(std::int32_t trackIndex) noexcept;

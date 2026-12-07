@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace dsp {
@@ -108,6 +109,7 @@ class DynamicBiquadEQ final {
     // Last applied per-band gain reduction in dB (<= 0 for compression, 0 otherwise).
     float lastBandReductionDb(std::size_t bandIndex) const noexcept;
     float lastBandReductionDb(std::size_t bandIndex, std::size_t channel) const noexcept;
+    float lastBandDetectorDb(std::size_t bandIndex, std::size_t channel) const noexcept;
 
     void process(float **channelBuffers, std::size_t numChannels, std::size_t frames) noexcept;
     template <typename N, typename F>
@@ -147,6 +149,11 @@ class DynamicBiquadEQ final {
         std::array<BiquadFilter, kMaxChannels> eqs{};
         std::array<float, kMaxChannels> envelope{};
         std::array<float, kMaxChannels> lastGainDb{};
+        std::array<float, kMaxChannels> lastDetectorDb = [] {
+            std::array<float, kMaxChannels> levels;
+            levels.fill(std::numeric_limits<float>::quiet_NaN());
+            return levels;
+        }();
         float attackCoeff = 0.0f;
         float releaseCoeff = 0.0f;
     };

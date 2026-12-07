@@ -4,6 +4,7 @@
 #include "dsp/DynamicBiquadEQ.h"
 #include "dsp/MasterLimiter.h"
 #include "dsp/Mixer.h"
+#include "dsp/ReductionPublication.h"
 #include "dsp/SidechainUnmasker.h"
 #include "dsp/SmartReverb.h"
 #include "dsp/StereoReverb.h"
@@ -135,6 +136,9 @@ class SignalPath {
                                                    std::size_t band,
                                                    std::size_t channel) const noexcept;
     [[nodiscard]] float lastUnmaskBandReductionDb(std::size_t band) const noexcept;
+    [[nodiscard]] ReductionFrame trackReductionFrame(std::size_t trackIndex,
+                                                     std::uint64_t trackId) const noexcept;
+    [[nodiscard]] ReductionFrame keysReductionFrame() const noexcept;
 
     // Last processed dry Vocal key, stereo interleaved. Read on the processing thread
     // before the next process(), reset() or prepare().
@@ -159,6 +163,7 @@ class SignalPath {
         bool hasEqParams = false;
         bool wasPresent = false;
         std::array<std::array<float, 2>, DynamicBiquadEQ::kMaxBands> dynamicReductionDb{};
+        std::size_t detectorChannels = 0;
 
         void reset(std::size_t newOwner) noexcept;
     };
@@ -195,6 +200,7 @@ class SignalPath {
     float lastUnmaskReductionDb_ = 0.0f;
     std::array<std::array<float, 2>, DynamicBiquadEQ::kMaxBands> lastDynamicReductionDb_{};
     std::array<float, SidechainUnmasker::kMaxBands> lastUnmaskReductionDbPerBand_{};
+    bool keysStyleProcessed_ = false;
 };
 
 } // namespace dsp

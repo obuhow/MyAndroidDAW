@@ -80,6 +80,7 @@ void SidechainUnmasker::reset() noexcept {
         sideRuntime_[i].carveFilter.reset();
         sideRuntime_[i].sideFilter.reset();
         sideRuntime_[i].envelope = 0.0f;
+        sideRuntime_[i].lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
         sideRuntime_[i].lastReductionDb = 0.0f;
         sideRuntime_[i].updateCounter = 0;
     }
@@ -245,6 +246,7 @@ void SidechainUnmasker::configureSidechainBand(std::size_t index) noexcept {
     rt.attackCoeff = std::clamp(rt.attackCoeff, 0.0f, 1.0f);
     rt.releaseCoeff = std::clamp(rt.releaseCoeff, 0.0f, 1.0f);
     rt.envelope = 0.0f;
+    rt.lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
     rt.lastReductionDb = 0.0f;
     rt.lastAppliedDb = 0.0f;
     rt.updateCounter = 0;
@@ -337,6 +339,7 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
                     levelDb = -120.0f;
                 }
             }
+            rt.lastDetectorDb = levelDb;
             float reductionDb = sidechainReductionDb(cfg, levelDb);
 
             rt.lastReductionDb = reductionDb;
@@ -422,6 +425,7 @@ void SidechainUnmasker::processMonoInPlace(const float *vocalKeyMono, float *syn
                     levelDb = -120.0f;
                 }
             }
+            rt.lastDetectorDb = levelDb;
             float reductionDb = sidechainReductionDb(cfg, levelDb);
             rt.lastReductionDb = reductionDb;
 
@@ -449,6 +453,14 @@ void SidechainUnmasker::processMonoInPlace(const float *vocalKeyMono, float *syn
         }
         sideRuntime_[b].sideFilter.processMonoInPlace(synthMonoInOut, numFrames);
     }
+}
+
+float SidechainUnmasker::lastBandDetectorDb(std::size_t bandIndex) const noexcept {
+    if (mode_ != UnmaskingMode::SidechainDynamic || bandIndex >= sideCount_ ||
+        !sideBands_[bandIndex].isActive) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    return sideRuntime_[bandIndex].lastDetectorDb;
 }
 
 float SidechainUnmasker::lastBandReductionDb(std::size_t bandIndex) const noexcept {

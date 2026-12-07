@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1084,6 +1085,181 @@ TEST(SignalPathTest, DynamicDetectorTracksThroughZeroIntensity) {
     run(1.0f, kTransitionBlocks);
     EXPECT_NEAR(path.lastDynamicBandReductionDb(0), eqWarm, 0.75f);
     EXPECT_NEAR(path.lastUnmaskReductionDb(), sideWarm, 0.75f);
+}
+
+TEST(SignalPathTest, DetectorTelemetryMatchesThresholdInput) {
+    constexpr std::size_t frames = 240;
+    constexpr float frequency = 1000.0f;
+    constexpr float threshold = -30.0f;
+    constexpr float limit = -3.0f;
+    constexpr float attackMs = 5.0f;
+    constexpr float releaseMs = 50.0f;
+    const float attack = 1.0f - std::exp(-1.0f / (attackMs * 0.001f * 48000.0f));
+    const float release = 1.0f - std::exp(-1.0f / (releaseMs * 0.001f * 48000.0f));
+    for (const float peakDb : {-40.0f, -12.0f}) {
+        SCOPED_TRACE(peakDb);
+        std::vector<float> vocal(frames * 2), keys(frames * 2), out(frames * 2);
+        fillContinuousSine(vocal, frequency, peakDb);
+        fillContinuousSine(keys, frequency, -14.0);
+        for (std::size_t i = 1; i < vocal.size(); i += 2) {
+            vocal[i] *= 1.5f; // The shared key must follow R, unlike the L insert.
+        }
+        std::array<dsp::SignalPathTrack, 2> tracks{};
+        auto &voice = tracks[0];
+        voice.data = vocal.data();
+        voice.trackIndex = 2;
+        voice.trackId = 41;
+        voice.role = dsp::TrackRole::Vocal;
+        voice.dynamicEqBandCount = 1;
+        auto &eq = voice.dynamicEqBands[0];
+        eq.frequencyHz = frequency;
+        eq.q = 2.0f;
+        eq.thresholdDb = threshold;
+        eq.ratio = 4.0f;
+        eq.depthDb = limit;
+        eq.attackMs = attackMs;
+        eq.releaseMs = releaseMs;
+        auto &bus = tracks[1];
+        bus.data = keys.data();
+        bus.role = dsp::TrackRole::Keys;
+        bus.unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+        bus.unmaskBandCount = 1;
+        bus.unmaskBands[0] = {frequency, 2.0f, threshold, 4.0f, attackMs, releaseMs, limit};
+
+        dsp::SignalPath path;
+        path.prepare(kTestSr);
+        dsp::ReductionPublication publication;
+        dsp::BiquadFilter detector;
+        detector.configure(dsp::BiquadType::BandPass, kTestSr, frequency, eq.q, 0.0);
+        float eqEnvelope = 0.0f;
+        float keyEnvelope = 0.0f;
+        const auto step = [&](float &envelope, float level) {
+            envelope += (level > envelope ? attack : release) * (level - envelope);
+        };
+        for (float intensity : {1.0f, 0.0f, 2.0f}) {
+            for (int block = 0; block < 100; ++block) {
+                path.process(tracks, out.data(), frames, 1.0f, {}, {}, intensity);
+                // Independent comparator-input reference: band-pass + envelope for
+                // the insert, max(|L|, |R|) + envelope for the shared Vocal key.
+                for (std::size_t i = 0; i < vocal.size(); i += 2) {
+                    float sample = vocal[i];
+                    detector.processMonoInPlace(&sample, 1);
+                    step(eqEnvelope, std::fabs(sample));
+                    step(keyEnvelope, std::max(std::fabs(vocal[i]), std::fabs(vocal[i + 1])));
+                }
+            }
+            publication.publish(publication.epoch(), path.trackReductionFrame(2, 41));
+            publication.publish(publication.epoch(), path.keysReductionFrame());
+            dsp::ReductionFrame insert{}, unmask{};
+            ASSERT_TRUE(publication.read(2, 41, insert));
+            ASSERT_TRUE(publication.read(dsp::ReductionPublication::kKeysBusSlot, 0, unmask));
+            EXPECT_NEAR(insert.dynamicDetector[0], 20.0f * std::log10(eqEnvelope), 1e-5f);
+            EXPECT_NEAR(unmask.unmaskDetector[0], 20.0f * std::log10(keyEnvelope), 1e-5f);
+            if (intensity == 1.0f) {
+                const std::string suffix = peakDb < threshold ? "_below" : "_above";
+                RecordProperty("dynamic_detector" + suffix,
+                               std::to_string(insert.dynamicDetector[0]));
+                RecordProperty("sidechain_detector" + suffix,
+                               std::to_string(unmask.unmaskDetector[0]));
+            }
+            if (peakDb < threshold) {
+                EXPECT_LT(insert.dynamicDetector[0], threshold);
+                EXPECT_LT(unmask.unmaskDetector[0], threshold);
+            } else {
+                EXPECT_GT(insert.dynamicDetector[0], threshold);
+                EXPECT_GT(unmask.unmaskDetector[0], threshold);
+            }
+            const float gain = peakDb < threshold || intensity == 0.0f ? 0.0f : limit;
+            EXPECT_FLOAT_EQ(insert.dynamic[0], gain);
+            EXPECT_FLOAT_EQ(unmask.unmask[0], gain);
+        }
+        std::fill(vocal.begin(), vocal.end(), 0.0f);
+        path.reset();
+        path.process(tracks, out.data(), frames, 1.0f, {}, {});
+        EXPECT_TRUE(std::isnan(path.trackReductionFrame(2, 41).dynamicDetector[0]));
+        EXPECT_FLOAT_EQ(path.keysReductionFrame().unmaskDetector[0], -120.0f);
+        bus.unmaskMode = dsp::UnmaskingMode::StaticCarve;
+        bus.staticCarveBandCount = 1;
+        bus.staticCarveBands[0] = {frequency, limit, 2.0f, true};
+        path.process(tracks, out.data(), frames, 1.0f, {}, {});
+        EXPECT_TRUE(std::isnan(path.keysReductionFrame().unmaskDetector[0]));
+        EXPECT_FLOAT_EQ(path.keysReductionFrame().unmask[0], limit);
+    }
+}
+
+TEST(SignalPathTest, DetectorTelemetryRespectsTrackIdentityAndEpoch) {
+    constexpr std::size_t frames = 240;
+    constexpr auto right = dsp::DynamicBiquadEQ::kMaxBands;
+    std::vector<float> a(frames * 2), b(frames * 2), out(frames * 2);
+    fillContinuousSine(a, 1000.0, -12.0);
+    fillContinuousSine(b, 1000.0, -18.0);
+    for (std::size_t i = 0; i < a.size(); i += 2) {
+        a[i + 1] *= 0.25f;
+        b[i] *= 0.5f;
+    }
+    std::array<dsp::SignalPathTrack, 2> tracks{};
+    for (auto &track : tracks) {
+        track.role = dsp::TrackRole::Vocal;
+        track.dynamicEqBandCount = 1;
+        track.dynamicEqBands[0].frequencyHz = 1000.0f;
+        track.dynamicEqBands[0].q = 2.0f;
+    }
+    tracks[0].data = a.data();
+    tracks[0].trackIndex = 2;
+    tracks[0].trackId = 41;
+    tracks[1].data = b.data();
+    tracks[1].trackIndex = 5;
+    tracks[1].trackId = 42;
+    dsp::SignalPath path;
+    path.prepare(kTestSr);
+    dsp::ReductionPublication publication;
+    const auto epoch = publication.epoch();
+    auto process = [&](std::span<const dsp::SignalPathTrack> active) {
+        for (int block = 0; block < 100; ++block) {
+            path.process(active, out.data(), frames, 1.0f, {}, {});
+        }
+    };
+    process(tracks);
+    const auto old = path.trackReductionFrame(2, 41);
+    publication.publish(epoch, old);
+    publication.publish(epoch, path.trackReductionFrame(5, 42));
+    dsp::ReductionFrame result{};
+    ASSERT_TRUE(publication.read(2, 41, result));
+    EXPECT_NEAR(result.dynamicDetector[0] - result.dynamicDetector[right], 12.0412f, 1e-4f);
+    ASSERT_TRUE(publication.read(5, 42, result));
+    EXPECT_NEAR(result.dynamicDetector[right] - result.dynamicDetector[0], 6.0206f, 1e-4f);
+
+    std::swap(tracks[0], tracks[1]);
+    process(std::span(tracks).first(1)); // slot 5 moved to active index 0; slot 2 left
+    publication.publish(epoch, path.trackReductionFrame(2, 41));
+    publication.publish(epoch, path.trackReductionFrame(5, 42));
+    EXPECT_FALSE(publication.read(2, 41, result));
+    ASSERT_TRUE(publication.read(5, 42, result));
+    const float formerRight = result.dynamicDetector[right];
+
+    tracks[0].trackIndex = 2;
+    tracks[0].trackId = 43;
+    process(std::span(tracks).first(1));
+    const auto replacement = path.trackReductionFrame(2, 43);
+    publication.publish(epoch, replacement);
+    publication.publish(epoch, old);
+    EXPECT_FALSE(publication.read(2, 41, result));
+    ASSERT_TRUE(publication.read(2, 43, result));
+    EXPECT_NEAR(result.dynamicDetector[right], formerRight, 1e-5f);
+    EXPECT_TRUE(std::isnan(result.dynamicDetector[1]));
+
+    publication.invalidate(); // Stop
+    EXPECT_FALSE(publication.read(2, 43, result));
+    const auto restart = publication.invalidate();
+    publication.publish(epoch, replacement);
+    EXPECT_FALSE(publication.read(2, 43, result));
+    path.reset();
+    process(std::span(tracks).first(1));
+    publication.publish(restart, path.trackReductionFrame(2, 43));
+    ASSERT_TRUE(publication.read(2, 43, result));
+    EXPECT_EQ(result.epoch, restart);
+    EXPECT_NEAR(result.dynamicDetector[right], formerRight, 1e-5f);
+    EXPECT_TRUE(std::isnan(result.dynamicDetector[1]));
 }
 
 // Item 3: below the -50 dBFS silence threshold neither a sine nor noise may produce

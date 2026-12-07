@@ -989,6 +989,49 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetTrackStyleDynamicReductions(JNIEnv
     return nullptr;
 }
 
+namespace {
+template <std::size_t N>
+jfloatArray detectorTelemetryArray(JNIEnv *env, const std::array<float, N> &detector,
+                                   const std::array<float, N> &gain) {
+    std::array<jfloat, 2 * N> pairs{};
+    for (std::size_t i = 0; i < N; ++i) {
+        pairs[2 * i] = detector[i];
+        pairs[2 * i + 1] = gain[i];
+    }
+    const auto size = static_cast<jsize>(pairs.size());
+    auto result = env->NewFloatArray(size);
+    if (result) {
+        env->SetFloatArrayRegion(result, 0, size, pairs.data());
+    }
+    return result;
+}
+} // namespace
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetTrackStyleDynamicTelemetry(JNIEnv *env, jobject,
+                                                                         jlong handle,
+                                                                         jint trackIndex,
+                                                                         jlong trackId) {
+    auto *engine = fromHandle(handle);
+    dsp::ReductionFrame frame{};
+    if (engine && trackId >= 0 &&
+        engine->readTrackReductionFrame(trackIndex, static_cast<std::uint64_t>(trackId), frame)) {
+        return detectorTelemetryArray(env, frame.dynamicDetector, frame.dynamic);
+    }
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetKeysStyleUnmaskTelemetry(JNIEnv *env, jobject,
+                                                                       jlong handle) {
+    auto *engine = fromHandle(handle);
+    dsp::ReductionFrame frame{};
+    if (engine && engine->readKeysReductionFrame(frame)) {
+        return detectorTelemetryArray(env, frame.unmaskDetector, frame.unmask);
+    }
+    return nullptr;
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeReadSpectrumSamples(
     JNIEnv *env, jobject, jlong handle, jfloatArray buffer) {
     if (!buffer)

@@ -264,6 +264,24 @@ object AudioEngineBridge {
         sampleRate: Int,
     ): FloatArray?
 
+    /**
+     * One frame for this slot and generation: L bands then R bands, each as a
+     * [detector dBFS, applied gain dB] pair. NaN detector means no measurement.
+     * Returns null when no current frame exists (including after Stop or owner change).
+     */
+    external fun nativeGetTrackStyleDynamicTelemetry(
+        handle: Long,
+        trackIndex: Int,
+        trackId: Long,
+    ): FloatArray?
+
+    /**
+     * One frame for the shared Keys bus: [Vocal key detector dBFS, applied gain dB]
+     * per band. NaN detector means no measurement (including StaticCarve).
+     * Returns null when no current frame exists.
+     */
+    external fun nativeGetKeysStyleUnmaskTelemetry(handle: Long): FloatArray?
+
     /** Spec 014 diagnostics: published blocks, computed spectra, reduction updates. */
     external fun nativeGetAnalysisCounters(handle: Long): LongArray?
 

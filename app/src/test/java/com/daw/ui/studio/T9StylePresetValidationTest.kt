@@ -109,11 +109,20 @@ class T9StylePresetValidationTest {
 
     @Test
     fun factoryPresetsValid() {
-        for (name in listOf("dry_punchy", "intimate_vocal", "vintage_warmth", "wide_ambient")) {
+        val wetLevels = mapOf(
+            "dry_punchy" to -20f,
+            "intimate_vocal" to -7f,
+            "vintage_warmth" to -3f,
+            "wide_ambient" to 2f,
+        )
+        for ((name, wetGainDb) in wetLevels) {
             val json = readPreset(name)
             val result = StylePresetParser.parse(org.json.JSONObject(json))
             assertTrue(result.errors.isEmpty())
             assertNotNull(result.preset)
+            val reverb = requireNotNull(result.preset).smartReverb
+            assertEquals(wetGainDb, reverb.wetGainDb, 0f)
+            assertEquals(name != "dry_punchy", reverb.enabled)
         }
     }
 

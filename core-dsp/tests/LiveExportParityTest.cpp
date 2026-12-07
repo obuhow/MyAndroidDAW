@@ -581,43 +581,79 @@ TEST_F(LiveExportParityTest, T5KeysSidechainMatchesLive) {
               << " with=" << rms(with, rate / 2, rate, 1) << '\n';
     EXPECT_LT(rms(with, rate / 2, rate, 1), rms(without, rate / 2, rate, 1) * 0.8);
 }
-TEST_F(LiveExportParityTest, SmartReverbSnapshotPreservesLiveWetLevel) {
-    add(noise(), dsp::TrackRole::Vocal);
-    specs[0].reverbSend = 0.5f;
-    dsp::StyleSnapshotData snapshot;
-    snapshot.smartReverbEnabled = true;
-    snapshot.decayTime = 2.4f;
-    snapshot.damping = 0.4f;
-    snapshot.wetGainDb = -9.0f;
-    // Exact mapping used by AudioEngine before this change, independent of the helper.
-    dsp::SmartReverbParams before;
-    before.enabled = true;
-    before.reverb.enabled = true;
-    before.reverb.roomSize = 0.6f;
-    before.reverb.damping = 0.4f;
-    before.reverb.width = 1.0f;
-    before.reverb.returnGain = std::pow(10.0f, -9.0f / 20.0f);
-    const auto oldLive = live(rate * 2, before);
-    dsp::StyleSnapshot publisher;
-    publisher.publish(snapshot);
-    const auto after = dsp::reverbParamsFromSnapshot(publisher.load());
-    const auto newLive = live(rate * 2, after);
-    const auto oldWet = rms(oldLive, rate, rate + rate / 2);
-    const auto newWet = rms(newLive, rate, rate + rate / 2);
-    std::cout << "Live SmartReverb wet before=" << db(oldWet) << " after=" << db(newWet)
-              << " delta=" << db(newWet / oldWet) << " dB\n";
-    EXPECT_GT(oldWet, 1e-5);
-    EXPECT_NEAR(db(newWet / oldWet), 0, 0.1);
-    near(oldLive, newLive);
-    snapshot.smartReverbEnabled = false;
-    snapshot.masterReverb.enabled = true;
-    publisher.publish(snapshot);
-    const auto master = dsp::reverbParamsFromSnapshot(publisher.load());
-    const auto oldMaster = live(rate * 2);
-    const auto newMaster = live(rate * 2, master);
-    std::cout << "Live ordinary wet before=" << db(rms(oldMaster, rate, rate + rate / 2))
-              << " after=" << db(rms(newMaster, rate, rate + rate / 2)) << " dBFS\n";
-    EXPECT_GT(rms(newMaster, rate, rate + rate / 2), 1e-5);
+TEST_F(LiveExportParityTest, FactorySmartReverbPresetsHaveCalibratedWetLevels) {
+    struct FactoryPreset {
+        std::string_view name;
+        dsp::StyleSnapshotData snapshot;
+        dsp::SignalPathTrack vocal;
+    };
+    std::vector<FactoryPreset> presets;
+#include "FactorySmartReverbPresets.inc"
+    struct Calibration {
+        std::string_view name;
+        float beforeDb;
+        float afterDb;
+        double wetDryDb;
+    };
+    constexpr Calibration expected[] = {{"intimate_vocal", -14.0f, -7.0f, -27.92},
+                                        {"vintage_warmth", -12.0f, -3.0f, -16.01},
+                                        {"wide_ambient", -12.0f, 2.0f, -14.49}};
+    ASSERT_EQ(presets.size(), std::size(expected));
+
+    // T5-R4: four seconds of LCG noise, followed by three seconds of silence
+    // inside the clip so both renderers keep the send active through the tail.
+    constexpr auto noiseFrames = 4 * rate;
+    Samples input(7 * rate);
+    std::uint32_t seed = 1;
+    for (auto &sample : std::span(input).first(noiseFrames)) {
+        seed = seed * 1664525U + 1013904223U;
+        sample = 0.45f * (static_cast<float>(seed >> 8) / 8388608.0f - 1.0f);
+    }
+    add(std::move(input), dsp::TrackRole::Vocal);
+    ASSERT_EQ(specs.size(), 1);
+    auto &spec = specs.front();
+    for (std::size_t i = 0; i < presets.size(); ++i) {
+        const auto &calibration = expected[i];
+        const auto &preset = presets[i];
+        SCOPED_TRACE(preset.name);
+        ASSERT_EQ(preset.name, calibration.name);
+        spec.dynamicEqBandCount = preset.vocal.dynamicEqBandCount;
+        std::copy_n(preset.vocal.dynamicEqBands, spec.dynamicEqBandCount, spec.dynamicEqBands);
+        dsp::StyleSnapshot publisher;
+        publisher.publish(preset.snapshot);
+        const auto snapshot = publisher.load();
+        ASSERT_FLOAT_EQ(snapshot.wetGainDb, calibration.afterDb);
+        const auto tuned = dsp::reverbParamsFromSnapshot(snapshot);
+        ASSERT_TRUE(tuned.enabled);
+        EXPECT_FLOAT_EQ(tuned.reverb.returnGain, std::pow(10.0f, calibration.afterDb / 20.0f));
+
+        spec.reverbSend = 0.0f;
+        const auto dry = live(7 * rate, tuned);
+        spec.reverbSend = 1.0f;
+        auto baseline = snapshot;
+        baseline.wetGainDb = calibration.beforeDb;
+        const auto before = live(7 * rate, dsp::reverbParamsFromSnapshot(baseline));
+        const auto after = live(7 * rate, tuned);
+        const auto exported = offline(tuned);
+        ASSERT_GE(exported.size(), after.size());
+        near(after, std::span(exported).first(after.size()), preset.name);
+
+        const auto wetDryDb = [&](const Samples &mix) {
+            double wetEnergy = 0.0;
+            double dryEnergy = 0.0;
+            for (std::size_t sample = 2 * rate; sample < 2 * noiseFrames; ++sample) {
+                const double wet = mix[sample] - dry[sample];
+                wetEnergy += wet * wet;
+                dryEnergy += static_cast<double>(dry[sample]) * dry[sample];
+            }
+            return db(std::sqrt(wetEnergy / dryEnergy));
+        };
+        const double beforeDb = wetDryDb(before);
+        const double afterDb = wetDryDb(after);
+        std::cout << preset.name << " wet/dry before=" << beforeDb << " after=" << afterDb << '\n';
+        EXPECT_NEAR(afterDb, calibration.wetDryDb, 0.1);
+        EXPECT_NEAR(afterDb - beforeDb, calibration.afterDb - calibration.beforeDb, 0.1);
+    }
 }
 TEST(StyleSnapshotPublicationTest, ConcurrentMasterReverbSnapshotsStayCoherent) {
     dsp::StyleSnapshot publisher;

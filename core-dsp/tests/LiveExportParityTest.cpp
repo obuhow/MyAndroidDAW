@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numbers>
 #include <span>
 #include <string_view>
@@ -283,6 +284,89 @@ dsp::StyleSnapshotData vintageWarmthReverb() {
     snapshot.masterReverb = {true, 0.55f, 0.45f, 0.8f, 0.5f};
     return snapshot;
 }
+
+class ReverbTailTest : public LiveExportParityTest, public testing::WithParamInterface<bool> {
+  protected:
+    static constexpr std::size_t gapEnd = 4 * rate;
+
+    dsp::SmartReverbParams settings() const {
+        auto snapshot = vintageWarmthReverb();
+        snapshot.smartReverbEnabled = GetParam();
+        return dsp::reverbParamsFromSnapshot(snapshot);
+    }
+
+    Samples render(const Samples &timeline, bool zeroSend, bool omitGap) const {
+        auto path = std::make_unique<dsp::SignalPath>();
+        path->prepare(rate);
+        const auto reverb = settings();
+        Samples output(2 * timeline.size());
+        for (std::size_t offset = 0; offset < timeline.size();) {
+            auto count = std::min(block, timeline.size() - offset);
+            if (!omitGap && offset < rate)
+                count = std::min(count, rate - offset);
+            dsp::SignalPathTrack track;
+            track.data = timeline.data() + offset;
+            track.channels = 1;
+            track.numFrames = count;
+            track.reverbSend = zeroSend && offset >= rate ? 0.0f : 1.0f;
+            auto tracks = std::span<const dsp::SignalPathTrack>(&track, 1);
+            if (omitGap && offset >= rate && offset < gapEnd)
+                tracks = {};
+            path->process(tracks, output.data() + 2 * offset, count, 1.0f, {}, reverb);
+            offset += count;
+        }
+        return output;
+    }
+
+    void expectDecay(const Samples &output, std::string_view label) {
+        const double early = rms(output, rate, rate + rate / 4);
+        const double late = rms(output, gapEnd - rate / 4, gapEnd);
+        std::cout << label << " RMS early=" << early << " late=" << late << '\n';
+        EXPECT_GT(early, 1e-5);
+        EXPECT_LT(late, early * 0.01);
+    }
+};
+
+TEST_P(ReverbTailTest, ReverbTailContinuesWithZeroSends) {
+    auto timeline = noise();
+    timeline.resize(gapEnd);
+    const auto tail = render(timeline, true, false);
+    const auto reference = render(timeline, false, false);
+    expectDecay(tail, "Zero send");
+    expectDecay(reference, "Silent PCM at 100% send");
+    near(std::span(tail).subspan(2 * rate), std::span(reference).subspan(2 * rate),
+         "Zero send vs silent PCM");
+}
+
+TEST_P(ReverbTailTest, ReverbTailDoesNotFreezeBetweenClips) {
+    auto first = noise();
+    auto second = tone(0.01f);
+    add(first);
+    add(second);
+    specs[0].reverbSend = 1.0f;
+    specs[1].reverbSend = 1.0f;
+    specs[1].startFrame = gapEnd;
+
+    first.resize(gapEnd);
+    first.insert(first.end(), second.begin(), second.end());
+    const auto rendered = render(first, false, true);
+    const auto exported = offline(settings());
+    ASSERT_GE(exported.size(), rendered.size());
+    expectDecay(rendered, "No active clips");
+    expectDecay(exported, "Float32 export");
+    near(rendered, std::span(exported).first(rendered.size()), "SignalPath vs Float32 export");
+
+    // Compare the attack of the second clip against a pass with no previous energy.
+    std::fill_n(first.begin(), rate, 0.0f);
+    const auto isolated = render(first, false, true);
+    near(std::span(rendered).subspan(2 * gapEnd, 2 * block),
+         std::span(isolated).subspan(2 * gapEnd, 2 * block), "Second clip vs isolated attack");
+}
+
+INSTANTIATE_TEST_SUITE_P(ReverbModes, ReverbTailTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool> &mode) {
+                             return mode.param ? "SmartReverb" : "StereoReverb";
+                         });
 
 TEST_F(LiveExportParityTest, StyleBypassRestoresMasterReverb) {
     add(noise());

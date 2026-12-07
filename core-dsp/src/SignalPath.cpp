@@ -409,17 +409,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     // Only the SmartReverb return follows the smoothed style amount.
     const float styleWetTarget = std::clamp(intensity, 0.0f, 1.0f);
 
-    std::fill(sendBuffer_.begin(), sendBuffer_.begin() + 2 * numFrames, 0.0f);
-    bool anySend = false;
-    for (std::size_t i = 0; i < n; ++i) {
-        if (tracks[i].reverbSend > 0.0f) {
-            anySend = true;
-            break;
-        }
-    }
-    const bool reverbBusActive = reverbActive && anySend;
-
-    if (reverbBusActive) {
+    if (reverbActive) {
+        // Advance the selected reverb even with no sends or no overlapping clips.
+        std::fill_n(sendBuffer_.data(), 2 * numFrames, 0.0f);
         if (smartMode) {
             smartReverb_.setParams(reverbParams);
         } else {
@@ -434,7 +426,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             const float trackGain =
                 (t.mix.gain >= 0.0f && std::isfinite(t.mix.gain)) ? t.mix.gain : 0.0f;
             const float send = std::clamp(t.reverbSend, 0.0f, 1.0f);
-            if (trackGain == 0.0f || send == 0.0f)
+            if (trackGain == 0.0f || !(send > 0.0f))
                 continue;
             const auto gains = computeSendPanGains(t.mix.pan);
             const float gl = trackGain * send * gains.left;
@@ -467,7 +459,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                     std::span<const TrackMixParams>(mixParams_.data(), n), outStereo, numFrames);
 
     // Reverb return.
-    if (reverbBusActive) {
+    if (reverbActive) {
         if (smartMode) {
             // Smooth changes in style wet gain while SmartReverb owns the bus.
             float gain = reverbStyleGain_;
@@ -483,7 +475,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
     }
-    if (reverbParams.enabled && !(reverbBusActive && smartMode)) {
+    if (reverbParams.enabled && !smartMode) {
         // Keep the SmartReverb ramp current even while its return is disconnected.
         const double frames = static_cast<double>(2 * numFrames);
         const double decay =

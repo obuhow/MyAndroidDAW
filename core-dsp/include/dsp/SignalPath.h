@@ -108,6 +108,7 @@ class SignalPath {
     // (Dynamic EQ, Static Carve, Sidechain unmasking, SmartReverb); 0 — полный
     // bypass стиля. [styleBypass] — мгновенный A/B-bypass для прослушивания:
     // отключает SmartReverb, оставляя доступным обычный мастер-реверб.
+    // Пустой [tracks] или нулевые посылы не прерывают хвост активной реверберации.
     void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
                  float masterGain, const MasterLimiterParams &limiterParams,
                  const SmartReverbParams &reverbParams, float styleIntensity = 1.0f,

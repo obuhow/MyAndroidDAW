@@ -257,9 +257,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
-    // Spec 009: the send bus is only active when the reverb is enabled and at
-    // least one audible track sends something into it (muted tracks send
-    // nothing, matching the real-time path).
+    // Spec 009: extend the file beyond the clip window only if an audible track
+    // can feed the reverb. SignalPath advances the selected reverb on every block.
     SmartReverbParams smartReverbParams = smartReverb;
     if (!smartReverbParams.masterReverb.enabled) {
         smartReverbParams.masterReverb = reverb;
@@ -274,7 +273,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             break;
         }
     }
-    const bool reverbActive = reverbMode != ReverbMode::Off && anySend;
+    const bool renderReverbTail = reverbMode != ReverbMode::Off && anySend;
 
     SignalPath signalPath;
     signalPath.prepare(static_cast<double>(commonSampleRate));
@@ -299,8 +298,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     mixParams.reserve(readers.size());
 
     std::vector<float> outputBuffer(2 * blockSize);
-    // Spec 009: preallocated stereo send bus accumulator, filled per block.
-    std::vector<float> sendBuffer(2 * blockSize);
 
     float peakLinear = 0.0f;
     std::size_t totalFramesWritten = 0;
@@ -315,7 +312,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     std::size_t framesProcessed = 0;
     // Spec 009: hard cap for the tail render, so a slow decay still terminates.
-    const std::size_t hardRenderLimit = reverbActive ? maxFrames + tailCapFrames : maxFrames;
+    const std::size_t hardRenderLimit = renderReverbTail ? maxFrames + tailCapFrames : maxFrames;
     while (framesProcessed < hardRenderLimit && (framesProcessed < maxFrames || !tailFinished)) {
         const std::size_t framesThisBlock = std::min(blockSize, hardRenderLimit - framesProcessed);
 
@@ -429,7 +426,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         // Tail handling: once clips are over, keep rendering until the reverb tail
         // drops below threshold (or the 3 s cap).
-        if (reverbActive) {
+        if (renderReverbTail) {
             float wetPeak = 0.0f;
             for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {
                 const float absVal = std::abs(outputBuffer[i]);

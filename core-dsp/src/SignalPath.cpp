@@ -100,10 +100,19 @@ void SignalPath::TrackState::reset(std::size_t newOwner) noexcept {
     owner = newOwner;
     gateGain = 1.0f;
     wasPresent = false;
+    for (auto &band : dynamicReductionDb) {
+        band.fill(0.0f);
+    }
 }
 
 void SignalPath::reset() noexcept {
     vocalKeyFrames_ = 0;
+    lastMasterGainReductionDb_ = 0.0f;
+    lastUnmaskReductionDb_ = 0.0f;
+    for (auto &band : lastDynamicReductionDb_) {
+        band.fill(0.0f);
+    }
+    lastUnmaskReductionDbPerBand_.fill(0.0f);
     limiter_.reset();
     smartReverb_.reset();
     stereoReverb_.reset();
@@ -164,7 +173,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     std::fill_n(keysBus_.data(), sampleCount, 0.0f);
     std::fill_n(otherBus_.data(), sampleCount, 0.0f);
     lastUnmaskReductionDb_ = 0.0f;
-    lastDynamicReductionDb_.fill(0.0f);
+    for (auto &band : lastDynamicReductionDb_) {
+        band.fill(0.0f);
+    }
     lastUnmaskReductionDbPerBand_.fill(0.0f);
     const SignalPathTrack *keysStyle = nullptr;
 
@@ -196,6 +207,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         const auto owner = t.trackIndex == kUnspecifiedTrack ? kUnspecifiedTrack : t.trackId;
         if (state.owner != owner) {
             state.reset(owner);
+        }
+        for (auto &band : state.dynamicReductionDb) {
+            band.fill(0.0f);
         }
         std::uint32_t ch = t.channels;
         if (ch == 0)
@@ -258,9 +272,13 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 state.vocalEq.processStereoInPlace(scratch.data(), numFrames);
             }
             for (std::size_t b = 0; b < bandCount; ++b) {
-                const float r = state.vocalEq.lastBandReductionDb(b);
-                if (r < lastDynamicReductionDb_[b]) {
-                    lastDynamicReductionDb_[b] = r;
+                const std::size_t channels = ch == 1 ? 1 : 2;
+                for (std::size_t channel = 0; channel < channels; ++channel) {
+                    const float r = state.vocalEq.lastBandReductionDb(b, channel);
+                    state.dynamicReductionDb[b][channel] = r;
+                    if (r < lastDynamicReductionDb_[b][channel]) {
+                        lastDynamicReductionDb_[b][channel] = r;
+                    }
                 }
             }
         }
@@ -379,25 +397,25 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 scaledSide[b].maxReductionDb *= intensity;
             }
         }
-        if (intensity <= 0.0f) {
-            unmasker_.setMode(UnmaskingMode::Off);
-        } else if (t.unmaskMode == UnmaskingMode::StaticCarve && staticCount > 0) {
-            unmasker_.setMode(UnmaskingMode::StaticCarve);
-            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
-        } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && sideCount > 0) {
-            unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
-        } else if (sideCount > 0) {
-            unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
-        } else if (staticCount > 0) {
-            unmasker_.setMode(UnmaskingMode::StaticCarve);
-            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
-        } else {
-            unmasker_.setMode(UnmaskingMode::Off);
+        if (intensity > 0.0f) {
+            if (t.unmaskMode == UnmaskingMode::StaticCarve && staticCount > 0) {
+                unmasker_.setMode(UnmaskingMode::StaticCarve);
+                unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
+            } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && sideCount > 0) {
+                unmasker_.setMode(UnmaskingMode::SidechainDynamic);
+                unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+            } else if (sideCount > 0) {
+                unmasker_.setMode(UnmaskingMode::SidechainDynamic);
+                unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+            } else if (staticCount > 0) {
+                unmasker_.setMode(UnmaskingMode::StaticCarve);
+                unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
+            } else {
+                unmasker_.setMode(UnmaskingMode::Off);
+            }
         }
 
-        if (unmasker_.mode() != UnmaskingMode::Off) {
+        if (intensity > 0.0f && unmasker_.mode() != UnmaskingMode::Off) {
             const bool aboveSilence =
                 blockPeakDb(keysBus_.data(), numFrames, 2) >= silenceThresholdDb_;
             float *target = keysBus_.data();
@@ -411,9 +429,13 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             unmasker_.processStereoInPlace(vocalKey_.data(), target, numFrames);
             if (aboveSilence && unmasker_.mode() == UnmaskingMode::SidechainDynamic) {
                 for (std::size_t b = 0; b < sideCount; ++b) {
-                    const float reduction = unmasker_.lastBandReductionDb(b);
+                    const float reduction = unmasker_.lastBandAppliedGainDb(b);
                     lastUnmaskReductionDbPerBand_[b] = reduction;
                     lastUnmaskReductionDb_ = std::min(lastUnmaskReductionDb_, reduction);
+                }
+            } else if (aboveSilence && unmasker_.mode() == UnmaskingMode::StaticCarve) {
+                for (std::size_t b = 0; b < staticCount; ++b) {
+                    lastUnmaskReductionDbPerBand_[b] = unmasker_.lastBandAppliedGainDb(b);
                 }
             }
         }
@@ -473,10 +495,28 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 
 } // namespace dsp
 float dsp::SignalPath::lastDynamicBandReductionDb(std::size_t band) const noexcept {
-    if (band >= DynamicBiquadEQ::kMaxBands) {
+    return lastDynamicBandReductionDb(band, 0);
+}
+
+float dsp::SignalPath::lastDynamicBandReductionDb(std::size_t band,
+                                                  std::size_t channel) const noexcept {
+    if (band >= DynamicBiquadEQ::kMaxBands || channel >= 2) {
         return 0.0f;
     }
-    return lastDynamicReductionDb_[band];
+    return lastDynamicReductionDb_[band][channel];
+}
+
+float dsp::SignalPath::lastDynamicBandReductionDb(std::size_t trackIndex, std::size_t trackId,
+                                                  std::size_t band,
+                                                  std::size_t channel) const noexcept {
+    if (trackIndex >= kMaxTracks || band >= DynamicBiquadEQ::kMaxBands || channel >= 2) {
+        return 0.0f;
+    }
+    const auto &state = trackStates_[trackIndex];
+    if (state.owner != trackId) {
+        return 0.0f;
+    }
+    return state.dynamicReductionDb[band][channel];
 }
 
 float dsp::SignalPath::lastUnmaskBandReductionDb(std::size_t band) const noexcept {

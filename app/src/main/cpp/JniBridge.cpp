@@ -945,6 +945,50 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetStyleUnmaskReductions(JNIEnv *env,
     return nullptr;
 }
 
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetStyleUnmaskChannelReductions(JNIEnv *env, jobject,
+                                                                           jlong handle) {
+    if (auto *engine = fromHandle(handle)) {
+        const auto vals = engine->styleUnmaskChannelReductions();
+        jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
+        if (arr)
+            env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(vals.size()), vals.data());
+        return arr;
+    }
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetTrackTelemetryGeneration(JNIEnv *, jobject,
+                                                                       jlong handle,
+                                                                       jint trackIndex) {
+    if (auto *engine = fromHandle(handle)) {
+        if (trackIndex < 0 || trackIndex >= static_cast<jint>(dsp::kMaxTracks))
+            return 0;
+        return static_cast<jlong>(engine->trackTelemetryGeneration(trackIndex));
+    }
+    return 0;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetTrackStyleDynamicReductions(JNIEnv *env, jobject,
+                                                                          jlong handle,
+                                                                          jint trackIndex,
+                                                                          jlong trackId) {
+    if (trackIndex < 0 || trackIndex >= static_cast<jint>(dsp::kMaxTracks) || trackId < 0) {
+        return nullptr;
+    }
+    if (auto *engine = fromHandle(handle)) {
+        const auto vals =
+            engine->trackDynamicReductions(trackIndex, static_cast<std::uint64_t>(trackId));
+        jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
+        if (arr)
+            env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(vals.size()), vals.data());
+        return arr;
+    }
+    return nullptr;
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeReadSpectrumSamples(
     JNIEnv *env, jobject, jlong handle, jfloatArray buffer) {
     if (!buffer)

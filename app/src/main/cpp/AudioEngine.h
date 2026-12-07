@@ -22,6 +22,7 @@
 #include "dsp/Mixer.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/OverdubEngine.h"
+#include "dsp/ReductionPublication.h"
 #include "dsp/RingBuffer.h"
 #include "dsp/SignalPath.h"
 #include "dsp/StereoReverb.h"
@@ -118,10 +119,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // thread only; Live and Export therefore consume the same bands and reverb mode.
     void applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
                              dsp::SmartReverbParams &reverb) const noexcept;
-    [[nodiscard]] std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
+    [[nodiscard]] std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
     styleDynamicReductions() const noexcept;
     [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>
     styleUnmaskReductions() const noexcept;
+    [[nodiscard]] std::array<float, 2 * dsp::SidechainUnmasker::kMaxBands>
+    styleUnmaskChannelReductions() const noexcept;
+    [[nodiscard]] std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
+    trackDynamicReductions(std::int32_t trackIndex, std::uint64_t trackId) const noexcept;
+    [[nodiscard]] std::uint64_t trackTelemetryGeneration(std::int32_t trackIndex) const noexcept;
     [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
     void setSpectrumTrackIndex(std::int32_t trackIndex) noexcept;
     void setAnalysisTrackIndex(std::int32_t trackIndex) noexcept;
@@ -397,7 +403,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> styleIntensity_{1.0F};
     std::atomic<bool> styleBypass_{false};
 
-    std::array<std::atomic<float>, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
+    std::array<std::atomic<float>, 2 * dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
     std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
 
     dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};
@@ -409,6 +415,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::uint64_t> spectrumPublishedBlocks_{0};
     std::atomic<std::uint64_t> spectrumComputedBlocks_{0};
     std::atomic<std::uint64_t> reductionUpdateBlocks_{0};
+    dsp::ReductionPublication reductionPublication_{};
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
     dsp::SignalPath signalPath_{};
 

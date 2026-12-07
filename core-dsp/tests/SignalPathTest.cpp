@@ -1,8 +1,10 @@
 #include "dsp/SignalPath.h"
+#include "dsp/ReductionPublication.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <utility>
@@ -383,6 +385,277 @@ TEST(SignalPathTest, AttenuationNonZeroForSineAboveThreshold) {
 
     EXPECT_LT(sp.lastDynamicBandReductionDb(0), 0.0f);
     EXPECT_LT(sp.lastUnmaskReductionDb(), 0.0f);
+}
+
+TEST(SignalPathTest, ReductionTelemetryMatchesAppliedChannelGain) {
+    constexpr std::size_t n = 4096;
+    std::vector<float> stereo(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float sine = std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+        stereo[2 * i] = 0.8f * sine;
+        stereo[2 * i + 1] = 0.01f * sine;
+    }
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    dsp::SignalPathTrack vocal{};
+    vocal.data = stereo.data();
+    vocal.channels = 2;
+    vocal.numFrames = n;
+    vocal.trackIndex = 3;
+    vocal.trackId = 41;
+    vocal.role = dsp::TrackRole::Vocal;
+    vocal.dynamicEqBandCount = 1;
+    vocal.dynamicEqBands[0].frequencyHz = 200.0f;
+    vocal.dynamicEqBands[0].q = 2.0f;
+    vocal.dynamicEqBands[0].thresholdDb = -30.0f;
+    vocal.dynamicEqBands[0].ratio = 4.0f;
+    vocal.dynamicEqBands[0].depthDb = -12.0f;
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    std::vector<float> out(n * 2);
+    path.process(std::span<const dsp::SignalPathTrack>(&vocal, 1), out.data(), n, 1.0f, limiter,
+                 reverb);
+
+    EXPECT_LT(path.lastDynamicBandReductionDb(0, 0), -1.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(0, 1), 0.0f);
+}
+
+TEST(SignalPathTest, ReductionTelemetryBelongsToTrackIdentity) {
+    constexpr std::size_t n = 4096;
+    std::array<std::vector<float>, 2> pcm{std::vector<float>(n * 2), std::vector<float>(n * 2)};
+    const float amplitudes[2][2] = {{0.8f, 0.01f}, {0.01f, 0.6f}};
+    for (std::size_t track = 0; track < 2; ++track) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const float sine =
+                std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+            pcm[track][2 * i] = amplitudes[track][0] * sine;
+            pcm[track][2 * i + 1] = amplitudes[track][1] * sine;
+        }
+    }
+
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    std::array<dsp::SignalPathTrack, 2> vocals{};
+    for (std::size_t i = 0; i < vocals.size(); ++i) {
+        auto &vocal = vocals[i];
+        vocal.data = pcm[i].data();
+        vocal.channels = 2;
+        vocal.numFrames = n;
+        vocal.trackIndex = i + 2;
+        vocal.trackId = 41 + i;
+        vocal.role = dsp::TrackRole::Vocal;
+        vocal.dynamicEqBandCount = 1;
+        vocal.dynamicEqBands[0].frequencyHz = 200.0f;
+        vocal.dynamicEqBands[0].q = 2.0f;
+        vocal.dynamicEqBands[0].thresholdDb = -30.0f;
+        vocal.dynamicEqBands[0].ratio = 4.0f;
+        vocal.dynamicEqBands[0].depthDb = -12.0f;
+    }
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    std::vector<float> out(n * 2);
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+
+    const float aLeft = path.lastDynamicBandReductionDb(2, 41, 0, 0);
+    const float aRight = path.lastDynamicBandReductionDb(2, 41, 0, 1);
+    const float bLeft = path.lastDynamicBandReductionDb(3, 42, 0, 0);
+    const float bRight = path.lastDynamicBandReductionDb(3, 42, 0, 1);
+    EXPECT_NEAR(aLeft, -12.0f, 0.1f);
+    EXPECT_FLOAT_EQ(aRight, 0.0f);
+    EXPECT_FLOAT_EQ(bLeft, 0.0f);
+    EXPECT_NEAR(bRight, -12.0f, 0.1f);
+
+    // Reorder only the active input list. Stable slot/owner identity stays with each vocal.
+    std::swap(vocals[0], vocals[1]);
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(2, 41, 0, 0), -12.0f, 0.1f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(2, 41, 0, 1), 0.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(3, 42, 0, 0), 0.0f);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(3, 42, 0, 1), -12.0f, 0.1f);
+
+    // Mute/solo changes audibility, not the ownership of insert telemetry.
+    vocals[0].mix.muted = true;
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(3, 42, 0, 1), -12.0f, 0.1f);
+    vocals[1].mix.solo = true;
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(3, 42, 0, 1), -12.0f, 0.1f);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(2, 41, 0, 0), -12.0f, 0.1f);
+}
+
+TEST(SignalPathTest, ReductionTelemetryDoesNotSurviveSlotReuse) {
+    constexpr std::size_t n = 4096;
+    std::vector<float> pcm(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float sine = std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+        pcm[2 * i] = 0.8f * sine;
+        pcm[2 * i + 1] = 0.01f * sine;
+    }
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    dsp::SignalPathTrack vocal{};
+    vocal.data = pcm.data();
+    vocal.channels = 2;
+    vocal.numFrames = n;
+    vocal.trackIndex = 2;
+    vocal.trackId = 41;
+    vocal.role = dsp::TrackRole::Vocal;
+    vocal.dynamicEqBandCount = 1;
+    vocal.dynamicEqBands[0].frequencyHz = 200.0f;
+    vocal.dynamicEqBands[0].q = 2.0f;
+    vocal.dynamicEqBands[0].thresholdDb = -30.0f;
+    vocal.dynamicEqBands[0].ratio = 4.0f;
+    vocal.dynamicEqBands[0].depthDb = -12.0f;
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    std::vector<float> out(n * 2);
+    path.process(std::span<const dsp::SignalPathTrack>(&vocal, 1), out.data(), n, 1.0f, limiter,
+                 reverb);
+    ASSERT_LT(path.lastDynamicBandReductionDb(2, 41, 0, 0), -1.0f);
+
+    vocal.trackId = 99;
+    std::fill(pcm.begin(), pcm.end(), 0.0f);
+    path.process(std::span<const dsp::SignalPathTrack>(&vocal, 1), out.data(), n, 1.0f, limiter,
+                 reverb);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(2, 99, 0, 0), 0.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(2, 41, 0, 0), 0.0f);
+}
+
+namespace {
+TEST(ReductionPublicationTest, ReductionPublicationRejectsStaleOwner) {
+    dsp::ReductionPublication publication;
+    const auto epoch = publication.epoch();
+    dsp::ReductionFrame a{};
+    a.trackIndex = 2;
+    a.trackId = 41;
+    a.dynamic[0] = -9.0F;
+    publication.publish(epoch, a);
+    dsp::ReductionFrame result{};
+    ASSERT_TRUE(publication.read(2, 41, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], -9.0F);
+
+    dsp::ReductionFrame b{};
+    b.trackIndex = 2;
+    b.trackId = 42;
+    publication.publish(epoch, b);
+    a.dynamic[0] = -12.0F;
+    publication.publish(epoch, a); // late old owner
+    EXPECT_FALSE(publication.read(2, 41, result));
+    ASSERT_TRUE(publication.read(2, 42, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], 0.0F);
+}
+
+TEST(ReductionPublicationTest, ReductionPublicationRejectsStoppedEpoch) {
+    dsp::ReductionPublication publication;
+    const auto blockEpoch = publication.epoch(); // latched before processing starts
+    dsp::ReductionFrame old{};
+    old.trackIndex = 1;
+    old.trackId = 7;
+    old.dynamic[0] = -6.0F;
+    publication.invalidate();             // Stop
+    publication.publish(blockEpoch, old); // callback completes the old block
+    dsp::ReductionFrame result{};
+    EXPECT_FALSE(publication.read(1, 7, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], 0.0F);
+
+    const auto restartEpoch = publication.invalidate();
+    old.epoch = restartEpoch;
+    old.dynamic[0] = -3.0F;
+    publication.publish(restartEpoch, old);
+    ASSERT_TRUE(publication.read(1, 7, result));
+    EXPECT_FLOAT_EQ(result.dynamic[0], -3.0F);
+}
+
+void configureStaticCarveTrack(std::vector<float> &keys, dsp::SignalPathTrack &track,
+                               std::size_t n) {
+    keys.resize(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float sample =
+            std::sin(2.0f * 3.14159265f * 500.0f * static_cast<float>(i) / 48000.0f);
+        keys[2 * i] = sample;
+        keys[2 * i + 1] = sample;
+    }
+    track.data = keys.data();
+    track.channels = 2;
+    track.numFrames = n;
+    track.mix.pan = -1.0f;
+    track.role = dsp::TrackRole::Keys;
+    track.unmaskMode = dsp::UnmaskingMode::StaticCarve;
+    track.staticCarveBandCount = 1;
+    track.staticCarveBands[0] = {500.0f, -3.0f, 2.0f, true};
+}
+
+void processStaticCarveBlocks(dsp::SignalPath &path, const dsp::SignalPathTrack &track,
+                              std::vector<float> &out, int blocks, bool bypass = false) {
+    const std::span<const dsp::SignalPathTrack> tracks(&track, 1);
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    for (int block = 0; block < blocks; ++block) {
+        path.process(tracks, out.data(), track.numFrames, 1.0f, limiter, reverb, 1.0f, bypass);
+    }
+}
+} // namespace
+
+TEST(SignalPathTest, StaticCarveTelemetryReportsSettledAppliedGain) {
+    constexpr std::size_t n = 960; // ten exact 500 Hz periods at 48 kHz
+    std::vector<float> keys;
+    dsp::SignalPathTrack track{};
+    configureStaticCarveTrack(keys, track, n);
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    std::vector<float> out(n * 2);
+
+    processStaticCarveBlocks(path, track, out, 20);
+
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -3.0f);
+    double inputEnergy = 0.0;
+    double outputEnergy = 0.0;
+    for (std::size_t frame = 0; frame < n; ++frame) {
+        inputEnergy += static_cast<double>(keys[2 * frame]) * keys[2 * frame];
+        outputEnergy += static_cast<double>(out[2 * frame]) * out[2 * frame];
+    }
+    const float measuredGainDb = 10.0f * std::log10(static_cast<float>(outputEnergy / inputEnergy));
+    EXPECT_NEAR(measuredGainDb, -3.0f, 0.01f);
+}
+
+TEST(SignalPathTest, ReductionTelemetryClearsOnBypassAndStop) {
+    constexpr std::size_t n = 960;
+    std::vector<float> keys;
+    dsp::SignalPathTrack track{};
+    configureStaticCarveTrack(keys, track, n);
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    std::vector<float> out(n * 2);
+
+    processStaticCarveBlocks(path, track, out, 20, true);
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), 0.0f);
+    processStaticCarveBlocks(path, track, out, 1);
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -3.0f * path.styleAmount());
+    EXPECT_NE(path.lastUnmaskBandReductionDb(0), -3.0f);
+    processStaticCarveBlocks(path, track, out, 20);
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -3.0f);
+}
+
+TEST(SignalPathTest, StaticCarveTelemetryClearsOnResetAndRestart) {
+    constexpr std::size_t n = 960;
+    std::vector<float> keys;
+    dsp::SignalPathTrack track{};
+    configureStaticCarveTrack(keys, track, n);
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    std::vector<float> out(n * 2);
+
+    processStaticCarveBlocks(path, track, out, 20);
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -3.0f);
+    path.reset();
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), 0.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(0, 0), 0.0f);
+    processStaticCarveBlocks(path, track, out, 1);
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -3.0f);
 }
 
 // Regression for the on-device chain (Spec 014): the audio callback re-publishes the

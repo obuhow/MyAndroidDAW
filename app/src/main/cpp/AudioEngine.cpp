@@ -514,8 +514,16 @@ void AudioEngine::stopTransportLocked() {
     stopRecordingLocked();
     stopPlaybackLocked();
     isPlaying_.store(false, std::memory_order_release);
+    reductionPublication_.invalidate();
     // Spec 008: the GR meter reads 0 dB while the transport is stopped.
     masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
+    unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
+    for (auto &value : styleDynamicReductionDb_) {
+        value.store(0.0F, std::memory_order_relaxed);
+    }
+    for (auto &value : styleUnmaskReductionDb_) {
+        value.store(0.0F, std::memory_order_relaxed);
+    }
     requestFxReset();
     // Spec 014 T4: clear the spectrum buffer once the stream is stopped.
     spectrumBuffer_.reset();
@@ -575,12 +583,14 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
     // Spec 009: the reverb delay buffers are allocated before the stream starts, never
     // inside the realtime callback.
     signalPath_.prepare(preparedRate);
+    reductionPublication_.invalidate();
     fxResetRequested_.store(false, std::memory_order_relaxed);
     isPlaying_.store(true, std::memory_order_release);
     if (outputStream_->requestStart() != oboe::Result::OK) {
         closeOutputStream();
         outputStreamError_.store(true, std::memory_order_release);
         isPlaying_.store(false, std::memory_order_release);
+        reductionPublication_.invalidate();
         return false;
     }
     return true;
@@ -1049,11 +1059,14 @@ void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
     reverb = dsp::reverbParamsFromSnapshot(style);
 }
 
-std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
+std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
 AudioEngine::styleDynamicReductions() const noexcept {
-    std::array<float, dsp::DynamicBiquadEQ::kMaxBands> out{};
+    std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands> out{};
     for (std::size_t i = 0; i < dsp::DynamicBiquadEQ::kMaxBands; ++i) {
         out[i] = styleDynamicReductionDb_[i].load(std::memory_order_relaxed);
+        out[dsp::DynamicBiquadEQ::kMaxBands + i] =
+            styleDynamicReductionDb_[dsp::DynamicBiquadEQ::kMaxBands + i].load(
+                std::memory_order_relaxed);
     }
     return out;
 }
@@ -1065,6 +1078,39 @@ AudioEngine::styleUnmaskReductions() const noexcept {
         out[i] = styleUnmaskReductionDb_[i].load(std::memory_order_relaxed);
     }
     return out;
+}
+
+std::array<float, 2 * dsp::SidechainUnmasker::kMaxBands>
+AudioEngine::styleUnmaskChannelReductions() const noexcept {
+    std::array<float, 2 * dsp::SidechainUnmasker::kMaxBands> out{};
+    for (std::size_t band = 0; band < dsp::SidechainUnmasker::kMaxBands; ++band) {
+        const float sharedBusReduction =
+            styleUnmaskReductionDb_[band].load(std::memory_order_relaxed);
+        out[band] = sharedBusReduction;
+        out[dsp::SidechainUnmasker::kMaxBands + band] = sharedBusReduction;
+    }
+    return out;
+}
+
+std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
+AudioEngine::trackDynamicReductions(std::int32_t trackIndex, std::uint64_t trackId) const noexcept {
+    std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands> out{};
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks) ||
+        trackTelemetryGeneration(trackIndex) != trackId) {
+        return out;
+    }
+    dsp::ReductionFrame frame{};
+    if (reductionPublication_.read(static_cast<std::size_t>(trackIndex), trackId, frame) &&
+        trackTelemetryGeneration(trackIndex) == trackId) {
+        out = frame.dynamic;
+    }
+    return out;
+}
+
+std::uint64_t AudioEngine::trackTelemetryGeneration(std::int32_t trackIndex) const noexcept {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks))
+        return 0;
+    return trackGeneration_[static_cast<std::size_t>(trackIndex)].load(std::memory_order_acquire);
 }
 
 std::size_t AudioEngine::readSpectrumSamples(float *dest, std::size_t max) noexcept {
@@ -1334,6 +1380,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         return oboe::DataCallbackResult::Continue;
     }
     const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
+    const std::uint64_t telemetryEpoch = reductionPublication_.epoch();
     const bool transportActive = isPlaying_.load(std::memory_order_acquire);
     std::int64_t currentPlayhead =
         transportActive ? playheadFrames_.load(std::memory_order_relaxed) : 0;
@@ -1663,22 +1710,43 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
     // Spec 008: publish the limiter gain reduction of the last block (<= 0 dB; 0 dB
     // when the limiter is off or nothing was limited).
-    if (transportActive) {
+    if (transportActive && telemetryEpoch == reductionPublication_.epoch()) {
         masterGainReductionDb_.store(signalPath_.lastMasterGainReductionDb(),
                                      std::memory_order_relaxed);
         unmaskReductionDb_.store(signalPath_.lastUnmaskReductionDb(), std::memory_order_relaxed);
         for (std::size_t b = 0; b < dsp::DynamicBiquadEQ::kMaxBands; ++b) {
-            styleDynamicReductionDb_[b].store(signalPath_.lastDynamicBandReductionDb(b),
+            styleDynamicReductionDb_[b].store(signalPath_.lastDynamicBandReductionDb(b, 0),
                                               std::memory_order_relaxed);
+            styleDynamicReductionDb_[dsp::DynamicBiquadEQ::kMaxBands + b].store(
+                signalPath_.lastDynamicBandReductionDb(b, 1), std::memory_order_relaxed);
         }
         for (std::size_t b = 0; b < dsp::SidechainUnmasker::kMaxBands; ++b) {
             styleUnmaskReductionDb_[b].store(signalPath_.lastUnmaskBandReductionDb(b),
                                              std::memory_order_relaxed);
         }
+        for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+            dsp::ReductionFrame frame{};
+            frame.trackIndex = track;
+            frame.trackId = trackGeneration_[track].load(std::memory_order_relaxed);
+            frame.epoch = telemetryEpoch;
+            for (std::size_t band = 0; band < dsp::DynamicBiquadEQ::kMaxBands; ++band) {
+                frame.dynamic[band] =
+                    signalPath_.lastDynamicBandReductionDb(track, frame.trackId, band, 0);
+                frame.dynamic[dsp::DynamicBiquadEQ::kMaxBands + band] =
+                    signalPath_.lastDynamicBandReductionDb(track, frame.trackId, band, 1);
+            }
+            reductionPublication_.publish(telemetryEpoch, frame);
+        }
         reductionUpdateBlocks_.fetch_add(1, std::memory_order_relaxed);
     } else {
         masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
         unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
+        for (auto &value : styleDynamicReductionDb_) {
+            value.store(0.0F, std::memory_order_relaxed);
+        }
+        for (auto &value : styleUnmaskReductionDb_) {
+            value.store(0.0F, std::memory_order_relaxed);
+        }
     }
 
     // 5. Publish the per-track and master peaks for the UI meters.

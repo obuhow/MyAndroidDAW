@@ -1,11 +1,8 @@
 #include "dsp/SignalPath.h"
 
-#include "dsp/BiquadFilter.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <vector>
 
 namespace dsp {
 
@@ -13,12 +10,12 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
-struct SendPanGains {
+struct PanGains {
     float left;
     float right;
 };
 
-inline SendPanGains computeSendPanGains(float pan) noexcept {
+inline PanGains computePanGains(float pan) noexcept {
     pan = std::clamp(pan, -1.0f, 1.0f);
     const float theta = (pan + 1.0f) * kPi / 4.0f;
     return {std::cos(theta), std::sin(theta)};
@@ -42,7 +39,6 @@ inline float blockPeakDb(const float *data, std::size_t frames, std::uint32_t ch
 
 void SignalPath::prepare(double sampleRate) {
     sampleRate_ = sampleRate;
-    mixer_.setMasterGain(1.0f);
     limiter_.prepare(sampleRate);
     smartReverb_.prepare(sampleRate);
     stereoReverb_.prepare(sampleRate);
@@ -61,6 +57,9 @@ void SignalPath::prepare(double sampleRate) {
     for (auto &buf : trackScratch_) {
         buf.assign(2 * kMaxFrames, 0.0f);
     }
+    vocalBus_.assign(2 * kMaxFrames, 0.0f);
+    keysBus_.assign(2 * kMaxFrames, 0.0f);
+    otherBus_.assign(2 * kMaxFrames, 0.0f);
     sendBuffer_.assign(2 * kMaxFrames, 0.0f);
     vocalKey_.assign(2 * kMaxFrames, 0.0f);
 
@@ -117,11 +116,13 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     if (outStereo == nullptr || numFrames == 0) {
         return;
     }
-    if (!prepared_) {
-        prepare(sampleRate_);
-    }
     if (numFrames > kMaxFrames) {
         numFrames = kMaxFrames;
+    }
+    const std::size_t sampleCount = 2 * numFrames;
+    if (!prepared_) {
+        std::fill_n(outStereo, sampleCount, 0.0f);
+        return;
     }
 
     tapFrames_ = 0;
@@ -150,11 +151,23 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     }
     const float intensity = styleAmount_;
 
-    std::fill(vocalKey_.begin(), vocalKey_.begin() + 2 * numFrames, 0.0f);
+    std::fill_n(vocalKey_.data(), sampleCount, 0.0f);
+    std::fill_n(vocalBus_.data(), sampleCount, 0.0f);
+    std::fill_n(keysBus_.data(), sampleCount, 0.0f);
+    std::fill_n(otherBus_.data(), sampleCount, 0.0f);
     lastUnmaskReductionDb_ = 0.0f;
     lastDynamicReductionDb_.fill(0.0f);
     lastUnmaskReductionDbPerBand_.fill(0.0f);
     bool hasVocal = false;
+    const SignalPathTrack *keysStyle = nullptr;
+
+    // The active reverb still receives zero blocks between clips or when sends are off.
+    const auto reverbMode = effectiveReverbMode(reverbParams, styleBypass);
+    const bool smartMode = reverbMode == ReverbMode::Smart;
+    const bool reverbActive = reverbMode != ReverbMode::Off;
+    if (reverbActive) {
+        std::fill_n(sendBuffer_.data(), sampleCount, 0.0f);
+    }
 
     bool anySolo = false;
     for (std::size_t i = 0; i < n; ++i) {
@@ -287,15 +300,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
         presentNow[i] = true;
 
-        views_[i].data = scratch.data();
-        views_[i].channels = ch;
-        views_[i].numFrames = numFrames;
-
-        // The gate above already applied mute/solo; keep Mixer from hard-gating it again.
-        mixParams_[i] = t.mix;
-        mixParams_[i].muted = false;
-        mixParams_[i].solo = false;
-
         // dry tap vocal (before dynamic eq / channel eq): raw src.
         if (t.role == TrackRole::Vocal && src != nullptr) {
             hasVocal = true;
@@ -311,18 +315,49 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 }
             }
         }
+
+        // The preset is shared across Keys tracks. Use the first configured
+        // snapshot for the entire bus, even if that track currently has no audio.
+        if (t.role == TrackRole::Keys && keysStyle == nullptr &&
+            (t.staticCarveBandCount > 0 || t.unmaskBandCount > 0)) {
+            keysStyle = &t;
+        }
+
+        const float trackGain =
+            (t.mix.gain >= 0.0f && std::isfinite(t.mix.gain)) ? t.mix.gain : 0.0f;
+        if (trackGain == 0.0f) {
+            continue;
+        }
+        const auto pan = computePanGains(t.mix.pan);
+        const float leftGain = trackGain * pan.left;
+        const float rightGain = trackGain * pan.right;
+        const std::size_t rightOffset = ch - 1;
+        auto &bus = t.role == TrackRole::Vocal  ? vocalBus_
+                    : t.role == TrackRole::Keys ? keysBus_
+                                                : otherBus_;
+        for (std::size_t f = 0; f < numFrames; ++f) {
+            const float left = scratch[f * ch];
+            const float right = scratch[f * ch + rightOffset];
+            bus[2 * f] += (std::isfinite(left) ? left : 0.0f) * leftGain;
+            bus[2 * f + 1] += (std::isfinite(right) ? right : 0.0f) * rightGain;
+        }
+
+        // Rev is a per-track post-fader tap, before processing the dry Keys bus.
+        const float send = std::clamp(t.reverbSend, 0.0f, 1.0f);
+        if (reverbActive && send > 0.0f) {
+            const float sendLeft = trackGain * send * pan.left;
+            const float sendRight = trackGain * send * pan.right;
+            for (std::size_t f = 0; f < numFrames; ++f) {
+                sendBuffer_[2 * f] += scratch[f * ch] * sendLeft;
+                sendBuffer_[2 * f + 1] += scratch[f * ch + rightOffset] * sendRight;
+            }
+        }
     }
     trackGatePresent_ = presentNow;
     gatePrimed_ = true;
 
-    // Unmasking: target keys (and synth for compat).
-    float unmaskReduction = 0.0f;
-    for (std::size_t i = 0; i < n; ++i) {
-        const auto &t = tracks[i];
-        if (t.role != TrackRole::Keys && t.role != TrackRole::Synth) {
-            continue;
-        }
-
+    if (keysStyle != nullptr) {
+        const auto &t = *keysStyle;
         // Configure bands on a stack-only scaled snapshot; no allocation in the callback.
         const std::size_t staticCount =
             std::min(t.staticCarveBandCount, SidechainUnmasker::kMaxBands);
@@ -357,120 +392,56 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             unmasker_.setMode(UnmaskingMode::Off);
         }
 
-        if (unmasker_.mode() == UnmaskingMode::Off) {
-            continue;
-        }
-
-        std::uint32_t ch = views_[i].channels;
-        if (ch == 0)
-            ch = 2;
-        if (ch > 2)
-            ch = 2;
-
-        // The target track is below the silence threshold: leave it untouched and keep
-        // the published reductions at zero instead of showing a curve driven by noise.
-        if (blockPeakDb(trackScratch_[i].data(), numFrames, ch) < silenceThresholdDb_) {
-            continue;
-        }
-
-        const float *keyPtr = hasVocal ? vocalKey_.data() : nullptr;
-        if (ch == 1) {
-            unmasker_.processMonoInPlace(keyPtr, trackScratch_[i].data(), numFrames);
-        } else {
-            unmasker_.processStereoInPlace(keyPtr, trackScratch_[i].data(), numFrames);
-        }
-
-        if (unmasker_.mode() == UnmaskingMode::SidechainDynamic && t.unmaskBandCount > 0) {
-            for (std::size_t b = 0; b < t.unmaskBandCount && b < SidechainUnmasker::kMaxBands;
-                 ++b) {
-                const float r = unmasker_.lastBandReductionDb(b);
-                if (r < lastUnmaskReductionDbPerBand_[b]) {
-                    lastUnmaskReductionDbPerBand_[b] = r;
-                }
-                if (r < unmaskReduction) {
-                    unmaskReduction = r;
-                }
+        if (unmasker_.mode() != UnmaskingMode::Off) {
+            const bool aboveSilence =
+                blockPeakDb(keysBus_.data(), numFrames, 2) >= silenceThresholdDb_;
+            float *target = keysBus_.data();
+            if (!aboveSilence) {
+                // Advance the DSP clock even on quiet blocks. Keep the quiet bus dry
+                // and its reduction meters at zero; the output is overwritten below.
+                std::copy_n(target, sampleCount, outStereo);
+                target = outStereo;
             }
-        } else if (t.unmaskBandCount > 0 && t.unmaskBandCount <= SidechainUnmasker::kMaxBands) {
-            float r = unmasker_.lastBandReductionDb(0);
-            if (r < unmaskReduction) {
-                unmaskReduction = r;
+            unmasker_.processStereoInPlace(hasVocal ? vocalKey_.data() : nullptr, target,
+                                           numFrames);
+            if (aboveSilence && unmasker_.mode() == UnmaskingMode::SidechainDynamic) {
+                for (std::size_t b = 0; b < sideCount; ++b) {
+                    const float reduction = unmasker_.lastBandReductionDb(b);
+                    lastUnmaskReductionDbPerBand_[b] = reduction;
+                    lastUnmaskReductionDb_ = std::min(lastUnmaskReductionDb_, reduction);
+                }
             }
         }
     }
-    lastUnmaskReductionDb_ = unmaskReduction;
 
-    // Reverb mode. The SmartReverb belongs to the style preset; the plain stereo
-    // reverb is the master FX of Spec 009 and stays audible when the style is
-    // bypassed. Only the style bus follows the style amount.
-    const auto reverbMode = effectiveReverbMode(reverbParams, styleBypass);
-    const bool smartMode = reverbMode == ReverbMode::Smart;
-    const bool reverbActive = reverbMode != ReverbMode::Off;
+    const float dryMasterGain = masterGain >= 0.0f && std::isfinite(masterGain) ? masterGain : 1.0f;
+    for (std::size_t i = 0; i < sampleCount; ++i) {
+        outStereo[i] = (vocalBus_[i] + keysBus_[i] + otherBus_[i]) * dryMasterGain;
+    }
+
     // Only the SmartReverb return follows the smoothed style amount.
     const float styleWetTarget = std::clamp(intensity, 0.0f, 1.0f);
 
     if (reverbActive) {
-        // Advance the selected reverb even with no sends or no overlapping clips.
-        std::fill_n(sendBuffer_.data(), 2 * numFrames, 0.0f);
         if (smartMode) {
             smartReverb_.setParams(reverbParams);
-        } else {
-            stereoReverb_.setParams(stereoReverbParams(reverbParams));
-        }
-
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto &t = tracks[i];
-            const auto &v = views_[i];
-            if (v.data == nullptr)
-                continue;
-            const float trackGain =
-                (t.mix.gain >= 0.0f && std::isfinite(t.mix.gain)) ? t.mix.gain : 0.0f;
-            const float send = std::clamp(t.reverbSend, 0.0f, 1.0f);
-            if (trackGain == 0.0f || !(send > 0.0f))
-                continue;
-            const auto gains = computeSendPanGains(t.mix.pan);
-            const float gl = trackGain * send * gains.left;
-            const float gr = trackGain * send * gains.right;
-            if (v.channels == 1) {
-                for (std::size_t f = 0; f < numFrames; ++f) {
-                    const float s = v.data[f];
-                    sendBuffer_[2 * f] += s * gl;
-                    sendBuffer_[2 * f + 1] += s * gr;
-                }
-            } else {
-                for (std::size_t f = 0; f < numFrames; ++f) {
-                    sendBuffer_[2 * f] += v.data[2 * f] * gl;
-                    sendBuffer_[2 * f + 1] += v.data[2 * f + 1] * gr;
-                }
-            }
-        }
-
-        if (smartMode) {
             smartReverb_.processWetStereoInPlace(vocalKey_.data(), sendBuffer_.data(), numFrames);
         } else {
+            stereoReverb_.setParams(stereoReverbParams(reverbParams));
             stereoReverb_.processWetStereoInPlace(sendBuffer_.data(), numFrames);
         }
-    }
 
-    // Mixer.
-    mixer_.setMasterGain(masterGain);
-    // views/mixParams as spans of size n
-    mixer_.mixBlock(std::span<const TrackBufferView>(views_.data(), n),
-                    std::span<const TrackMixParams>(mixParams_.data(), n), outStereo, numFrames);
-
-    // Reverb return.
-    if (reverbActive) {
         if (smartMode) {
             // Smooth changes in style wet gain while SmartReverb owns the bus.
             float gain = reverbStyleGain_;
             const float coeff = reverbRampCoeff_;
-            for (std::size_t i = 0; i < 2 * numFrames; ++i) {
+            for (std::size_t i = 0; i < sampleCount; ++i) {
                 gain += (styleWetTarget - gain) * coeff;
                 outStereo[i] += sendBuffer_[i] * masterGain * gain;
             }
             reverbStyleGain_ = gain;
         } else {
-            for (std::size_t i = 0; i < 2 * numFrames; ++i) {
+            for (std::size_t i = 0; i < sampleCount; ++i) {
                 outStereo[i] += sendBuffer_[i] * masterGain;
             }
         }
@@ -488,7 +459,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     }
 
     // Limiter.
-    limiter_.prepare(sampleRate_);
     limiter_.setParams(limiterParams);
     if (limiterParams.enabled) {
         limiter_.processStereoInPlace(outStereo, numFrames);

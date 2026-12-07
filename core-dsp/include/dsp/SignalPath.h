@@ -33,8 +33,7 @@ inline ReverbMode effectiveReverbMode(const SmartReverbParams &params, bool styl
     return stereoReverbParams(params).enabled ? ReverbMode::Stereo : ReverbMode::Off;
 }
 
-// Роль дорожки в миксе (Spec 014). Используется для шин по ролям и для
-// Vocal–Synth unmasking: дорожки с ролью Vocal становятся ключом для синтезаторов.
+// Роль дорожки в миксе (Spec 014). Dry Vocal служит ключом для шины Keys.
 enum class TrackRole : std::uint8_t {
     Vocal = 0,
     Synth = 1,
@@ -74,7 +73,7 @@ struct SignalPathTrack {
     DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
     std::size_t dynamicEqBandCount = 0;
 
-    // Unmasking.
+    // Снимок общего стиля шины Keys; Live и Export копируют его в Keys-дорожки.
     UnmaskingMode unmaskMode = UnmaskingMode::Off;
     StaticCarveBand staticCarveBands[SidechainUnmasker::kMaxBands]{};
     std::size_t staticCarveBandCount = 0;
@@ -83,7 +82,7 @@ struct SignalPathTrack {
 };
 
 // Общий сигнальный тракт (Spec 014): микширование дорожек с учётом ролей,
-// Vocal–Synth unmasking, send-шина реверберации, суммирование с лимитером.
+// unmasking шины Keys, send-шина реверберации, суммирование с лимитером.
 // AudioEngine и OfflineMixdown вызывают только этот класс.
 class SignalPath {
   public:
@@ -108,7 +107,8 @@ class SignalPath {
     // (Dynamic EQ, Static Carve, Sidechain unmasking, SmartReverb); 0 — полный
     // bypass стиля. [styleBypass] — мгновенный A/B-bypass для прослушивания:
     // отключает SmartReverb, оставляя доступным обычный мастер-реверб.
-    // Пустой [tracks] или нулевые посылы не прерывают хвост активной реверберации.
+    // Требует prepare(). Пустой [tracks] или нулевые посылы не прерывают хвост
+    // активной реверберации.
     void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
                  float masterGain, const MasterLimiterParams &limiterParams,
                  const SmartReverbParams &reverbParams, float styleIntensity = 1.0f,
@@ -135,7 +135,6 @@ class SignalPath {
     double sampleRate_ = 48000.0;
     bool prepared_ = false;
 
-    Mixer mixer_{};
     MasterLimiter limiter_{};
     SmartReverb smartReverb_{};
     StereoReverb stereoReverb_{};
@@ -147,14 +146,14 @@ class SignalPath {
 
     static constexpr std::size_t kMaxFrames = 4096;
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
+    std::vector<float> vocalBus_;
+    std::vector<float> keysBus_;
+    std::vector<float> otherBus_;
     std::vector<float> sendBuffer_;
     float *tapBuffer_ = nullptr;
     std::size_t tapTrackIndex_ = static_cast<std::size_t>(-1);
     std::size_t tapFrames_ = 0;
     std::vector<float> vocalKey_;
-
-    std::array<TrackBufferView, kMaxTracks> views_{};
-    std::array<TrackMixParams, kMaxTracks> mixParams_{};
 
     // Spec 014: mute/solo gate. The target is computed once per block and approached
     // sample by sample, so switching solo or mute never steps the waveform.

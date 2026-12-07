@@ -50,7 +50,7 @@
       "duckReleaseMs": 150,
       "decayTime": 2.0,
       "damping": 0.4,
-      "wetGainDb": -12,
+      "wetGainDb": -3,
       "dryGainDb": 0,
       "enabled": true
     }

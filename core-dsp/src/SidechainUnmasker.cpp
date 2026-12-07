@@ -72,14 +72,12 @@ void SidechainUnmasker::reset() noexcept {
         staticRuntime_[i].sideFilter.reset();
         staticRuntime_[i].envelope = 0.0f;
         staticRuntime_[i].lastReductionDb = 0.0f;
-        staticRuntime_[i].lastAppliedDb = 0.0f;
         staticRuntime_[i].updateCounter = 0;
 
         sideRuntime_[i].carveFilter.reset();
         sideRuntime_[i].sideFilter.reset();
         sideRuntime_[i].envelope = 0.0f;
         sideRuntime_[i].lastReductionDb = 0.0f;
-        sideRuntime_[i].lastAppliedDb = 0.0f;
         sideRuntime_[i].updateCounter = 0;
     }
 }
@@ -460,6 +458,21 @@ float SidechainUnmasker::lastBandReductionDb(std::size_t bandIndex) const noexce
             return 0.0f;
         }
         return 0.0f;
+    }
+    return 0.0f;
+}
+
+float SidechainUnmasker::lastBandAppliedGainDb(std::size_t bandIndex) const noexcept {
+    if (bandIndex >= kMaxBands) {
+        return 0.0f;
+    }
+    if (mode_ == UnmaskingMode::StaticCarve && bandIndex < staticCount_ &&
+        staticBands_[bandIndex].isActive) {
+        return staticRuntime_[bandIndex].lastAppliedDb;
+    }
+    if (mode_ == UnmaskingMode::SidechainDynamic && bandIndex < sideCount_ &&
+        sideBands_[bandIndex].isActive) {
+        return sideRuntime_[bandIndex].lastAppliedDb;
     }
     return 0.0f;
 }

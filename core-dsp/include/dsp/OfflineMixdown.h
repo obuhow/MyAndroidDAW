@@ -31,6 +31,15 @@ struct MixdownTrackSpec {
     float reverbSend = 0.0f;
     // Spec 014: track role in the mix (default Other).
     TrackRole role = TrackRole::Other;
+    // Spec 014 T5: clips that share a track index are summed into one track buffer
+    // before the signal path, mirroring the live engine. A negative value keeps the
+    // legacy "one spec = one track" behaviour.
+    std::size_t trackIndex = static_cast<std::size_t>(-1);
+    std::size_t trackId = static_cast<std::size_t>(-1);
+    std::size_t trackSlot = static_cast<std::size_t>(-1);
+    std::size_t stableTrackIndex = static_cast<std::size_t>(-1);
+    std::size_t id = static_cast<std::size_t>(-1);
+    std::int32_t sourceTrackIndex = -1;
     // Spec 014: dynamic EQ bands (vocals).
     DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
     std::size_t dynamicEqBandCount = 0;
@@ -71,7 +80,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
                              const MasterLimiterParams &masterLimiter = {},
                              const ReverbParams &reverb = {}, const ExportRange &range = {},
-                             const SmartReverbParams &smartReverb = {},
-                             float styleIntensity = 1.0f);
+                             const SmartReverbParams &smartReverb = {}, float styleIntensity = 1.0f,
+                             bool styleBypass = false);
 
 } // namespace dsp

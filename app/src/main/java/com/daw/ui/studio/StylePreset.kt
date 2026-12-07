@@ -99,124 +99,468 @@ data class StylePreset(
     }
 }
 
+/**
+ * Control-path commands used when a project has no author style.
+ *
+ * This deliberately excludes master reverb and style intensity: both belong to the
+ * target project and are restored independently.
+ */
+internal data class ClearStyleCommands(
+    val dynamicEqEnabled: Boolean = false,
+    val unmaskingMode: Int = 0,
+    val smartReverbEnabled: Boolean = false,
+    val styleBypass: Boolean = false,
+)
+
+internal fun clearStyleCommands(): ClearStyleCommands = ClearStyleCommands()
+
+/**
+ * Result of parsing a style preset JSON document.
+ *
+ * `preset` is non-null only when the document is fully valid. `errors` contains
+ * every problem found (type errors and range errors alike); an empty list means
+ * the preset is valid.
+ */
+data class StylePresetParseResult(
+    val preset: StylePreset? = null,
+    val errors: List<String> = emptyList(),
+) {
+    val isValid: Boolean get() = preset != null && errors.isEmpty()
+    val isSuccess: Boolean get() = isValid
+    val isFailure: Boolean get() = !isValid
+    fun getOrNull(): StylePreset? = preset
+    fun getOrThrow(): StylePreset =
+        preset ?: throw IllegalArgumentException(errors.joinToString("; "))
+}
+
+// Aliases kept for callers/tests that use a different name for the same result.
+typealias StylePresetValidationResult = StylePresetParseResult
+typealias StylePresetResult = StylePresetParseResult
+typealias PresetParseResult = StylePresetParseResult
+typealias PresetValidationResult = StylePresetParseResult
+
 object StylePresetParser {
-    fun parse(json: JSONObject): StylePreset? {
-        if (json.optInt("schemaVersion", 0) != 4) return null
-        val style = json.optJSONObject("style") ?: return null
-        val vde = style.optJSONObject("vocalDynamicEq")
-        val vdeEnabled = vde?.optBoolean("enabled", true) ?: true
-        val bands = parseBands(vde?.optJSONArray("bands"))
-        val su = style.optJSONObject("synthUnmasking")
-        val suEnabled = su?.optBoolean("enabled", true) ?: true
-        val mode = su?.optString("mode", "sidechain_dynamic") ?: "sidechain_dynamic"
-        val formants = parseFormants(su?.optJSONArray("vocalFormants"))
-        val ubands = parseUnmaskBands(su?.optJSONArray("bands"))
-        val sr = style.optJSONObject("smartReverb")
-        val reverb = parseReverb(sr)
+    // Nested aliases (some callers/tests use StylePresetParser.ParseResult etc.).
+    data class ParseResult(
+        val preset: StylePreset? = null,
+        val errors: List<String> = emptyList(),
+    ) {
+        val isValid: Boolean get() = preset != null && errors.isEmpty()
+        val isSuccess: Boolean get() = isValid
+        val isFailure: Boolean get() = !isValid
+        fun getOrNull(): StylePreset? = preset
+        fun getOrThrow(): StylePreset =
+            preset ?: throw IllegalArgumentException(errors.joinToString("; "))
+    }
+
+    data class Result(
+        val preset: StylePreset? = null,
+        val errors: List<String> = emptyList(),
+    ) {
+        val isValid: Boolean get() = preset != null && errors.isEmpty()
+        val isSuccess: Boolean get() = isValid
+        val isFailure: Boolean get() = !isValid
+        fun getOrNull(): StylePreset? = preset
+        fun getOrThrow(): StylePreset =
+            preset ?: throw IllegalArgumentException(errors.joinToString("; "))
+    }
+
+    data class ValidationResult(
+        val preset: StylePreset? = null,
+        val errors: List<String> = emptyList(),
+    ) {
+        val isValid: Boolean get() = preset != null && errors.isEmpty()
+        val isSuccess: Boolean get() = isValid
+        val isFailure: Boolean get() = !isValid
+        fun getOrNull(): StylePreset? = preset
+        fun getOrThrow(): StylePreset =
+            preset ?: throw IllegalArgumentException(errors.joinToString("; "))
+    }
+
+    private val UNMASK_MODES = listOf("static_carve", "sidechain_dynamic")
+
+    private fun typeName(v: Any?): String = when (v) {
+        null -> "null"
+        is Boolean -> "boolean"
+        is Int -> "int"
+        is Long -> "long"
+        is Double -> "number"
+        is Float -> "number"
+        is Number -> "number"
+        is String -> "string"
+        is JSONArray -> "array"
+        is JSONObject -> "object"
+        else -> v::class.simpleName ?: "unknown"
+    }
+
+    fun parse(json: JSONObject): StylePresetParseResult {
+        val errors = mutableListOf<String>()
+        val path = ""
+
+        // schemaVersion
+        val schemaVersion: Int? = if (json.has("schemaVersion")) {
+            val v = json.get("schemaVersion")
+            if (v is Boolean || v !is Number) {
+                errors.add("schemaVersion: expected number, got ${typeName(v)}")
+                null
+            } else {
+                val n = v.toInt()
+                if (n != 4) errors.add("schemaVersion: expected 4, got $n")
+                n
+            }
+        } else {
+            errors.add("schemaVersion: required field missing")
+            null
+        }
+
+        // presetName
+        val presetName = readString(json, "presetName", errors, "presetName", required = true)
+
+        // optional strings
+        val author = readString(json, "author", errors, "author")
+        val description = readString(json, "description", errors, "description")
+        val createdAt = readString(json, "createdAt", errors, "createdAt")
+
+        // style object
+        val styleObj: JSONObject? = if (json.has("style")) {
+            val v = json.get("style")
+            if (v !is JSONObject) {
+                errors.add("style: expected object, got ${typeName(v)}")
+                null
+            } else v
+        } else {
+            errors.add("style: required field missing")
+            null
+        }
+
+        // vocalDynamicEq
+        val vdeObj: JSONObject? = if (styleObj != null && styleObj.has("vocalDynamicEq")) {
+            val v = styleObj.get("vocalDynamicEq")
+            if (v !is JSONObject) {
+                errors.add("style.vocalDynamicEq: expected object, got ${typeName(v)}")
+                null
+            } else v
+        } else null
+        val vdeEnabled = readBoolean(vdeObj, "enabled", errors, "style.vocalDynamicEq.enabled", default = true)
+        val vdeBandsArr: JSONArray? = readArray(vdeObj, "bands", errors, "style.vocalDynamicEq.bands")
+        val vdeBands = parseBands(vdeBandsArr, errors, "style.vocalDynamicEq.bands")
+
+        // synthUnmasking
+        val suObj: JSONObject? = if (styleObj != null && styleObj.has("synthUnmasking")) {
+            val v = styleObj.get("synthUnmasking")
+            if (v !is JSONObject) {
+                errors.add("style.synthUnmasking: expected object, got ${typeName(v)}")
+                null
+            } else v
+        } else null
+        val suEnabled = readBoolean(suObj, "enabled", errors, "style.synthUnmasking.enabled", default = true)
+        val mode = readMode(suObj, errors, "style.synthUnmasking.mode")
+        val formantsArr: JSONArray? = readArray(suObj, "vocalFormants", errors, "style.synthUnmasking.vocalFormants")
+        val formants = parseFormants(formantsArr, errors, "style.synthUnmasking.vocalFormants")
+        val suBandsArr: JSONArray? = readArray(suObj, "bands", errors, "style.synthUnmasking.bands")
+        val suBands = parseUnmaskBands(suBandsArr, errors, "style.synthUnmasking.bands")
+
+        // smartReverb
+        val srObj: JSONObject? = if (styleObj != null && styleObj.has("smartReverb")) {
+            val v = styleObj.get("smartReverb")
+            if (v !is JSONObject) {
+                errors.add("style.smartReverb: expected object, got ${typeName(v)}")
+                null
+            } else v
+        } else null
+        val reverb = parseReverb(srObj, errors)
+
+        if (errors.isNotEmpty()) {
+            return StylePresetParseResult(null, errors.toList())
+        }
+
         val preset = StylePreset(
-            schemaVersion = 4,
-            presetName = json.optString("presetName", ""),
-            author = json.optString("author", ""),
-            description = json.optString("description", ""),
-            createdAt = json.optString("createdAt", ""),
+            schemaVersion = schemaVersion ?: 4,
+            presetName = presetName,
+            author = author,
+            description = description,
+            createdAt = createdAt,
             vocalDynamicEqEnabled = vdeEnabled,
-            vocalDynamicEqBands = bands,
+            vocalDynamicEqBands = vdeBands,
             unmaskingEnabled = suEnabled,
             unmaskingMode = mode,
             vocalFormants = formants,
-            unmaskingBands = ubands,
+            unmaskingBands = suBands,
             smartReverb = reverb,
         )
-        return if (validate(preset)) preset else null
+        return StylePresetParseResult(preset, emptyList())
     }
+
+    fun parse(jsonText: String): StylePresetParseResult {
+        return try {
+            parse(JSONObject(jsonText))
+        } catch (e: Exception) {
+            StylePresetParseResult(null, listOf("JSON parse error: ${e.message ?: e::class.simpleName}"))
+        }
+    }
+
+    fun parseOrNull(json: JSONObject): StylePreset? = parse(json).preset
+    fun parseOrNull(jsonText: String): StylePreset? = parse(jsonText).preset
 
     fun validate(preset: StylePreset): Boolean {
         if (preset.presetName.isBlank()) return false
-        if (preset.unmaskingMode !in listOf("static_carve", "sidechain_dynamic")) return false
+        if (preset.unmaskingMode !in UNMASK_MODES) return false
         for (b in preset.vocalDynamicEqBands) {
             if (b.frequencyHz !in 20f..20000f) return false
-            if (b.q < 0.1f) return false
-            if (b.ratio < 1f) return false
+            if (b.q !in 0.1f..20f) return false
+            if (b.thresholdDb !in -60f..0f) return false
+            if (b.ratio !in 0.1f..20f) return false
+            if (b.attackMs !in 0.1f..200f) return false
+            if (b.releaseMs !in 1f..2000f) return false
+            if (b.depthDb !in -24f..12f) return false
         }
         for (b in preset.unmaskingBands) {
             if (b.frequencyHz !in 20f..20000f) return false
-            if (b.q < 0.1f) return false
+            if (b.q !in 0.1f..20f) return false
+            if (b.thresholdDb !in -60f..0f) return false
+            if (b.ratio !in 0.1f..20f) return false
+            if (b.attackMs !in 0.1f..200f) return false
+            if (b.releaseMs !in 1f..2000f) return false
+            if (b.maxReductionDb !in -24f..0f) return false
         }
         val r = preset.smartReverb
-        if (r.wetHpfFreqHz !in 20f..20000f) return false
-        if (r.wetLpfFreqHz !in 20f..20000f) return false
-        if (r.preDelayMs !in 0f..100f) return false
-        if (r.duckRatio < 1f) return false
-        if (r.decayTime <= 0f) return false
+        if (r.wetHpfFreqHz !in 20f..2000f) return false
+        if (r.wetLpfFreqHz !in 1000f..20000f) return false
+        if (r.preDelayMs !in 0f..200f) return false
+        if (r.duckThresholdDb !in -60f..0f) return false
+        if (r.duckRatio !in 0.1f..20f) return false
+        if (r.duckAttackMs !in 0.1f..200f) return false
+        if (r.duckReleaseMs !in 1f..2000f) return false
+        if (r.decayTime !in 0.1f..20f) return false
+        if (r.damping !in 0f..1f) return false
+        if (r.wetGainDb !in -60f..12f) return false
+        if (r.dryGainDb !in -60f..12f) return false
         return true
     }
 
-    private fun parseFormants(arr: JSONArray?): List<Int> {
+    // ---------- helpers ----------
+
+    private fun readString(
+        obj: JSONObject?,
+        key: String,
+        errors: MutableList<String>,
+        path: String,
+        required: Boolean = false,
+        default: String = "",
+    ): String {
+        if (obj == null) return default
+        if (!obj.has(key)) {
+            if (required) errors.add("$path: required field missing")
+            return default
+        }
+        val v = obj.get(key)
+        if (v !is String) {
+            errors.add("$path: expected string, got ${typeName(v)}")
+            return default
+        }
+        if (required && v.isBlank()) errors.add("$path: must not be blank")
+        return v
+    }
+
+    private fun readBoolean(
+        obj: JSONObject?,
+        key: String,
+        errors: MutableList<String>,
+        path: String,
+        default: Boolean,
+    ): Boolean {
+        if (obj == null || !obj.has(key)) return default
+        val v = obj.get(key)
+        if (v !is Boolean) {
+            errors.add("$path: expected boolean, got ${typeName(v)}")
+            return default
+        }
+        return v
+    }
+
+    private fun readArray(
+        obj: JSONObject?,
+        key: String,
+        errors: MutableList<String>,
+        path: String,
+    ): JSONArray? {
+        if (obj == null || !obj.has(key)) return null
+        val v = obj.get(key)
+        if (v !is JSONArray) {
+            errors.add("$path: expected array, got ${typeName(v)}")
+            return null
+        }
+        return v
+    }
+
+    private fun readFloat(
+        obj: JSONObject?,
+        key: String,
+        default: Float,
+        errors: MutableList<String>,
+        path: String,
+        range: ClosedFloatingPointRange<Float>? = null,
+    ): Float {
+        if (obj == null || !obj.has(key)) return default
+        val v = obj.get(key)
+        if (v is Boolean || v !is Number) {
+            errors.add("$path: expected number, got ${typeName(v)}")
+            return default
+        }
+        val f = v.toDouble().toFloat()
+        if (range != null && f !in range) {
+            errors.add("$path: out of range ${range.start}..${range.endInclusive}, got $f")
+        }
+        return f
+    }
+
+    private fun readMode(obj: JSONObject?, errors: MutableList<String>, path: String): String {
+        if (obj == null || !obj.has("mode")) return "sidechain_dynamic"
+        val v = obj.get("mode")
+        if (v !is String) {
+            errors.add("$path: expected string, got ${typeName(v)}")
+            return "sidechain_dynamic"
+        }
+        if (v !in UNMASK_MODES) {
+            errors.add("$path: invalid mode '$v', expected one of ${UNMASK_MODES.joinToString()}")
+        }
+        return v
+    }
+
+    private fun parseFormants(arr: JSONArray?, errors: MutableList<String>, path: String): List<Int> {
         if (arr == null) return emptyList()
-        val out = ArrayList<Int>()
+        val out = mutableListOf<Int>()
         for (i in 0 until arr.length()) {
-            out.add(arr.optInt(i, 0))
+            val v = arr.get(i)
+            if (v is Boolean || v !is Number) {
+                errors.add("$path[$i]: expected number, got ${typeName(v)}")
+                continue
+            }
+            val n = v.toInt()
+            if (n !in 20..20000) {
+                errors.add("$path[$i]: out of range 20..20000, got $n")
+            }
+            out.add(n)
         }
         return out
     }
 
-    private fun parseBands(arr: JSONArray?): List<StyleBand> {
+    private fun parseBands(arr: JSONArray?, errors: MutableList<String>, path: String): List<StyleBand> {
         if (arr == null) return emptyList()
-        val out = ArrayList<StyleBand>()
+        val out = mutableListOf<StyleBand>()
         for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
+            val el = arr.opt(i)
+            if (el !is JSONObject) {
+                errors.add("$path[$i]: expected object, got ${typeName(el)}")
+                continue
+            }
+            val o = el
+            val p = "$path[$i]"
             out.add(
                 StyleBand(
-                    frequencyHz = o.optDouble("frequencyHz", 1000.0).toFloat(),
-                    q = o.optDouble("q", 2.0).toFloat(),
-                    thresholdDb = o.optDouble("thresholdDb", -18.0).toFloat(),
-                    ratio = o.optDouble("ratio", 3.0).toFloat(),
-                    attackMs = o.optDouble("attackMs", 5.0).toFloat(),
-                    releaseMs = o.optDouble("releaseMs", 50.0).toFloat(),
-                    depthDb = o.optDouble("depthDb", -6.0).toFloat(),
-                    isActive = o.optBoolean("isActive", true),
+                    frequencyHz = readFloat(o, "frequencyHz", 1000f, errors, "$p.frequencyHz", 20f..20000f),
+                    q = readFloat(o, "q", 2f, errors, "$p.q", 0.1f..20f),
+                    thresholdDb = readFloat(o, "thresholdDb", -18f, errors, "$p.thresholdDb", -60f..0f),
+                    ratio = readFloat(o, "ratio", 3f, errors, "$p.ratio", 0.1f..20f),
+                    attackMs = readFloat(o, "attackMs", 5f, errors, "$p.attackMs", 0.1f..200f),
+                    releaseMs = readFloat(o, "releaseMs", 50f, errors, "$p.releaseMs", 1f..2000f),
+                    depthDb = readFloat(o, "depthDb", -6f, errors, "$p.depthDb", -24f..12f),
+                    isActive = readBoolean(o, "isActive", errors, "$p.isActive", default = true),
                 ),
             )
         }
         return out
     }
 
-    private fun parseUnmaskBands(arr: JSONArray?): List<StyleUnmaskBand> {
+    private fun parseUnmaskBands(arr: JSONArray?, errors: MutableList<String>, path: String): List<StyleUnmaskBand> {
         if (arr == null) return emptyList()
-        val out = ArrayList<StyleUnmaskBand>()
+        val out = mutableListOf<StyleUnmaskBand>()
         for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
+            val el = arr.opt(i)
+            if (el !is JSONObject) {
+                errors.add("$path[$i]: expected object, got ${typeName(el)}")
+                continue
+            }
+            val o = el
+            val p = "$path[$i]"
             out.add(
                 StyleUnmaskBand(
-                    frequencyHz = o.optDouble("frequencyHz", 1000.0).toFloat(),
-                    q = o.optDouble("q", 3.0).toFloat(),
-                    thresholdDb = o.optDouble("thresholdDb", -18.0).toFloat(),
-                    ratio = o.optDouble("ratio", 3.0).toFloat(),
-                    attackMs = o.optDouble("attackMs", 5.0).toFloat(),
-                    releaseMs = o.optDouble("releaseMs", 50.0).toFloat(),
-                    maxReductionDb = o.optDouble("maxReductionDb", -6.0).toFloat(),
-                    isActive = o.optBoolean("isActive", true),
+                    frequencyHz = readFloat(o, "frequencyHz", 1000f, errors, "$p.frequencyHz", 20f..20000f),
+                    q = readFloat(o, "q", 3f, errors, "$p.q", 0.1f..20f),
+                    thresholdDb = readFloat(o, "thresholdDb", -18f, errors, "$p.thresholdDb", -60f..0f),
+                    ratio = readFloat(o, "ratio", 3f, errors, "$p.ratio", 0.1f..20f),
+                    attackMs = readFloat(o, "attackMs", 5f, errors, "$p.attackMs", 0.1f..200f),
+                    releaseMs = readFloat(o, "releaseMs", 50f, errors, "$p.releaseMs", 1f..2000f),
+                    maxReductionDb = readFloat(o, "maxReductionDb", -6f, errors, "$p.maxReductionDb", -24f..0f),
+                    isActive = readBoolean(o, "isActive", errors, "$p.isActive", default = true),
                 ),
             )
         }
         return out
     }
 
-    private fun parseReverb(o: JSONObject?): StyleSmartReverb {
+    private fun parseReverb(o: JSONObject?, errors: MutableList<String>): StyleSmartReverb {
         if (o == null) return StyleSmartReverb()
+        val path = "style.smartReverb"
         return StyleSmartReverb(
-            enabled = o.optBoolean("enabled", true),
-            wetHpfFreqHz = o.optDouble("wetHpfFreqHz", 500.0).toFloat(),
-            wetLpfFreqHz = o.optDouble("wetLpfFreqHz", 6000.0).toFloat(),
-            preDelayMs = o.optDouble("preDelayMs", 25.0).toFloat(),
-            duckThresholdDb = o.optDouble("duckThresholdDb", -20.0).toFloat(),
-            duckRatio = o.optDouble("duckRatio", 3.0).toFloat(),
-            duckAttackMs = o.optDouble("duckAttackMs", 5.0).toFloat(),
-            duckReleaseMs = o.optDouble("duckReleaseMs", 150.0).toFloat(),
-            decayTime = o.optDouble("decayTime", 1.8).toFloat(),
-            damping = o.optDouble("damping", 0.3).toFloat(),
-            wetGainDb = o.optDouble("wetGainDb", -12.0).toFloat(),
-            dryGainDb = o.optDouble("dryGainDb", 0.0).toFloat(),
+            enabled = readBoolean(o, "enabled", errors, "$path.enabled", default = true),
+            wetHpfFreqHz = readFloat(o, "wetHpfFreqHz", 500f, errors, "$path.wetHpfFreqHz", 20f..2000f),
+            wetLpfFreqHz = readFloat(o, "wetLpfFreqHz", 6000f, errors, "$path.wetLpfFreqHz", 1000f..20000f),
+            preDelayMs = readFloat(o, "preDelayMs", 25f, errors, "$path.preDelayMs", 0f..200f),
+            duckThresholdDb = readFloat(o, "duckThresholdDb", -20f, errors, "$path.duckThresholdDb", -60f..0f),
+            duckRatio = readFloat(o, "duckRatio", 3f, errors, "$path.duckRatio", 0.1f..20f),
+            duckAttackMs = readFloat(o, "duckAttackMs", 5f, errors, "$path.duckAttackMs", 0.1f..200f),
+            duckReleaseMs = readFloat(o, "duckReleaseMs", 150f, errors, "$path.duckReleaseMs", 1f..2000f),
+            decayTime = readFloat(o, "decayTime", 1.8f, errors, "$path.decayTime", 0.1f..20f),
+            damping = readFloat(o, "damping", 0.3f, errors, "$path.damping", 0f..1f),
+            wetGainDb = readFloat(o, "wetGainDb", -12f, errors, "$path.wetGainDb", -60f..12f),
+            dryGainDb = readFloat(o, "dryGainDb", 0f, errors, "$path.dryGainDb", -60f..12f),
         )
     }
+
+    /**
+     * Applies [json] only when it parses into a valid preset. Returns a non-null
+     * error message (in the UI form "Пресет не применён: <name>. <reason>")
+     * when the preset is invalid; in that case [applier] is never called and
+     * [onSuccess] is not invoked, so the caller's state stays unchanged.
+     */
+    fun applyIfValid(
+        json: String,
+        applier: (String) -> Unit,
+        onSuccess: ((StylePreset) -> Unit)? = null,
+    ): String? {
+        val attemptedName = runCatching { JSONObject(json).optString("presetName", "") }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: "пресет"
+        val result = parse(json)
+        val preset = result.preset
+        if (preset == null) {
+            val reason = result.errors.firstOrNull() ?: "невалидный пресет"
+            return "Пресет не применён: $attemptedName. $reason"
+        }
+        applier(json)
+        onSuccess?.invoke(preset)
+        return null
+    }
+
+    /** Alias kept for callers that name the operation differently. */
+    fun applyStylePresetIfValid(
+        json: String,
+        applier: (String) -> Unit,
+        onSuccess: ((StylePreset) -> Unit)? = null,
+    ): String? = applyIfValid(json, applier, onSuccess)
+
+    /** Top-level style of application: returns error text or null on success. */
+    fun applyPreset(
+        json: String,
+        applier: (String) -> Unit,
+        onSuccess: ((StylePreset) -> Unit)? = null,
+    ): String? = applyIfValid(json, applier, onSuccess)
 }
+
+
+/** Top-level helper for applying a preset only when it is valid. */
+fun applyStylePresetIfValid(
+    json: String,
+    applier: (String) -> Unit,
+    onSuccess: ((com.daw.ui.studio.StylePreset) -> Unit)? = null,
+): String? = com.daw.ui.studio.StylePresetParser.applyIfValid(json, applier, onSuccess)

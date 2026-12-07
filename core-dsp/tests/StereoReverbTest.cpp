@@ -73,6 +73,25 @@ TEST(StereoReverbTest, EnabledProducesWetOutput) {
     EXPECT_FALSE(hasNonFinite(data));
 }
 
+TEST(StereoReverbTest, SmallDcOffsetDoesNotOverloadWetReturn) {
+    constexpr std::size_t rate = 48000;
+    constexpr std::size_t frames = 3 * rate;
+    // A 1% offset on the send isolates low-frequency buildup in the wet path.
+    std::vector<float> wet(frames * 2, 0.01f);
+    dsp::StereoReverb reverb;
+    reverb.prepare(rate);
+    reverb.setParams({true, 0.55f, 0.45f, 1.0f, 0.5f});
+    reverb.processWetStereoInPlace(wet.data(), frames);
+
+    ASSERT_FALSE(hasNonFinite(wet));
+    const float peak = peakOf(wet);
+    EXPECT_GT(peak, 0.0f);
+    EXPECT_LE(peak, 1.0f);
+    EXPECT_EQ(
+        std::count_if(wet.begin(), wet.end(), [](float sample) { return std::abs(sample) > 1.0f; }),
+        0);
+}
+
 TEST(StereoReverbTest, RoomSizeControlsTailLength) {
     auto tailPeakAfter = [](float roomSize) {
         dsp::StereoReverb reverb;

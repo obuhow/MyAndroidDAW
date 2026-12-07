@@ -103,6 +103,7 @@ object AudioEngineBridge {
     // A track holds up to 16 clips. The WAV files are decoded on the control thread, the
     // realtime callback only reads the published PCM.
     external fun nativeClearTrackClips(handle: Long, trackIndex: Int)
+    external fun nativeRetireTrack(handle: Long, trackIndex: Int)
 
     /** Returns false when the WAV file is missing (the clip slot stays silent). */
     external fun nativeAddTrackClip(
@@ -234,10 +235,24 @@ object AudioEngineBridge {
     external fun nativeSetStyleBypass(handle: Long, bypass: Boolean)
 
     /** Spec 014: published per-band dynamic EQ reductions (dB, <= 0). */
+    /** Flat [L bands..., R bands...] actual applied gain reduction (dB). */
     external fun nativeGetStyleDynamicReductions(handle: Long): FloatArray?
 
     /** Spec 014: published per-band unmasking reductions (dB, <= 0). */
     external fun nativeGetStyleUnmaskReductions(handle: Long): FloatArray?
+
+    /** Keys-bus unmasking: flat [L bands..., R bands...] shared applied gains (dB). */
+    external fun nativeGetStyleUnmaskChannelReductions(handle: Long): FloatArray?
+
+    /** Current DSP-slot owner generation; pass unchanged to the track-aware getter. */
+    external fun nativeGetTrackTelemetryGeneration(handle: Long, trackIndex: Int): Long
+
+    /** Flat [L bands..., R bands...] dynamic EQ reductions for exactly this slot owner. */
+    external fun nativeGetTrackStyleDynamicReductions(
+        handle: Long,
+        trackIndex: Int,
+        trackId: Long,
+    ): FloatArray?
 
     /** Spec 014: read captured spectrum samples (stereo interleaved) from the SPSC tap. */
     external fun nativeReadSpectrumSamples(handle: Long, buffer: FloatArray): Int
@@ -315,6 +330,7 @@ object AudioEngineBridge {
         limiterReleaseMs: Float,
         reverbSends: FloatArray?,
         trackRoles: IntArray,
+        trackIndices: IntArray,
         reverbEnabled: Boolean,
         reverbRoomSize: Float,
         reverbDamping: Float,

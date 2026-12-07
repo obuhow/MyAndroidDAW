@@ -22,6 +22,7 @@
 #include "dsp/Mixer.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/OverdubEngine.h"
+#include "dsp/ReductionPublication.h"
 #include "dsp/RingBuffer.h"
 #include "dsp/SignalPath.h"
 #include "dsp/StereoReverb.h"
@@ -70,6 +71,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // The clips are addressed by their id (the id of the project model), not by their
     // position: a reordering of the timeline cannot move the audio to another clip.
     void clearTrackClips(std::int32_t trackIndex);
+    void retireTrack(std::int32_t trackIndex);
     bool addTrackClip(std::int32_t trackIndex, std::int64_t clipId, const std::string &wavPath,
                       std::int64_t startFrame, std::int64_t trimStartFrames,
                       std::int64_t lengthFrames);
@@ -117,10 +119,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // thread only; Live and Export therefore consume the same bands and reverb mode.
     void applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
                              dsp::SmartReverbParams &reverb) const noexcept;
-    [[nodiscard]] std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
+    [[nodiscard]] std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
     styleDynamicReductions() const noexcept;
     [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>
     styleUnmaskReductions() const noexcept;
+    [[nodiscard]] std::array<float, 2 * dsp::SidechainUnmasker::kMaxBands>
+    styleUnmaskChannelReductions() const noexcept;
+    [[nodiscard]] std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
+    trackDynamicReductions(std::int32_t trackIndex, std::uint64_t trackId) const noexcept;
+    [[nodiscard]] std::uint64_t trackTelemetryGeneration(std::int32_t trackIndex) const noexcept;
     [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
     void setSpectrumTrackIndex(std::int32_t trackIndex) noexcept;
     void setAnalysisTrackIndex(std::int32_t trackIndex) noexcept;
@@ -344,6 +351,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // The geometry is atomic (live Move / Trim), the PCM payload is published through an
     // atomic pointer and is retired through retiredPayloads_.
     std::array<TrackClipSlots, dsp::kMaxTracks> trackClips_{};
+    static_assert(std::atomic<std::size_t>::is_always_lock_free);
+    std::array<std::atomic<std::size_t>, dsp::kMaxTracks> trackGeneration_{};
     // Payloads that the audio thread may still read. They are freed as soon as no
     // callback holds a reference any more.
     std::vector<std::shared_ptr<const ClipPayload>> retiredPayloads_;
@@ -380,15 +389,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> masterGainReductionDb_{0.0F};
     std::atomic<bool> fxResetRequested_{false};
 
-    // Spec 009: master send reverb. Same pattern as the Spec 008 FX: the dsp::StereoReverb
-    // lives only on the audio thread, the parameters cross the boundary through lock-free
-    // atomics, and the preallocated send buffer keeps the callback allocation-free.
-    dsp::StereoReverb sendReverb_{};
-    std::atomic<bool> reverbEnabled_{false};
-    std::atomic<float> reverbRoomSize_{0.55F};
-    std::atomic<float> reverbDamping_{0.45F};
-    std::atomic<float> reverbWidth_{1.0F};
-    std::atomic<float> reverbReturnGain_{0.50F};
+    // Master reverb parameters are published through styleSnapshot_.
     std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
     std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackRole_{};
     std::atomic<float> unmaskReductionDb_{0.0F};
@@ -402,7 +403,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> styleIntensity_{1.0F};
     std::atomic<bool> styleBypass_{false};
 
-    std::array<std::atomic<float>, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
+    std::array<std::atomic<float>, 2 * dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
     std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
 
     dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};
@@ -414,6 +415,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::uint64_t> spectrumPublishedBlocks_{0};
     std::atomic<std::uint64_t> spectrumComputedBlocks_{0};
     std::atomic<std::uint64_t> reductionUpdateBlocks_{0};
+    dsp::ReductionPublication reductionPublication_{};
     std::array<float, kMaxCallbackFrames * 2> reverbSendBuffer_{};
     dsp::SignalPath signalPath_{};
 

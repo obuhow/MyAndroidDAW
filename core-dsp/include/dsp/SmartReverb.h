@@ -26,6 +26,8 @@ struct SmartReverbParams {
     float duckMaxReductionDb = -12.0f;
 
     ReverbParams reverb{};
+    // Independent master bus settings, used by SignalPath when SmartReverb is bypassed.
+    ReverbParams masterReverb{};
 };
 
 class SmartReverb {
@@ -61,7 +63,7 @@ class SmartReverb {
     std::size_t preDelayWrite_ = 0;
     std::size_t preDelaySamples_ = 0;
 
-    StereoReverb reverb_{};
+    StereoReverb reverb_;
 
     BiquadFilter wetHpf_{};
     BiquadFilter wetLpf_{};

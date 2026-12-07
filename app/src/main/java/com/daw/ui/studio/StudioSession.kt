@@ -101,6 +101,7 @@ class StudioSession(context: Context) {
      * engine stay in sync.
      */
     private val commandMutex = Mutex()
+    private var syncedTrackIds: Set<Int> = emptySet()
 
     val engineHandle: Long = AudioEngineBridge.nativeCreate()
 
@@ -278,10 +279,23 @@ class StudioSession(context: Context) {
     }
 
     /** Prepares every UI track clip and mixes into the native engine before transport. */
-    suspend fun syncTracks(tracks: List<TrackUi>, clips: List<ClipUi>) =
+    suspend fun syncTracks(
+        tracks: List<TrackUi>,
+        clips: List<ClipUi>,
+        replaceProject: Boolean = false,
+    ) =
         withContext(Dispatchers.IO) {
             commandMutex.withLock {
                 synchronized(engineLock) {
+                    val incomingIds = tracks.mapTo(mutableSetOf()) { it.id }
+                    for (id in 1..MAX_TRACKS) {
+                        if (replaceProject || (id in syncedTrackIds && id !in incomingIds)) {
+                            AudioEngineBridge.nativeRetireTrack(engineHandle, id - 1)
+                        } else if (id !in incomingIds) {
+                            AudioEngineBridge.nativeClearTrackClips(engineHandle, id - 1)
+                        }
+                    }
+                    syncedTrackIds = incomingIds
                     tracks.forEach { track ->
                         val engineIndex = track.id - 1
                         if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
@@ -302,9 +316,6 @@ class StudioSession(context: Context) {
                             engineIndex,
                             track.reverbSend.coerceIn(0f, 1f),
                         )
-                    }
-                    for (index in tracks.size until MAX_TRACKS) {
-                        AudioEngineBridge.nativeClearTrackClips(engineHandle, index)
                     }
                 }
             }
@@ -718,20 +729,20 @@ class StudioSession(context: Context) {
      * state is not stored in the project, no undo step is created and the saved
      * intensity stays untouched.
      */
-    var styleBypass by mutableStateOf(false)
-        private set
+    private val styleBypassControl = StyleBypassControl { bypass ->
+        AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+    }
+    val styleBypass: Boolean get() = styleBypassControl.bypassed
 
-    /** Switches the style chain on/off in the realtime engine (Spec 014). */
-    fun updateStyleBypass(bypass: Boolean) {
-        styleBypass = bypass
+    fun toggleStyleBypass() {
         synchronized(engineLock) {
-            AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+            styleBypassControl.toggle()
         }
     }
 
     /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
-    fun applyStylePreset(presetJson: String) {
-        synchronized(engineLock) {
+    fun applyStylePreset(presetJson: String) = synchronized(engineLock) {
+        styleBypassControl.applyPreset {
             AudioEngineBridge.nativeApplyStylePreset(engineHandle, presetJson)
             val json = org.json.JSONObject(presetJson)
             val style = json.optJSONObject("style")
@@ -829,6 +840,24 @@ class StudioSession(context: Context) {
         }
     }
 
+    /** Clears only style-owned DSP state; project reverb and intensity are independent. */
+    fun clearStylePreset() {
+        val commands = clearStyleCommands()
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetStyleDynamicEq(engineHandle, commands.dynamicEqEnabled,
+                null, null, null, null, null, null, null, 0)
+            AudioEngineBridge.nativeSetStyleUnmasking(
+                engineHandle, commands.unmaskingMode,
+                null, null, null, 0, null, null, null, null, null, null, null, 0,
+            )
+            AudioEngineBridge.nativeSetStyleSmartReverb(
+                engineHandle, commands.smartReverbEnabled,
+                500f, 6000f, 25f, -20f, 3f, 5f, 150f, 1.8f, 0.3f, -12f, 0f,
+            )
+            styleBypassControl.setBypass(commands.styleBypass)
+        }
+    }
+
     fun readSpectrumSamples(buffer: FloatArray): Int {
         synchronized(engineLock) {
             return AudioEngineBridge.nativeReadSpectrumSamples(engineHandle, buffer)
@@ -894,6 +923,28 @@ class StudioSession(context: Context) {
         synchronized(engineLock) {
             return AudioEngineBridge.nativeGetStyleUnmaskReductions(engineHandle)?.toList() ?: emptyList()
         }
+    }
+
+    /** Reads one owner's dynamic-EQ frame; a slot replacement during the read invalidates it. */
+    fun trackStyleDynamicReductions(trackIndex: Int): List<Float>? =
+        synchronized(engineLock) {
+            val generation = AudioEngineBridge.nativeGetTrackTelemetryGeneration(
+                engineHandle, trackIndex,
+            )
+            val values = AudioEngineBridge.nativeGetTrackStyleDynamicReductions(
+                engineHandle, trackIndex, generation,
+            )?.toList() ?: return@synchronized null
+            stableTrackReductionFrame(
+                generation,
+                values,
+                AudioEngineBridge.nativeGetTrackTelemetryGeneration(engineHandle, trackIndex),
+            )
+        }
+
+    /** The Keys display is sourced from the shared bus, not an individual Keys track. */
+    fun keysBusUnmaskReductions(): List<Float> = synchronized(engineLock) {
+        AudioEngineBridge.nativeGetStyleUnmaskChannelReductions(engineHandle)?.toList()
+            ?: emptyList()
     }
 
     /** Pushes the master reverb parameters to the realtime engine (Spec 009). */
@@ -1160,6 +1211,9 @@ class StudioSession(context: Context) {
                     masterLimiter.releaseMs,
                     reverbSends,
                     trackRoles,
+                    IntArray(exportClips.size) { index ->
+                        tracks.indexOfFirst { it.id == exportClips[index].trackId }
+                    },
                     masterReverb.enabled,
                     masterReverb.roomSize,
                     masterReverb.damping,

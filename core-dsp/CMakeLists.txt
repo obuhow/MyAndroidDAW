@@ -34,6 +34,7 @@ if(CORE_DSP_BUILD_TESTS)
     enable_testing()
 
     include(FetchContent)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     find_package(Threads REQUIRED)
     set(BUILD_GMOCK OFF CACHE BOOL "Disable GoogleMock for this project" FORCE)
     set(INSTALL_GTEST OFF CACHE BOOL "Do not install GoogleTest" FORCE)
@@ -53,6 +54,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/ResamplerTest.cpp
         tests/WavImporterTest.cpp
         tests/MixerTest.cpp
+        tests/LiveExportParityTest.cpp
         tests/OfflineMixdownTest.cpp
         tests/TempoGridTest.cpp
         tests/MetronomeTest.cpp
@@ -63,6 +65,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/DynamicBiquadEQTest.cpp
         tests/OverdubEngineTest.cpp
         tests/SidechainUnmaskerTest.cpp
+        tests/SignalPathBusTest.cpp
         tests/SignalPathTest.cpp
         tests/SmartReverbTest.cpp
         tests/PitchTrackerTest.cpp
@@ -75,6 +78,21 @@ if(CORE_DSP_BUILD_TESTS)
             Threads::Threads
     )
     target_compile_features(core_dsp_tests PRIVATE cxx_std_20)
+    set(factory_style_dir "${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/assets/presets/style")
+    set(factory_style_fixture "${CMAKE_CURRENT_BINARY_DIR}/FactorySmartReverbPresets.inc")
+    add_custom_command(
+        OUTPUT "${factory_style_fixture}"
+        COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/FactorySmartReverbPresets.py"
+            "${factory_style_dir}" "${factory_style_fixture}"
+        DEPENDS
+            tests/FactorySmartReverbPresets.py
+            "${factory_style_dir}/intimate_vocal.json"
+            "${factory_style_dir}/vintage_warmth.json"
+            "${factory_style_dir}/wide_ambient.json"
+        VERBATIM
+    )
+    target_sources(core_dsp_tests PRIVATE "${factory_style_fixture}")
+    target_include_directories(core_dsp_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
     include(GoogleTest)
     gtest_discover_tests(core_dsp_tests)

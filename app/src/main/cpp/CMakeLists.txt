@@ -24,6 +24,9 @@ foreach(required_source Metronome.cpp TempoGrid.cpp BiquadFilter.cpp ChannelEq.c
                 "Spec 007 mixdown FX and Spec 009 send reverb integrations depend on it.")
     endif()
 endforeach()
+if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../../../core-dsp/include/dsp/ReductionPublication.h")
+    message(FATAL_ERROR "core-dsp must provide dsp/ReductionPublication.h for lock-free telemetry publication")
+endif()
 
 find_package(oboe REQUIRED CONFIG)
 

@@ -106,6 +106,7 @@ class DynamicBiquadEQ final {
 
     // Last applied per-band gain reduction in dB (<= 0 for compression, 0 otherwise).
     float lastBandReductionDb(std::size_t bandIndex) const noexcept;
+    float lastBandReductionDb(std::size_t bandIndex, std::size_t channel) const noexcept;
 
     void process(float **channelBuffers, std::size_t numChannels, std::size_t frames) noexcept;
     template <typename N, typename F>
@@ -144,7 +145,7 @@ class DynamicBiquadEQ final {
         std::array<BiquadFilter, kMaxChannels> detectors{};
         std::array<BiquadFilter, kMaxChannels> eqs{};
         std::array<float, kMaxChannels> envelope{};
-        float lastGainDb = 0.0f;
+        std::array<float, kMaxChannels> lastGainDb{};
         float attackCoeff = 0.0f;
         float releaseCoeff = 0.0f;
     };

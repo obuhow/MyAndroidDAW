@@ -280,30 +280,24 @@ fun StudioApp() {
                 context.assets.open("presets/style/$file.json")
                     .bufferedReader().use { it.readText() }
             }.getOrNull() ?: return@forEach
-            val parsed = runCatching {
-                com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))
-            }.getOrNull() ?: return@forEach
+            val parsed = com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json)).preset
+                ?: return@forEach
             if (parsed.presetName == name) return json to parsed
         }
         return null
     }
 
-    /**
-     * Restores a saved style preset (Spec 014) into the UI and the engine.
-     *
-     * There is no "clear preset" native call, so a null name only drops the UI label;
-     * the last applied engine parameters stay in place until another preset is applied.
-     */
+    /** Restores a saved style preset (Spec 014), or clears style-only DSP state. */
     fun restoreStylePreset(name: String?) {
-        appliedStylePresetName = null
-        appliedStylePreset = null
-        if (name.isNullOrBlank()) return
-        scope.launch {
-            val found = withContext(Dispatchers.IO) { loadStylePreset(name) } ?: return@launch
+        // Resolve the bundled preset before Undo/Redo persists the restored snapshot.
+        val found = name?.takeIf { it.isNotBlank() }?.let { loadStylePreset(it) }
+        if (found == null) {
+            session.clearStylePreset()
+        } else {
             session.applyStylePreset(found.first)
-            appliedStylePresetName = found.second.presetName
-            appliedStylePreset = found.second
         }
+        appliedStylePresetName = found?.second?.presetName
+        appliedStylePreset = found?.second
     }
 
     /** Records the state before an action, so the action can be undone. */
@@ -481,15 +475,12 @@ fun StudioApp() {
             session.updateStyleIntensity(file.snapshot.styleIntensity)
             // Spec 014: restore the measured vocal analysis.
             voiceAnalysis = file.snapshot.voiceAnalysis
-            // The A/B bypass is a live-only audition switch and is not stored: a freshly
-            // opened project always starts with the style audible.
-            session.updateStyleBypass(false)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
             }
             clips = clips.map { clip -> clip.copy(waveformPeaks = peaks[clip.id].orEmpty()) }
-            session.syncTracks(tracks, clips)
+            session.syncTracks(tracks, clips, replaceProject = true)
             projectStore.setLastProjectId(projectId)
             session.updateStatus("Project opened: ${file.name}")
             projectsDialogOpen = false
@@ -1165,8 +1156,10 @@ fun StudioApp() {
 
     // --- Spec 008: FX panels ------------------------------------------------------------
 
-    LaunchedEffect(eqSheetTrackId) {
-        session.setSpectrumTrackIndex(eqSheetTrackId?.let { it - 1 } ?: -1)
+    LaunchedEffect(eqSheetTrackId, snapshot.transportActive) {
+        session.setSpectrumTrackIndex(
+            if (snapshot.transportActive) eqSheetTrackId?.let { it - 1 } ?: -1 else -1,
+        )
     }
 
     eqSheetTrackId?.let { trackId ->
@@ -1220,7 +1213,7 @@ fun StudioApp() {
                 styleIntensity = session.styleIntensity,
                 onStyleIntensityChange = { session.updateStyleIntensity(it) },
                 styleBypass = session.styleBypass,
-                onStyleBypassChange = { session.updateStyleBypass(it) },
+                onToggleStyleBypass = session::toggleStyleBypass,
                 spectrumReader = {
                     withContext(kotlinx.coroutines.Dispatchers.IO) {
                         val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
@@ -1235,12 +1228,24 @@ fun StudioApp() {
                     }
                 },
                 dynamicReductionReader = {
-                    session.styleDynamicReductions().take((appliedStylePreset?.vocalDynamicEqBands?.size ?: 0))
+                    if (eqTrack.role == com.daw.ui.studio.TrackRole.VOCAL) {
+                        session.trackStyleDynamicReductions(trackId - 1)
+                            ?: emptyList()
+                    } else emptyList()
                 },
                 unmaskReductionReader = {
-                    session.styleUnmaskReductions().take((appliedStylePreset?.unmaskingBands?.size ?: 0))
+                    if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                        session.keysBusUnmaskReductions()
+                    } else emptyList()
                 },
                 trackPeakDb = trackPeakDb,
+                selectedTrackRole = eqTrack.role.name,
+                spectrumSourceDescription = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                    "${eqTrack.name} · Keys · post-EQ individual track (not shared bus)"
+                } else {
+                    "${eqTrack.name} · ${eqTrack.role.name} · post-EQ track tap"
+                },
+                selectedTrackKey = trackId.toString(),
             )
         }
     }
@@ -1277,7 +1282,7 @@ fun StudioApp() {
                 runCatching {
                     val json = context.assets.open("presets/style/$file.json")
                         .bufferedReader().use { it.readText() }
-                    com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json))?.let { it to file }
+                    com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json)).preset?.let { it to file }
                 }.getOrNull()
             }
         }
@@ -1335,6 +1340,20 @@ fun StudioApp() {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
                 ) {
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            pushUndoStep()
+                            restoreStylePreset(null)
+                            persistProject()
+                            styleDialogOpen = false
+                        },
+                        enabled = appliedStylePreset != null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("style_clear"),
+                    ) {
+                        androidx.compose.material3.Text("Без стиля")
+                    }
                     if (!hasKeys) {
                         androidx.compose.material3.Text(
                             "нет дорожки клавиш",
@@ -1392,18 +1411,21 @@ fun StudioApp() {
                                 try {
                                     val json = context.assets.open("presets/style/$file.json")
                                         .bufferedReader().use { it.readText() }
-                                    val parsed = com.daw.ui.studio.StylePresetParser.parse(
+                                    val result = com.daw.ui.studio.StylePresetParser.parse(
                                         org.json.JSONObject(json),
                                     )
+                                    val parsed = result.preset
+                                    val attemptedName = runCatching {
+                                        org.json.JSONObject(json).optString("presetName", file)
+                                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: file
                                     if (parsed == null) {
-                                        error = "Невалидный пресет"
+                                        val reason = result.errors.firstOrNull() ?: "невалидный пресет"
+                                        error = "Пресет не применён: $attemptedName. $reason"
                                     } else {
                                         pushUndoStep()
                                         session.applyStylePreset(json)
                                         // A freshly applied preset starts at its authored 100%.
                                         session.updateStyleIntensity(1f)
-                                        // ... and is audible: the A/B bypass is reset.
-                                        session.updateStyleBypass(false)
                                         appliedStylePresetName = parsed.presetName
                                         appliedStylePreset = parsed
                                         persistProject()
@@ -1478,7 +1500,7 @@ fun StudioApp() {
                 // the fresh track reaches the engine through syncTracks below.
                 session.updateMasterLimiter(MasterLimiterUi())
                 eqSheetTrackId = null
-                scope.launch { session.syncTracks(tracks, clips) }
+                scope.launch { session.syncTracks(tracks, clips, replaceProject = true) }
                 persistProject()
                 refreshProjectList()
                 projectsDialogOpen = false
@@ -1517,7 +1539,7 @@ fun StudioApp() {
                     selectedClipId = null
                     session.updateMasterLimiter(MasterLimiterUi())
                     session.updateMasterReverb(MasterReverbUi())
-                    scope.launch { session.syncTracks(tracks, clips) }
+                    scope.launch { session.syncTracks(tracks, clips, replaceProject = true) }
                     session.updateStatus("Project deleted")
                 }
                 refreshProjectList()

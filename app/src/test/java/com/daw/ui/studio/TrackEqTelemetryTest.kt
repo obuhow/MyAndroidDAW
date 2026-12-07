@@ -9,6 +9,18 @@ import org.junit.Test
 
 class TrackEqTelemetryTest {
     @Test
+    fun EqCurveUsesActualReductionDuringBypass() {
+        val centerHz = 1000.0
+        val actual = listOf(-4f, 0f, -4f)
+        val signatures = actual.map { formatAppliedReduction(listOf(it), 1, 0) }
+        val curveAtCenter = actual.map {
+            appliedStyleBandAtFrequency(centerHz, centerHz, it)
+        }
+        assertEquals(listOf("-4.0 dB", "0.0 dB", "-4.0 dB"), signatures)
+        assertEquals(actual, curveAtCenter)
+    }
+
+    @Test
     fun EqDisplayUsesSelectedTrackReduction() {
         val slots = mapOf(
             1 to (41L to listOf(-1f, -2f, -3f, -4f)),
@@ -47,3 +59,6 @@ class TrackEqTelemetryTest {
         assertFalse(shouldAcceptSpectrumFrame(1L, 0L, 10_000L, 48_000))
     }
 }
+
+private fun formatAppliedReduction(values: List<Float>, count: Int, index: Int): String =
+    String.format(java.util.Locale.ROOT, "%.1f dB", reductionChannels(values, count, index).first)

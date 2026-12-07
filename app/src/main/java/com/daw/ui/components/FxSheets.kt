@@ -66,6 +66,7 @@ import com.daw.ui.studio.StyleBand
 import com.daw.ui.studio.StyleUnmaskBand
 import com.daw.ui.studio.DefaultChannelEq
 import com.daw.ui.studio.reductionChannels
+import com.daw.ui.studio.appliedStyleBandAtFrequency
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
 import com.daw.ui.theme.StudioColors
@@ -1135,13 +1136,13 @@ private fun ChannelEqCurveCanvas(
                         db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
                     }
                     unmaskBands.forEachIndexed { bi, band ->
-                        val r = if (unmaskingMode == "sidechain_dynamic") {
-                            unmaskReductions.getOrElse(bi) { 0f }
-                        } else {
-                            band.maxReductionDb
-                        }
-                        val dist = (ln(freq) - ln(band.frequencyHz.toDouble()))
-                        db += (r * kotlin.math.exp(-(dist * dist) / (2.0 * 0.5 * 0.5))).toFloat()
+                        // Static mode still has live applied telemetry (including smoothing
+                        // and A/B bypass); preset depth is not the currently applied gain.
+                        db += appliedStyleBandAtFrequency(
+                            freq,
+                            band.frequencyHz.toDouble(),
+                            unmaskReductions.getOrElse(bi) { 0f },
+                        )
                     }
                     val y = eqGraphYForDb(db, heightPx, axisTop, axisBottom)
                     if (!startedMask) {

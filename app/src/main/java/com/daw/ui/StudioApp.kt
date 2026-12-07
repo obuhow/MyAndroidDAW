@@ -1156,8 +1156,10 @@ fun StudioApp() {
 
     // --- Spec 008: FX panels ------------------------------------------------------------
 
-    LaunchedEffect(eqSheetTrackId) {
-        session.setSpectrumTrackIndex(eqSheetTrackId?.let { it - 1 } ?: -1)
+    LaunchedEffect(eqSheetTrackId, snapshot.transportActive) {
+        session.setSpectrumTrackIndex(
+            if (snapshot.transportActive) eqSheetTrackId?.let { it - 1 } ?: -1 else -1,
+        )
     }
 
     eqSheetTrackId?.let { trackId ->
@@ -1226,12 +1228,24 @@ fun StudioApp() {
                     }
                 },
                 dynamicReductionReader = {
-                    session.styleDynamicReductions().take((appliedStylePreset?.vocalDynamicEqBands?.size ?: 0))
+                    if (eqTrack.role == com.daw.ui.studio.TrackRole.VOCAL) {
+                        session.trackStyleDynamicReductions(trackId - 1)
+                            ?: emptyList()
+                    } else emptyList()
                 },
                 unmaskReductionReader = {
-                    session.styleUnmaskReductions().take((appliedStylePreset?.unmaskingBands?.size ?: 0))
+                    if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                        session.keysBusUnmaskReductions()
+                    } else emptyList()
                 },
                 trackPeakDb = trackPeakDb,
+                selectedTrackRole = eqTrack.role.name,
+                spectrumSourceDescription = if (eqTrack.role == com.daw.ui.studio.TrackRole.KEYS) {
+                    "${eqTrack.name} · Keys · post-EQ individual track (not shared bus)"
+                } else {
+                    "${eqTrack.name} · ${eqTrack.role.name} · post-EQ track tap"
+                },
+                selectedTrackKey = trackId.toString(),
             )
         }
     }

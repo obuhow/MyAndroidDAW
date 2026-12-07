@@ -61,7 +61,8 @@ class SmartReverb {
     std::size_t preDelayWrite_ = 0;
     std::size_t preDelaySamples_ = 0;
 
-    StereoReverb reverb_{};
+    // Preserve the room-dependent diffusion used in existing SmartReverb presets.
+    StereoReverb reverb_{StereoReverb::DiffuserFeedback::MatchComb};
 
     BiquadFilter wetHpf_{};
     BiquadFilter wetLpf_{};

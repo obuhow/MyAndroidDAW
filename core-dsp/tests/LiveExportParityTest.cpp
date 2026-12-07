@@ -3,10 +3,17 @@
 #include "dsp/StyleSnapshot.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <numbers>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -45,6 +52,39 @@ double rms(const Samples &samples, std::size_t begin, std::size_t end, std::size
 }
 
 double db(double value) { return 20.0 * std::log10(value); }
+
+// WavReader clamps decoded floats. Read the IEEE float payload of the 44-byte
+// header written by WavWriter so this regression can see samples above full scale.
+void readRawStereoFloatWav(const std::filesystem::path &path, Samples &samples) {
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(path));
+    ASSERT_EQ(reader.format(), dsp::WavFormat::Float32);
+    ASSERT_EQ(reader.sampleRate(), rate);
+    ASSERT_EQ(reader.channels(), 2);
+
+    std::ifstream stream(path, std::ios::binary);
+    std::array<char, 44> header{};
+    ASSERT_TRUE(stream.read(header.data(), header.size()));
+    ASSERT_EQ(std::string_view(header.data() + 36, 4), "data");
+    samples.resize(reader.totalFrames() * 2);
+    std::vector<std::uint8_t> bytes(samples.size() * 4);
+    ASSERT_TRUE(stream.read(reinterpret_cast<char *>(bytes.data()), bytes.size()));
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const auto *sample = bytes.data() + i * 4;
+        const auto bits = static_cast<std::uint32_t>(sample[0]) |
+                          (static_cast<std::uint32_t>(sample[1]) << 8) |
+                          (static_cast<std::uint32_t>(sample[2]) << 16) |
+                          (static_cast<std::uint32_t>(sample[3]) << 24);
+        samples[i] = std::bit_cast<float>(bits);
+    }
+}
+
+void expectFiniteAndWithinFullScale(std::span<const float> samples, std::string_view stage) {
+    SCOPED_TRACE(stage);
+    ASSERT_TRUE(std::ranges::all_of(samples, [](float sample) { return std::isfinite(sample); }));
+    EXPECT_EQ(std::ranges::count_if(samples, [](float sample) { return std::abs(sample) > 1.0f; }),
+              0);
+}
 
 class LiveExportParityTest : public testing::Test {
   protected:
@@ -117,11 +157,94 @@ class LiveExportParityTest : public testing::Test {
     void near(const Samples &a, const Samples &b) {
         ASSERT_EQ(a.size(), b.size());
         float error = 0;
-        for (std::size_t i = 0; i < a.size(); ++i)
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(a[i]) && std::isfinite(b[i])) << "sample " << i;
             error = std::max(error, std::abs(a[i] - b[i]));
-        EXPECT_LT(error, 2e-6f);
+        }
+        EXPECT_LE(error, 2e-6f);
     }
 };
+
+TEST_F(LiveExportParityTest, Bounded397HzToneDoesNotOverloadOrdinaryReverb) {
+    constexpr float send = 0.5f;
+    constexpr std::size_t exportBlock = 1024;
+    constexpr std::size_t fade = rate / 100;
+    const dsp::ReverbParams reverb{true, 0.55f, 0.45f, 1.0f, 0.5f};
+    dsp::StyleSnapshotData noStyle;
+    noStyle.masterReverb = reverb;
+    const auto params = dsp::reverbParamsFromSnapshot(noStyle);
+
+    Samples input(rate * 2);
+    for (std::size_t frame = 0; frame < rate; ++frame) {
+        const auto ramp = std::min({frame, rate - 1 - frame, fade});
+        const auto envelope = static_cast<double>(ramp) / fade;
+        const auto phase = 2.0 * std::numbers::pi * 397.0 * static_cast<double>(frame) / rate;
+        const auto sample = static_cast<float>(0.35f * envelope * std::sin(phase));
+        input[frame * 2] = input[frame * 2 + 1] = sample;
+    }
+
+    dsp::MixdownTrackSpec spec;
+    spec.wavPath = (directory.path() / "tone.wav").string();
+    spec.reverbSend = send;
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(spec.wavPath, rate, 2, dsp::WavFormat::Float32));
+    ASSERT_TRUE(writer.writeFrames(input.data(), rate));
+    ASSERT_TRUE(writer.close());
+
+    const auto outPath = directory.path() / "tone-export.wav";
+    const auto result = dsp::exportMixToWav({&spec, 1}, outPath.string(), dsp::WavFormat::Float32,
+                                            1.0f, exportBlock, {}, reverb, {}, params);
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_GT(result.framesWritten, rate);
+    Samples exported;
+    ASSERT_NO_FATAL_FAILURE(readRawStereoFloatWav(outPath, exported));
+    ASSERT_EQ(exported.size(), result.framesWritten * 2);
+    expectFiniteAndWithinFullScale(exported, "raw Float32 export");
+    input.resize(exported.size());
+
+    dsp::SignalPath path;
+    path.prepare(rate);
+    auto render = [&](std::size_t blockFrames, const dsp::SmartReverbParams &settings) {
+        path.reset();
+        dsp::SignalPathTrack track;
+        track.trackIndex = 0;
+        track.channels = 2;
+        track.reverbSend = send;
+        Samples output(input.size());
+        for (std::size_t offset = 0; offset < result.framesWritten; offset += blockFrames) {
+            track.numFrames = std::min(blockFrames, result.framesWritten - offset);
+            track.data = input.data() + offset * 2;
+            path.process({&track, 1}, output.data() + offset * 2, track.numFrames, 1.0f, {},
+                         settings);
+        }
+        return output;
+    };
+
+    const auto dry = render(block, {});
+    // A single track at unity master gain feeds its post-fader contribution to the send.
+    Samples wet = dry;
+    for (auto &sample : wet)
+        sample *= send;
+    dsp::StereoReverb ordinary;
+    ordinary.prepare(rate);
+    ordinary.setParams(reverb);
+    ordinary.processWetStereoInPlace(wet.data(), result.framesWritten);
+    expectFiniteAndWithinFullScale(wet, "isolated wet");
+    EXPECT_GT(rms(wet, 0, rate), 1e-4);
+    EXPECT_GT(rms(wet, rate, result.framesWritten), 1e-5);
+
+    Samples mixed = dry;
+    for (std::size_t i = 0; i < mixed.size(); ++i)
+        mixed[i] += wet[i];
+
+    for (const std::size_t blockFrames : {191u, 256u, 1024u}) {
+        SCOPED_TRACE(blockFrames);
+        const auto liveOutput = render(blockFrames, params);
+        expectFiniteAndWithinFullScale(liveOutput, "live");
+        near(liveOutput, mixed);
+        near(liveOutput, exported);
+    }
+}
 
 TEST_F(LiveExportParityTest, T1ThreeTracksWithMasterReverb) {
     add(tone(0.1f), dsp::TrackRole::Vocal);

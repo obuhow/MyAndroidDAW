@@ -1011,7 +1011,8 @@ TEST_F(LiveExportParityTest, FactoryStyleThresholdsRespondAtNominalInputLevel) {
             command += ch;
     }
     command += "' --threshold-bands";
-    std::unique_ptr<std::FILE, decltype(&pclose)> pipe(popen(command.c_str(), "r"), pclose);
+    const auto closePipe = [](std::FILE *stream) { pclose(stream); };
+    std::unique_ptr<std::FILE, decltype(closePipe)> pipe(popen(command.c_str(), "r"), closePipe);
     ASSERT_NE(pipe, nullptr);
     std::string rows;
     std::array<char, 256> line{};

@@ -100,6 +100,9 @@ void SignalPath::TrackState::reset(std::size_t newOwner) noexcept {
     owner = newOwner;
     gateGain = 1.0f;
     wasPresent = false;
+    for (auto &band : dynamicReductionDb) {
+        band.fill(0.0f);
+    }
 }
 
 void SignalPath::reset() noexcept {
@@ -205,6 +208,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         if (state.owner != owner) {
             state.reset(owner);
         }
+        for (auto &band : state.dynamicReductionDb) {
+            band.fill(0.0f);
+        }
         std::uint32_t ch = t.channels;
         if (ch == 0)
             ch = 2;
@@ -269,6 +275,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 const std::size_t channels = ch == 1 ? 1 : 2;
                 for (std::size_t channel = 0; channel < channels; ++channel) {
                     const float r = state.vocalEq.lastBandReductionDb(b, channel);
+                    state.dynamicReductionDb[b][channel] = r;
                     if (r < lastDynamicReductionDb_[b][channel]) {
                         lastDynamicReductionDb_[b][channel] = r;
                     }
@@ -497,6 +504,19 @@ float dsp::SignalPath::lastDynamicBandReductionDb(std::size_t band,
         return 0.0f;
     }
     return lastDynamicReductionDb_[band][channel];
+}
+
+float dsp::SignalPath::lastDynamicBandReductionDb(std::size_t trackIndex, std::size_t trackId,
+                                                  std::size_t band,
+                                                  std::size_t channel) const noexcept {
+    if (trackIndex >= kMaxTracks || band >= DynamicBiquadEQ::kMaxBands || channel >= 2) {
+        return 0.0f;
+    }
+    const auto &state = trackStates_[trackIndex];
+    if (state.owner != trackId) {
+        return 0.0f;
+    }
+    return state.dynamicReductionDb[band][channel];
 }
 
 float dsp::SignalPath::lastUnmaskBandReductionDb(std::size_t band) const noexcept {

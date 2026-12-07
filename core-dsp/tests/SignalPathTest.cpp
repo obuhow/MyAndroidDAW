@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <utility>
@@ -417,6 +418,109 @@ TEST(SignalPathTest, ReductionTelemetryMatchesAppliedChannelGain) {
 
     EXPECT_LT(path.lastDynamicBandReductionDb(0, 0), -1.0f);
     EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(0, 1), 0.0f);
+}
+
+TEST(SignalPathTest, ReductionTelemetryBelongsToTrackIdentity) {
+    constexpr std::size_t n = 4096;
+    std::array<std::vector<float>, 2> pcm{std::vector<float>(n * 2), std::vector<float>(n * 2)};
+    const float amplitudes[2][2] = {{0.8f, 0.01f}, {0.01f, 0.6f}};
+    for (std::size_t track = 0; track < 2; ++track) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const float sine =
+                std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+            pcm[track][2 * i] = amplitudes[track][0] * sine;
+            pcm[track][2 * i + 1] = amplitudes[track][1] * sine;
+        }
+    }
+
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    std::array<dsp::SignalPathTrack, 2> vocals{};
+    for (std::size_t i = 0; i < vocals.size(); ++i) {
+        auto &vocal = vocals[i];
+        vocal.data = pcm[i].data();
+        vocal.channels = 2;
+        vocal.numFrames = n;
+        vocal.trackIndex = i + 2;
+        vocal.trackId = 41 + i;
+        vocal.role = dsp::TrackRole::Vocal;
+        vocal.dynamicEqBandCount = 1;
+        vocal.dynamicEqBands[0].frequencyHz = 200.0f;
+        vocal.dynamicEqBands[0].q = 2.0f;
+        vocal.dynamicEqBands[0].thresholdDb = -30.0f;
+        vocal.dynamicEqBands[0].ratio = 4.0f;
+        vocal.dynamicEqBands[0].depthDb = -12.0f;
+    }
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    std::vector<float> out(n * 2);
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+
+    const float aLeft = path.lastDynamicBandReductionDb(2, 41, 0, 0);
+    const float aRight = path.lastDynamicBandReductionDb(2, 41, 0, 1);
+    const float bLeft = path.lastDynamicBandReductionDb(3, 42, 0, 0);
+    const float bRight = path.lastDynamicBandReductionDb(3, 42, 0, 1);
+    EXPECT_NEAR(aLeft, -12.0f, 0.1f);
+    EXPECT_FLOAT_EQ(aRight, 0.0f);
+    EXPECT_FLOAT_EQ(bLeft, 0.0f);
+    EXPECT_NEAR(bRight, -12.0f, 0.1f);
+
+    // Reorder only the active input list. Stable slot/owner identity stays with each vocal.
+    std::swap(vocals[0], vocals[1]);
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(2, 41, 0, 0), -12.0f, 0.1f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(2, 41, 0, 1), 0.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(3, 42, 0, 0), 0.0f);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(3, 42, 0, 1), -12.0f, 0.1f);
+
+    // Mute/solo changes audibility, not the ownership of insert telemetry.
+    vocals[0].mix.muted = true;
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(3, 42, 0, 1), -12.0f, 0.1f);
+    vocals[1].mix.solo = true;
+    path.process(vocals, out.data(), n, 1.0f, limiter, reverb);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(3, 42, 0, 1), -12.0f, 0.1f);
+    EXPECT_NEAR(path.lastDynamicBandReductionDb(2, 41, 0, 0), -12.0f, 0.1f);
+}
+
+TEST(SignalPathTest, ReductionTelemetryDoesNotSurviveSlotReuse) {
+    constexpr std::size_t n = 4096;
+    std::vector<float> pcm(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float sine = std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+        pcm[2 * i] = 0.8f * sine;
+        pcm[2 * i + 1] = 0.01f * sine;
+    }
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    dsp::SignalPathTrack vocal{};
+    vocal.data = pcm.data();
+    vocal.channels = 2;
+    vocal.numFrames = n;
+    vocal.trackIndex = 2;
+    vocal.trackId = 41;
+    vocal.role = dsp::TrackRole::Vocal;
+    vocal.dynamicEqBandCount = 1;
+    vocal.dynamicEqBands[0].frequencyHz = 200.0f;
+    vocal.dynamicEqBands[0].q = 2.0f;
+    vocal.dynamicEqBands[0].thresholdDb = -30.0f;
+    vocal.dynamicEqBands[0].ratio = 4.0f;
+    vocal.dynamicEqBands[0].depthDb = -12.0f;
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    std::vector<float> out(n * 2);
+    path.process(std::span<const dsp::SignalPathTrack>(&vocal, 1), out.data(), n, 1.0f, limiter,
+                 reverb);
+    ASSERT_LT(path.lastDynamicBandReductionDb(2, 41, 0, 0), -1.0f);
+
+    vocal.trackId = 99;
+    std::fill(pcm.begin(), pcm.end(), 0.0f);
+    path.process(std::span<const dsp::SignalPathTrack>(&vocal, 1), out.data(), n, 1.0f, limiter,
+                 reverb);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(2, 99, 0, 0), 0.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(2, 41, 0, 0), 0.0f);
 }
 
 namespace {

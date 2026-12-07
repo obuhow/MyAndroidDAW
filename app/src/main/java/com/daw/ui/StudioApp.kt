@@ -289,18 +289,15 @@ fun StudioApp() {
 
     /** Restores a saved style preset (Spec 014), or clears style-only DSP state. */
     fun restoreStylePreset(name: String?) {
-        appliedStylePresetName = null
-        appliedStylePreset = null
-        if (name.isNullOrBlank()) {
+        // Resolve the bundled preset before Undo/Redo persists the restored snapshot.
+        val found = name?.takeIf { it.isNotBlank() }?.let { loadStylePreset(it) }
+        if (found == null) {
             session.clearStylePreset()
-            return
-        }
-        scope.launch {
-            val found = withContext(Dispatchers.IO) { loadStylePreset(name) } ?: return@launch
+        } else {
             session.applyStylePreset(found.first)
-            appliedStylePresetName = found.second.presetName
-            appliedStylePreset = found.second
         }
+        appliedStylePresetName = found?.second?.presetName
+        appliedStylePreset = found?.second
     }
 
     /** Records the state before an action, so the action can be undone. */
@@ -478,9 +475,6 @@ fun StudioApp() {
             session.updateStyleIntensity(file.snapshot.styleIntensity)
             // Spec 014: restore the measured vocal analysis.
             voiceAnalysis = file.snapshot.voiceAnalysis
-            // The A/B bypass is a live-only audition switch and is not stored: a freshly
-            // opened project always starts with the style audible.
-            session.updateStyleBypass(false)
             // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
@@ -1217,7 +1211,7 @@ fun StudioApp() {
                 styleIntensity = session.styleIntensity,
                 onStyleIntensityChange = { session.updateStyleIntensity(it) },
                 styleBypass = session.styleBypass,
-                onStyleBypassChange = { session.updateStyleBypass(it) },
+                onToggleStyleBypass = session::toggleStyleBypass,
                 spectrumReader = {
                     withContext(kotlinx.coroutines.Dispatchers.IO) {
                         val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
@@ -1418,8 +1412,6 @@ fun StudioApp() {
                                         session.applyStylePreset(json)
                                         // A freshly applied preset starts at its authored 100%.
                                         session.updateStyleIntensity(1f)
-                                        // ... and is audible: the A/B bypass is reset.
-                                        session.updateStyleBypass(false)
                                         appliedStylePresetName = parsed.presetName
                                         appliedStylePreset = parsed
                                         persistProject()

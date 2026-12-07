@@ -718,20 +718,20 @@ class StudioSession(context: Context) {
      * state is not stored in the project, no undo step is created and the saved
      * intensity stays untouched.
      */
-    var styleBypass by mutableStateOf(false)
-        private set
+    private val styleBypassControl = StyleBypassControl { bypass ->
+        AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+    }
+    val styleBypass: Boolean get() = styleBypassControl.bypassed
 
-    /** Switches the style chain on/off in the realtime engine (Spec 014). */
-    fun updateStyleBypass(bypass: Boolean) {
-        styleBypass = bypass
+    fun toggleStyleBypass() {
         synchronized(engineLock) {
-            AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+            styleBypassControl.toggle()
         }
     }
 
     /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
-    fun applyStylePreset(presetJson: String) {
-        synchronized(engineLock) {
+    fun applyStylePreset(presetJson: String) = synchronized(engineLock) {
+        styleBypassControl.applyPreset {
             AudioEngineBridge.nativeApplyStylePreset(engineHandle, presetJson)
             val json = org.json.JSONObject(presetJson)
             val style = json.optJSONObject("style")
@@ -843,8 +843,7 @@ class StudioSession(context: Context) {
                 engineHandle, commands.smartReverbEnabled,
                 500f, 6000f, 25f, -20f, 3f, 5f, 150f, 1.8f, 0.3f, -12f, 0f,
             )
-            styleBypass = commands.styleBypass
-            AudioEngineBridge.nativeSetStyleBypass(engineHandle, commands.styleBypass)
+            styleBypassControl.setBypass(commands.styleBypass)
         }
     }
 

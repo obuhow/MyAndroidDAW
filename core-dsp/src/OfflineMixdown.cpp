@@ -260,7 +260,11 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     // Spec 009: the send bus is only active when the reverb is enabled and at
     // least one audible track sends something into it (muted tracks send
     // nothing, matching the real-time path).
-    bool reverbActive = reverb.enabled || smartReverb.enabled || smartReverb.reverb.enabled;
+    SmartReverbParams smartReverbParams = smartReverb;
+    if (!smartReverbParams.masterReverb.enabled) {
+        smartReverbParams.masterReverb = reverb;
+    }
+    const auto reverbMode = effectiveReverbMode(smartReverbParams, styleBypass);
     bool anySend = false;
     for (const auto &group : trackGroups) {
         const auto &first = readers[group.front()];
@@ -270,16 +274,11 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             break;
         }
     }
-    reverbActive = reverbActive && anySend;
+    const bool reverbActive = reverbMode != ReverbMode::Off && anySend;
 
     SignalPath signalPath;
     signalPath.prepare(static_cast<double>(commonSampleRate));
     signalPath.reset();
-
-    SmartReverbParams smartReverbParams = smartReverb;
-    if (!smartReverbParams.enabled && !smartReverbParams.reverb.enabled) {
-        smartReverbParams.reverb = reverb;
-    }
 
     WavWriter writer;
     if (!writer.open(outputWavPath, commonSampleRate, 2, outputFormat)) {

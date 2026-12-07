@@ -110,10 +110,8 @@ class LiveExportParityTest : public testing::Test {
         const auto result = dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f,
                                                 block, {}, legacy, {}, reverb, 1.0f, bypass);
         EXPECT_TRUE(result.ok) << result.error;
-        dsp::WavReader reader;
-        EXPECT_TRUE(reader.open(path));
-        Samples samples(reader.totalFrames() * 2);
-        EXPECT_EQ(reader.readFrames(samples.data(), reader.totalFrames()), reader.totalFrames());
+        Samples samples;
+        readRawStereoFloatWav(path, samples);
         return samples;
     }
 
@@ -154,13 +152,15 @@ class LiveExportParityTest : public testing::Test {
         return out;
     }
 
-    void near(const Samples &a, const Samples &b) {
+    void near(std::span<const float> a, std::span<const float> b, std::string_view label = {}) {
         ASSERT_EQ(a.size(), b.size());
         float error = 0;
         for (std::size_t i = 0; i < a.size(); ++i) {
             ASSERT_TRUE(std::isfinite(a[i]) && std::isfinite(b[i])) << "sample " << i;
             error = std::max(error, std::abs(a[i] - b[i]));
         }
+        if (!label.empty())
+            std::cout << label << " maxAbsError PCM=" << error << '\n';
         EXPECT_LE(error, 2e-6f);
     }
 };
@@ -264,6 +264,107 @@ TEST_F(LiveExportParityTest, SmartReverbDiffuserFeedbackDoesNotOverload) {
         wet[i] = rendered[i] - dry[i];
     expectFiniteAndWithinFullScale(wet, "SmartReverb wet");
     expectFiniteAndWithinFullScale(rendered, "SignalPath master");
+}
+
+dsp::StyleSnapshotData vintageWarmthReverb() {
+    // SmartReverb settings from the factory Vintage Warmth preset.
+    dsp::StyleSnapshotData snapshot;
+    snapshot.smartReverbEnabled = true;
+    snapshot.wetHpfFreqHz = 400.0f;
+    snapshot.wetLpfFreqHz = 8000.0f;
+    snapshot.preDelayMs = 20.0f;
+    snapshot.duckThresholdDb = -20.0f;
+    snapshot.duckRatio = 1.0f;
+    snapshot.duckAttackMs = 5.0f;
+    snapshot.duckReleaseMs = 150.0f;
+    snapshot.decayTime = 2.0f;
+    snapshot.damping = 0.4f;
+    snapshot.wetGainDb = -12.0f;
+    snapshot.masterReverb = {true, 0.55f, 0.45f, 0.8f, 0.5f};
+    return snapshot;
+}
+
+TEST_F(LiveExportParityTest, StyleBypassRestoresMasterReverb) {
+    add(noise());
+    specs[0].reverbSend = 0.5f;
+    auto snapshot = vintageWarmthReverb();
+    const auto vintage = dsp::reverbParamsFromSnapshot(snapshot);
+    snapshot.smartReverbEnabled = false;
+    const auto ordinary = dsp::reverbParamsFromSnapshot(snapshot);
+    snapshot.smartReverbEnabled = true;
+    snapshot.masterReverb.enabled = false;
+    const auto disabled = dsp::reverbParamsFromSnapshot(snapshot);
+
+    const std::array settings{ordinary, vintage, vintage, disabled};
+    std::array<Samples, 4> rendered;
+    std::array<Samples, 4> exported;
+    for (std::size_t i = 0; i < settings.size(); ++i) {
+        const bool bypass = i >= 2;
+        rendered[i] = live(2 * rate, settings[i], bypass);
+        exported[i] = offline(settings[i], bypass);
+        std::cout << "ABCD"[i] << " tail RMS live=" << rms(rendered[i], rate, rate + rate / 4)
+                  << " export=" << rms(exported[i], rate, rate + rate / 4)
+                  << " exportFrames=" << exported[i].size() / 2 << '\n';
+        near(live(exported[i].size() / 2, settings[i], bypass), exported[i],
+             std::string("Live/Export ") + "ABCD"[i]);
+        expectFiniteAndWithinFullScale(exported[i], "raw Float32 export");
+    }
+    near(rendered[0], rendered[2], "Live A/C");
+    near(exported[0], exported[2], "Export A/C");
+    for (const auto *passes : {&rendered, &exported}) {
+        EXPECT_GT(rms((*passes)[0], rate, rate + rate / 4), 1e-5);
+        EXPECT_GT(rms((*passes)[1], rate, rate + rate / 4), 1e-5);
+        EXPECT_EQ(rms((*passes)[3], rate, rate + rate / 4), 0.0);
+    }
+    near(rendered[3], live(2 * rate));
+    near(exported[3], offline());
+}
+
+TEST_F(LiveExportParityTest, StyleBypassPreservesReverbSettings) {
+    constexpr std::size_t segment = 128 * block;
+    auto input = noise();
+    input.resize(segment);
+    auto smartInput = input;
+    smartInput.insert(smartInput.end(), input.begin(), input.end());
+    add(std::move(smartInput));
+    specs[0].reverbSend = 0.5f;
+
+    const auto snapshot = vintageWarmthReverb();
+    const auto vintage = dsp::reverbParamsFromSnapshot(snapshot);
+    dsp::SmartReverbParams ordinary;
+    ordinary.reverb = snapshot.masterReverb;
+    const auto stereoReference = live(segment, ordinary);
+    const auto smartReference = live(2 * segment, vintage);
+
+    // The inactive algorithm retains its DSP state. Compare each selected return
+    // with an independent path that only ever ran that algorithm.
+    dsp::SignalPath path;
+    path.prepare(rate);
+    dsp::SignalPathTrack track;
+    track.channels = 1;
+    track.numFrames = block;
+    track.reverbSend = 0.5f;
+    Samples output(2 * segment);
+    for (std::size_t phase = 0; phase < 3; ++phase) {
+        const bool bypass = phase == 1;
+        for (std::size_t offset = 0; offset < segment; offset += block) {
+            track.data = input.data() + offset;
+            path.process(std::span(&track, 1), output.data() + 2 * offset, block, 1.0f, {}, vintage,
+                         1.0f, bypass);
+        }
+        expectFiniteAndWithinFullScale(output, "Smart → Stereo → Smart");
+        if (phase == 0) {
+            near(output, std::span(smartReference).first(2 * segment));
+        } else if (bypass) {
+            near(output, stereoReference);
+        } else {
+            // The style gain ramps back up. Compare the resumed wet waveform after
+            // it settles; this is a routing/state check, not a click measurement.
+            constexpr std::size_t settle = 2 * 48 * block;
+            near(std::span(output).subspan(settle),
+                 std::span(smartReference).subspan(2 * segment + settle));
+        }
+    }
 }
 
 TEST_F(LiveExportParityTest, SmartReverbPreservesWetAndTail) {

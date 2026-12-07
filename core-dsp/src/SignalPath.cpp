@@ -403,11 +403,10 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     // Reverb mode. The SmartReverb belongs to the style preset; the plain stereo
     // reverb is the master FX of Spec 009 and stays audible when the style is
     // bypassed. Only the style bus follows the style amount.
-    const bool smartMode = reverbParams.enabled;
-    const bool stereoMode = (!smartMode) && reverbParams.reverb.enabled;
-    const bool reverbActive = smartMode || stereoMode;
-    // The wet target follows the smoothed style amount, so the A/B switch and the
-    // intensity slider fade the style reverb instead of stepping it.
+    const auto reverbMode = effectiveReverbMode(reverbParams, styleBypass);
+    const bool smartMode = reverbMode == ReverbMode::Smart;
+    const bool reverbActive = reverbMode != ReverbMode::Off;
+    // Only the SmartReverb return follows the smoothed style amount.
     const float styleWetTarget = std::clamp(intensity, 0.0f, 1.0f);
 
     std::fill(sendBuffer_.begin(), sendBuffer_.begin() + 2 * numFrames, 0.0f);
@@ -424,7 +423,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         if (smartMode) {
             smartReverb_.setParams(reverbParams);
         } else {
-            stereoReverb_.setParams(reverbParams.reverb);
+            stereoReverb_.setParams(stereoReverbParams(reverbParams));
         }
 
         for (std::size_t i = 0; i < n; ++i) {
@@ -470,8 +469,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     // Reverb return.
     if (reverbBusActive) {
         if (smartMode) {
-            // The style wet fades with a one-pole (10 ms) so the A/B switch and the
-            // intensity slider never step the reverb return.
+            // Smooth changes in style wet gain while SmartReverb owns the bus.
             float gain = reverbStyleGain_;
             const float coeff = reverbRampCoeff_;
             for (std::size_t i = 0; i < 2 * numFrames; ++i) {
@@ -484,9 +482,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 outStereo[i] += sendBuffer_[i] * masterGain;
             }
         }
-    } else if (smartMode) {
-        // No send this block: keep the ramp state current so the next wet block does
-        // not start from a stale level.
+    }
+    if (reverbParams.enabled && !(reverbBusActive && smartMode)) {
+        // Keep the SmartReverb ramp current even while its return is disconnected.
         const double frames = static_cast<double>(2 * numFrames);
         const double decay =
             std::exp(-frames / (0.010 * (sampleRate_ > 0.0 ? sampleRate_ : 48000.0)));

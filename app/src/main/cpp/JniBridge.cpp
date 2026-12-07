@@ -1281,14 +1281,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         // SmartReverb snapshot as the live callback. A legacy/unavailable handle stays a
         // plain mixdown instead of silently applying a different processing chain.
         dsp::SmartReverbParams smartReverbParams{};
-        smartReverbParams.reverb = reverbParams;
         float styleIntensity = 1.0F;
         bool styleBypass = false;
         if (auto *engine = fromHandle(handle)) {
             engine->applyStyleToMixdown(specs, smartReverbParams);
             styleIntensity = engine->styleIntensity();
             styleBypass = engine->styleBypass();
-            reverbParams = smartReverbParams.reverb;
+            reverbParams = smartReverbParams.masterReverb;
         }
 
         const dsp::MixdownResult result = dsp::exportMixToWav(

@@ -96,6 +96,7 @@ struct StyleSnapshotData {
 // its established preset mapping; ordinary master reverb is the fallback.
 inline SmartReverbParams reverbParamsFromSnapshot(const StyleSnapshotData &style) noexcept {
     SmartReverbParams params;
+    params.masterReverb = style.masterReverb;
     params.reverb = style.masterReverb;
     params.enabled = style.smartReverbEnabled;
     if (params.enabled) {

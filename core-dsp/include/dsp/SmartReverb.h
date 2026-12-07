@@ -26,6 +26,8 @@ struct SmartReverbParams {
     float duckMaxReductionDb = -12.0f;
 
     ReverbParams reverb{};
+    // Independent master bus settings, used by SignalPath when SmartReverb is bypassed.
+    ReverbParams masterReverb{};
 };
 
 class SmartReverb {

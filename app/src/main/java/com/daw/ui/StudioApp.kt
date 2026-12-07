@@ -1423,9 +1423,11 @@ fun StudioApp() {
                                         error = "Пресет не применён: $attemptedName. $reason"
                                     } else {
                                         pushUndoStep()
-                                        session.applyStylePreset(json)
-                                        // A freshly applied preset starts at its authored 100%.
-                                        session.updateStyleIntensity(1f)
+                                        com.daw.ui.studio.applyStylePresetPreservingIntensity(
+                                            session.styleIntensity,
+                                            applyPreset = { session.applyStylePreset(json) },
+                                            restoreIntensity = session::updateStyleIntensity,
+                                        )
                                         appliedStylePresetName = parsed.presetName
                                         appliedStylePreset = parsed
                                         persistProject()

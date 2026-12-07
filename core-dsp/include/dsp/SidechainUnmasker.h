@@ -73,6 +73,7 @@ class SidechainUnmasker {
                             std::size_t numFrames) noexcept;
 
     float lastBandReductionDb(std::size_t bandIndex) const noexcept;
+    float lastBandAppliedGainDb(std::size_t bandIndex) const noexcept;
 
   private:
     struct BandRuntime {

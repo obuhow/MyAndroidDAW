@@ -464,6 +464,21 @@ float SidechainUnmasker::lastBandReductionDb(std::size_t bandIndex) const noexce
     return 0.0f;
 }
 
+float SidechainUnmasker::lastBandAppliedGainDb(std::size_t bandIndex) const noexcept {
+    if (bandIndex >= kMaxBands) {
+        return 0.0f;
+    }
+    if (mode_ == UnmaskingMode::StaticCarve && bandIndex < staticCount_ &&
+        staticBands_[bandIndex].isActive) {
+        return staticRuntime_[bandIndex].lastAppliedDb;
+    }
+    if (mode_ == UnmaskingMode::SidechainDynamic && bandIndex < sideCount_ &&
+        sideBands_[bandIndex].isActive) {
+        return sideRuntime_[bandIndex].lastAppliedDb;
+    }
+    return 0.0f;
+}
+
 std::vector<StaticCarveBand> buildStaticCarveFromFormants(const FftAnalyzer::ProblemZones &zones,
                                                           float defaultCutDb,
                                                           float defaultQ) noexcept {

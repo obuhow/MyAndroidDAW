@@ -385,6 +385,79 @@ TEST(SignalPathTest, AttenuationNonZeroForSineAboveThreshold) {
     EXPECT_LT(sp.lastUnmaskReductionDb(), 0.0f);
 }
 
+TEST(SignalPathTest, ReductionTelemetryMatchesAppliedChannelGain) {
+    constexpr std::size_t n = 4096;
+    std::vector<float> stereo(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float sine = std::sin(2.0f * 3.14159265f * 200.0f * static_cast<float>(i) / 48000.0f);
+        stereo[2 * i] = 0.8f * sine;
+        stereo[2 * i + 1] = 0.01f * sine;
+    }
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    dsp::SignalPathTrack vocal{};
+    vocal.data = stereo.data();
+    vocal.channels = 2;
+    vocal.numFrames = n;
+    vocal.trackIndex = 3;
+    vocal.trackId = 41;
+    vocal.role = dsp::TrackRole::Vocal;
+    vocal.dynamicEqBandCount = 1;
+    vocal.dynamicEqBands[0].frequencyHz = 200.0f;
+    vocal.dynamicEqBands[0].q = 2.0f;
+    vocal.dynamicEqBands[0].thresholdDb = -30.0f;
+    vocal.dynamicEqBands[0].ratio = 4.0f;
+    vocal.dynamicEqBands[0].depthDb = -12.0f;
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    std::vector<float> out(n * 2);
+    path.process(std::span<const dsp::SignalPathTrack>(&vocal, 1), out.data(), n, 1.0f, limiter,
+                 reverb);
+
+    EXPECT_LT(path.lastDynamicBandReductionDb(0, 0), -1.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(0, 1), 0.0f);
+}
+
+TEST(SignalPathTest, ReductionTelemetryClearsOnBypassAndStop) {
+    constexpr std::size_t n = 1024;
+    std::vector<float> keys(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float sample =
+            std::sin(2.0f * 3.14159265f * 500.0f * static_cast<float>(i) / 48000.0f);
+        keys[2 * i] = sample;
+        keys[2 * i + 1] = sample;
+    }
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    dsp::SignalPathTrack track{};
+    track.data = keys.data();
+    track.channels = 2;
+    track.numFrames = n;
+    track.role = dsp::TrackRole::Keys;
+    track.unmaskMode = dsp::UnmaskingMode::StaticCarve;
+    track.staticCarveBandCount = 1;
+    track.staticCarveBands[0] = {500.0f, -3.0f, 2.0f, true};
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = false;
+    std::vector<float> out(n * 2);
+    const std::span<const dsp::SignalPathTrack> tracks(&track, 1);
+    for (int block = 0; block < 20; ++block) {
+        path.process(tracks, out.data(), n, 1.0f, limiter, reverb);
+    }
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -3.0f);
+    for (int block = 0; block < 20; ++block) {
+        path.process(tracks, out.data(), n, 1.0f, limiter, reverb, 1.0f, true);
+    }
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), 0.0f);
+    path.process(tracks, out.data(), n, 1.0f, limiter, reverb);
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -3.0f);
+    path.reset();
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), 0.0f);
+    EXPECT_FLOAT_EQ(path.lastDynamicBandReductionDb(0, 0), 0.0f);
+}
+
 // Regression for the on-device chain (Spec 014): the audio callback re-publishes the
 // same preset bands and processes small blocks (a few hundred frames), not one large
 // 4096-frame block. The detector state must survive across those calls — the old code

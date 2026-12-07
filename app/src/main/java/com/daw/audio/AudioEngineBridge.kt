@@ -235,6 +235,7 @@ object AudioEngineBridge {
     external fun nativeSetStyleBypass(handle: Long, bypass: Boolean)
 
     /** Spec 014: published per-band dynamic EQ reductions (dB, <= 0). */
+    /** Flat [L bands..., R bands...] actual applied gain reduction (dB). */
     external fun nativeGetStyleDynamicReductions(handle: Long): FloatArray?
 
     /** Spec 014: published per-band unmasking reductions (dB, <= 0). */

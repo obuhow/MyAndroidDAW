@@ -118,7 +118,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // thread only; Live and Export therefore consume the same bands and reverb mode.
     void applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
                              dsp::SmartReverbParams &reverb) const noexcept;
-    [[nodiscard]] std::array<float, dsp::DynamicBiquadEQ::kMaxBands>
+    [[nodiscard]] std::array<float, 2 * dsp::DynamicBiquadEQ::kMaxBands>
     styleDynamicReductions() const noexcept;
     [[nodiscard]] std::array<float, dsp::SidechainUnmasker::kMaxBands>
     styleUnmaskReductions() const noexcept;
@@ -397,7 +397,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> styleIntensity_{1.0F};
     std::atomic<bool> styleBypass_{false};
 
-    std::array<std::atomic<float>, dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
+    std::array<std::atomic<float>, 2 * dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
     std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
 
     dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};

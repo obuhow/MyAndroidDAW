@@ -129,6 +129,8 @@ class SignalPath {
     }
     [[nodiscard]] float lastUnmaskReductionDb() const noexcept { return lastUnmaskReductionDb_; }
     [[nodiscard]] float lastDynamicBandReductionDb(std::size_t band) const noexcept;
+    [[nodiscard]] float lastDynamicBandReductionDb(std::size_t band,
+                                                   std::size_t channel) const noexcept;
     [[nodiscard]] float lastUnmaskBandReductionDb(std::size_t band) const noexcept;
 
     // Last processed dry Vocal key, stereo interleaved. Read on the processing thread
@@ -187,7 +189,7 @@ class SignalPath {
 
     float lastMasterGainReductionDb_ = 0.0f;
     float lastUnmaskReductionDb_ = 0.0f;
-    std::array<float, DynamicBiquadEQ::kMaxBands> lastDynamicReductionDb_{};
+    std::array<std::array<float, 2>, DynamicBiquadEQ::kMaxBands> lastDynamicReductionDb_{};
     std::array<float, SidechainUnmasker::kMaxBands> lastUnmaskReductionDbPerBand_{};
 };
 

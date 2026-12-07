@@ -2,8 +2,11 @@
 
 - Дата: 2026-12-07.
 - Устройство: Xiaomi Pad 7 + Scarlett Solo 3rd Gen.
-- SHA APK: `ae5b48ca91ab458d0619889b91735020daa28975`.
-- Источник результатов: владелец проекта.
+- Проверенный SHA: `ae5b48ca91ab458d0619889b91735020daa28975`.
+- Источник HIL: подтверждение владельца.
+- HIL: 8/8 PASS.
+- C++: 239/239 PASS.
+- Kotlin: 102/102 PASS.
 
 | Проверка | Результат |
 |---|---|
@@ -18,7 +21,7 @@
 
 30-минутный xrun-тест (48 кГц / 256 frames) не подтверждён этой приёмкой.
 
-## Изменение регрессионной проверки
+## Регрессионная проверка
 
 В T5-R4 `SmartReverbSnapshotPreservesLiveWetLevel` заменён на
 `FactorySmartReverbPresetsHaveCalibratedWetLevels`. Новый тест берёт параметры

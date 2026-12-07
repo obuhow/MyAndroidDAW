@@ -71,7 +71,7 @@ class StereoReverb final {
     Allpass allpassesL_[kAllpassesPerChannel];
     Allpass allpassesR_[kAllpassesPerChannel];
 
-    float feedback_ = 0.0f;
+    float combFeedback_ = 0.0f;
     float damp1_ = 0.0f;
     float wet1_ = 0.5f;
     float wet2_ = 0.5f;

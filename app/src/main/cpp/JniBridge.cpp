@@ -1117,16 +1117,17 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     jint formatId, jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled, jfloatArray eqHpfFreqHz,
     jfloatArray eqLowGainDb, jfloatArray eqMidGainDb, jfloatArray eqMidFreqHz,
     jfloatArray eqHighGainDb, jboolean limiterEnabled, jfloat limiterCeilingDb,
-    jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles, jboolean reverbEnabled,
-    jfloat reverbRoomSize, jfloat reverbDamping, jfloat reverbWidth, jfloat reverbReturnGain,
-    jlong exportStartFrame, jlong exportEndFrame, jboolean autoRange) {
+    jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles, jintArray trackIndices,
+    jboolean reverbEnabled, jfloat reverbRoomSize, jfloat reverbDamping, jfloat reverbWidth,
+    jfloat reverbReturnGain, jlong exportStartFrame, jlong exportEndFrame, jboolean autoRange) {
     const auto jniError = [env](const std::string &message) {
         return env->NewStringUTF(("ERROR|" + message).c_str());
     };
 
     if (wavPaths == nullptr || startFrames == nullptr || trimStartFrames == nullptr ||
         lengthFrames == nullptr || gains == nullptr || pans == nullptr || muted == nullptr ||
-        solo == nullptr || outputWavPath == nullptr || trackRoles == nullptr) {
+        solo == nullptr || outputWavPath == nullptr || trackRoles == nullptr ||
+        trackIndices == nullptr) {
         return jniError("Missing export arguments");
     }
     if (formatId != 0 && formatId != 1) {
@@ -1138,7 +1139,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         env->GetArrayLength(trimStartFrames) != count ||
         env->GetArrayLength(lengthFrames) != count || env->GetArrayLength(gains) != count ||
         env->GetArrayLength(pans) != count || env->GetArrayLength(muted) != count ||
-        env->GetArrayLength(solo) != count || env->GetArrayLength(trackRoles) != count) {
+        env->GetArrayLength(solo) != count || env->GetArrayLength(trackRoles) != count ||
+        env->GetArrayLength(trackIndices) != count) {
         return jniError("Export arrays must have the same non-zero length");
     }
 
@@ -1151,6 +1153,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         std::vector<jboolean> mutedValues(static_cast<std::size_t>(count));
         std::vector<jboolean> soloValues(static_cast<std::size_t>(count));
         std::vector<jint> roleValues(static_cast<std::size_t>(count));
+        std::vector<jint> trackIndexValues(static_cast<std::size_t>(count));
+        env->GetIntArrayRegion(trackIndices, 0, count, trackIndexValues.data());
         env->GetIntArrayRegion(trackRoles, 0, count, roleValues.data());
         env->GetLongArrayRegion(startFrames, 0, count, starts.data());
         env->GetLongArrayRegion(trimStartFrames, 0, count, trims.data());
@@ -1211,7 +1215,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
             }
 
             const auto slot = static_cast<std::size_t>(index);
+            if (trackIndexValues[slot] < 0 ||
+                trackIndexValues[slot] >= static_cast<jint>(dsp::kMaxTracks)) {
+                return jniError("Invalid export track index");
+            }
             dsp::MixdownTrackSpec spec;
+            spec.trackIndex = static_cast<std::size_t>(trackIndexValues[slot]);
             spec.wavPath = std::move(path);
             spec.params.gain = gainValues[slot];
             spec.params.pan = panValues[slot];
@@ -1272,16 +1281,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         // SmartReverb snapshot as the live callback. A legacy/unavailable handle stays a
         // plain mixdown instead of silently applying a different processing chain.
         dsp::SmartReverbParams smartReverbParams{};
-        smartReverbParams.reverb = reverbParams;
         float styleIntensity = 1.0F;
+        bool styleBypass = false;
         if (auto *engine = fromHandle(handle)) {
             engine->applyStyleToMixdown(specs, smartReverbParams);
             styleIntensity = engine->styleIntensity();
+            styleBypass = engine->styleBypass();
+            reverbParams = smartReverbParams.masterReverb;
         }
 
-        const dsp::MixdownResult result =
-            dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024, limiterParams,
-                                reverbParams, range, smartReverbParams, styleIntensity);
+        const dsp::MixdownResult result = dsp::exportMixToWav(
+            specs, outputPath, format, masterGain, 1024, limiterParams, reverbParams, range,
+            smartReverbParams, styleIntensity, styleBypass);
         if (!result.ok) {
             return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
         }

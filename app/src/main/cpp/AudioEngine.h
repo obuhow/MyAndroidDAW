@@ -380,15 +380,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<float> masterGainReductionDb_{0.0F};
     std::atomic<bool> fxResetRequested_{false};
 
-    // Spec 009: master send reverb. Same pattern as the Spec 008 FX: the dsp::StereoReverb
-    // lives only on the audio thread, the parameters cross the boundary through lock-free
-    // atomics, and the preallocated send buffer keeps the callback allocation-free.
-    dsp::StereoReverb sendReverb_{};
-    std::atomic<bool> reverbEnabled_{false};
-    std::atomic<float> reverbRoomSize_{0.55F};
-    std::atomic<float> reverbDamping_{0.45F};
-    std::atomic<float> reverbWidth_{1.0F};
-    std::atomic<float> reverbReturnGain_{0.50F};
+    // Master reverb parameters are published through styleSnapshot_.
     std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
     std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackRole_{};
     std::atomic<float> unmaskReductionDb_{0.0F};

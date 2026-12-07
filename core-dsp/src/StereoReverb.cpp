@@ -28,6 +28,7 @@ constexpr float kScaleDamp = 0.4f;
 constexpr float kScaleRoom = 0.28f;
 constexpr float kOffsetRoom = 0.7f;
 constexpr float kFeedbackCap = 0.96f;
+constexpr float kFixedDiffuserFeedback = 0.5f;
 constexpr float kDenormalThreshold = 1e-20f;
 
 inline float clampUnit(float value) noexcept {
@@ -105,7 +106,7 @@ void StereoReverb::setParams(const ReverbParams &params) noexcept {
     params_.width = width;
     params_.returnGain = returnGain;
 
-    feedback_ = std::min(roomSize * kScaleRoom + kOffsetRoom, kFeedbackCap);
+    combFeedback_ = std::min(roomSize * kScaleRoom + kOffsetRoom, kFeedbackCap);
     damp1_ = damping * kScaleDamp;
     const float wet = returnGain;
     // Width cross-blend: width = 0 collapses to mono, width = 1 keeps the full
@@ -127,7 +128,7 @@ void StereoReverb::processChannel(float input, float &outputL, float &outputR) n
         const float bufOutL = combL.buffer[combL.index];
         combL.filterStore = bufOutL * (1.0f - damp1_) + combL.filterStore * damp1_;
         combL.filterStore = flushDenormal(combL.filterStore);
-        combL.buffer[combL.index] = in + combL.filterStore * feedback_;
+        combL.buffer[combL.index] = in + combL.filterStore * combFeedback_;
         if (++combL.index >= combL.buffer.size()) {
             combL.index = 0;
         }
@@ -136,7 +137,7 @@ void StereoReverb::processChannel(float input, float &outputL, float &outputR) n
         const float bufOutR = combR.buffer[combR.index];
         combR.filterStore = bufOutR * (1.0f - damp1_) + combR.filterStore * damp1_;
         combR.filterStore = flushDenormal(combR.filterStore);
-        combR.buffer[combR.index] = in + combR.filterStore * feedback_;
+        combR.buffer[combR.index] = in + combR.filterStore * combFeedback_;
         if (++combR.index >= combR.buffer.size()) {
             combR.index = 0;
         }
@@ -149,7 +150,7 @@ void StereoReverb::processChannel(float input, float &outputL, float &outputR) n
 
         const float bufOutL = apL.buffer[apL.index];
         const float apInL = outL;
-        apL.buffer[apL.index] = apInL + bufOutL * feedback_;
+        apL.buffer[apL.index] = apInL + bufOutL * kFixedDiffuserFeedback;
         if (++apL.index >= apL.buffer.size()) {
             apL.index = 0;
         }
@@ -157,7 +158,7 @@ void StereoReverb::processChannel(float input, float &outputL, float &outputR) n
 
         const float bufOutR = apR.buffer[apR.index];
         const float apInR = outR;
-        apR.buffer[apR.index] = apInR + bufOutR * feedback_;
+        apR.buffer[apR.index] = apInR + bufOutR * kFixedDiffuserFeedback;
         if (++apR.index >= apR.buffer.size()) {
             apR.index = 0;
         }

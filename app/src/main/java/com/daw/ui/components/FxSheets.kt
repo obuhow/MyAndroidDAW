@@ -316,7 +316,7 @@ fun ChannelEqSheet(
     onStyleIntensityChange: ((Float) -> Unit)? = null,
     /** Spec 014: A/B bypass of the style chain (listening only). */
     styleBypass: Boolean = false,
-    onStyleBypassChange: ((Boolean) -> Unit)? = null,
+    onToggleStyleBypass: (() -> Unit)? = null,
     spectrumReader: (suspend () -> List<Float>)? = null,
     dynamicReductionReader: (suspend () -> List<Float>)? = null,
     unmaskReductionReader: (suspend () -> List<Float>)? = null,
@@ -481,7 +481,7 @@ fun ChannelEqSheet(
                 }
                 // Spec 014: A/B bypass of the whole style chain. Listening aid only:
                 // the saved intensity is untouched and no undo step is created.
-                if (onStyleBypassChange != null) {
+                if (onToggleStyleBypass != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -491,13 +491,13 @@ fun ChannelEqSheet(
                             label = if (styleBypass) "A/B: стиль выкл" else "A/B: стиль вкл",
                             checked = styleBypass,
                             testTag = "eq_bypass_toggle",
-                            onCheckedChange = { onStyleBypassChange(!styleBypass) },
+                            onCheckedChange = onToggleStyleBypass,
                         )
                         Text(
                             text = if (styleBypass) {
-                                "Стиль приглушён, остальная цепочка работает"
+                                "Нажмите, чтобы снова включить стиль"
                             } else {
-                                "Нажми для сравнения со стилем"
+                                "Нажмите, чтобы временно отключить стиль"
                             },
                             style = StudioText.MonoSmall,
                             color = StudioColors.TextMuted,

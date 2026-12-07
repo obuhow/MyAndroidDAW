@@ -16,6 +16,23 @@
 
 namespace dsp {
 
+enum class ReverbMode { Off, Stereo, Smart };
+
+inline const ReverbParams &stereoReverbParams(const SmartReverbParams &params) noexcept {
+    // Older callers supply ordinary reverb in the nested settings with Smart disabled.
+    if (!params.enabled && params.reverb.enabled) {
+        return params.reverb;
+    }
+    return params.masterReverb;
+}
+
+inline ReverbMode effectiveReverbMode(const SmartReverbParams &params, bool styleBypass) noexcept {
+    if (params.enabled && !styleBypass) {
+        return ReverbMode::Smart;
+    }
+    return stereoReverbParams(params).enabled ? ReverbMode::Stereo : ReverbMode::Off;
+}
+
 // Роль дорожки в миксе (Spec 014). Используется для шин по ролям и для
 // Vocal–Synth unmasking: дорожки с ролью Vocal становятся ключом для синтезаторов.
 enum class TrackRole : std::uint8_t {
@@ -90,7 +107,8 @@ class SignalPath {
     // снимком. [styleIntensity] (0..2) масштабирует глубину всех вырезов стиля
     // (Dynamic EQ, Static Carve, Sidechain unmasking, SmartReverb); 0 — полный
     // bypass стиля. [styleBypass] — мгновенный A/B-bypass для прослушивания:
-    // эквивалентен intensity 0, но не меняет сохранённую «выраженность».
+    // отключает SmartReverb, оставляя доступным обычный мастер-реверб.
+    // Пустой [tracks] или нулевые посылы не прерывают хвост активной реверберации.
     void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
                  float masterGain, const MasterLimiterParams &limiterParams,
                  const SmartReverbParams &reverbParams, float styleIntensity = 1.0f,

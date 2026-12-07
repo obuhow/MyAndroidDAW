@@ -718,20 +718,20 @@ class StudioSession(context: Context) {
      * state is not stored in the project, no undo step is created and the saved
      * intensity stays untouched.
      */
-    var styleBypass by mutableStateOf(false)
-        private set
+    private val styleBypassControl = StyleBypassControl { bypass ->
+        AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+    }
+    val styleBypass: Boolean get() = styleBypassControl.bypassed
 
-    /** Switches the style chain on/off in the realtime engine (Spec 014). */
-    fun updateStyleBypass(bypass: Boolean) {
-        styleBypass = bypass
+    fun toggleStyleBypass() {
         synchronized(engineLock) {
-            AudioEngineBridge.nativeSetStyleBypass(engineHandle, bypass)
+            styleBypassControl.toggle()
         }
     }
 
     /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
-    fun applyStylePreset(presetJson: String) {
-        synchronized(engineLock) {
+    fun applyStylePreset(presetJson: String) = synchronized(engineLock) {
+        styleBypassControl.applyPreset {
             AudioEngineBridge.nativeApplyStylePreset(engineHandle, presetJson)
             val json = org.json.JSONObject(presetJson)
             val style = json.optJSONObject("style")
@@ -826,6 +826,24 @@ class StudioSession(context: Context) {
                 (sr?.optDouble("wetGainDb", -12.0) ?: -12.0).toFloat(),
                 (sr?.optDouble("dryGainDb", 0.0) ?: 0.0).toFloat(),
             )
+        }
+    }
+
+    /** Clears only style-owned DSP state; project reverb and intensity are independent. */
+    fun clearStylePreset() {
+        val commands = clearStyleCommands()
+        synchronized(engineLock) {
+            AudioEngineBridge.nativeSetStyleDynamicEq(engineHandle, commands.dynamicEqEnabled,
+                null, null, null, null, null, null, null, 0)
+            AudioEngineBridge.nativeSetStyleUnmasking(
+                engineHandle, commands.unmaskingMode,
+                null, null, null, 0, null, null, null, null, null, null, null, 0,
+            )
+            AudioEngineBridge.nativeSetStyleSmartReverb(
+                engineHandle, commands.smartReverbEnabled,
+                500f, 6000f, 25f, -20f, 3f, 5f, 150f, 1.8f, 0.3f, -12f, 0f,
+            )
+            styleBypassControl.setBypass(commands.styleBypass)
         }
     }
 
@@ -1160,6 +1178,9 @@ class StudioSession(context: Context) {
                     masterLimiter.releaseMs,
                     reverbSends,
                     trackRoles,
+                    IntArray(exportClips.size) { index ->
+                        tracks.indexOfFirst { it.id == exportClips[index].trackId }
+                    },
                     masterReverb.enabled,
                     masterReverb.roomSize,
                     masterReverb.damping,

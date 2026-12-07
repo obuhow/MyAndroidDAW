@@ -57,9 +57,9 @@ void configureStyleTracks(std::vector<float> &sine, std::vector<dsp::SignalPathT
     tracks[0].dynamicEqBandCount = 1;
     tracks[0].dynamicEqBands[0].frequencyHz = 200.0f;
     tracks[0].dynamicEqBands[0].q = 2.0f;
-    tracks[0].dynamicEqBands[0].thresholdDb = -20.0f;
+    tracks[0].dynamicEqBands[0].thresholdDb = -5.0f;
     tracks[0].dynamicEqBands[0].ratio = 3.0f;
-    tracks[0].dynamicEqBands[0].depthDb = -6.0f;
+    tracks[0].dynamicEqBands[0].depthDb = -12.0f;
     tracks[0].dynamicEqBands[0].isActive = true;
 
     tracks[1].data = sine.data();
@@ -71,9 +71,9 @@ void configureStyleTracks(std::vector<float> &sine, std::vector<dsp::SignalPathT
     tracks[1].unmaskBandCount = 1;
     tracks[1].unmaskBands[0].frequencyHz = 200.0f;
     tracks[1].unmaskBands[0].q = 3.0f;
-    tracks[1].unmaskBands[0].thresholdDb = -20.0f;
+    tracks[1].unmaskBands[0].thresholdDb = -5.0f;
     tracks[1].unmaskBands[0].ratio = 3.0f;
-    tracks[1].unmaskBands[0].maxReductionDb = -6.0f;
+    tracks[1].unmaskBands[0].maxReductionDb = -12.0f;
     tracks[1].unmaskBands[0].isActive = true;
 }
 
@@ -116,6 +116,49 @@ TEST(SignalPathTest, StyleIntensityScalesPresetCuts) {
     EXPECT_LT(unm100, -1.0f);
     EXPECT_LT(dyn200, dyn100 - 1.0f);
     EXPECT_LT(unm200, unm100 - 1.0f);
+}
+
+TEST(SignalPathTest, StyleIntensityScalesActualDynamicReductionBeforeLimit) {
+    constexpr std::size_t n = 4096;
+    std::vector<float> sine;
+    std::vector<dsp::SignalPathTrack> tracks;
+    configureStyleTracks(sine, tracks, n);
+    for (float &sample : sine) {
+        sample *= 0.15f;
+    }
+    tracks[0].dynamicEqBands[0].thresholdDb = -21.0f;
+    tracks[0].dynamicEqBands[0].ratio = 2.0f;
+    tracks[0].dynamicEqBands[0].depthDb = -6.0f;
+    tracks[1].unmaskBands[0].thresholdDb = -14.0f;
+    tracks[1].unmaskBands[0].ratio = 2.0f;
+    tracks[1].unmaskBands[0].maxReductionDb = -6.0f;
+
+    const auto measure = [&](float intensity) {
+        dsp::SignalPath path;
+        path.prepare(48000.0);
+        std::vector<float> output(n * 2);
+        dsp::MasterLimiterParams limiter{};
+        dsp::SmartReverbParams reverb{};
+        reverb.enabled = false;
+        path.process(tracks, output.data(), n, 1.0f, limiter, reverb, intensity);
+        return std::pair{path.lastDynamicBandReductionDb(0), path.lastUnmaskReductionDb()};
+    };
+
+    const auto zero = measure(0.0f);
+    const auto half = measure(0.5f);
+    const auto nominal = measure(1.0f);
+    const auto oneHalf = measure(1.5f);
+    const auto doubled = measure(2.0f);
+    EXPECT_FLOAT_EQ(zero.first, 0.0f);
+    EXPECT_FLOAT_EQ(zero.second, 0.0f);
+    EXPECT_NEAR(half.first, nominal.first * 0.5f, 0.1f);
+    EXPECT_NEAR(oneHalf.first, nominal.first * 1.5f, 0.1f);
+    EXPECT_NEAR(doubled.first, nominal.first * 2.0f, 0.1f);
+    EXPECT_NEAR(half.second, nominal.second * 0.5f, 0.1f);
+    EXPECT_NEAR(oneHalf.second, nominal.second * 1.5f, 0.1f);
+    EXPECT_NEAR(doubled.second, nominal.second * 2.0f, 0.1f);
+    EXPECT_GE(doubled.first, -6.0f);
+    EXPECT_GE(doubled.second, -6.0f);
 }
 
 // Spec 014: the A/B bypass silences the whole style chain (Dynamic EQ, unmasking,
@@ -589,13 +632,14 @@ void configureStaticCarveTrack(std::vector<float> &keys, dsp::SignalPathTrack &t
 }
 
 void processStaticCarveBlocks(dsp::SignalPath &path, const dsp::SignalPathTrack &track,
-                              std::vector<float> &out, int blocks, bool bypass = false) {
+                              std::vector<float> &out, int blocks, bool bypass = false,
+                              float intensity = 1.0f) {
     const std::span<const dsp::SignalPathTrack> tracks(&track, 1);
     dsp::MasterLimiterParams limiter{};
     dsp::SmartReverbParams reverb{};
     reverb.enabled = false;
     for (int block = 0; block < blocks; ++block) {
-        path.process(tracks, out.data(), track.numFrames, 1.0f, limiter, reverb, 1.0f, bypass);
+        path.process(tracks, out.data(), track.numFrames, 1.0f, limiter, reverb, intensity, bypass);
     }
 }
 } // namespace
@@ -620,6 +664,40 @@ TEST(SignalPathTest, StaticCarveTelemetryReportsSettledAppliedGain) {
     }
     const float measuredGainDb = 10.0f * std::log10(static_cast<float>(outputEnergy / inputEnergy));
     EXPECT_NEAR(measuredGainDb, -3.0f, 0.01f);
+}
+
+TEST(SignalPathTest, StyleIntensityScalesStaticCarvePcmAndTelemetry) {
+    constexpr std::size_t n = 960;
+    for (const float intensity : {0.0f, 0.5f, 1.0f, 1.5f, 2.0f}) {
+        std::vector<float> keys;
+        dsp::SignalPathTrack track{};
+        configureStaticCarveTrack(keys, track, n);
+        track.staticCarveBands[0].gainDb = -4.0f;
+        dsp::SignalPath path;
+        path.prepare(48000.0);
+        std::vector<float> out(n * 2);
+        processStaticCarveBlocks(path, track, out, 20, false, intensity);
+        double inputEnergy = 0.0;
+        double outputEnergy = 0.0;
+        for (std::size_t frame = 0; frame < n; ++frame) {
+            inputEnergy += static_cast<double>(keys[2 * frame]) * keys[2 * frame];
+            outputEnergy += static_cast<double>(out[2 * frame]) * out[2 * frame];
+        }
+        const float pcmGainDb = 10.0f * std::log10(static_cast<float>(outputEnergy / inputEnergy));
+        const float expectedGainDb = -4.0f * intensity;
+        EXPECT_NEAR(pcmGainDb, expectedGainDb, 0.02f);
+        EXPECT_NEAR(path.lastUnmaskBandReductionDb(0), expectedGainDb, 1.0e-5f);
+    }
+
+    std::vector<float> keys;
+    dsp::SignalPathTrack track{};
+    configureStaticCarveTrack(keys, track, n);
+    track.staticCarveBands[0].gainDb = -8.0f;
+    dsp::SignalPath path;
+    path.prepare(48000.0);
+    std::vector<float> out(n * 2);
+    processStaticCarveBlocks(path, track, out, 20, false, 2.0f);
+    EXPECT_FLOAT_EQ(path.lastUnmaskBandReductionDb(0), -12.0f);
 }
 
 TEST(SignalPathTest, ReductionTelemetryClearsOnBypassAndStop) {

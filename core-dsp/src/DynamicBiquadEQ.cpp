@@ -18,7 +18,8 @@ inline void flushDenormal(float &v) noexcept {
 inline bool sameBandConfig(const DynamicBandConfig &a, const DynamicBandConfig &b) noexcept {
     return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
            a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
-           a.depthDb == b.depthDb && a.isActive == b.isActive;
+           a.depthDb == b.depthDb && a.reductionScale == b.reductionScale &&
+           a.isActive == b.isActive;
 }
 inline bool sameBandConfigExceptDepth(const DynamicBandConfig &a,
                                       const DynamicBandConfig &b) noexcept {
@@ -103,6 +104,10 @@ void DynamicBiquadEQ::clampConfig(DynamicBandConfig &cfg) const noexcept {
     if (!std::isfinite(cfg.depthDb)) {
         cfg.depthDb = -6.0f;
     }
+    if (!std::isfinite(cfg.reductionScale)) {
+        cfg.reductionScale = 1.0f;
+    }
+    cfg.reductionScale = std::clamp(cfg.reductionScale, 0.0f, 2.0f);
     cfg.q = std::clamp(cfg.q, 0.1f, 20.0f);
     cfg.frequencyHz = std::clamp(cfg.frequencyHz, 10.0f, static_cast<float>(0.45 * sampleRate_));
 }
@@ -183,6 +188,7 @@ void DynamicBiquadEQ::updateBands(const DynamicBandConfig *bands, std::size_t co
         if (sameBandConfigExceptDepth(bands_[i], cfg)) {
             // Only the depth limit changed: keep filter/detector/envelope state.
             bands_[i].depthDb = cfg.depthDb;
+            bands_[i].reductionScale = cfg.reductionScale;
             continue;
         }
         bands_[i] = cfg;
@@ -240,11 +246,13 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
         float gainDb = 0.0f;
         if (overDb > 0.0f) {
             gainDb = overDb * (1.0f / cfg.ratio - 1.0f);
+            gainDb *= cfg.reductionScale;
             if (cfg.depthDb < 0.0f) {
                 gainDb = std::max(gainDb, cfg.depthDb);
             }
         } else if (cfg.ratio < 1.0f) {
             gainDb = overDb * (1.0f / cfg.ratio - 1.0f);
+            gainDb *= cfg.reductionScale;
             if (cfg.depthDb > 0.0f) {
                 gainDb = std::min(gainDb, cfg.depthDb);
             }

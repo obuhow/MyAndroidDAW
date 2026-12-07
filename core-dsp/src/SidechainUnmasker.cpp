@@ -31,7 +31,8 @@ inline bool sameSidechainConfig(const SidechainBandConfig &a,
                                 const SidechainBandConfig &b) noexcept {
     return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
            a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
-           a.maxReductionDb == b.maxReductionDb && a.isActive == b.isActive;
+           a.maxReductionDb == b.maxReductionDb && a.reductionScale == b.reductionScale &&
+           a.isActive == b.isActive;
 }
 inline bool sameSidechainConfigExceptMaxReduction(const SidechainBandConfig &a,
                                                   const SidechainBandConfig &b) noexcept {
@@ -56,6 +57,8 @@ void SidechainUnmasker::clampSidechain(SidechainBandConfig &cfg) const noexcept 
     cfg.attackMs = clampf(cfg.attackMs, 0.5f, 200.0f);
     cfg.releaseMs = clampf(cfg.releaseMs, 5.0f, 1000.0f);
     cfg.maxReductionDb = clampf(cfg.maxReductionDb, -18.0f, 0.0f);
+    cfg.reductionScale =
+        std::isfinite(cfg.reductionScale) ? std::clamp(cfg.reductionScale, 0.0f, 2.0f) : 1.0f;
 }
 
 void SidechainUnmasker::prepare(double sampleRate) noexcept {
@@ -197,8 +200,9 @@ void SidechainUnmasker::updateSidechainBands(const SidechainBandConfig *bands,
             continue; // keep detector / envelope state
         }
         if (sameSidechainConfigExceptMaxReduction(sideBands_[i], cfg)) {
-            // Only the reduction limit changed: keep detector/envelope/filter state.
+            // Reduction controls changed: keep detector/envelope/filter state.
             sideBands_[i].maxReductionDb = cfg.maxReductionDb;
+            sideBands_[i].reductionScale = cfg.reductionScale;
             continue;
         }
         sideBands_[i] = cfg;
@@ -263,6 +267,7 @@ float SidechainUnmasker::sidechainReductionDb(const SidechainBandConfig &cfg,
         return 0.0f;
     }
     float reductionDb = -(levelDb - cfg.thresholdDb) * (1.0f - 1.0f / cfg.ratio);
+    reductionDb *= cfg.reductionScale;
     if (reductionDb < cfg.maxReductionDb) {
         reductionDb = cfg.maxReductionDb;
     }

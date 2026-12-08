@@ -140,6 +140,7 @@ void DynamicBiquadEQ::configureBand(std::size_t index) noexcept {
         const std::size_t ci = static_cast<std::size_t>(ch);
         rt.detectors[ci].configure(BiquadType::BandPass, sr, cfg.frequencyHz, cfg.q, 0.0);
         rt.eqs[ci].configure(BiquadType::Peaking, sr, cfg.frequencyHz, cfg.q, 0.0);
+        rt.coefficientGainDb[ci] = 0.0f;
         rt.envelope[ci] = 0.0f;
     }
 }
@@ -273,7 +274,11 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
             gainDb = 0.0f;
         }
 
-        rt.eqs[ci].configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q, gainDb);
+        // Signed zeros produce identical peaking coefficients (pow(10, ±0) == 1).
+        if (gainDb != rt.coefficientGainDb[ci]) {
+            rt.eqs[ci].configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q, gainDb);
+            rt.coefficientGainDb[ci] = gainDb;
+        }
         rt.lastGainDb[ci] = gainDb;
         // Unity coefficients still ring with retained delay state. Advance that state
         // without sending its tail to the next band when this band is at zero scale.

@@ -150,6 +150,7 @@ class DynamicBiquadEQ final {
         std::array<BiquadFilter, kMaxChannels> eqs{};
         std::array<float, kMaxChannels> envelope{};
         std::array<float, kMaxChannels> lastGainDb{};
+        std::array<float, kMaxChannels> coefficientGainDb{};
         std::array<float, kMaxChannels> lastDetectorDb = [] {
             std::array<float, kMaxChannels> levels;
             levels.fill(std::numeric_limits<float>::quiet_NaN());

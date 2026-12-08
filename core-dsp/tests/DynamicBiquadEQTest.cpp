@@ -17,6 +17,52 @@ constexpr double kPi = 3.14159265358979323846;
 
 } // namespace
 
+TEST(DynamicBiquadEQTest, DynamicEqSkipsIdenticalCoefficientUpdates) {
+    dsp::DynamicBiquadEQ eq(kSampleRate, 2);
+    dsp::DynamicBandConfig band{1000, 2, 0, 4, 0.5f, 50, -0.25f};
+    eq.setBand(0, band);
+    std::array<dsp::BiquadFilter, 2> reference;
+    const auto compare = [&](double rate, float leftGain, bool expectChanging) {
+        float previousGain = eq.lastBandReductionDb(0, 0);
+        bool changed = false;
+        for (int frame = 0; frame < 2048; ++frame) {
+            const float wave = static_cast<float>(0.5 * std::sin(2 * kPi * frame / 48));
+            const std::array<float, 2> dry{wave, wave * 0.0001f};
+            auto wet = dry;
+            eq.processStereoInPlace(wet.data(), 1);
+            for (std::size_t ch = 0; ch < wet.size(); ++ch) {
+                const float gain = eq.lastBandReductionDb(0, ch);
+                reference[ch].configure(dsp::BiquadType::Peaking, rate, band.frequencyHz, band.q,
+                                        gain);
+                float expected = dry[ch];
+                reference[ch].processMonoInPlace(&expected, 1);
+                ASSERT_EQ(std::memcmp(&expected, &wet[ch], sizeof(float)), 0);
+            }
+            const float gain = eq.lastBandReductionDb(0, 0);
+            changed |= gain != previousGain;
+            previousGain = gain;
+            ASSERT_EQ(eq.lastBandReductionDb(0, 1), 0);
+        }
+        EXPECT_EQ(changed, expectChanging);
+        if (!expectChanging || leftGain != 0) {
+            EXPECT_EQ(previousGain, leftGain);
+        }
+    };
+    compare(kSampleRate, 0, false);
+    band.thresholdDb = -60;
+    eq.updateBands(&band, 1);
+    compare(kSampleRate, band.depthDb, true);
+    compare(kSampleRate, band.depthDb, false);
+
+    band.depthDb = -40;
+    band.q = 3;
+    band.frequencyHz = 1200;
+    eq.updateBands(&band, 1);
+    compare(kSampleRate, 0, true);
+    eq.prepare(44100.0, 256);
+    compare(44100.0, 0, true);
+}
+
 TEST(DynamicBiquadEQTest, DynamicEqZeroScaleIsTransparentAfterWarmup) {
     constexpr std::size_t frames = 256;
     using Block = std::array<float, frames * 2>;

@@ -7,11 +7,25 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <semaphore>
+#include <thread>
+#include <vector>
+
+namespace dsp::test {
+extern void (*beforeWavWrite)(std::ostream &);
+extern void (*beforeWavFlush)(std::ostream &);
+} // namespace dsp::test
 
 namespace {
 using Streams = oboe::AudioStreamBuilder;
+std::binary_semaphore writeEntered(0);
+std::binary_semaphore resumeWrite(0);
+
+void failIo(std::ostream &stream) { stream.setstate(std::ios::badbit); }
 
 class AudioEngineRecording : public testing::Test {
   protected:
@@ -23,13 +37,37 @@ class AudioEngineRecording : public testing::Test {
 
     void TearDown() override {
         engine.reset();
+        dsp::test::beforeWavWrite = nullptr;
+        dsp::test::beforeWavFlush = nullptr;
         Streams::input.reset();
         Streams::output.reset();
     }
 
     bool record(std::int64_t requestedFrame) {
-        return engine->startRecording((directory.path() / "take.wav").string(),
-                                      dsp::InputSource::MonoIn1, 1, 0, false, 1, requestedFrame);
+        return recordAt(directory.path() / "take.wav", requestedFrame);
+    }
+
+    bool recordAt(const std::filesystem::path &path, std::int64_t requestedFrame = 0) {
+        return engine->startRecording(path.string(), dsp::InputSource::MonoIn1, 1, 0, false, 1,
+                                      requestedFrame);
+    }
+
+    void capture(int frames) {
+        std::vector<float> input(static_cast<std::size_t>(frames) * 2);
+        for (int i = 0; i < frames; ++i) {
+            input[2 * i] = 0.25F;
+            input[2 * i + 1] = -0.5F;
+        }
+        Streams::input->process(input.data(), frames);
+    }
+
+    void expectFailure(const char *reason, std::int64_t accepted, std::int64_t written,
+                       std::int64_t lost = 0) {
+        EXPECT_NE(engine->recordingError().find(reason), std::string::npos);
+        EXPECT_EQ(engine->acceptedCaptureFrames(), accepted);
+        EXPECT_EQ(engine->recordedFrames(), written);
+        EXPECT_EQ(engine->lostCaptureFrames(), lost);
+        EXPECT_FALSE(std::filesystem::exists(directory.path() / "take.wav"));
     }
 
     std::string makeClip(std::uint32_t rate) {
@@ -67,6 +105,128 @@ TEST_F(AudioEngineRecording, RunningRecordDoesNotReplayStale1584Frames) {
     EXPECT_EQ(engine->playheadFrames(), 3168);
     engine->stopRecording();
     EXPECT_TRUE(engine->isTransportActive());
+}
+
+TEST_F(AudioEngineRecording, DisconnectRejectsTakeWithCapturedAudio) {
+    ASSERT_TRUE(record(0));
+    capture(64);
+    // Wait for one written block, so disconnect is tested with a partial WAV.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (engine->recordedFrames() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_EQ(engine->recordedFrames(), 64);
+    engine->onErrorBeforeClose(Streams::input.get(), oboe::Result::ErrorDisconnected);
+    engine->stopRecording();
+    expectFailure("disconnected", 64, 64);
+}
+
+TEST_F(AudioEngineRecording, DisconnectBeforeCaptureKeepsFirstErrorAndAllowsNextTake) {
+    dsp::test::beforeWavFlush = failIo;
+    ASSERT_TRUE(record(0));
+    const auto retiredInput = Streams::input;
+    engine->onErrorBeforeClose(retiredInput.get(), oboe::Result::ErrorDisconnected);
+    engine->stopRecording();
+    expectFailure("disconnected", 0, 0);
+    dsp::test::beforeWavFlush = nullptr;
+    ASSERT_TRUE(record(0));
+    engine->onErrorBeforeClose(retiredInput.get(), oboe::Result::ErrorDisconnected);
+    capture(64);
+    engine->stopRecording();
+    EXPECT_TRUE(engine->recordingError().empty());
+    EXPECT_EQ(engine->recordedFrames(), 64);
+}
+
+TEST_F(AudioEngineRecording, ShortCaptureWriteRejectsTakeAndCountsLostFrames) {
+    dsp::test::beforeWavWrite = [](std::ostream &) {
+        writeEntered.release();
+        resumeWrite.acquire();
+    };
+    ASSERT_TRUE(record(0));
+    capture(64);
+    if (!writeEntered.try_acquire_for(std::chrono::seconds(2))) {
+        resumeWrite.release();
+        FAIL() << "Writer did not consume the first block";
+    }
+    constexpr int capacity = 1 << 20;
+    capture(capacity + 16);
+    resumeWrite.release();
+    engine->stopRecording();
+    expectFailure("overflow", capacity + 64, 64, 16);
+}
+
+TEST_F(AudioEngineRecording, WriteFailureRejectsTake) {
+    dsp::test::beforeWavWrite = failIo;
+    ASSERT_TRUE(record(0));
+    capture(4096);
+    engine->stopRecording();
+    expectFailure("could not write", 4096, 0);
+}
+
+TEST_F(AudioEngineRecording, CloseFailureRejectsTake) {
+    dsp::test::beforeWavFlush = failIo;
+    ASSERT_TRUE(record(0));
+    capture(64);
+    engine->stopRecording();
+    expectFailure("finalize WAV", 64, 64);
+}
+
+TEST_F(AudioEngineRecording, OpenFailureDoesNotTouchExistingWav) {
+    const auto existing = makeClip(48000);
+    const auto size = std::filesystem::file_size(existing);
+    EXPECT_FALSE(recordAt(existing));
+    EXPECT_NE(engine->recordingError().find("open a new WAV"), std::string::npos);
+    EXPECT_EQ(std::filesystem::file_size(existing), size);
+    EXPECT_FALSE(recordAt(directory.path() / "missing" / "take.wav"));
+    EXPECT_NE(engine->recordingError().find("open a new WAV"), std::string::npos);
+}
+
+TEST_F(AudioEngineRecording, CleanupFailureIsReportedAndDoesNotAcceptTake) {
+    const auto path = directory.path() / "take.wav";
+    auto ownedWav = path;
+    ownedWav += ".original";
+    ASSERT_TRUE(record(0));
+    // Simulate a directory entry that can no longer be removed by the engine.
+    std::filesystem::rename(path, ownedWav);
+    std::filesystem::create_directory(path);
+    std::ofstream(path / "keep") << "unrelated";
+    engine->stopRecording();
+    EXPECT_NE(engine->recordingError().find("no audio"), std::string::npos);
+    EXPECT_NE(engine->recordingError().find("could not remove failed WAV"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::exists(path / "keep"));
+}
+
+TEST_F(AudioEngineRecording, StopDrainsOnlyInputToProjectRatePcm24) {
+    ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 0, 0, 3168));
+    engine->setMetronomeEnabled(true);
+    ASSERT_TRUE(engine->startTransport());
+    ASSERT_TRUE(record(0));
+    std::array<float, 128> output{};
+    Streams::output->process(output.data(), 64);
+    EXPECT_NE(output.front(), 0);
+    capture(65);
+    engine->stopRecording();
+    EXPECT_TRUE(engine->recordingError().empty());
+    EXPECT_EQ(engine->acceptedCaptureFrames(), 65);
+    EXPECT_EQ(engine->recordedFrames(), 65);
+    EXPECT_EQ(engine->lostCaptureFrames(), 0);
+    const auto path = directory.path() / "take.wav";
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(path));
+    EXPECT_EQ(reader.sampleRate(), 48000U);
+    EXPECT_EQ(reader.totalFrames(), 65U);
+    EXPECT_EQ(reader.channels(), 1U);
+    EXPECT_EQ(reader.format(), dsp::WavFormat::Pcm24);
+    EXPECT_EQ(std::filesystem::file_size(path), 240U);
+    std::array<float, 65> pcm{};
+    ASSERT_EQ(reader.readFrames(pcm.data(), pcm.size()), pcm.size());
+    for (const float sample : pcm)
+        EXPECT_FLOAT_EQ(sample, 0.25F);
+}
+
+TEST_F(AudioEngineRecording, EmptyTakeIsRejected) {
+    ASSERT_TRUE(record(0));
+    engine->stopRecording();
+    expectFailure("no audio", 0, 0);
 }
 
 TEST_F(AudioEngineRecording, IncompatibleLiveClipPreservesExistingClip) {
@@ -136,7 +296,7 @@ TEST_F(AudioEngineRecording, PlacesFirstCapturedFrameAndFreezesPlacementAtStop) 
     EXPECT_EQ(engine->recordingClipStartFrame(), 2048);
     EXPECT_EQ(engine->recordedFrames(), 64);
 
-    ASSERT_TRUE(record(0));
+    ASSERT_TRUE(recordAt(directory.path() / "second.wav"));
     Streams::output->process(block.data(), 128);
     Streams::input->process(block.data(), 64);
     EXPECT_DOUBLE_EQ(engine->estimatedLatencyMs(), 1.0);

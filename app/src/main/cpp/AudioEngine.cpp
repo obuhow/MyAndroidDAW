@@ -4,12 +4,16 @@
 #include <oboe/AudioStreamBuilder.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <limits>
+#include <system_error>
+#include <unistd.h>
 #include <utility>
 
 #include <android/log.h>
@@ -240,12 +244,15 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     channelDifference_.store(0.0F, std::memory_order_relaxed);
     duplicatedChannelBlocks_.store(0, std::memory_order_relaxed);
     recordingError_.clear();
+    recordingCleanupError_.clear();
     inputStreamDiagnostics_ = "Input stream not opened";
     recordingSource_ = source;
     allowDuplicatedCapture_ = allowDuplicatedCapture;
     recordingChannels_ = channelsFor(source);
     recordingFailure_.store(RecordingFailure::None, std::memory_order_relaxed);
     captureOverrunCount_.store(0, std::memory_order_relaxed);
+    acceptedCaptureFrames_.store(0, std::memory_order_relaxed);
+    lostCaptureFrames_.store(0, std::memory_order_relaxed);
     recordedFrames_.store(0, std::memory_order_relaxed);
     inputStreamError_.store(false, std::memory_order_relaxed);
     recordingTrackIndex_.store(trackIndex, std::memory_order_relaxed);
@@ -346,18 +353,30 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     }
     // Mark the target track as recording before the output stream starts: its previous
     // clip must not be audible while the new take is being captured.
+    captureStream_.store(inputStream_.get(), std::memory_order_release);
     recordingActive_.store(true, std::memory_order_release);
+    captureFinished_.store(false, std::memory_order_relaxed);
     workerMode_ = WorkerMode::Recording;
     workerThread_ = std::thread([this, filePath, sampleRate, channels]() {
         dsp::WavWriter writer;
-        const bool opened = writer.open(filePath, sampleRate, channels, dsp::WavFormat::Pcm24);
+        // Claim the name before opening with WavWriter (which truncates). Only
+        // this take's newly created file may be removed on failure.
+        const int fd = ::open(filePath.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        bool opened = false;
+        if (fd >= 0) {
+            ownedRecordingPath_ = filePath;
+            opened = ::close(fd) == 0 &&
+                     writer.open(filePath, sampleRate, channels, dsp::WavFormat::Pcm24);
+        }
+        if (!opened)
+            failRecording(RecordingFailure::Open);
         publishWorkerResult(opened);
         if (!opened) {
             return;
         }
 
         std::array<float, kWorkerChunkFrames * 2> buffer{};
-        while ((recordingActive_.load(std::memory_order_acquire) ||
+        while ((!captureFinished_.load(std::memory_order_acquire) ||
                 captureBuffer_.availableToRead() > 0) &&
                recordingFailure_.load(std::memory_order_acquire) == RecordingFailure::None) {
             const std::size_t sampleCount = captureBuffer_.read(buffer.data(), buffer.size());
@@ -366,24 +385,21 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
                 continue;
             }
             const std::size_t frameCount = sampleCount / channels;
-            if (frameCount == 0 || !writer.writeFrames(buffer.data(), frameCount)) {
-                recordingActive_.store(false, std::memory_order_release);
+            if (sampleCount % channels != 0 || !writer.writeFrames(buffer.data(), frameCount)) {
+                failRecording(RecordingFailure::Write);
                 break;
             }
             recordedFrames_.fetch_add(static_cast<std::int64_t>(frameCount),
                                       std::memory_order_relaxed);
         }
-        static_cast<void>(writer.close());
-        if (recordingFailure_.load(std::memory_order_acquire) != RecordingFailure::None) {
-            // A failed capture must not leave a playable take behind: the WAV would
-            // contain the wrong input even though the UI reports an error.
-            static_cast<void>(std::remove(filePath.c_str()));
-        }
+        if (!writer.close())
+            failRecording(RecordingFailure::Close);
     });
     if (!waitForWorkerResult()) {
         recordingActive_.store(false, std::memory_order_release);
         if (workerThread_.joinable())
             workerThread_.join();
+        finishRecordingFile();
         workerMode_ = WorkerMode::None;
         closeInputStream();
         if (recordingOwnsOutput_) {
@@ -398,7 +414,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     }
     if ((recordingOwnsOutput_ && !startPreparedOutputLocked()) ||
         inputStream_->requestStart() != oboe::Result::OK) {
-        recordingActive_.store(false, std::memory_order_release);
+        failRecording(RecordingFailure::Start);
         stopRecordingLocked();
         if (!transportRunning) {
             playheadFrames_.store(stoppedPosition, std::memory_order_relaxed);
@@ -416,12 +432,13 @@ void AudioEngine::stopRecordingLocked() {
     finishedClipStartFrame_ = recordingClipStartFrameLocked();
     recordingActive_.store(false, std::memory_order_release);
     closeInputStream();
-    if (workerMode_ == WorkerMode::Recording) {
-        if (workerThread_.joinable())
-            workerThread_.join();
-        workerMode_ = WorkerMode::None;
-        captureBuffer_.reset();
-    }
+    // No producer can still be inside a callback after closing the input.
+    captureFinished_.store(true, std::memory_order_release);
+    if (workerThread_.joinable())
+        workerThread_.join();
+    finishRecordingFile();
+    workerMode_ = WorkerMode::None;
+    captureBuffer_.reset();
     if (recordingOwnsOutput_) {
         isPlaying_.store(false, std::memory_order_release);
         closeOutputStream();
@@ -434,6 +451,26 @@ void AudioEngine::stopRecordingLocked() {
     duplicatedChannelBlocks_.store(0, std::memory_order_relaxed);
     for (auto &peak : trackPeak_) {
         peak.store(0.0F, std::memory_order_relaxed);
+    }
+}
+
+void AudioEngine::failRecording(RecordingFailure failure) noexcept {
+    auto expected = RecordingFailure::None;
+    recordingFailure_.compare_exchange_strong(expected, failure, std::memory_order_acq_rel);
+    recordingActive_.store(false, std::memory_order_release);
+}
+
+void AudioEngine::finishRecordingFile() {
+    if (recordedFrames() != acceptedCaptureFrames())
+        failRecording(RecordingFailure::Incomplete);
+    if (recordedFrames() == 0)
+        failRecording(RecordingFailure::Empty);
+    const auto path = std::exchange(ownedRecordingPath_, {});
+    if (!path.empty() &&
+        recordingFailure_.load(std::memory_order_acquire) != RecordingFailure::None &&
+        ::unlink(path.c_str()) != 0 && errno != ENOENT) {
+        const std::error_code error(errno, std::generic_category());
+        recordingCleanupError_ = "; could not remove failed WAV: " + error.message();
     }
 }
 
@@ -794,7 +831,8 @@ bool AudioEngine::addTrackClipLocked(std::int32_t trackIndex, std::int64_t clipI
     // The WAV is decoded here, on the control thread - never inside the audio callback.
     auto payload = loadClipPayloadLocked(wavPath);
     if (!payload) {
-        recordingError_ = "Clip must contain readable PCM at the 48000 Hz project rate";
+        if (workerMode_ != WorkerMode::Recording)
+            recordingError_ = "Clip must contain readable PCM at the 48000 Hz project rate";
         return false;
     }
     publishClipSlotLocked(slots[freeIndex], payload, startFrame, trimStartFrames, lengthFrames);
@@ -1253,8 +1291,17 @@ oboe::Result AudioEngine::openOutputStream(std::int32_t sampleRate,
 
 void AudioEngine::closeInputStream() noexcept {
     if (inputStream_) {
-        static_cast<void>(inputStream_->requestStop());
-        static_cast<void>(inputStream_->close());
+        const auto stop = inputStream_->requestStop();
+        const auto close = inputStream_->close();
+        captureStream_.store(nullptr);
+        // Oboe delivers errors on a separate thread. Finish any publication that
+        // already recognized this input before reusing the take's atomics.
+        while (captureErrorReaders_.load() != 0)
+            std::this_thread::yield();
+        if (workerMode_ == WorkerMode::Recording &&
+            (stop == oboe::Result::ErrorDisconnected || close != oboe::Result::OK)) {
+            failRecording(RecordingFailure::InputStream);
+        }
         inputStream_.reset();
         invalidateAlignment();
     }
@@ -1280,9 +1327,16 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     }
 
     if (stream->getDirection() == oboe::Direction::Input) {
+        if (stream != captureStream_.load(std::memory_order_acquire)) {
+            return oboe::DataCallbackResult::Continue;
+        }
         const auto blockFrame = inputCallbackFrames_.advance(numFrames);
-        if (!recordingActive_.load(std::memory_order_acquire) ||
-            stream->getFormat() != oboe::AudioFormat::Float || stream->getChannelCount() != 2) {
+        if (!recordingActive_.load(std::memory_order_acquire)) {
+            return oboe::DataCallbackResult::Continue;
+        }
+        if (stream->getFormat() != oboe::AudioFormat::Float || stream->getChannelCount() != 2) {
+            lostCaptureFrames_.fetch_add(numFrames, std::memory_order_relaxed);
+            failRecording(RecordingFailure::InputStream);
             return oboe::DataCallbackResult::Continue;
         }
 
@@ -1311,6 +1365,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             }
             const auto generation = clockGeneration_.load(std::memory_order_acquire);
             const std::size_t written = captureBuffer_.write(callbackScratch_.data(), sampleCount);
+            acceptedCaptureFrames_.fetch_add(
+                static_cast<std::int64_t>(written / recordingChannels_), std::memory_order_relaxed);
             if (written >= recordingChannels_ &&
                 firstCaptureFrame_.load(std::memory_order_relaxed) < 0) {
                 firstCaptureProjectFrame_.store(recordingFromStop_ ? recordStartFrame_
@@ -1322,6 +1378,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             }
             if (written < sampleCount) {
                 captureOverrunCount_.fetch_add(1, std::memory_order_relaxed);
+                lostCaptureFrames_.fetch_add(
+                    static_cast<std::int64_t>(totalFrames - offset - written / recordingChannels_),
+                    std::memory_order_relaxed);
+                failRecording(RecordingFailure::CaptureOverflow);
+                break;
             }
             offset += frameCount;
         }
@@ -1335,10 +1396,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                     duplicatedChannelBlocks_.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (duplicatedBlocks >= kDuplicatedBlocksToFail && !allowDuplicatedCapture_) {
                     // Fail closed: a duplicated USB capture cannot be separated in DSP.
-                    // Stop the callback and let the writer discard the invalid take.
-                    recordingFailure_.store(RecordingFailure::ChannelDuplication,
-                                            std::memory_order_release);
-                    recordingActive_.store(false, std::memory_order_release);
+                    failRecording(RecordingFailure::ChannelDuplication);
                 }
             }
         } else {
@@ -1769,20 +1827,29 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     return oboe::DataCallbackResult::Continue;
 }
 
+void AudioEngine::onErrorBeforeClose(oboe::AudioStream *stream, oboe::Result error) {
+    static_cast<void>(error);
+    if (stream == nullptr || stream->getDirection() != oboe::Direction::Input)
+        return;
+    captureErrorReaders_.fetch_add(1);
+    if (stream == captureStream_.load()) {
+        inputStreamError_.store(true, std::memory_order_release);
+        failRecording(RecordingFailure::InputStream);
+    }
+    captureErrorReaders_.fetch_sub(1);
+}
+
 void AudioEngine::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error) {
     static_cast<void>(error);
     if (stream == nullptr)
         return;
     invalidateAlignment();
-    if (stream->getDirection() == oboe::Direction::Input) {
-        inputStreamError_.store(true, std::memory_order_release);
-        recordingActive_.store(false, std::memory_order_release);
-    } else {
+    if (stream->getDirection() == oboe::Direction::Output) {
         outputStreamError_.store(true, std::memory_order_release);
         playbackActive_.store(false, std::memory_order_release);
         isPlaying_.store(false, std::memory_order_release);
+        workerCondition_.notify_all();
     }
-    workerCondition_.notify_all();
 }
 
 float AudioEngine::rawInputPeakLeft() const noexcept {
@@ -1818,11 +1885,39 @@ std::string AudioEngine::inputStreamDiagnostics() const {
 
 std::string AudioEngine::recordingError() const {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    if (recordingFailure_.load(std::memory_order_acquire) == RecordingFailure::ChannelDuplication) {
-        return "Recording blocked: Android HAL delivers identical L/R samples, so Mono In 1/2 "
-               "cannot be isolated. The invalid take was discarded.";
+    const char *reason = "";
+    switch (recordingFailure_.load(std::memory_order_acquire)) {
+    case RecordingFailure::None:
+        break;
+    case RecordingFailure::ChannelDuplication:
+        reason = "Recording blocked: Android HAL delivers identical L/R samples";
+        break;
+    case RecordingFailure::CaptureOverflow:
+        reason = "Recording failed: capture buffer overflow lost audio frames";
+        break;
+    case RecordingFailure::InputStream:
+        reason = "Recording failed: input disconnected or encountered a stream error";
+        break;
+    case RecordingFailure::Start:
+        reason = "Recording failed: could not start audio stream";
+        break;
+    case RecordingFailure::Open:
+        reason = "Recording failed: could not open a new WAV";
+        break;
+    case RecordingFailure::Write:
+        reason = "Recording failed: could not write WAV audio";
+        break;
+    case RecordingFailure::Close:
+        reason = "Recording failed: could not finalize WAV";
+        break;
+    case RecordingFailure::Empty:
+        reason = "Recording failed: no audio was captured";
+        break;
+    case RecordingFailure::Incomplete:
+        reason = "Recording failed: not all captured frames were written";
+        break;
     }
-    return recordingError_;
+    return *reason == '\0' ? recordingError_ : reason + recordingCleanupError_;
 }
 
 std::uint64_t AudioEngine::captureOverrunCount() const noexcept {

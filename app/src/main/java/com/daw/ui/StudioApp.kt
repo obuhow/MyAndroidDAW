@@ -73,6 +73,7 @@ import com.daw.ui.studio.ClipTrackMoveStatus
 import com.daw.ui.studio.ClipUi
 import com.daw.ui.studio.EQ_CURVE_FREQS_HZ
 import com.daw.ui.studio.MAX_CLIPS_PER_TRACK
+import com.daw.ui.studio.ClipOperations
 import com.daw.ui.studio.evaluateClipTrackMove
 import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
@@ -98,6 +99,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Autosave request of the studio shell. */
@@ -164,6 +167,8 @@ fun StudioApp() {
         mutableStateOf(listOf(TrackUi(id = 1, name = "Track 1", armed = true)))
     }
     var clips by remember { mutableStateOf(emptyList<ClipUi>()) }
+    val clipOperations = remember { ClipOperations() }
+    val clipCommitMutex = remember { Mutex() }
     // Bumped after every history change, so the Undo / Redo buttons follow the stack.
     var historyState by remember { mutableIntStateOf(0) }
     val canUndo = remember(historyState) { undoRedo.canUndo }
@@ -217,8 +222,6 @@ fun StudioApp() {
             }
         }
     }
-
-    val nextClipId = (clips.maxOfOrNull { it.id } ?: 0) + 1
 
     var hasPermission by remember {
         mutableStateOf(
@@ -330,6 +333,48 @@ fun StudioApp() {
         )
     }
 
+    suspend fun replaceClipProject(restored: List<ClipUi>) {
+        clipOperations.replaceProject(restored)
+        clips = restored
+        val previous = session.pendingTake?.identity ?: return
+        session.stopRecording(previous)
+    }
+
+    suspend fun commitNewClip(identity: ClipOperations.Reservation, clip: ClipUi): Boolean =
+        clipCommitMutex.withLock {
+            fun canCommit() = tracks.any { it.id == clip.trackId } &&
+                clipOperations.canCommit(identity, clip.trackId, clips)
+
+            if (!canCommit()) return@withLock false
+            val loaded = session.appendClip(clip) { clipOperations.isCurrent(identity) }
+            if (!loaded) return@withLock false
+            val updated = if (canCommit()) {
+                clipOperations.commit(identity, clip, clips, ::pushUndoStep)
+            } else null
+            if (updated == null) {
+                session.removeUncommittedClip(clip) { clipOperations.isCurrent(identity) }
+                return@withLock false
+            }
+            clips = updated
+            selectedClipId = clip.id
+            persistProject()
+            true
+        }
+
+    suspend fun discardUncommittedWav(
+        identity: ClipOperations.Reservation,
+        path: String,
+        reason: String,
+    ) {
+        val current = clipOperations.isCurrent(identity)
+        if (!clipOperations.discard(identity)) return
+        val removed = withContext(Dispatchers.IO) {
+            runCatching { java.nio.file.Files.deleteIfExists(File(path).toPath()) }.isSuccess
+        }
+        if (!removed) session.updateStatus("$reason; could not remove unused WAV: ${File(path).name}")
+        else if (current) session.updateStatus(reason)
+    }
+
     /**
      * Spec 014: analyses the vocal clip and stores the measured formants.
      *
@@ -365,13 +410,14 @@ fun StudioApp() {
 
     // --- Spec 013.1: WAV import through SAF ----------------------------------------------
 
-    var importInProgress by remember { mutableStateOf(false) }
     val importWavLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        importInProgress = true
+        val identity = clipOperations.reserve() ?: return@rememberLauncherForActivityResult
+        val startFrame = session.snapshot.playheadFrames.coerceAtLeast(0L)
         scope.launch {
+            if (!clipOperations.isCurrent(identity)) return@launch
             // Target track: the armed one, otherwise the first track (the same rule
             // as recording). A full lane refuses the import before any file work.
             val target = tracks.firstOrNull { it.armed }
@@ -384,28 +430,23 @@ fun StudioApp() {
                 session.updateStatus(
                     "Дорожка ${target.id} заполнена: $MAX_CLIPS_PER_TRACK клипов",
                 )
-                importInProgress = false
                 return@launch
             }
-            val imported = session.importWav(uri, target.id, snapshot.playheadFrames)
-            importInProgress = false
+            val imported = session.importWav(uri, target.id, startFrame)
             if (imported != null) {
-                pushUndoStep()
                 val clip = ClipUi(
-                    id = nextClipId,
+                    id = identity.id,
                     trackId = target.id,
                     name = File(imported.dstPath).nameWithoutExtension,
-                    startFrame = snapshot.playheadFrames.coerceAtLeast(0L),
+                    startFrame = startFrame,
                     lengthFrames = imported.frames,
                     totalFrames = imported.frames,
                     waveformPeaks = imported.waveformPeaks,
                     wavPath = imported.dstPath,
                 )
-                val updated = clips + clip
-                clips = updated
-                selectedClipId = clip.id
-                session.syncTrackClips(target.id, updated.filter { it.trackId == target.id })
-                persistProject()
+                if (!commitNewClip(identity, clip)) {
+                    discardUncommittedWav(identity, imported.dstPath, "Import could not be added to the current track")
+                }
             }
         }
     }
@@ -414,6 +455,7 @@ fun StudioApp() {
     fun applySnapshot(state: ProjectSnapshot): Boolean {
         if (!restoreStylePreset(state.stylePresetName, state.styleIntensity)) return false
         tracks = state.tracks
+        clipOperations.observe(state.clips)
         clips = state.clips
         session.updateBpm(state.bpm)
         session.updateTimeSignature(
@@ -428,7 +470,9 @@ fun StudioApp() {
         session.updateMasterReverb(state.masterReverb)
         // ... and the measured vocal analysis.
         voiceAnalysis = state.voiceAnalysis
-        scope.launch { session.syncTracks(state.tracks, state.clips) }
+        scope.launch {
+            clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
+        }
         return true
     }
 
@@ -462,37 +506,35 @@ fun StudioApp() {
                 return@launch
             }
             if (!session.validateTimelineRates(file.snapshot.clips)) return@launch
-            if (!restoreStylePreset(file.snapshot.stylePresetName, file.snapshot.styleIntensity)) {
-                return@launch
-            }
-            projectId = file.projectId
-            projectName = file.name
-            tracks = file.snapshot.tracks.ifEmpty {
-                listOf(TrackUi(id = 1, name = "Track 1", armed = true))
-            }
-            clips = file.snapshot.clips
-            undoRedo.clear()
-            historyState += 1
-            selectedClipId = null
-            session.updateBpm(file.snapshot.bpm)
-            session.updateTimeSignature(
-                file.snapshot.timeSignature.numerator,
-                file.snapshot.timeSignature.denominator,
-            )
-            session.updateMasterGainDb(file.snapshot.masterGainDb)
-            // Spec 008: restore the saved FX state (limiter immediately, every track EQ
-            // through syncTracks below).
-            session.updateMasterLimiter(file.snapshot.masterLimiter)
-            // Spec 009: restore the saved master reverb as well.
-            session.updateMasterReverb(file.snapshot.masterReverb)
-            // Spec 014: restore the measured vocal analysis.
-            voiceAnalysis = file.snapshot.voiceAnalysis
-            // The waveform envelopes are recalculated on the IO dispatcher.
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
             }
-            clips = clips.map { clip -> clip.copy(waveformPeaks = peaks[clip.id].orEmpty()) }
-            session.syncTracks(tracks, clips, replaceProject = true)
+            clipCommitMutex.withLock {
+                if (!restoreStylePreset(file.snapshot.stylePresetName, file.snapshot.styleIntensity)) {
+                    return@launch
+                }
+                projectId = file.projectId
+                projectName = file.name
+                tracks = file.snapshot.tracks.ifEmpty {
+                    listOf(TrackUi(id = 1, name = "Track 1", armed = true))
+                }
+                replaceClipProject(file.snapshot.clips.map { clip ->
+                    clip.copy(waveformPeaks = peaks[clip.id].orEmpty())
+                })
+                undoRedo.clear()
+                historyState += 1
+                selectedClipId = null
+                session.updateBpm(file.snapshot.bpm)
+                session.updateTimeSignature(
+                    file.snapshot.timeSignature.numerator,
+                    file.snapshot.timeSignature.denominator,
+                )
+                session.updateMasterGainDb(file.snapshot.masterGainDb)
+                session.updateMasterLimiter(file.snapshot.masterLimiter)
+                session.updateMasterReverb(file.snapshot.masterReverb)
+                voiceAnalysis = file.snapshot.voiceAnalysis
+                session.syncTracks(tracks, clips, replaceProject = true)
+            }
             projectStore.setLastProjectId(projectId)
             session.updateStatus("Project opened: ${file.name}")
             projectsDialogOpen = false
@@ -518,64 +560,27 @@ fun StudioApp() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Keep the live waveform on the armed track while recording, finalize the clip with
-    // the exact WAV envelope when the take stops, and drop the clip of a failed take.
-    // The update addresses the live clip by its wavPath: the other clips of the track
-    // (earlier takes) are never touched.
-    LaunchedEffect(
-        snapshot.recordingActive,
-        snapshot.recordedFrames,
-        session.pendingTake,
-        session.activeTake,
-        session.failedTake,
-        session.liveRecordingPeaks,
-        session.takeWaveformPeaks,
-    ) {
-        session.failedTake?.let { failed ->
-            // A failed take drops only its own clip; the other clips of the track stay.
-            clips = clips.filterNot { it.wavPath == failed.wavPath }
-            return@LaunchedEffect
-        }
-        val take = session.activeTake
-            ?: (if (snapshot.recordingActive) session.pendingTake else null)
-            ?: return@LaunchedEffect
-        val peaks = session.takeWaveformPeaks.ifEmpty { session.liveRecordingPeaks }
-        val length = when {
-            snapshot.recordingActive -> snapshot.recordedFrames.coerceAtLeast(1L)
-            take.lengthFrames > 0L -> take.lengthFrames
-            else -> 1L
-        }
-        // The live clip is addressed by its wavPath: the update touches only the clip
-        // of the running take, the other clips of the track keep their geometry and
-        // waves.
-        val existing = clips.firstOrNull { it.wavPath == take.wavPath }
-        clips = if (existing == null) {
-            // A new take is appended to the track: the previously recorded clips of the
-            // same track are preserved (multi-take overdub on one lane).
-            clips + ClipUi(
-                id = nextClipId,
-                trackId = take.trackId,
-                name = "Take · Track ${take.trackId}",
-                startFrame = take.startFrame,
-                lengthFrames = length,
-                totalFrames = length,
-                waveformPeaks = peaks,
-                wavPath = take.wavPath,
-            )
+    val completion = session.recordingCompletion.value
+    val preview = session.recordingCompletion.preview(
+        session.pendingTake, session.liveRecordingFrames, session.liveRecordingPeaks, clipOperations,
+    )
+    LaunchedEffect(completion) {
+        val result = completion ?: return@LaunchedEffect
+        val take = result.take
+        if (result.error.isNotEmpty()) {
+            val current = clipOperations.isCurrent(take.identity)
+            if (clipOperations.discard(take.identity) && current) session.updateStatus(result.error)
         } else {
-            clips.map { clip ->
-                if (clip.wavPath == take.wavPath) {
-                    clip.copy(
-                        startFrame = if (snapshot.recordingActive) take.startFrame else clip.startFrame,
-                        lengthFrames = length,
-                        totalFrames = length,
-                        waveformPeaks = peaks.ifEmpty { clip.waveformPeaks },
-                    )
-                } else {
-                    clip
-                }
+            val clip = take.clip(take.lengthFrames, emptyList())
+            val peaks = if (clipOperations.isCurrent(take.identity)) session.loadClipPeaks(clip)
+                else emptyList()
+            if (commitNewClip(take.identity, clip.copy(waveformPeaks = peaks))) {
+                session.updateStatus("Recording saved on Track ${take.trackId}: ${File(take.wavPath).name}")
+            } else {
+                discardUncommittedWav(take.identity, take.wavPath, "Recording could not be added to the current track")
             }
         }
+        session.recordingCompletion.acknowledge(result)
     }
 
     fun updateTrack(trackId: Int, transform: (TrackUi) -> TrackUi) {
@@ -701,14 +706,14 @@ fun StudioApp() {
             trimStartFrames = trimStartFrames.coerceAtLeast(0L),
             lengthFrames = lengthFrames,
         )
-        val sourceTrackClips = clips.filter { it.trackId == clip.trackId && it.id != clipId }
-        val targetTrackClips = clips.filter { it.trackId == targetTrackId } + moved
         clips = clips.map { if (it.id == clipId) moved else it }
         selectedClipId = clipId
         // D7: both affected lanes resync with the engine outside the audio callback.
         scope.launch {
-            session.syncTrackClips(clip.trackId, sourceTrackClips)
-            session.syncTrackClips(targetTrackId, targetTrackClips)
+            clipCommitMutex.withLock {
+                session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+                session.syncTrackClips(targetTrackId, clips.filter { it.trackId == targetTrackId })
+            }
         }
         persistProject()
         session.updateStatus("Клип перенесён на дорожку $targetTrackId")
@@ -726,24 +731,32 @@ fun StudioApp() {
             session.updateStatus("Split needs the playhead inside the selected clip")
             return
         }
-        pushUndoStep()
+        val identity = clipOperations.reserve() ?: return
+        if (!clipOperations.canCommit(identity, clip.trackId, clips)) {
+            session.updateStatus("Track ${clip.trackId} is full")
+            return
+        }
         val leftFrames = playhead - clip.startFrame
         val rightFrames = clip.lengthFrames - leftFrames
         val left = clip.copy(lengthFrames = leftFrames)
         val right = clip.copy(
-            id = nextClipId,
+            id = identity.id,
             startFrame = playhead,
             lengthFrames = rightFrames,
             trimStartFrames = clip.trimStartFrames + leftFrames,
         )
         val index = clips.indexOfFirst { it.id == clip.id }
-        val updated = clips.toMutableList()
-        updated[index] = left
-        updated.add(index + 1, right)
-        clips = updated
+        val updated = clipOperations.commit(identity, right, clips, ::pushUndoStep) ?: return
+        clips = updated.toMutableList().apply {
+            removeAt(lastIndex)
+            set(index, left)
+            add(index + 1, right)
+        }
         selectedClipId = right.id
         scope.launch {
-            session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+            clipCommitMutex.withLock {
+                session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+            }
         }
         persistProject()
         session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
@@ -760,7 +773,9 @@ fun StudioApp() {
         clips = clips.filterNot { it.id == clip.id }
         selectedClipId = null
         scope.launch {
-            session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+            clipCommitMutex.withLock {
+                session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+            }
         }
         persistProject()
         session.updateStatus("Clip deleted")
@@ -807,7 +822,8 @@ fun StudioApp() {
                 onRewind = { scope.launch { session.rewindTransport() } },
                 onPlay = {
                     scope.launch {
-                        if (!session.syncTracks(tracks, clips)) return@launch
+                        val synced = clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
+                        if (!synced) return@launch
                         if (snapshot.transportActive) session.stopTransport()
                         session.startTransport()
                     }
@@ -815,39 +831,11 @@ fun StudioApp() {
                 onStop = { scope.launch { session.stopTransport() } },
                 onRecord = {
                     scope.launch {
-                        if (snapshot.recordingActive) {
-                            val finished = session.stopRecording()
-                            if (finished != null) {
-                                val clip = clips.firstOrNull {
-                                    it.wavPath == finished.wavPath
-                                }?.copy(
-                                    startFrame = finished.startFrame,
-                                    lengthFrames = finished.lengthFrames,
-                                    totalFrames = finished.lengthFrames,
-                                    waveformPeaks = session.takeWaveformPeaks,
-                                ) ?: ClipUi(
-                                    id = nextClipId,
-                                    trackId = finished.trackId,
-                                    name = "Take · Track ${finished.trackId}",
-                                    startFrame = finished.startFrame,
-                                    lengthFrames = finished.lengthFrames,
-                                    totalFrames = finished.lengthFrames,
-                                    waveformPeaks = session.takeWaveformPeaks,
-                                    wavPath = finished.wavPath,
-                                )
-                                // The new take is finalized: the undo step pushed at
-                                // record start already covers the whole take (Undo
-                                // removes exactly this clip, Redo restores it), and the
-                                // save persists every clip with its own wavPath.
-                                clips = clips + clip
-                                session.syncTrackClips(
-                                    finished.trackId,
-                                    clips.filter { it.trackId == finished.trackId },
-                                )
-                                selectedClipId = clip.id
-                                persistProject()
-                            }
+                        val pending = session.pendingTake
+                        if (pending != null) {
+                            session.stopRecording(pending.identity)
                         } else {
+                            if (session.recordingCompletion.value != null) return@launch
                             // Radio Arm: exactly one target. If the user cleared every
                             // arm, fall back to the first track instead of refusing.
                             val target = tracks.firstOrNull { it.armed }
@@ -870,12 +858,14 @@ fun StudioApp() {
                                 return@launch
                             }
                             selectedClipId = null
-                            pushUndoStep()
-                            if (!session.syncTracks(tracks, clips)) return@launch
-                            session.startRecording(
-                                target.id,
-                                target.input.toInputSource(),
-                            )
+                            val identity = clipOperations.reserve() ?: return@launch
+                            clipCommitMutex.withLock {
+                                if (!clipOperations.isCurrent(identity) || session.pendingTake != null) {
+                                    return@withLock
+                                }
+                                if (!session.syncTracks(tracks, clips)) return@withLock
+                                session.startRecording(target.id, target.input.toInputSource(), identity)
+                            }
                         }
                     }
                 },
@@ -917,7 +907,7 @@ fun StudioApp() {
                 when (selectedTab) {
                     StudioTab.TIMELINE -> TimelineScreen(
                         tracks = trackLevels,
-                        clips = clips,
+                        clips = if (preview == null) clips else clips + preview,
                         selectedClipId = selectedClipId,
                         playheadFrames = snapshot.playheadFrames,
                         bpm = session.bpm,
@@ -1501,30 +1491,37 @@ fun StudioApp() {
             currentProjectId = projectId,
             currentName = projectName,
             onNewProject = {
-                undoRedo.clear()
-                historyState += 1
-                projectId = projectStore.newProjectId()
-                projectName = "Untitled"
-                tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
-                clips = emptyList()
-                selectedClipId = null
-                // Spec 008: a new session starts with a bypass limiter; the default EQ of
-                // the fresh track reaches the engine through syncTracks below.
-                session.updateMasterLimiter(MasterLimiterUi())
-                eqSheetTrackId = null
-                scope.launch { session.syncTracks(tracks, clips, replaceProject = true) }
-                persistProject()
-                refreshProjectList()
-                projectsDialogOpen = false
-                session.updateStatus("New project")
+                scope.launch {
+                    clipCommitMutex.withLock {
+                        undoRedo.clear()
+                        historyState += 1
+                        projectId = projectStore.newProjectId()
+                        projectName = "Untitled"
+                        tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
+                        replaceClipProject(emptyList())
+                        selectedClipId = null
+                        session.updateMasterLimiter(MasterLimiterUi())
+                        eqSheetTrackId = null
+                        session.syncTracks(tracks, clips, replaceProject = true)
+                        persistProject()
+                        refreshProjectList()
+                        projectsDialogOpen = false
+                        session.updateStatus("New project")
+                    }
+                }
             },
             onSaveAs = { name ->
-                projectId = projectStore.newProjectId()
-                projectName = name
-                persistProject()
-                refreshProjectList()
-                projectsDialogOpen = false
-                session.updateStatus("Project saved as \"$name\"")
+                scope.launch {
+                    clipCommitMutex.withLock {
+                        projectId = projectStore.newProjectId()
+                        projectName = name
+                        replaceClipProject(clips)
+                        persistProject()
+                        refreshProjectList()
+                        projectsDialogOpen = false
+                        session.updateStatus("Project saved as \"$name\"")
+                    }
+                }
             },
             onRename = { id, name ->
                 scope.launch(Dispatchers.IO) {
@@ -1539,22 +1536,24 @@ fun StudioApp() {
             onOpen = { id -> openProject(id) },
             onDelete = { id ->
                 scope.launch(Dispatchers.IO) { projectStore.delete(id) }
-                if (id == projectId) {
-                    // The open project is gone: the session continues in a new project,
-                    // otherwise the next autosave would recreate the deleted one.
-                    undoRedo.clear()
-                    historyState += 1
-                    projectId = projectStore.newProjectId()
-                    projectName = "Untitled"
-                    tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
-                    clips = emptyList()
-                    selectedClipId = null
-                    session.updateMasterLimiter(MasterLimiterUi())
-                    session.updateMasterReverb(MasterReverbUi())
-                    scope.launch { session.syncTracks(tracks, clips, replaceProject = true) }
-                    session.updateStatus("Project deleted")
+                scope.launch {
+                    clipCommitMutex.withLock {
+                        if (id == projectId) {
+                            undoRedo.clear()
+                            historyState += 1
+                            projectId = projectStore.newProjectId()
+                            projectName = "Untitled"
+                            tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
+                            replaceClipProject(emptyList())
+                            selectedClipId = null
+                            session.updateMasterLimiter(MasterLimiterUi())
+                            session.updateMasterReverb(MasterReverbUi())
+                            session.syncTracks(tracks, clips, replaceProject = true)
+                            session.updateStatus("Project deleted")
+                        }
+                        refreshProjectList()
+                    }
                 }
-                refreshProjectList()
             },
             onDismiss = { projectsDialogOpen = false },
         )
@@ -1677,7 +1676,7 @@ fun StudioApp() {
                         if (snapshot.transportActive) {
                             session.stopTransport()
                         } else {
-                            session.syncTracks(tracks, clips)
+                            clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
                             session.seekToFrame(startFrame)
                             session.startTransport()
                         }

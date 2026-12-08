@@ -181,16 +181,10 @@ class StudioSession(context: Context) {
     var availableInputs by mutableStateOf(emptyList<AudioDeviceInfo>())
 
     /** Take currently being written by the native capture worker. */
-    var pendingTake by mutableStateOf<RecordingTake?>(null)
+    internal var pendingTake by mutableStateOf<RecordingTake?>(null)
         private set
 
-    /** Last successfully finished take. */
-    var activeTake by mutableStateOf<RecordingTake?>(null)
-        private set
-
-    /** Take whose capture failed or was abandoned; its live clip must be dropped. */
-    var failedTake by mutableStateOf<RecordingTake?>(null)
-        private set
+    internal val recordingCompletion = RecordingCompletionState()
 
     /**
      * Live peak envelope of the take being recorded.
@@ -199,14 +193,7 @@ class StudioSession(context: Context) {
      */
     var liveRecordingPeaks by mutableStateOf(emptyList<Float>())
         private set
-
-    /**
-     * Exact peak envelope of the finished take.
-     *
-     * Calculated from the recorded WAV file on a background dispatcher once the capture
-     * has stopped.
-     */
-    var takeWaveformPeaks by mutableStateOf(emptyList<Float>())
+    var liveRecordingFrames by mutableStateOf(0L)
         private set
 
     private val livePeaks = LivePeakAccumulator()
@@ -254,6 +241,9 @@ class StudioSession(context: Context) {
     /** Polls the engine snapshot (30-60 Hz, outside the audio callback). */
     suspend fun poll() = readyOnIo(Unit) {
         engineCommand { engineHandle ->
+            if (pendingTake != null && !AudioEngineBridge.nativeIsRecordingActive(engineHandle)) {
+                finishRecordingLocked(engineHandle)
+            }
             syncCalibrationRouteLocked(engineHandle)
             val position = AudioEngineBridge.nativeGetBarBeatTick(engineHandle)
             val peaks = AudioEngineBridge.nativeGetMasterPeaks(engineHandle)
@@ -324,6 +314,7 @@ class StudioSession(context: Context) {
                 autoLatencyOffsetFrames = next.autoLatencyOffsetFrames
                 totalLatencyOffsetFrames = next.totalLatencyOffsetFrames
                 if (next.recordingActive) {
+                    liveRecordingFrames = next.recordedFrames
                     // The routed peak is bound to the frame it was captured at.
                     livePeaks.add(next.recordedFrames, next.routedPeak)
                     liveRecordingPeaks = livePeaks.envelope(
@@ -416,6 +407,32 @@ class StudioSession(context: Context) {
                     true
                 } ?: false
             }
+        }
+
+    /** Adds one accepted source without clearing or reloading the existing lane. */
+    internal suspend fun appendClip(clip: ClipUi, isCurrent: () -> Boolean): Boolean =
+        readyOnIo(false) {
+            commandMutex.withLock {
+                engineCommand { handle ->
+                    if (!isCurrent()) return@engineCommand false
+                    AudioEngineBridge.nativeAddTrackClip(
+                        handle, clip.trackId - 1, clip.id.toLong(), clip.wavPath.orEmpty(),
+                        clip.startFrame, clip.trimStartFrames, clip.lengthFrames,
+                    )
+                } ?: false
+            }
+        }
+
+    internal suspend fun removeUncommittedClip(clip: ClipUi, isCurrent: () -> Boolean) =
+        readyOnIo(Unit) {
+            commandMutex.withLock {
+                engineCommand { handle ->
+                    if (isCurrent()) {
+                        AudioEngineBridge.nativeRemoveTrackClip(handle, clip.trackId - 1, clip.id.toLong())
+                    }
+                }
+            }
+            Unit
         }
 
     /**
@@ -554,25 +571,34 @@ class StudioSession(context: Context) {
 
     /** Play: starts the transport with all prepared track clips and the metronome. */
     suspend fun startTransport() = readyOnIo(false) {
-        val (started, error) = engineCommand { engineHandle ->
+        engineCommand { engineHandle ->
+            val hasTakeResult = pendingTake != null || recordingCompletion.value != null
+            if (!AudioEngineBridge.nativeIsTransportActive(engineHandle)) {
+                finishRecordingLocked(engineHandle)
+            }
             val opened = AudioEngineBridge.nativeStartTransport(engineHandle)
-            opened to if (opened) "" else AudioEngineBridge.nativeGetRecordingError(engineHandle)
-        } ?: return@readyOnIo false
-        updateStatus(if (started) {
-            "Transport running: tracks + metronome"
-        } else {
-            error.ifBlank { "Could not open the output stream for playback" }
-        })
-        started
+            if (!hasTakeResult) {
+                updateStatus(if (opened) "Transport running: tracks + metronome" else {
+                    AudioEngineBridge.nativeGetRecordingError(engineHandle)
+                        .ifBlank { "Could not open the output stream for playback" }
+                })
+            }
+            opened
+        } ?: false
     }
 
     suspend fun stopTransport() = readyOnIo(Unit) {
         engineCommand { engineHandle ->
+            val hasTakeResult = pendingTake != null || recordingCompletion.value != null
+            finishRecordingLocked(engineHandle)
             AudioEngineBridge.nativeStopTransport(engineHandle)
             openCalibrationRoute = null
-            lifecycle.publish { autoLatencyAvailable = false }
+            lifecycle.publish {
+                autoLatencyAvailable = false
+                if (!hasTakeResult) status = "Transport stopped"
+            }
         }
-        updateStatus("Transport stopped")
+        Unit
     }
 
     suspend fun rewindTransport() = readyOnIo(Unit) {
@@ -610,29 +636,15 @@ class StudioSession(context: Context) {
      * The native output stream keeps mixing every other loaded clip and the metronome,
      * so this is an overdub rather than a replacement take.
      */
-    suspend fun startRecording(
+    internal suspend fun startRecording(
         trackId: Int,
         source: InputSource,
+        identity: ClipOperations.Reservation,
     ): Boolean = readyOnIo(false) {
         val takePath = uniqueTakePath(trackId)
-        val take = RecordingTake(
-            trackId = trackId,
-            wavPath = takePath,
-            startFrame = 0L,
-            lengthFrames = 0L,
-        )
-        val (started, error) = engineCommand { engineHandle ->
-            if (AudioEngineBridge.nativeIsRecordingActive(engineHandle)) return@engineCommand null
-            if (!lifecycle.publish {
-                    livePeaks.reset()
-                    liveRecordingPeaks = emptyList()
-                    takeWaveformPeaks = emptyList()
-                    activeTake = null
-                    failedTake = null
-                    pendingTake = take
-                    selectedSource = source
-                }
-            ) return@engineCommand null
+        val take = RecordingTake(identity, trackId, takePath)
+        engineCommand { engineHandle ->
+            if (pendingTake != null || recordingCompletion.value != null) return@engineCommand false
             val opened = AudioEngineBridge.nativeStartRecording(
                 engineHandle,
                 takePath,
@@ -643,70 +655,59 @@ class StudioSession(context: Context) {
                 trackId - 1,
                 AudioEngineBridge.nativeGetPlayheadFrames(engineHandle),
             )
-            if (opened) {
-                syncCalibrationRouteLocked(engineHandle)
-                lifecycle.publish {
-                    pendingTake = take.copy(
-                        startFrame = AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle),
-                    )
+            val error = if (opened) "" else AudioEngineBridge.nativeGetRecordingError(engineHandle)
+            val start = if (opened) AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle) else 0L
+            lifecycle.publish {
+                if (opened) {
+                    livePeaks.reset()
+                    liveRecordingPeaks = emptyList()
+                    liveRecordingFrames = 0L
+                    selectedSource = source
+                    pendingTake = take.copy(startFrame = start)
+                    status = "Recording to Track $trackId: ${File(takePath).name}" +
+                        if (allowDuplicatedCapture) " (diagnostic duplicate override)" else ""
+                } else {
+                    recordingCompletion.publish(RecordingCompletion(
+                        take, error.ifBlank { "Could not open the selected input; reconnect and retry" },
+                    ))
                 }
             }
-            opened to if (opened) "" else AudioEngineBridge.nativeGetRecordingError(engineHandle)
-        } ?: return@readyOnIo false
-        lifecycle.publish {
-            status = if (started) {
-                "Recording to Track $trackId: ${File(takePath).name}" +
-                    if (allowDuplicatedCapture) " (diagnostic duplicate override)" else ""
-            } else {
-                pendingTake = null
-                error.ifBlank { "Could not open the selected input; reconnect and retry" }
-            }
-        }
-        started
+            if (opened) syncCalibrationRouteLocked(engineHandle)
+            opened
+        } ?: false
     }
 
-    /** Stops capture and returns the finished take, or null when the capture failed. */
-    suspend fun stopRecording(): RecordingTake? = readyOnIo<RecordingTake?>(null) {
-        val take = pendingTake
-        val result = engineCommand { engineHandle ->
-            syncCalibrationRouteLocked(engineHandle)
-            AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle)
-            if (openCalibrationRoute != null && AudioEngineBridge.nativeIsAutoLatencyAvailable(engineHandle)) {
-                calibration.edit(calibration.value.copy(
-                    autoOffsetFrames = AudioEngineBridge.nativeGetAutoLatencyOffsetFrames(engineHandle),
-                ))
+    internal suspend fun stopRecording(identity: ClipOperations.Reservation) = readyOnIo(Unit) {
+        engineCommand { engineHandle ->
+            if (pendingTake?.identity === identity) {
+                finishRecordingLocked(engineHandle)
             }
-            AudioEngineBridge.nativeStopRecording(engineHandle)
-            openCalibrationRoute = null
-            lifecycle.publish { autoLatencyAvailable = false }
-            val error = AudioEngineBridge.nativeGetRecordingError(engineHandle)
-            val frames = AudioEngineBridge.nativeGetRecordedFrames(engineHandle)
-            Triple(error, frames, AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle))
-        } ?: return@readyOnIo null
-        val (error, frames, clipStart) = result
-        if (error.isBlank() && take != null && frames > 0L) {
-            val finished = take.copy(startFrame = clipStart, lengthFrames = frames)
-            // The disk worker closes the WAV before the engine returns, so the exact peak
-            // envelope can be calculated here - on the IO dispatcher, never in the audio
-            // thread.
-            val peaks = WaveformPeaks.compute(File(finished.wavPath))
-            lifecycle.publish {
-                pendingTake = null
-                activeTake = finished
-                failedTake = null
-                takeWaveformPeaks = peaks
-                status = "Recording saved on Track ${finished.trackId}: ${File(finished.wavPath).name}"
-            }
-            finished
-        } else {
-            lifecycle.publish {
-                pendingTake = null
-                activeTake = null
-                failedTake = take
-                takeWaveformPeaks = emptyList()
-                status = error.ifBlank { "Recording failed: no audio was captured" }
-            }
-            null
+        }
+        Unit
+    }
+
+    private fun finishRecordingLocked(engineHandle: Long) {
+        val take = pendingTake ?: return
+        syncCalibrationRouteLocked(engineHandle)
+        AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle)
+        if (openCalibrationRoute != null && AudioEngineBridge.nativeIsAutoLatencyAvailable(engineHandle)) {
+            calibration.edit(calibration.value.copy(
+                autoOffsetFrames = AudioEngineBridge.nativeGetAutoLatencyOffsetFrames(engineHandle),
+            ))
+        }
+        AudioEngineBridge.nativeStopRecording(engineHandle)
+        openCalibrationRoute = null
+        val frames = AudioEngineBridge.nativeGetRecordedFrames(engineHandle)
+        val error = AudioEngineBridge.nativeGetRecordingError(engineHandle)
+            .ifBlank { if (frames > 0L) "" else "Recording failed: no audio was captured" }
+        val finished = take.copy(
+            startFrame = AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle),
+            lengthFrames = frames,
+        )
+        lifecycle.publish {
+            autoLatencyAvailable = false
+            recordingCompletion.publish(RecordingCompletion(finished, error))
+            pendingTake = null
         }
     }
 
@@ -1248,14 +1249,7 @@ class StudioSession(context: Context) {
 
     private fun uniqueTakePath(trackId: Int): String {
         sessionDir.mkdirs()
-        val stamp = System.currentTimeMillis()
-        var candidate = File(sessionDir, "track_${trackId}_take_${stamp}.wav")
-        var suffix = 1
-        while (candidate.exists()) {
-            candidate = File(sessionDir, "track_${trackId}_take_${stamp}_${suffix}.wav")
-            suffix++
-        }
-        return candidate.absolutePath
+        return File(sessionDir, "track_${trackId}_take_${java.util.UUID.randomUUID()}.wav").absolutePath
     }
 
     /**
@@ -1269,14 +1263,7 @@ class StudioSession(context: Context) {
             .joinToString("")
             .take(40)
             .ifBlank { "import" }
-        val stamp = System.currentTimeMillis()
-        var candidate = File(sessionDir, "${base}_track${trackId}_import_${stamp}.wav")
-        var suffix = 1
-        while (candidate.exists()) {
-            candidate = File(sessionDir, "${base}_track${trackId}_import_${stamp}_${suffix}.wav")
-            suffix++
-        }
-        return candidate.absolutePath
+        return File(sessionDir, "${base}_track${trackId}_import_${java.util.UUID.randomUUID()}.wav").absolutePath
     }
 
     /** DISPLAY_NAME of a SAF document, or null when the provider does not report it. */

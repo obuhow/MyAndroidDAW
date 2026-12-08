@@ -21,7 +21,7 @@ enum class InputPreset {
     VoiceCommunication,
     VoicePerformance
 };
-enum class Result { OK };
+enum class Result { OK, ErrorDisconnected };
 enum class DataCallbackResult { Continue };
 
 class AudioStream;
@@ -31,6 +31,7 @@ struct AudioStreamDataCallback {
 };
 struct AudioStreamErrorCallback {
     virtual ~AudioStreamErrorCallback() = default;
+    virtual void onErrorBeforeClose(AudioStream *, Result) {}
     virtual void onErrorAfterClose(AudioStream *, Result) = 0;
 };
 

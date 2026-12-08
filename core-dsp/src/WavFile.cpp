@@ -19,6 +19,12 @@
 #endif
 
 namespace dsp {
+#ifdef CORE_DSP_TEST_WAV_WRITE_HOOK
+namespace test {
+void (*beforeWavWrite)(std::ostream &) = nullptr;
+void (*beforeWavFlush)(std::ostream &) = nullptr;
+} // namespace test
+#endif
 #ifdef CORE_DSP_TEST_WAV_READ_HOOK
 namespace test {
 thread_local std::function<void()> beforeNextPcmRead;
@@ -241,6 +247,10 @@ bool WavWriter::writePlaceholderHeader() {
 }
 
 bool WavWriter::writeFrames(const float *interleavedData, std::size_t numFrames) {
+#ifdef CORE_DSP_TEST_WAV_WRITE_HOOK
+    if (test::beforeWavWrite)
+        test::beforeWavWrite(file_);
+#endif
     if (!file_.is_open() || failed_) {
         return false;
     }
@@ -330,6 +340,10 @@ bool WavWriter::close() {
         const bool wroteRiffSize = WriteU32Le(file_, static_cast<std::uint32_t>(riffSize));
         file_.seekp(40, std::ios::beg);
         const bool wroteDataSize = WriteU32Le(file_, static_cast<std::uint32_t>(dataBytesWritten_));
+#ifdef CORE_DSP_TEST_WAV_WRITE_HOOK
+        if (test::beforeWavFlush)
+            test::beforeWavFlush(file_);
+#endif
         file_.flush();
         if (!wroteRiffSize || !wroteDataSize || !file_) {
             success = false;

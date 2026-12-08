@@ -35,7 +35,7 @@ set_target_properties(core_dsp PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CORE_DSP_BUILD_TESTS)
     enable_testing()
-    target_compile_definitions(core_dsp PRIVATE CORE_DSP_TEST_WAV_READ_HOOK)
+    target_compile_definitions(core_dsp PRIVATE CORE_DSP_TEST_WAV_READ_HOOK CORE_DSP_TEST_WAV_WRITE_HOOK)
 
     include(FetchContent)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)

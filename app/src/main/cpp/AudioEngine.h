@@ -169,6 +169,12 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void playReferenceTone(float freqHz, std::int32_t durationMs = 450) noexcept;
     [[nodiscard]] std::int64_t playheadFrames() const noexcept;
     [[nodiscard]] std::int64_t recordedFrames() const noexcept;
+    [[nodiscard]] std::int64_t acceptedCaptureFrames() const noexcept {
+        return acceptedCaptureFrames_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::int64_t lostCaptureFrames() const noexcept {
+        return lostCaptureFrames_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::array<std::int32_t, 3> barBeatTick() const;
     [[nodiscard]] std::array<float, 2> masterPeaks() const noexcept;
     [[nodiscard]] bool isTransportActive() const noexcept;
@@ -201,6 +207,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream *stream, void *audioData,
                                           int32_t numFrames) override;
+    void onErrorBeforeClose(oboe::AudioStream *stream, oboe::Result error) override;
     void onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error) override;
 
   private:
@@ -317,7 +324,20 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     enum class WorkerMode { None, Recording };
-    enum class RecordingFailure : std::uint8_t { None, ChannelDuplication };
+    enum class RecordingFailure : std::uint8_t {
+        None,
+        ChannelDuplication,
+        CaptureOverflow,
+        InputStream,
+        Start,
+        Open,
+        Write,
+        Close,
+        Empty,
+        Incomplete,
+    };
+    void failRecording(RecordingFailure failure) noexcept;
+    void finishRecordingFile();
     static_assert(std::atomic<RecordingFailure>::is_always_lock_free,
                   "Realtime recording failure state must be lock-free");
 
@@ -342,8 +362,16 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     std::atomic<bool> recordingActive_{false};
     std::atomic<RecordingFailure> recordingFailure_{RecordingFailure::None};
+    std::atomic<bool> captureFinished_{true};
+    std::atomic<std::int64_t> acceptedCaptureFrames_{0};
+    std::atomic<std::int64_t> lostCaptureFrames_{0};
+    std::string ownedRecordingPath_;
+    std::string recordingCleanupError_;
     std::atomic<bool> playbackActive_{false};
     std::atomic<bool> inputStreamError_{false};
+    std::atomic<oboe::AudioStream *> captureStream_{nullptr};
+    static_assert(std::atomic<oboe::AudioStream *>::is_always_lock_free);
+    std::atomic<std::uint64_t> captureErrorReaders_{0};
     std::atomic<bool> outputStreamError_{false};
     std::atomic<float> rawInputPeakLeft_{0.0F};
     std::atomic<float> rawInputPeakRight_{0.0F};

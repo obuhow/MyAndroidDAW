@@ -63,12 +63,14 @@ Audio callbacks входа и выхода могут обслуживаться
 
 ### 2.2 Реaltime contract
 
-1. Все PCM buffers, per-track state, DSP delay lines, routing tables, event queues и ring buffers создаются/resize-ятся при подготовке конфигурации вне callback.
-2. На callback допустимы только bounded sample processing, заранее рассчитанные операции и lock-free атомарный обмен. Любой loop имеет верхнюю границу по числу frames/channels/tracks.
-3. Никаких `new`, `malloc`, контейнеров с возможностью роста, mutex/condition variable, файловых вызовов, JNI, `Log`, coroutine или вызовов Compose.
-4. DSP coefficients вычисляются на control thread и передаются целиком через очередь параметров; audio thread применяет snapshot на границе блока. Нельзя безопасно читать/писать обычную mutable struct одновременно — payload должен иметь корректную SPSC ownership/atomic publication.
+1. Память для PCM, per-track state, DSP delay lines, routing tables и очередей, а также неизменные DSP-коэффициенты подготавливаются вне callback.
+2. В callback допускаются ограниченная DSP-обработка и lock-free атомарный обмен. Изменившиеся настройки применяются на границе блока с ограниченным пересчётом затронутых коэффициентов. Payload требует корректной SPSC ownership/atomic publication.
+3. Запрещены выделение памяти в heap, рост контейнеров, mutex/condition variable, I/O, JNI, `getTimestamp`, системные вызовы и ожидания.
+4. Коэффициенты Dynamic EQ и SidechainDynamic, зависящие от сигнала, рассчитываются в audio thread с периодичностью, заданной DSP-контрактом. Тождественные пересчёты исключаются без изменения состояния фильтров или реакции на сигнал.
 5. Если SPSC capture buffer заполнен, callback не ждёт: фиксирует overrun атомиком и продолжает; запись помечается как содержащая gap/error. Если playback buffer пуст, выход заполняется нулями и увеличивается underrun counter.
 6. Queue capacity определяется вне callback по sample rate, размеру блока и допустимому времени отставания; при конфигурации проверяется, что используемые индексы-атомики lock-free для ABI. Counters читаются control/UI thread.
+
+RT-бюджет и xruns обязательно проверяются на целевом Android-устройстве. Host benchmark измеряет стоимость DSP и не подтверждает отсутствие xruns.
 
 ### 2.3 Cross-Track Modulation Bus (M5)
 
@@ -226,7 +228,7 @@ UI хранит пользовательскую поправку в милли�
 #### 6.5.3 DynamicBiquadEQ — Частотно-селективная динамика
 - Каскад Biquad-фильтров (TDF-II) + детектор огибающей (peak/RMS) на полосу.
 - Параметры: frequency, Q, threshold, ratio, attack, release, depth (max reduction/gain).
-- Real-time safe: коэффициенты и envelope coeffs рассчитываются на control thread; callback — только state update.
+- Начальные и неизменные коэффициенты подготавливаются вне callback; изменения конфигурации применяются на границе блока. Gain и зависящие от него peaking-коэффициенты обновляются поканально по сигналу, с пропуском тождественного пересчёта (см. §2.2).
 
 #### 6.5.4 SidechainUnmasker — Vocal–Synth Unmasking
 - **Static Carve**: автоматическое создание зеркальных статических вырезов на дорожке синтезатора по формантам вокала (LTAS → peaks → Parametric EQ bands).

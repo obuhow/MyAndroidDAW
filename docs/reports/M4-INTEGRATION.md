@@ -86,9 +86,14 @@ T5–T10 повторно не запускались. Финальный APK и
 ## CI и публикация ветки
 
 CI для принятого исходного SHA `f5cc12d2ca737182cbda610f45d2a3e3f0cf7b4a`
-завершился успешно: 5/5 jobs. Интеграционная ветка публикуется обычным push,
-без force push; CI запускается также для ревизии документации интеграции.
-Страница workflow и артефакты: [GitHub Actions CI](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml?query=branch%3Afeat%2Fm4-spec014-smart-mixing).
+завершился успешно: 5/5 jobs. После push интеграционной ветки с отчётом
+ревизия `ee7f45ad8eae8f325818e2e3037e3f276ee7a301` также прошла все 5/5 jobs,
+включая Kotlin unit tests: [workflow run 48108076935](https://github.com/obuhow/MyAndroidDAW/actions/runs/48108076935).
+В нём опубликованы артефакты [app-debug-apk](https://github.com/obuhow/MyAndroidDAW/actions/runs/48108076935/artifacts/16188799957)
+и [kotlin-junit-xml](https://github.com/obuhow/MyAndroidDAW/actions/runs/48108076935/artifacts/16189182102).
+Интеграционная ветка опубликована обычным push без force push. Список
+workflow запусков ветки доступен в
+[GitHub Actions CI](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml?query=branch%3Afeat%2Fm4-spec014-smart-mixing).
 
 ## Открытые критерии M4
 

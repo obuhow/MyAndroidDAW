@@ -166,6 +166,9 @@ seek, повторная подготовка, disconnect и повторное 
 - Рабочая частота проверяется только при старте transport: live `addTrackClip` и
   monitor-output записи, открытый на capture rate, могут принять клип другой частоты и
   скопировать frames 1:1 (`M4-FINAL-29`).
+- `playbackActive_` выставляется только в `startTransportLocked`; во время overdub
+  monitoring `isPlaybackActive()` возвращает false, хотя playback stream работает
+  (несоответствие диагностического состояния, не аудио-дефект).
 
 ### 4.2 JNI
 
@@ -250,7 +253,7 @@ TSan-ошибок в `core-dsp` не доказывает безопасност
 | M4-FINAL-13 | P2 | `.github/workflows/ci.yml` Android job | CI собирает APK, но не запускает Kotlin unit tests | Добавить `testDebugUnitTest` и публикацию JUnit XML | Красный Kotlin-тест должен валить job |
 | M4-FINAL-15 | P3 | `AudioEngine.cpp:1552–1564` | `spectrumFrameStamp_` публикуется и при неполной записи; один stamp покрывает данные нескольких callback'ов | Публиковать stamp только при полной записи, хранить generation на запись | Конкурентный overflow-тест |
 | M4-FINAL-16 | P3 | `AudioEngine.cpp:482, 1743–1745` | `playbackUnderrunCount` нигде не инкрементится; счётчик всегда 0 | Инкрементить при пустом playback-буфере или убрать показатель | Тест пустого буфера |
-| M4-FINAL-17 | P3 | `StudioSession.kt:940–949`; `LatencyCalibrationStore.kt` | При переключении на устройство без калибровки остаются значения предыдущего; `autoOffsetFrames` сохраняется всегда 0, хотя Spec 010 §4 требует его персистентности | Сбрасывать к defaults и сохранять/восстанавливать autoOffsetFrames | JVM-тест store + load sequence |
+| M4-FINAL-17 | P3 | `StudioSession.kt:890–949`; `LatencyCalibrationStore.kt:14–45`; `AudioEngine.cpp:1792` | При переключении на устройство без калибровки остаются значения предыдущего; `autoLatencyAvailable_` не сбрасывается при закрытии stream/смене устройства; `autoOffsetFrames` сохраняется всегда 0 и не восстанавливается, хотя Spec 010 §4 требует его персистентности | Сбрасывать auto state при close/device change, сохранять и восстанавливать offset по route key | JVM-тест store + load sequence; engine-тест total offset после close |
 | M4-FINAL-18 | P3 | `StudioSession.kt:543–551` | `failedTake` выставляется и в том же прогоне обнуляется; observer не успевает удалить live-клип неудачного take | Не обнулять здесь; очищать после обработки consumer'ом | State-machine тест |
 | M4-FINAL-19 | P3 | `StudioApp.kt:194–200`; `ProjectStore.kt:86–108` | Результат `save()` игнорируется, `lastProjectId` обновляется всегда → тихая потеря данных | Проверять результат, показывать ошибку, обновлять id только при успехе | Тест unwritable root |
 | M4-FINAL-20 | P3 | `StudioApp.kt:1488–1542` New/Delete | Не сбрасываются style, intensity, reverb, voiceAnalysis; они записываются в новый проект | `restoreStylePreset(null)`, сброс intensity/reverb/voiceAnalysis | Тест свежего snapshot |
@@ -275,7 +278,7 @@ TSan-ошибок в `core-dsp` не доказывает безопасност
 
 - **Доказанные дефекты:** M4-FINAL-01…14, 16…24, 27…30, 32, 34, 35 (код/порядок операций/существующие тесты).
 - **Потенциальные риски без воспроизведения:** monitor output открывается на capture rate, а клипы живут на project rate (нет resample в этом stream) — нужен HIL; наложение старого и нового take при overdub (задумано, но слышимость не измерена); `PitchRollSheet` использует project `clipLengthFrames` с WAV `effectiveSr` (обычно совпадают после импортного resample).
-- **Технический долг:** `playbackUnderrunCount` (M4-FINAL-16), JNI exception safety (M4-FINAL-31), неиспользуемый `VoiceAnalysisLoader` в production, неограниченный pitch cache, дубли `SpectrumFrameSelection`, лишние импорты в `MixerScreen`, schemaVersion проекта пишется но не валидируется, WAV media не принадлежат проекту.
+- **Технический долг:** `playbackUnderrunCount` (M4-FINAL-16), JNI exception safety (M4-FINAL-31), неиспользуемый `VoiceAnalysisLoader` в production, неограниченный pitch cache, дубли `SpectrumFrameSelection`, лишние импорты в `MixerScreen`, schemaVersion проекта пишется но не валидируется, WAV media не принадлежат проекту, `OverdubEngine` в Android является только зеркалом latency state (а не точкой микширования), неиспользуемый `nativeGetSpectrumFrameNumber`, `VoiceAnalysisUi.clipId` не сохраняется в JSON.
 - **Несоответствие документации:** ярлык «Auto round-trip compensation» при одностороннем измерении; Spec 010 §4 про `autoOffsetFrames`; старое FDN-описание (исправлено); v3→v4 migration (устарела, §3.3).
 - **Аппаратные проверки:** §7.
 

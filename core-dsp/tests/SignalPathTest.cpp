@@ -1473,6 +1473,117 @@ TEST(SignalPathTest, VocalDetectorDoesNotCarryStaleReductionIntoNextPhrase) {
     EXPECT_FALSE(run.path.trackReductionFrame(run.track.trackIndex, previousId).valid);
 }
 
+TEST(SignalPathTest, ZeroStyleIntensityMatchesDryAndFloat32Export) {
+    constexpr std::size_t frames = kVocalFrames;
+    dsp::test::UniqueTempDirectory temp("zero_style");
+    const auto source = temp.path() / "source.wav";
+    const auto destination = temp.path() / "mix.wav";
+    const auto tone = vocalSine(0, 0.25f);
+    const VocalBlock silence{};
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(source, 48000, 2, dsp::WavFormat::Float32));
+    ASSERT_TRUE(writer.writeFrames(tone.data(), frames));
+    ASSERT_TRUE(writer.writeFrames(silence.data(), frames));
+    ASSERT_TRUE(writer.close());
+
+    for (const auto mode :
+         {dsp::UnmaskingMode::SidechainDynamic, dsp::UnmaskingMode::StaticCarve}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        auto vocal = vocalTrack();
+        vocal.data = tone.data();
+        vocal.numFrames = frames;
+        auto keys = vocal;
+        keys.trackIndex = vocal.trackIndex + 1;
+        keys.trackId = vocal.trackId + 1;
+        keys.role = dsp::TrackRole::Keys;
+        keys.dynamicEqBandCount = 0;
+        keys.unmaskMode = mode;
+        keys.staticCarveBandCount = mode == dsp::UnmaskingMode::StaticCarve ? 1 : 0;
+        keys.unmaskBandCount = mode == dsp::UnmaskingMode::SidechainDynamic ? 1 : 0;
+        keys.staticCarveBands[0] = {1000, -4, 2, true};
+        keys.unmaskBands[0] = {1000, 2, -35, 4, 2, 50, -12};
+        std::array tracks{vocal, keys};
+        auto dryTracks = tracks;
+        dryTracks[0].dynamicEqBandCount = 0;
+        dryTracks[1].unmaskMode = dsp::UnmaskingMode::Off;
+        dryTracks[1].staticCarveBandCount = 0;
+        dryTracks[1].unmaskBandCount = 0;
+
+        dsp::SignalPath live, dry, exportReference;
+        for (auto *path : {&live, &dry, &exportReference}) {
+            path->prepare(48000);
+        }
+        VocalBlock wet{}, expected{};
+        for (int b = 0; b < 24; ++b) {
+            live.process(tracks, wet.data(), frames, 1, {}, {}, 1);
+        }
+        EXPECT_LT(live.lastUnmaskBandReductionDb(0), 0);
+        live.process(tracks, wet.data(), frames, 1, {}, {}, 0);
+        EXPECT_GT(live.styleAmount(), 0);
+        EXPECT_LT(live.styleAmount(), 1);
+        for (int b = 0; b < 24; ++b) {
+            live.process(tracks, wet.data(), frames, 1, {}, {}, 0);
+        }
+        ASSERT_EQ(live.styleAmount(), 0);
+        std::vector<float> liveAtZero;
+        for (const auto *input : {&tone, &silence}) {
+            for (auto *pair : {&tracks, &dryTracks}) {
+                for (auto &track : *pair) {
+                    track.data = input->data();
+                }
+            }
+            dry.process(dryTracks, expected.data(), frames, 1, {}, {}, 0);
+            live.process(tracks, wet.data(), frames, 1, {}, {}, 0);
+            EXPECT_EQ(wet, expected);
+            EXPECT_EQ(live.lastUnmaskBandReductionDb(0), 0);
+            EXPECT_EQ(live.lastDynamicBandReductionDb(vocal.trackIndex, 0), 0);
+            exportReference.process(tracks, wet.data(), frames, 1, {}, {}, 0);
+            EXPECT_EQ(wet, expected);
+            liveAtZero.insert(liveAtZero.end(), wet.begin(), wet.end());
+        }
+        tracks = {vocal, keys};
+        live.process(tracks, wet.data(), frames, 1, {}, {}, 1);
+        EXPECT_GT(live.styleAmount(), 0);
+        EXPECT_LT(live.styleAmount(), 1);
+        EXPECT_LT(live.lastUnmaskBandReductionDb(0), 0);
+
+        std::array<dsp::MixdownTrackSpec, 2> clips{};
+        for (std::size_t i = 0; i < clips.size(); ++i) {
+            const auto &track = tracks[i];
+            auto &clip = clips[i];
+            clip.wavPath = source.string();
+            clip.trackIndex = track.trackIndex;
+            clip.trackId = track.trackId;
+            clip.role = track.role;
+            clip.params = track.mix;
+            clip.dynamicEqBandCount = track.dynamicEqBandCount;
+            clip.dynamicEqBands[0] = track.dynamicEqBands[0];
+            clip.unmaskMode = track.unmaskMode;
+            clip.staticCarveBandCount = track.staticCarveBandCount;
+            clip.staticCarveBands[0] = track.staticCarveBands[0];
+            clip.unmaskBandCount = track.unmaskBandCount;
+            clip.unmaskBands[0] = track.unmaskBands[0];
+        }
+        const auto result = dsp::exportMixToWav(
+            clips, destination.string(), dsp::WavFormat::Float32, 1, frames, {}, {}, {}, {}, 0);
+        ASSERT_TRUE(result.ok) << result.error;
+        ASSERT_EQ(result.framesWritten * 2, liveAtZero.size());
+        dsp::WavReader reader;
+        ASSERT_TRUE(reader.open(destination));
+        ASSERT_EQ(reader.format(), dsp::WavFormat::Float32);
+        std::vector<float> exported(liveAtZero.size());
+        ASSERT_EQ(reader.readFrames(exported.data(), result.framesWritten), result.framesWritten);
+        float error = 0;
+        for (std::size_t i = 0; i < exported.size(); ++i) {
+            error = std::max(error, std::abs(exported[i] - liveAtZero[i]));
+        }
+        RecordProperty(mode == dsp::UnmaskingMode::StaticCarve ? "static_parity"
+                                                               : "sidechain_parity",
+                       std::to_string(error));
+        EXPECT_LE(error, 2e-6f);
+    }
+}
+
 // Item 3: below the -50 dBFS silence threshold neither a sine nor noise may produce
 // band attenuation, even with a band threshold far below them. Above it, the same
 // band does work.

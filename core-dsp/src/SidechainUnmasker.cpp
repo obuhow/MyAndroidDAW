@@ -83,6 +83,7 @@ void SidechainUnmasker::reset() noexcept {
         sideRuntime_[i].lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
         sideRuntime_[i].lastReductionDb = 0.0f;
         sideRuntime_[i].updateCounter = 0;
+        sideRuntime_[i].wasZeroScale = false;
     }
 }
 
@@ -247,6 +248,7 @@ void SidechainUnmasker::configureSidechainBand(std::size_t index) noexcept {
     rt.lastReductionDb = 0.0f;
     rt.lastAppliedDb = 0.0f;
     rt.updateCounter = 0;
+    rt.wasZeroScale = false;
 }
 
 float SidechainUnmasker::envelopeStep(float env, float level, float attackCoeff,
@@ -297,7 +299,7 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
 
     if (mode_ == UnmaskingMode::StaticCarve) {
         for (std::size_t b = 0; b < staticCount_; ++b) {
-            if (!staticBands_[b].isActive) {
+            if (!staticBands_[b].isActive || staticBands_[b].gainDb == 0.0f) {
                 continue;
             }
             staticRuntime_[b].carveFilter.processStereoInPlace(synthStereoInOut, numFrames);
@@ -348,22 +350,32 @@ void SidechainUnmasker::processDynamic(const float *vocalKey, float *target,
 
             rt.lastReductionDb = reductionDb;
 
+            const bool zeroScale = cfg.reductionScale == 0.0f;
             // Early gain changes do not reset the 16-frame phase.
-            if (rt.updateCounter == 0 || std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
+            if (zeroScale != rt.wasZeroScale || rt.updateCounter == 0 ||
+                std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
                 rt.sideFilter.configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q,
                                         reductionDb);
                 rt.lastAppliedDb = reductionDb;
             }
+            rt.wasZeroScale = zeroScale;
             rt.updateCounter++;
             if (rt.updateCounter >= 16) {
                 rt.updateCounter = 0;
             }
 
             // Apply this frame's coefficients before reading the next key frame.
+            float *samples = target + offset;
+            float filtered[channels];
+            if (zeroScale) {
+                // Keep the delay state advancing, but do not mix its tail into the dry target.
+                std::copy_n(samples, channels, filtered);
+                samples = filtered;
+            }
             if constexpr (Stereo) {
-                rt.sideFilter.processStereoInPlace(target + offset, 1);
+                rt.sideFilter.processStereoInPlace(samples, 1);
             } else {
-                rt.sideFilter.processMonoInPlace(target + offset, 1);
+                rt.sideFilter.processMonoInPlace(samples, 1);
             }
         }
     }
@@ -384,7 +396,7 @@ void SidechainUnmasker::processMonoInPlace(const float *vocalKeyMono, float *syn
 
     if (mode_ == UnmaskingMode::StaticCarve) {
         for (std::size_t b = 0; b < staticCount_; ++b) {
-            if (!staticBands_[b].isActive) {
+            if (!staticBands_[b].isActive || staticBands_[b].gainDb == 0.0f) {
                 continue;
             }
             staticRuntime_[b].carveFilter.processMonoInPlace(synthMonoInOut, numFrames);

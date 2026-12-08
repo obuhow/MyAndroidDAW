@@ -275,7 +275,13 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
 
         rt.eqs[ci].configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q, gainDb);
         rt.lastGainDb[ci] = gainDb;
-        rt.eqs[ci].processMonoInPlace(&sample, 1);
+        // Unity coefficients still ring with retained delay state. Advance that state
+        // without sending its tail to the next band when this band is at zero scale.
+        float filtered = sample;
+        rt.eqs[ci].processMonoInPlace(&filtered, 1);
+        if (cfg.reductionScale != 0.0f) {
+            sample = filtered;
+        }
     }
     return sample;
 }

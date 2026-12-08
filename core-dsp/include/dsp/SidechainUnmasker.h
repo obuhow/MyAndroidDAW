@@ -91,6 +91,7 @@ class SidechainUnmasker {
         float lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
         float lastAppliedDb = 0.0f;
         std::size_t updateCounter = 0;
+        bool wasZeroScale = false;
     };
 
     void clampStatic(StaticCarveBand &band) const noexcept;

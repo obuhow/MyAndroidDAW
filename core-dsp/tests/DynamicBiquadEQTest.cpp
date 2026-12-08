@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
@@ -15,6 +16,73 @@ constexpr double kSampleRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
 
 } // namespace
+
+TEST(DynamicBiquadEQTest, DynamicEqZeroScaleIsTransparentAfterWarmup) {
+    constexpr std::size_t frames = 256;
+    using Block = std::array<float, frames * 2>;
+    const auto tone = [](int block) {
+        Block samples{};
+        for (std::size_t i = 0; i < frames; ++i) {
+            const double phase = 2 * kPi * (block * frames + i) / 48;
+            samples[2 * i] = static_cast<float>(0.5 * std::sin(phase));
+            samples[2 * i + 1] = static_cast<float>(0.25 * std::cos(phase));
+        }
+        return samples;
+    };
+    dsp::DynamicBandConfig band{1000, 2, -35, 4, 2, 50, -12};
+    dsp::DynamicBiquadEQ eq(kSampleRate, 2), continuous(kSampleRate, 2);
+    eq.setBands(&band, 1);
+    continuous.setBands(&band, 1);
+    const auto process = [&](const Block &dry) {
+        auto wet = dry;
+        auto reference = dry;
+        eq.processStereoInPlace(wet.data(), frames);
+        continuous.processStereoInPlace(reference.data(), frames);
+        for (std::size_t ch = 0; ch < 2; ++ch) {
+            EXPECT_EQ(eq.lastBandDetectorDb(0, ch), continuous.lastBandDetectorDb(0, ch));
+        }
+        return wet;
+    };
+    for (int b = 0; b < 24; ++b) {
+        process(tone(b));
+    }
+    ASSERT_LT(eq.lastBandReductionDb(0), 0);
+    RecordProperty("warm_gain", std::to_string(eq.lastBandReductionDb(0)));
+    band.reductionScale = 0;
+    eq.updateBands(&band, 1);
+    for (const auto &dry : {Block{}, tone(25)}) {
+        const auto wet = process(dry);
+        float error = 0;
+        for (std::size_t i = 0; i < wet.size(); ++i) {
+            error = std::max(error, std::abs(wet[i] - dry[i]));
+        }
+        const char *stage = dry[1] == 0 ? "silence" : "signal";
+        RecordProperty(std::string(stage) + "_error", std::to_string(error));
+        RecordProperty(std::string(stage) + "_detector",
+                       std::to_string(eq.lastBandDetectorDb(0, 0)));
+        EXPECT_EQ(error, 0);
+        EXPECT_EQ(std::memcmp(wet.data(), dry.data(), sizeof(Block)), 0);
+        EXPECT_EQ(eq.lastBandReductionDb(0, 0), 0);
+        EXPECT_EQ(eq.lastBandReductionDb(0, 1), 0);
+    }
+    band.reductionScale = 1;
+    eq.updateBands(&band, 1);
+    const auto dry = tone(26);
+    EXPECT_NE(process(dry), dry);
+    EXPECT_EQ(eq.lastBandReductionDb(0), continuous.lastBandReductionDb(0));
+
+    band.reductionScale = 0;
+    const std::array bands{band, dsp::DynamicBandConfig{1000, 1, -35, 4, 2, 50, -8}};
+    dsp::DynamicBiquadEQ isolated(kSampleRate, 2);
+    isolated.setBands(&bands[1], 1);
+    eq.updateBands(bands.data(), bands.size());
+    auto wet = dry;
+    auto expected = dry;
+    eq.processStereoInPlace(wet.data(), frames);
+    isolated.processStereoInPlace(expected.data(), frames);
+    EXPECT_LT(eq.lastBandReductionDb(1), 0);
+    EXPECT_EQ(wet, expected);
+}
 
 TEST(DynamicBiquadEQTest, LegacyBandAggregateInitializationPreservesIsActive) {
     const dsp::DynamicBandConfig band{1000.0f, 2.0f, -40.0f, 4.0f, 2.0f, 50.0f, -9.0f, false};

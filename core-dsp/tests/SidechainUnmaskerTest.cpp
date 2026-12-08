@@ -25,6 +25,87 @@ float maxPcmError(const float *a, const float *b, std::size_t samples) {
 
 } // namespace
 
+class SidechainZeroIntensityIsTransparent : public ::testing::TestWithParam<UnmaskingMode> {};
+
+TEST_P(SidechainZeroIntensityIsTransparent, WarmedFiltersMatchDryAtZero) {
+    const bool dynamic = GetParam() == UnmaskingMode::SidechainDynamic;
+    for (const std::size_t phase : {0u, 1u, 15u}) {
+        SCOPED_TRACE(phase);
+        SidechainBandConfig side{1000, 2, -20, 4, 0.5f, 5, -12};
+        StaticCarveBand carve{1000, -4, 2, true};
+        SidechainUnmasker effect, continuous;
+        for (auto *processor : {&effect, &continuous}) {
+            processor->prepare(48000);
+            processor->setMode(GetParam());
+            processor->setSidechainBands(&side, 1);
+            processor->setStaticBands(&carve, 1);
+        }
+        std::size_t position = 0;
+        const auto run = [&](std::size_t frames, float level, bool silence, bool expectDry) {
+            std::vector<float> dry(frames * 2), key(frames * 2, level);
+            if (!silence) {
+                for (std::size_t i = 0; i < frames; ++i) {
+                    const double angle = 2 * std::numbers::pi * (position + i) / 48;
+                    dry[2 * i] = static_cast<float>(0.4 * std::sin(angle));
+                    dry[2 * i + 1] = static_cast<float>(0.2 * std::cos(angle));
+                }
+            }
+            position += frames;
+            auto wet = dry;
+            auto reference = dry;
+            effect.processStereoInPlace(key.data(), wet.data(), frames);
+            continuous.processStereoInPlace(key.data(), reference.data(), frames);
+            if (dynamic) {
+                EXPECT_EQ(effect.lastBandDetectorDb(0), continuous.lastBandDetectorDb(0));
+            }
+            const float error = maxPcmError(wet.data(), dry.data(), dry.size());
+            if (expectDry) {
+                RecordProperty("pcm_error_" + std::to_string(phase) + "_" + std::to_string(frames),
+                               std::to_string(error));
+                RecordProperty("applied_" + std::to_string(phase) + "_" + std::to_string(frames),
+                               std::to_string(effect.lastBandAppliedGainDb(0)));
+                EXPECT_EQ(effect.lastBandAppliedGainDb(0), 0);
+                EXPECT_EQ(error, 0);
+            }
+            return error;
+        };
+        // A small nonzero cut detects a stale applied gain below the early-update threshold.
+        EXPECT_GT(run(4800 + phase, 0.1005f, false, false), 0);
+        ASSERT_LT(effect.lastBandAppliedGainDb(0), 0);
+        RecordProperty("warm_gain_" + std::to_string(phase),
+                       std::to_string(effect.lastBandAppliedGainDb(0)));
+        const float warmDetector = effect.lastBandDetectorDb(0);
+        side.reductionScale = 0;
+        carve.gainDb = 0;
+        effect.updateSidechainBands(&side, 1);
+        effect.updateStaticBands(&carve, 1);
+        run(1, 0.1005f, true, true);
+        run(15, 0.5f, false, true);
+        run(16, 0.5f, false, true);
+        run(256, 0.5f, true, true);
+        if (dynamic) {
+            EXPECT_GT(effect.lastBandDetectorDb(0), warmDetector);
+            RecordProperty("zero_detector", std::to_string(effect.lastBandDetectorDb(0)));
+        }
+        side.reductionScale = 1;
+        carve.gainDb = -4;
+        effect.updateSidechainBands(&side, 1);
+        effect.updateStaticBands(&carve, 1);
+        run(1, 0.5f, false, false);
+        EXPECT_LT(effect.lastBandAppliedGainDb(0), -1);
+        RecordProperty("resume_gain", std::to_string(effect.lastBandAppliedGainDb(0)));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(StyleModes, SidechainZeroIntensityIsTransparent,
+                         ::testing::Values(UnmaskingMode::SidechainDynamic,
+                                           UnmaskingMode::StaticCarve),
+                         [](const auto &info) {
+                             return info.param == UnmaskingMode::SidechainDynamic
+                                        ? "SidechainDynamic"
+                                        : "StaticCarve";
+                         });
+
 TEST(SidechainUnmaskerTest, SidechainDoesNotReactBeforeKeyOnset) {
     constexpr std::size_t frames = 4096, onset = 2048;
     const SidechainBandConfig band{1000, 2, -20, 4, 2, 50, -12};

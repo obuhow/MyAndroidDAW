@@ -179,3 +179,17 @@ SmartReverb добавляет задержку только в wet-путь (se
 отказе. Kotlin и native валидация unmasking согласованы со Spec 012.
 Финальные локальные проверки: 297 C++ тестов в каждой конфигурации, 121
 Kotlin-тест, `assembleDebug`. Host-проверки не покрывают Android JNI E2E и HIL.
+
+### M4-FINAL acceptance record
+
+Round-trip JSON пресета v4 закрыт на production serializer
+`StylePresetSerializer` рядом с `StylePresetParser`
+(`app/src/main/java/com/daw/ui/studio/StylePreset.kt`). Сериализатор валидирует
+модель до записи и не выпускает документ, который парсер отвергнет. 14 Kotlin
+тестов (`StylePresetRoundTripTest`) проверяют все четыре factory-пресета,
+семантическое равенство известных полей, порядок полос и formants, смешанные
+active/inactive полосы, оба режима unmasking, Wide Ambient `wetGainDb=+2`,
+граничные значения, Unicode/экранирование, defaults, отключённые секции и
+равенство production payload `toNativePayload()`. Неизвестные поля по
+контракту игнорируются и могут быть потеряны. См.
+[отчёт M4-FINAL-AUDIT](../reports/M4-FINAL-AUDIT.md).

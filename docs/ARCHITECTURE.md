@@ -212,7 +212,7 @@ UI хранит пользовательскую поправку в милли�
 
 Общие условия: C++20, standalone CMake, include/source API без Android headers и Oboe types; никакая функция realtime processing не выделяет память. Buffers и state создаются/инициализируются заранее. Parameter updates вычисляются вне аудиопотока и передаются завершёнными snapshots. Unit tests используют детерминированные PCM vectors и GoogleTest на Linux x86_64.
 
-### 6.5 M4 Modules (планируемые)
+### 6.5 M4 Modules (реализованные в M4)
 
 #### 6.5.1 OverdubEngine — Full-Duplex Overdubbing & Metronome
 - Управляет одновременным capture/playback: input callback → capture queue; output callback → микширование существующих дорожек + метроном + DSP цепь.
@@ -242,8 +242,8 @@ UI хранит пользовательскую поправку в милли�
 - Confidence measure для фильтрации ложных срабатываний; результаты для UI Piano Roll.
 
 #### 6.5.6 SmartReverb — Современная реверберация с Ducking
-- Расширяет M3 FDN Reverb: Abbey Road Trick (HPF 400–600 Гц, LPF 5–8 кГц на wet), Pre-delay 15–40 мс, Ducking Reverb (sidechain от dry вокала → gain reduction на wet хвосте).
-- Все параметры в составе Author Style Preset JSON.
+- Расширяет M3 `StereoReverb` (Freeverb topology, §6.3): Abbey Road Trick (HPF 400–600 Гц, LPF 5–8 кГц на wet), Pre-delay 15–40 мс, Ducking Reverb (sidechain от dry вокала → gain reduction на wet хвосте).
+- Все параметры в составе Author Style Preset JSON; `decayTime` задаёт размер комнаты, без гарантии равенства измеренному RT60.
 
 ### 6.6 M5 Modules (планируемые)
 
@@ -358,9 +358,9 @@ M7 добавляет слой близости и текстуры поверх
 - Все коэффициенты/коэффициенты временных констант рассчитываются для sample rate вне callback; в callback только bounded arithmetic и state update.
 - Тесты: below-threshold unity, above-threshold ratio, attack/release envelope, knee/makeup, stereo linking и отсутствие NaN/Inf.
 
-### 6.3 4-channel FDN Reverb
+### 6.3 Stereo Reverb (Freeverb topology)
 
-- Собственная четырёхлинейная feedback delay network: четыре заранее выделенные delay line, feedback matrix, damping и wet/dry mix.
+- Фактическая реализация M3/M4 — `dsp::StereoReverb` по топологии Freeverb: 8 comb-фильтров и 4 allpass-фильтра на канал со stereo spread, а не четырёхлинейная FDN с feedback matrix. `dsp::SmartReverb` оборачивает тот же wet-код (Abbey Road HPF/LPF, pre-delay, ducking).
 - Размеры линий фиксируются при конфигурации sample rate/room параметров, память резервируется до старта потока; runtime изменение размера — только остановка/переконфигурация движка.
 - Параметры ограничиваются так, чтобы петли feedback оставались устойчивыми; wet/dry и decay обновляются сглаженно.
 - Тесты: конечный хвост при конечном decay, стабильность/ограниченная энергия, dry path, impulse response, stereo/channel behavior и разные sample rates.

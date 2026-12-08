@@ -399,7 +399,7 @@ private:
 | **Abbey Road Trick (EQ на Wet)** | HPF 400–600 Гц (12 дБ/окт), LPF 5–8 кГц (12 дБ/окт) | Убираем гулкость и жёсткость хвоста, фокус на вокальном диапазоне |
 | **Pre-delay** | 15–40 мс | Разделение прямого звука и ранних отражений, читаемость вокала |
 | **Ducking Reverb (Sidechain)** | Threshold, Ratio, Attack (~5 мс), Release (~100–200 мс) | Хвост прижимается во время пения, расцветает в паузах |
-| **FDN Core** | 4 delay lines, feedback matrix, damping, modulation | Базовая реверберация (из M3) |
+| **Reverb Core** | Freeverb topology: 8 comb + 4 allpass на канал, damping, stereo spread | Базовая реверберация (из M3, `StereoReverb`) |
 
 ```cpp
 // core-dsp/include/dsp/SmartReverb.h
@@ -414,7 +414,7 @@ struct SmartReverbConfig {
     float duckRatio = 3.0f;
     float duckAttackMs = 5.0f;
     float duckReleaseMs = 150.0f;
-    // FDN params (inherited from M3 Reverb)
+    // Reverb params (inherited from M3 StereoReverb)
     float decayTime = 1.8f;
     float damping = 0.3f;
     float wetGainDb = -12.0f;
@@ -440,7 +440,7 @@ public:
 private:
     int32_t sampleRate_;
     SmartReverbConfig cfg_;
-    // FDN state (4 delay lines, feedback matrix)
+    // Reverb state (Freeverb comb/allpass delay lines)
     // Wet EQ: Biquad HPF + LPF (TDF-II)
     // Pre-delay: ring buffer
     // Ducking: envelope follower on dryInput → gain on wet path
@@ -542,6 +542,7 @@ private:
 - [ ] `SmartReverb`: Abbey Road HPF/LPF на wet, Pre-delay, Ducking (sidechain от dry) работают в real-time без артефактов.
 - [ ] Ducking: при подаче вокала wet gain снижается на заданное dB; в паузе возвращается.
 - [ ] JSON-пресет стиля (schemaVersion 4) включает все 3 подсистемы; валидация диапазонов, миграция v3→v4.
+  > Миграция v3→v4 не требуется: пресеты стиля появились уже в v4, а Spec 014 §5 требует отклонять любую версию, отличную от 4. Пункт закрыт как устаревший; см. `docs/reports/M4-FINAL-AUDIT.md`.
 - [ ] 4 factory presets загружаются и применяются корректно.
 - [ ] GoogleTest: wet EQ response, pre-delay timing, ducking envelope, preset round-trip.
 

@@ -1,63 +1,354 @@
-# M4 Final Audit
+# M4-FINAL-AUDIT — заключительный программный аудит M4
 
-## 1. JSON round-trip (Spec 014)
+## 1. Окружение, SHA и границы аудита
 
-Serializer added: `StylePresetSerializer` (`app/src/main/java/com/daw/ui/studio/StylePreset.kt`),
-with aliases on `StylePresetParser` and `StylePreset`. It emits schema v4, validates the model
-before serialization (`StylePresetParser.validate`), and throws `IllegalArgumentException` for invalid models.
+- Репозиторий `~/projects/android-daw`, ветка `feat/m4-spec014-t8-intensity`.
+- База: `5df9ba15907488ad356bdad9bd7316c70c3e61d1`.
+- На старте аудита HEAD = `cdd476b8678eca5245eb12e05adba17bd0728a7e` (дочерний коммит базы,
+  уже опубликован в `origin`); он содержал минимальный serializer, 9 round-trip тестов и
+  краткий отчёт. В этом проходе покрытие расширено до 14 тестов, отчёт заменён полным,
+  исправлены устаревшие фрагменты документации.
+- Рабочее дерево проверено `git status`; worktree, клоны и ветки не создавались.
+  M5/M6/M7 не затрагивались. Диагностические материалы: `build/m4-final-audit/` (gitignored).
+- HIL на Xiaomi Pad 7 + Scarlett Solo 3rd Gen в этом прогоне недоступен.
 
-Verified:
-- Parse → serialize → parse for all 4 factory presets.
-- Semantic equality of all known fields.
-- Band and formant order preserved.
-- Mixed active/inactive bands.
-- Both unmasking modes.
-- Wide Ambient `wetGainDb = +2 dB`.
-- Boundary values.
-- Unicode, quotes and escaping.
-- Missing optional fields / defaults.
-- Invalid model rejection.
-- Identical production payload (`toNativePayload()`).
+## 2. JSON round-trip пресета v4 (Spec 014 §9) — закрыт
 
-Unknown fields are ignored by the parser by contract and may be lost on round-trip.
+### 2.1 Что добавлено
 
-Tests: `app/src/test/java/com/daw/ui/studio/StylePresetRoundTripTest.kt` (9 tests).
+Production serializer `StylePresetSerializer` находится рядом с `StylePresetParser` в
+`app/src/main/java/com/daw/ui/studio/StylePreset.kt` (не новая система хранения).
+Он:
 
-## 2. Readiness matrix (Specs 010–014)
+- пишет всю известную схему v4: `schemaVersion`, `presetName`, `author`, `description`,
+  `createdAt`; `style.vocalDynamicEq.enabled` и все поля полос; `style.synthUnmasking.enabled`,
+  `mode`, `vocalFormants`, полосы; `style.smartReverb.enabled` и все параметры, включая
+  `dryGainDb` для совместимости схемы; `isActive` каждой полосы;
+- перед записью вызывает `StylePresetParser.validate` и для невалидной модели либо
+  бросает `IllegalArgumentException`, либо возвращает `null` через `serializeOrNull`;
+- не добавляет UI создания/редактирования пресетов, не меняет `project.json` и
+  factory JSON.
 
-| Spec | Status |
+Побайтовое равенство текста не требуется и не проверяется: тесты сравнивают модели и
+production payload `toNativePayload()`.
+
+### 2.2 Покрытие (`StylePresetRoundTripTest`, 14 тестов)
+
+| Требование | Проверка |
 |---|---|
-| 010 Overdub | Implemented; HIL pending |
-| 011 PitchTracker | Implemented; HIL pending |
-| 012 ChannelEq | Implemented and tested |
-| 013 SmartReverb | Implemented and tested |
-| 014 Integration | JSON round-trip closed; HIL pending |
+| Parse → serialize → parse четырёх factory-пресетов | `factoryPresetsRoundTrip` |
+| Полнота полей документа | `serializerEmitsEveryKnownV4Field` |
+| Семантическое равенство всех известных полей | `assertEquals(original, reparsed)` в каждом round-trip |
+| Порядок полос и formants | `bandAndFormantOrderPreserved` |
+| Смешанные active/inactive полосы | `mixedActiveBandsRoundTrip` |
+| Оба режима unmasking | `bothUnmaskingModesRoundTrip` (+ native mode 1/2) |
+| Wide Ambient `wetGainDb = +2 dB` | `wideAmbientWetGainPlus2` |
+| Граничные допустимые значения | `boundaryValuesRoundTrip` |
+| Unicode, кавычки, escape, перевод строки | `unicodeAndEscapingRoundTrip` |
+| Отсутствующие необязательные поля и defaults | `missingOptionalFieldsUseDefaults` |
+| Отключённые секции | `disabledSectionsRoundTrip` |
+| Неизвестные поля | `unknownFieldsAreIgnoredAndMayBeLost` |
+| Отклонение невалидной модели | `invalidModelRejected` (5 моделей) |
+| Валидная модель всегда даёт parsable JSON | `validModelAlwaysSerializesToParsableJson` |
+| Метаданные пресета | `metadataPreserved` |
 
-## 3. Confirmed defects / risks
+Во всех round-trip случаях дополнительно сравнивается production payload
+`toNativePayload()` (флаги enabled, режим, полосы, reverb).
 
-No new P0/P1 confirmed in this pass. Remaining items are HIL-dependent (xruns, latency loopback)
-and pre-existing technical debt grouped by mechanism (AudioEngine lifecycle, JNI boundaries,
-ProjectStore atomicity, Compose UI).
+### 2.3 Контракт неизвестных полей
 
-## 4. RT benchmark
+Parser по контракту Spec 014 §5 игнорирует неизвестные поля. Serializer их не сохраняет:
+модель `StylePreset` их не содержит, поэтому после round-trip они теряются. Это явно
+зафиксировано в KDoc serializer'а и в тесте `unknownFieldsAreIgnoredAndMayBeLost`.
 
-Host measurements reused from AUD-10/T10 methodology: ChannelEq transitions remain within
-block budget at 48 kHz for 128/256/1024 frames up to engine track maximum. Host numbers do not
-replace on-device xrun verification on Xiaomi Pad 7.
+Итог: критерий §9 Spec 014 «Round-trip самого JSON пресета v4» закрыт на 14 зелёных тестах.
 
-## 5. Open hardware checks
+## 3. Матрица готовности M4
 
-- Loopback latency calibration.
-- 30 min soak at 48 kHz / 256 frames with all modules, 0 xruns.
-- Preset application without clicks on sounding project.
+### 3.1 Спецификации 010–014
 
-## 6. Test counts
+| Spec | Состояние | Подтверждение |
+|---|---|---|
+| 010 Latency compensation | Реализовано, покрытие неполное | `AudioEngine::computeClipStartFrame`, `OverdubEngineTest`; auto-оценка измеряет только один stream (M4-FINAL-02), старт записи не привязан к capture timestamp (M4-FINAL-03); loopback — HIL |
+| 011 FFT / Dynamic EQ | Реализовано и проверено на host | `FftAnalyzerTest`, `DynamicBiquadEQTest`, `SignalPathTest`; реальный вокальный сэмпл и граничные размеры блоков покрыты частично |
+| 012 Unmasking / Smart Reverb | Реализовано и проверено | `SidechainUnmaskerTest`, `SmartReverbTest`, `LiveExportParityTest`; Spec 012 §6 указывает на них |
+| 013 Pitch tracker / Piano Roll | Реализовано, покрытие неполное | `PitchTrackerTest` (синусы, silence, noise, melody), `PitchRollSheet`; критерий «>90 % нот ±20 центов на вокальном сэмпле» автоматически не проверен, UI — HIL |
+| 014 Интеграция | Интеграция реализована; JSON round-trip закрыт; HIL открыт | этот отчёт, §2; Spec 014 §9 |
 
-- C++: 289 tests in spec014 release build (green).
-- Kotlin: 130 unit tests (121 original + 9 new), green.
-- assembleDebug: not rerun in this pass beyond unit tests.
+### 3.2 Definition of Done §6 `M4_SMART_MIXING.md`
 
-## 7. Recommendation
+Статусы: **готово**, **частично**, **не готово**, **HIL**, **устарело**.
 
-Proceed with targeted fixes grouping by mechanism; do not declare M4 release-ready until
-HIL and confirmed blockers are closed.
+| Пункт | Статус | Подтверждение |
+|---|---|---|
+| 6.1 duplex capture+playback, метроном только в output | готово (HIL для одновременности) | input callback пишет только routed input в `captureBuffer_`; `metronome_.mixIntoStereo` только в output (`AudioEngine.cpp:1570`) |
+| 6.1 OverdubEngine микширует дорожки + метроном | готово | `OverdubEngineTest`, output callback `AudioEngine.cpp:383` |
+| 6.1 auto latency через `getTimestamp`, `autoAvailable` | частично | код есть (`AudioEngine.cpp:1764`), но измеряется только output stream — M4-FINAL-02 |
+| 6.1 manualOffsetMs → frames | готово | `OverdubEngineTest.ManualOffsetAlwaysContributesWhenAutoUnavailable`, `ComputeClipStartFrameSubtractsTotalOffset` |
+| 6.1 loopback на Pad 7 | HIL | недоступно |
+| 6.1 GoogleTest clipStartFrame | готово | 4 теста `OverdubEngineTest` |
+| 6.2 FFT/LTAS на эталонных сигналах | частично | `FftAnalyzerTest.SineProducesPeak`, `SpectrogramNonEmpty`; белый шум/вокальный сэмпл отдельно не закреплены |
+| 6.2 detectProblemZones | готово | `FftAnalyzerTest.DetectProblemZones`, `VoiceAnalyzerTest.SuggestedBandsFollowTheMeasuredZones` |
+| 6.2 DynamicBiquadEQ threshold/attack/release | готово | `SignalPathTest.AttenuationNonZeroForSineAboveThreshold`, `DynamicDetectorFollowsSineNotNoise`, `VocalDetectorReleasesDuringQuietBlocks`, `SidechainUnmaskerTest.TimingFastAttackSlower` |
+| 6.2 GoogleTest TDF-II/стабильность/bypass/границы | готово | `BiquadFilterTest`, `DynamicBiquadEQTest`, `SignalPathTest.ZeroStyleIntensityMatchesDryAndFloat32Export` |
+| 6.3 Static Carve из LTAS + JSON | готово | `VoiceAnalyzer::analyze` → `buildStaticCarveFromFormants`; JSON parser/serializer |
+| 6.3 Sidechain, reduction → 0 в паузах | готово | `SidechainUnmaskerTest.SidechainReturnsToZeroWhenSilent`, `SidechainReductionWhenLoud` |
+| 6.3 Переключение режимов без артефактов | частично | `ModeSwitchNoNan`, `StyleBypassRampsInsteadOfStepping`; слышимость — HIL |
+| 6.3 GoogleTest sidechain/static carve | готово | `SidechainUnmaskerTest` |
+| 6.4 PitchTracker на 440/436.5/466.16 | готово | `PitchTrackerTest.MPM_440`, `MPM_436_5`, `MPM_466_16`, `YIN_440` (допуск 2 цента) |
+| 6.4 вокальный сэмпл >90 % ±20 центов | частично | `PitchTrackerTest.Melody` проверяет voiced/finite, а не точность против эталонной мелодии |
+| 6.4 Compose Piano Roll + кривая | готово (HIL для вида) | `PitchRollSheet.kt`, `PitchGeometry.kt`; визуальная проверка — HIL |
+| 6.4 GoogleTest синусы/silence/шум | готово | `PitchTrackerTest.Silence`, `WhiteNoise`, `BoundaryFreqs`, `MedianSmooth` |
+| 6.5 SmartReverb wet EQ/pre-delay/ducking RT | готово (HIL для артефактов) | `SmartReverbTest.AbbeyRoadEqReducesBands`, `PreDelayTiming`, `DuckingReducesWet` |
+| 6.5 Ducking снижает wet и возвращается в паузе | готово | `SmartReverbTest.DuckingReducesWet`; возврат покрыт огибающей, слышимость — HIL |
+| 6.5 JSON v4 все 3 подсистемы, валидация, миграция v3→v4 | готово, миграция устарела | parser/validator/serializer; см. §3.3 |
+| 6.5 4 factory presets загружаются и применяются | готово | `LiveExportParityTest.FactorySmartReverbPresetsHaveCalibratedWetLevels`, `FactoryStyleThresholdsRespondAtNominalInputLevel`, `StylePresetRoundTripTest.factoryPresetsRoundTrip` |
+| 6.5 GoogleTest wet EQ/pre-delay/ducking/preset round-trip | готово | `SmartReverbTest`; preset round-trip теперь Kotlin-тест (§2) |
+| 6.6 сборка на Linux, GoogleTest, ASan/UBSan, TSan | готово | 300/300 в Release, ASan+UBSan и TSan (§6) |
+| 6.6 нет аллокаций в RT путях | готово (статический аудит) | AUD-10, `ARCHITECTURE.md` §2.2; host-аудит не заменяет device |
+| 6.6 параметры на control thread через snapshot/atomic | готово с оговоркой | snapshot/atomics; signal-dependent коэффициенты Spec 012 считаются в audio thread по контракту (`ARCHITECTURE.md` §2.2 п.4) |
+| 6.6 CI ctest зелёный | готово локально; CI после push | 300/300; GitHub Actions проверяется для итогового SHA |
+| 6.6 HIL запись + Smart Reverb + Unmasking + pitch curve | HIL | недоступно |
+
+### 3.3 Противоречие «миграция v3→v4»
+
+Общая спецификация M4 §6.5 упоминает миграцию пресета v3→v4, а Spec 014 §5 описывает
+style preset как отдельный документ с `schemaVersion = 4` и требует отклонять файл без
+версии или с версией выше 4.
+
+Фактическая история: factory-пресеты стиля появились уже в v4 (`d7a6645`,
+`app/src/main/assets/presets/style/*.json` содержат `"schemaVersion": 4`). Поиск по всей
+истории не нашёл ни одного v3-пресета стиля. Текущий parser отклоняет `schemaVersion: 3`
+(`T9StylePresetValidationTest`), `4.5` и отсутствие поля. Поэтому миграция v3→v4 не нужна
+и не добавлялась: это устаревшее требование, заменённое более поздней спецификацией.
+Версия `project.json` (ProjectStore) к этому отношения не имеет и не менялась.
+
+### 3.4 SmartReverb и семантика decayTime
+
+- Фактическая реализация: `StereoReverb` по топологии Freeverb (8 comb + 4 allpass на
+  канал), `SmartReverb` добавляет wet HPF/LPF, pre-delay и ducking. Старое описание
+  «4-channel FDN» в документации было неверным и исправлено в `ARCHITECTURE.md` §6.3/§6.5.6
+  и `M4_SMART_MIXING.md` §5.1.
+- `decayTime` отображается в `roomSize = clamp(decayTime / 4, 0, 1)` и задаёт размер
+  комнаты, а не точный RT60. T10 измерил T30: Intimate ≈1.01–1.07 с при заданных 1.6 с,
+  Vintage ≈1.17–1.24 с при 2.0 с, Wide ≈3.55–3.77 с при 3.5 с. Принятые настройки
+  реверберации не менялись.
+
+## 4. Android / JNI / Kotlin
+
+### 4.1 Жизненный цикл AudioEngine
+
+Проверены конструктор/деструктор, открытие и закрытие input/output streams, start/stop,
+seek, повторная подготовка, disconnect и повторное использование. Положительное:
+
+- все lifecycle-операции идут под `controlMutex_`; деструктор останавливает playback и
+  recording, `closeInputStream/closeOutputStream` вызывают `requestStop` → `close` →
+  `reset` до освобождения владельца;
+- worker thread join'ится до закрытия capture buffer;
+- callback не владеет `unique_ptr` потока; Oboe `close()` не возвращается, пока callback
+  не завершён;
+- `onErrorAfterClose` только выставляет error-флаги и будит worker, не освобождая ресурсы
+  из callback;
+- повторный `prepare`/`openTransportOutputLocked` закрывает прежний stream и заново
+  готовит DSP.
+
+Не подтверждено как дефект: после `onErrorAfterClose` нет автоматического reconnect —
+пользователь должен снова запустить transport. Это поведение зависит от UI-политики и
+проверяется на устройстве (HIL), а не заявляется багом.
+
+Подтверждённые нарушения владения состоянием:
+
+- `rewindTransportLocked` вызывает `metronome_.reset()` при работающем output callback;
+  `ClickState` — обычные поля, которые callback читает и пишет (`M4-FINAL-28`).
+- `playReferenceTone` пишет `refTonePhase_` из control thread, а callback читает/пишет
+  ту же переменную; `refToneFramesRemaining_` читается relaxed, хотя публикуется release
+  (`M4-FINAL-27`).
+- Рабочая частота проверяется только при старте transport: live `addTrackClip` и
+  monitor-output записи, открытый на capture rate, могут принять клип другой частоты и
+  скопировать frames 1:1 (`M4-FINAL-29`).
+
+### 4.2 JNI
+
+- Сигнатуры `AudioEngineBridge.kt` ↔ `JniBridge.cpp` перепроверены для затронутых M4
+  вызовов (`Long/jlong`, `Int/jint`, `Boolean/jboolean`, `Float/jfloat`, массивы/строки).
+- Проверка формы payload до чтения массивов закреплена
+  `NativeStyleValidation.PayloadShapeIsCheckedBeforeArrayReads`; прежний M4-VAL-02
+  (чтение по неверному count) закрыт этим тестом.
+- Транзакционная валидация T9 не обходится новым serializer'ом: он не вызывается из
+  apply-пути и не меняет native state.
+- Новых доказанных JNI-дефектов с неверным результатом в этом проходе не подтверждено.
+  Остаются: use-after-free риск при `release()` (M4-FINAL-23) и отсутствие единообразной
+  обработки JNI-исключений после `Get*ArrayRegion`/аллокаций в export/analyze-путях
+  (M4-FINAL-31, технический долг).
+
+### 4.3 Concurrency и RT
+
+Фактические владельцы:
+
+| Публикация/очередь | Producer | Consumer |
+|---|---|---|
+| capture `SpscRingBuffer` | input callback | disk worker |
+| spectrum `SpscRingBuffer` (overwrite) | output callback | analysis/UI reader |
+| `StyleSnapshot` triple buffer | control (JNI) | output callback |
+| reduction frames | output callback | control/UI |
+| transport playhead atomic | control + output callback | output callback / UI |
+
+Найден подтверждённый дефект: в overwrite-режиме producer пишет `readIndex_`, хотя consumer
+сам продвигает тот же индекс; два писателя теряют прогресс друг друга, а payload копируется
+поверх читаемых данных (M4-FINAL-08). Дополнительно подтверждены две гонки обычных полей:
+`ClickState` при Rewind (M4-FINAL-28) и фаза reference tone (M4-FINAL-27). Отсутствие
+TSan-ошибок в `core-dsp` не доказывает безопасность Oboe/JNI/callback: гонки доказаны
+владением и порядком операций, а не прогоном.
+
+### 4.4 ProjectStore и StudioSession
+
+Проверены атомарное открытие, сохранение предыдущего состояния при ошибке, Undo/Redo,
+согласованность Kotlin/native state, ошибки сохранения, переиспользование DSP-слота,
+переключение проектов, жизненный цикл WAV, отмена асинхронных операций, восстановление
+после неуспешного импорта/экспорта. `ProjectStore` не переписывался. Подтверждённые
+проблемы перечислены ниже (M4-FINAL-01/06/07/19–24).
+
+### 4.5 Compose UI
+
+Проверены stale state, очистка показаний Stop, смена выбранной дорожки, fullscreen EQ,
+`safeDrawing`, жесты, телеметрия полос/detector, A/B, загрузка/отмена фоновых операций,
+показ ошибок и файловый I/O на UI thread. Визуальный редизайн не выполнялся.
+Подтверждены M4-FINAL-01/07/11/20 и риск main-thread asset I/O.
+
+### 4.6 Overdub, latency, PitchTracker
+
+- Метроном ��е попадает в записываемый PCM (input callback не содержит метронома).
+- Capture и playback идут отдельными streams/callback'ами.
+- Ручная поправка клампится −50…+100 мс в native и UI.
+- Автоматическая компенсация измеряет только один stream (M4-FINAL-02), а старт take не
+  привязан к capture timestamp (M4-FINAL-03).
+- Анализ pitch/voice выполняется на `Dispatchers.IO`, не держит `engineLock`; но loader'ы
+  имеют гонку публикации (M4-FINAL-09), а `analyzeVoice` может применить результат к
+  другому проекту (M4-FINAL-10).
+- Только на устройстве проверяются: loopback-выравнивание, дрейф часов за длинный дубль,
+  отсутствие клика в WAV, xruns, USB reconnect, UI Piano Roll/жесты.
+
+### 4.7 Подтверждённые дефекты
+
+Все записи ниже доказаны чтением кода/порядко�� операций или существующим тестом; ни одна
+не выдаётся за аппаратное воспроизведение.
+
+| ID | Sev | Место | Дефект | Минимальное исправление | Регрессионный тест |
+|---|---|---|---|---|---|
+| M4-FINAL-02 | P1 | `AudioEngine.cpp:1755–1805` `estimatedLatencyMs` | Авто-компенсация измеряет только output stream (`outputStream_ ? outputStream_ : inputStream_`), хотя Spec 010 требует round-trip | Суммировать input+output оценку или строить offset из capture timestamp относительно engine clock | Mock streams с разными latency: total = in + out |
+| M4-FINAL-03 | P2 | `AudioEngine.cpp:248` `startRecordingLocked` | Старт take = переданный UI `startFrame`; capture и output не сопоставляются по времени | Снять timestamp первого capture callback и отобразить в project frames | Host-тест синтетических часов; loopback HIL |
+| M4-FINAL-04 | P2 | `StudioApp.kt:251–253, 862`; `AudioEngine.cpp:248` | Record overwrites live playhead значением snapshot'а, опрошенного раз в 33 мс → откат до ~1584 frames и повтор звука | Читать playhead атомарно в native `startRecording`, не перезаписывать из UI snapshot | Тест со stale snapshot; HIL на слышимость |
+| M4-FINAL-05 | P2 | `AudioEngine.cpp:1252–1255` input callback; `StudioSession.kt:597–607` | Короткая запись в capture ring только инкрементит overrun counter; take принимается как успешный при `error == ""` и frames > 0 | Выставлять gap/error, помечать или отклонять take | Тест с остановленным consumer: overrun > 0 ⇒ take отклонён/помечен |
+| M4-FINAL-01 | P2 | `StudioApp.kt:800–833` stop; `510–563` live effect | При остановке дубль уже существующего live-клипа добавляется вторым элементом с тем же id/wavPath (native дедуплицирует по id, поэтому +6 dB нет, но UI/undo/лимит клипов ломаются) | Заменять по `wavPath`, добавлять только если отсутствует | State-тест: один clip на wavPath, уникальные id |
+| M4-FINAL-06 | P2 | `StudioSession.kt:299–319` `syncTracks`; `AudioEngine.cpp:759–767` `retireTrack` | После open/undo/нового проекта в engine не отправляются per-track EQ и role; старые значения предыдущего проекта остаются | Вызывать `updateTrackEqLocked` и `nativeSetTrackRole` в `syncTracks` (или включать их в mix params) | Fake-bridge: один EQ+role вызов на дорожку |
+| M4-FINAL-07 | P2 | `StudioSession.kt:422–428` `importWav` | `nativeImportWav` не использует engine handle, но держит `engineLock` на весь resample+write; UI-команды блокируются | Убрать lock вокруг stateless импорта | Медленный fake import + замер задержки main-thread команды |
+| M4-FINAL-08 | P2 | `core-dsp/include/dsp/RingBuffer.h:67–108, 120–144` | В overwrite-режиме producer и consumer оба пишут `readIndex_`; payload копируется поверх читаемого → потерянные обновления и data race (спектр) | Non-overwriting SPSC с отказом при переполнении либо bounded triple buffer целых кадров | Конкурентный overflow/reset тест |
+| M4-FINAL-09 | P2 | `PitchAnalysisLoader.kt:107–152`; `VoiceAnalysisLoader.kt:72–114` | Состояние `cache`/`runningKey` меняется из вызывающего потока и IO-кор��тины без happens-before; публикация не перепроверяет key | Один dispatcher/actor, `ConcurrentHashMap`, проверка key перед публикацией, cancel-and-join | Stress на реальном многопоточном dispatcher (не `Unconfined`) |
+| M4-FINAL-10 | P2 | `StudioApp.kt:325–349` `analyzeVoice` | Нет Job/request id: после `await` результат пишется и сохраняется безусловно, даже если открыт другой проект | Держать Job, отменять при смене проекта, проверять projectId/clipId | Coroutine-тест с gated analyzer |
+| M4-FINAL-11 | P2 | `FxSheets.kt:493–508`; `MixerScreen.kt:238–244` и др.; `StudioApp.kt:1209` | Double-tap reset вызывает setter напрямую, минуя edit-start/end → нет Undo и autosave; то же у fader reset | Проводить reset через commit-путь (`onEditStart` → change → `onEditEnd`) | UI-тест числа undo-шагов drag+reset |
+| M4-FINAL-12 | P2 | `AudioEngine.cpp:791–808` `updateTrackClip` | Геомет��ия публикуется тремя независимыми atomics: consumer может взять старый start с новым trim/length | Публиковать согласованный descriptor или версию с retry/skip | Тест interleaving geometry |
+| M4-FINAL-13 | P2 | `.github/workflows/ci.yml` Android job | CI собирает APK, но не запускает Kotlin unit tests | Добавить `testDebugUnitTest` и публикацию JUnit XML | Красный Kotlin-тест должен валить job |
+| M4-FINAL-15 | P3 | `AudioEngine.cpp:1552–1564` | `spectrumFrameStamp_` публикуется и при неполной записи; один stamp покрывает данные нескольких callback'ов | Публиковать stamp только при полной записи, хранить generation на запись | Конкурентный overflow-тест |
+| M4-FINAL-16 | P3 | `AudioEngine.cpp:482, 1743–1745` | `playbackUnderrunCount` нигде не инкрементится; счётчик всегда 0 | Инкрементить при пустом playback-буфере или убрать показатель | Тест пустого буфера |
+| M4-FINAL-17 | P3 | `StudioSession.kt:940–949`; `LatencyCalibrationStore.kt` | При переключении на устройство без калибровки остаются значения предыдущего; `autoOffsetFrames` сохраняется всегда 0, хотя Spec 010 §4 требует его персистентности | Сбрасывать к defaults и сохранять/восстанавливать autoOffsetFrames | JVM-тест store + load sequence |
+| M4-FINAL-18 | P3 | `StudioSession.kt:543–551` | `failedTake` выставляется и в том же прогоне обнуляется; observer не успевает удалить live-клип неудачного take | Не обнулять здесь; очищать после обработки consumer'ом | State-machine тест |
+| M4-FINAL-19 | P3 | `StudioApp.kt:194–200`; `ProjectStore.kt:86–108` | Результат `save()` игнорируется, `lastProjectId` обновляется всегда → тихая потеря данных | Проверять результат, показывать ошибку, обновлять id только при успехе | Тест unwritable root |
+| M4-FINAL-20 | P3 | `StudioApp.kt:1488–1542` New/Delete | Не сбрасываются style, intensity, reverb, voiceAnalysis; они записываются в новый проект | `restoreStylePreset(null)`, сброс intensity/reverb/voiceAnalysis | Тест свежего snapshot |
+| M4-FINAL-21 | P3 | `StudioApp.kt:443–485` `openProject` | Нет Job/request id: две быстрые загрузки могут применить старый проект последним | Отменять/игнорировать устаревшие результаты по id | Тест с задержанной загрузкой |
+| M4-FINAL-22 | P3 | `StudioApp.kt:194–200, 1514–1532`; `ProjectStore.delete` | Autosave-writer не сериализован с delete/rename: отложенное сохранение воссоздаёт удалённый проект | Проводить delete/rename через тот же lock/writer, отменять очередь | Ordering-тест с блокированным writer'ом |
+| M4-FINAL-23 | P3 | `StudioSession.kt:1157–1166` `release` | Engine уничтожается в фоновом потоке, но `engineHandle` остаётся «валидным» для конкурентных JNI-вызовов | Остановить producers, дождаться destroy, инвалидировать handle | Dispose во время import/export |
+| M4-FINAL-24 | P3 | `StudioSession.kt:1087–1125` `exportMix` | `engineLock` удерживается на весь offline render; poll и JNI-команды ждут | Рендерить без engine lock, где позволяет native API | Замер поллинга во время экспорта |
+| M4-FINAL-25 | P3 | `app/build.gradle.kts:30–31` | `versionName 0.1.0`, `versionCode 1` при M4-теге/имени APK; нет возрастающего code | Согласовать версию с тегом | Проверка manifest собранного APK |
+| M4-FINAL-26 | P3 | `CHANGELOG.md`, `README.md` | Нет сводки M4; счётчики тестов и Allure относятся к старым ревизиям | Внести M4 и подписать ревизии счётчиков | Ревью документации |
+| M4-FINAL-14 | P3 | `core-dsp/CMakeLists.txt:32, 83` | `cxx_std_20` без `CXX_EXTENSIONS OFF`: host собирается как `gnu++20`, что нарушает strict C++20 из AGENTS.md (Android явно выключает расширения) | `set_target_properties(... CXX_EXTENSIONS OFF)` для обоих targets | Проверка `flags.make` |
+| M4-FINAL-27 | P3 | `AudioEngine.cpp:1586–1617, 1893–1922`; `AudioEngine.h:421` | `refTonePhase_` пишется control thread и callback без атомика; `remaining` читается relaxed при release-публикации | Callback владеет фазой; control публикует reset-request; acquire load | Host TSan тест конкурентного reset |
+| M4-FINAL-28 | P2 | `AudioEngine.cpp:535–543`; `core-dsp/src/Metronome.cpp:99, 111–174` | `rewindTransportLocked` вызывает `metronome_.reset()` при работающем callback; `ClickState` — обычные поля | Atomic reset request, применяемый на границе блока, либо остановка потока | TSan тест reset ↔ mixIntoStereo |
+| M4-FINAL-29 | P2 | `AudioEngine.cpp:495–499, 553–571, 722–752, 1146`; monitor `387` | Совместимость sample rate проверяется только при старте transport; live clip и запись с input другой частоты копируются 1:1 → pitch/speed shift, затем transport не стартует | Одна проектная частота (resample при import/record) или отказ при несовпадении; ошибка, если фактическая частота устройства ≠ запрошенной | Host-тесты `loadedTrackSampleRateLocked` и отказа/ресемпла |
+| M4-FINAL-30 | P3 | `AudioEngine.cpp:1382, 1461, 1640–1644` | Блок обработан с generation `G`, а reduction frame публикуется с generation, перечитанным позже; `retireTrack` может увеличить его между ними | Публиковать с захваченным `generation`, пропускать при изменении | Детерминированный тест публикации с инъекцией смены generation |
+| M4-FINAL-31 | P3 | `JniBridge.cpp:932–945, 1005–1036, 1052–1088, 1148–1156, 113–245` | Нет `ExceptionCheck` после `Get*ArrayRegion`; аллокации `std::vector`/`push_back` могут бросить через JNI-границу; `start + len` без overflow-проверки | try/catch на каждый export, проверка исключений после JNI-вызовов, clamp `trim/length` | Тесты больших файлов/отказа аллокации и JNI-хелперов |
+
+### 4.8 Классификация
+
+- **Доказанные дефекты:** M4-FINAL-01…14, 16…24, 27…30 (код/порядок операций/существующие тесты).
+- **Потенциальные риски без воспроизведения:** monitor output открывается на capture rate, а клипы живут на project rate (нет resample в этом stream) — нужен HIL; наложение старого и нового take при overdub (задумано, но слышимость не измерена); `PitchRollSheet` использует project `clipLengthFrames` с WAV `effectiveSr` (обычно совпадают после импортного resample).
+- **Технический долг:** `playbackUnderrunCount` (M4-FINAL-16), JNI exception safety (M4-FINAL-31), неиспользуемый `VoiceAnalysisLoader` в production, неограниченный pitch cache, дубли `SpectrumFrameSelection`, лишние импорты в `MixerScreen`, schemaVersion проекта пишется но не валидируется, WAV media не принадлежат проекту.
+- **Несоответствие документации:** ярлык «Auto round-trip compensation» при одностороннем измерении; Spec 010 §4 про `autoOffsetFrames`; старое FDN-описание (исправлено); v3→v4 migration (устарела, §3.3).
+- **Аппаратные проверки:** §7.
+
+## 5. RT-бюджет после T10 (ChannelEq)
+
+Методика AUD-10: Release `-O3 -DNDEBUG`, `-Wall -Wextra -Wpedantic -Werror`, stereo 48 кГц, `taskset -c 2`, 150 блоков прогрева + 300 измеряемых, три независимых прогона (900 наблюдений на строку), 16 дорожек = `dsp::kMaxTracks`. Стабильная конфигурация: 16 дорожек с постоянными настройками. Automated: у каждой дорожки на каждом блоке одновременно меняются HPF, low shelf, mid gain/частота и high shelf. Master limiter выключен, style-модули не активны, чтобы изолировать ChannelEq. Бюджет = `N / 48000`.
+
+| Frames | Дорожки | Сценарий | Median, мкс | p95, мкс | p99, мкс | Max, мкс | Бюджет med / p99 |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 128 | 16 | stable | 36.716 | 39.461 | 42.326 | 57.423 | 1.38 % / 1.59 % |
+| 128 | 4 | automated | 69.746 | 73.783 | 75.607 | 77.870 | 2.62 % / 2.84 % |
+| 128 | 8 | automated | 139.822 | 148.388 | 151.414 | 195.112 | 5.24 % / 5.68 % |
+| 128 | 16 | automated | 280.626 | 298.849 | 305.392 | 347.698 | 10.52 % / 11.45 % |
+| 256 | 16 | stable | 72.801 | 77.910 | 80.485 | 82.379 | 1.37 % / 1.51 % |
+| 256 | 4 | automated | 140.103 | 151.042 | 190.344 | 216.020 | 2.63 % / 3.57 % |
+| 256 | 8 | automated | 280.266 | 297.958 | 302.736 | 415.430 | 5.25 % / 5.68 % |
+| 256 | 16 | automated | 561.354 | 596.556 | 608.127 | 807.136 | 10.53 % / 11.40 % |
+| 1024 | 16 | stable | 294.902 | 316.771 | 325.227 | 370.849 | 1.38 % / 1.52 % |
+| 1024 | 4 | automated | 560.411 | 596.066 | 618.126 | 659.711 | 2.63 % / 2.90 % |
+| 1024 | 8 | automated | 1122.215 | 1190.028 | 1218.710 | 1237.433 | 5.26 % / 5.71 % |
+| 1024 | 16 | automated | 2253.877 | 2402.756 | 3083.875 | 3237.883 | 10.57 % / 14.46 % |
+
+Вывод: при 16 дорожках одновременные переходы gain/частот стоят примерно в 7,6 раза
+дороже стабильных настроек (медиана 10,5 % против 1,4 % бюджета), растут линейно по
+числу дорожек и остаются ниже бюджета блока; худший p99 — 14,46 % на 1024 frames.
+Host-замеры не заменяют проверку xruns на Xiaomi Pad 7.
+
+## 6. Финальные проверки
+
+| Проверка | Результат |
+|---|---|
+| Release CTest, флаги CI `-Wall -Wextra -Wpedantic -Werror` | 300/300 |
+| ASan+UBSan CTest, флаги `ci.yml` | 300/300 |
+| TSan CTest, флаги `ci.yml`, configure/build/ctest через `setarch "$(uname -m)" -R` | 300/300 |
+| Списки `ctest -N` трёх профилей | Идентичны, 300 имён |
+| `./gradlew assembleDebug testDebugUnitTest` | PASS |
+| Kotlin JUnit XML | 135 тестов, 0 failures, 0 errors, 0 skipped (121 исходный + 14 round-trip) |
+| `clang-format --dry-run --Werror` (core-dsp и Android native) | PASS |
+| `git diff --check` | PASS |
+
+Все 300 исходных C++ тестов и 121 исходный Kotlin-тест сохранены.
+
+## 7. Открытые аппаратные проверки (HIL)
+
+1. Loopback-калибровка auto/manual latency; замер фактического смещения take.
+2. 30 минут duplex 48 кГц / 256 frames со всеми модулями: 0 xruns, счётчики overrun/underrun.
+3. Запись вокала поверх минуса с метрономом: клик отсутствует в WAV.
+4. Smart Reverb + Unmasking + pitch curve в UI на Pad 7.
+5. USB disconnect/reconnect, смена маршрута, screen off/on.
+6. Дрейф capture/playback часов на длинном дубле.
+7. Fullscreen EQ/Piano Roll: landscape, HyperOS system bars, pinch/scroll/cancel, double tap, один Undo на drag.
+8. Слышимость переключения пресета/режима unmasking и наложения take на звучащем проекте.
+
+## 8. Приоритетный список оставшихся исправлений
+
+1. **Latency alignment (P1):** M4-FINAL-02, затем 03/04/05/17 как один механизм «capture clock ↔ engine clock ↔ take acceptance».
+2. **Состояние проекта и engine (P2):** M4-FINAL-06, 10, 19, 20, 21, 22.
+3. **Concurrency/RT публикации (P2):** M4-FINAL-08, 12, 28, 15, 09; затем P3 27, 30.
+4. **Sample rate и monitor (P2):** M4-FINAL-29.
+5. **UI/сессия (P2):** M4-FINAL-01, 07, 11, 24.
+6. **Инфраструктура (P2/P3):** M4-FINAL-13, 14, 25, 26.
+7. **Технический долг (P3):** M4-FINAL-16, 18, 23, 31 и дубли/мёртвый код.
+
+## 9. Изменённые файлы этого прохода
+
+- `app/src/test/java/com/daw/ui/studio/StylePresetRoundTripTest.kt` — 9 → 14 тестов.
+- `docs/reports/M4-FINAL-AUDIT.md` — полный отчёт (заменяет краткий).
+- `docs/specs/014-smart-mixing-integration.md` — acceptance record round-trip.
+- `docs/ARCHITECTURE.md` — фактическая топология reverb, статус M4-модулей, decayTime.
+- `docs/M4_SMART_MIXING.md` — фактическая топология reverb, пометка устаревшей миграции.
+
+Serializer `StylePresetSerializer` уже присутствует в `StylePreset.kt` (коммит `cdd476b`).
+
+## 10. Итог
+
+- JSON round-trip v4: **закрыт** (14/14 тестов).
+- Specs 010–014: 011/012 закрыты на host; 010, 013 и 014 имеют открытые HIL или
+  частичное покрытие.
+- M4 **не объявляется готовым к релизу**: остаются подтверждённые программные дефекты
+  (P1 latency alignment и группа P2) и HIL.

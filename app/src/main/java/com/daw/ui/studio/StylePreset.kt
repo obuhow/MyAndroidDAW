@@ -2,6 +2,7 @@ package com.daw.ui.studio
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
 /**
  * Author style preset (Spec 014, schema v4).
@@ -203,6 +204,16 @@ object StylePresetParser {
     }
 
     private val UNMASK_MODES = listOf("static_carve", "sidechain_dynamic")
+    private val unmaskFrequency = 200f..8000f
+    private val unmaskQ = 0.5f..10f
+    private val unmaskThreshold = -60f..0f
+    private val unmaskRatio = 1f..20f
+    private val unmaskAttack = 0.5f..200f
+    private val unmaskRelease = 5f..1000f
+
+    // The v4 record carries the dynamic fields in both modes. For Static Carve
+    // maxReductionDb maps to StaticCarveBand.gainDb rather than a detector limit.
+    private fun unmaskCutRange(mode: String) = if (mode == "static_carve") -12f..0f else -18f..0f
 
     private fun typeName(v: Any?): String = when (v) {
         null -> "null"
@@ -286,7 +297,7 @@ object StylePresetParser {
         val formantsArr: JSONArray? = readArray(suObj, "vocalFormants", errors, "style.synthUnmasking.vocalFormants")
         val formants = parseFormants(formantsArr, errors, "style.synthUnmasking.vocalFormants")
         val suBandsArr: JSONArray? = readArray(suObj, "bands", errors, "style.synthUnmasking.bands")
-        val suBands = parseUnmaskBands(suBandsArr, errors, "style.synthUnmasking.bands")
+        val suBands = parseUnmaskBands(suBandsArr, errors, "style.synthUnmasking.bands", mode)
 
         // smartReverb
         val srObj: JSONObject? = if (styleObj != null && styleObj.has("smartReverb")) {
@@ -322,7 +333,11 @@ object StylePresetParser {
 
     fun parse(jsonText: String): StylePresetParseResult {
         return try {
-            parse(JSONObject(jsonText))
+            val tokens = JSONTokener(jsonText)
+            val json = JSONObject(tokens)
+            if (tokens.nextClean() != '\u0000') {
+                StylePresetParseResult(null, listOf("JSON parse error: unexpected trailing content"))
+            } else parse(json)
         } catch (e: Exception) {
             StylePresetParseResult(null, listOf("JSON parse error: ${e.message ?: e::class.simpleName}"))
         }
@@ -349,14 +364,11 @@ object StylePresetParser {
             if (b.depthDb !in -24f..12f) return false
         }
         for (b in preset.unmaskingBands) {
-            if (!finite(b.frequencyHz, b.q, b.thresholdDb, b.ratio, b.attackMs, b.releaseMs, b.maxReductionDb)) return false
-            if (b.frequencyHz !in 20f..20000f) return false
-            if (b.q !in 0.1f..20f) return false
-            if (b.thresholdDb !in -60f..0f) return false
-            if (b.ratio !in 0.1f..20f) return false
-            if (b.attackMs !in 0.1f..200f) return false
-            if (b.releaseMs !in 1f..2000f) return false
-            if (b.maxReductionDb !in -24f..0f) return false
+            if (b.frequencyHz !in unmaskFrequency || b.q !in unmaskQ ||
+                b.thresholdDb !in unmaskThreshold || b.ratio !in unmaskRatio ||
+                b.attackMs !in unmaskAttack || b.releaseMs !in unmaskRelease ||
+                b.maxReductionDb !in unmaskCutRange(preset.unmaskingMode)
+            ) return false
         }
         val r = preset.smartReverb
         if (!finite(r.wetHpfFreqHz, r.wetLpfFreqHz, r.preDelayMs, r.duckThresholdDb,
@@ -526,7 +538,9 @@ object StylePresetParser {
         return out
     }
 
-    private fun parseUnmaskBands(arr: JSONArray?, errors: MutableList<String>, path: String): List<StyleUnmaskBand> {
+    private fun parseUnmaskBands(
+        arr: JSONArray?, errors: MutableList<String>, path: String, mode: String,
+    ): List<StyleUnmaskBand> {
         if (arr == null) return emptyList()
         if (arr.length() > 6) {
             errors.add("$path: expected array of at most 6 bands (SidechainUnmasker capacity), got ${arr.length()}")
@@ -542,13 +556,13 @@ object StylePresetParser {
             val p = "$path[$i]"
             out.add(
                 StyleUnmaskBand(
-                    frequencyHz = readFloat(o, "frequencyHz", 1000f, errors, "$p.frequencyHz", 20f..20000f),
-                    q = readFloat(o, "q", 3f, errors, "$p.q", 0.1f..20f),
-                    thresholdDb = readFloat(o, "thresholdDb", -18f, errors, "$p.thresholdDb", -60f..0f),
-                    ratio = readFloat(o, "ratio", 3f, errors, "$p.ratio", 0.1f..20f),
-                    attackMs = readFloat(o, "attackMs", 5f, errors, "$p.attackMs", 0.1f..200f),
-                    releaseMs = readFloat(o, "releaseMs", 50f, errors, "$p.releaseMs", 1f..2000f),
-                    maxReductionDb = readFloat(o, "maxReductionDb", -6f, errors, "$p.maxReductionDb", -24f..0f),
+                    frequencyHz = readFloat(o, "frequencyHz", 1000f, errors, "$p.frequencyHz", unmaskFrequency),
+                    q = readFloat(o, "q", 3f, errors, "$p.q", unmaskQ),
+                    thresholdDb = readFloat(o, "thresholdDb", -18f, errors, "$p.thresholdDb", unmaskThreshold),
+                    ratio = readFloat(o, "ratio", 3f, errors, "$p.ratio", unmaskRatio),
+                    attackMs = readFloat(o, "attackMs", 5f, errors, "$p.attackMs", unmaskAttack),
+                    releaseMs = readFloat(o, "releaseMs", 50f, errors, "$p.releaseMs", unmaskRelease),
+                    maxReductionDb = readFloat(o, "maxReductionDb", -6f, errors, "$p.maxReductionDb", unmaskCutRange(mode)),
                     isActive = readBoolean(o, "isActive", errors, "$p.isActive", default = true),
                 ),
             )

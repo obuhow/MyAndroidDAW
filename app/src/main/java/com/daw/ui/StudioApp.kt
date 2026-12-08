@@ -87,6 +87,7 @@ import com.daw.ui.studio.TrackUi
 import com.daw.ui.studio.UndoRedoManager
 import com.daw.ui.studio.UsbStatusUi
 import com.daw.ui.studio.parseStreamTelemetry
+import com.daw.ui.studio.restoreProjectStyle
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import java.io.File
@@ -274,30 +275,29 @@ fun StudioApp() {
     )
 
     /** Loads a built-in style preset by display name; does asset I/O. */
-    fun loadStylePreset(name: String): Pair<String, com.daw.ui.studio.StylePreset>? {
+    fun loadStylePreset(name: String): com.daw.ui.studio.StylePreset? {
         STYLE_PRESET_FILES.forEach { file ->
             val json = runCatching {
                 context.assets.open("presets/style/$file.json")
                     .bufferedReader().use { it.readText() }
             }.getOrNull() ?: return@forEach
-            val parsed = com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json)).preset
+            val parsed = com.daw.ui.studio.StylePresetParser.parse(json).preset
                 ?: return@forEach
-            if (parsed.presetName == name) return json to parsed
+            if (parsed.presetName == name) return parsed
         }
         return null
     }
 
     /** Restores a saved style preset (Spec 014), or clears style-only DSP state. */
-    fun restoreStylePreset(name: String?) {
-        // Resolve the bundled preset before Undo/Redo persists the restored snapshot.
-        val found = name?.takeIf { it.isNotBlank() }?.let { loadStylePreset(it) }
-        if (found == null) {
-            session.clearStylePreset()
-        } else {
-            if (!session.applyStylePreset(found.second)) return
+    fun restoreStylePreset(name: String?, intensity: Float = session.styleIntensity): Boolean {
+        val restored = restoreProjectStyle(
+            name, intensity, ::loadStylePreset, session::applyStylePreset, session::updateStyleIntensity,
+        ) {
+            appliedStylePresetName = it?.presetName
+            appliedStylePreset = it
         }
-        appliedStylePresetName = found?.second?.presetName
-        appliedStylePreset = found?.second
+        if (!restored) session.updateStatus("The project style could not be restored")
+        return restored
     }
 
     /** Records the state before an action, so the action can be undone. */
@@ -397,7 +397,8 @@ fun StudioApp() {
     }
 
     /** Applies a snapshot from the undo history to the UI and to the engine. */
-    fun applySnapshot(state: ProjectSnapshot) {
+    fun applySnapshot(state: ProjectSnapshot): Boolean {
+        if (!restoreStylePreset(state.stylePresetName, state.styleIntensity)) return false
         tracks = state.tracks
         clips = state.clips
         session.updateBpm(state.bpm)
@@ -411,26 +412,22 @@ fun StudioApp() {
         session.updateMasterLimiter(state.masterLimiter)
         // Spec 009: the reverb is resynchronised as well.
         session.updateMasterReverb(state.masterReverb)
-        // Spec 014: Undo / Redo also restores the applied style preset.
-        restoreStylePreset(state.stylePresetName)
-        session.updateStyleIntensity(state.styleIntensity)
         // ... and the measured vocal analysis.
         voiceAnalysis = state.voiceAnalysis
         scope.launch { session.syncTracks(state.tracks, state.clips) }
+        return true
     }
 
     fun undo() {
-        val restored = undoRedo.undo(currentSnapshot()) ?: return
+        undoRedo.undo(currentSnapshot(), ::applySnapshot) ?: return
         historyState += 1
-        applySnapshot(restored)
         persistProject()
         session.updateStatus("Undo")
     }
 
     fun redo() {
-        val restored = undoRedo.redo(currentSnapshot()) ?: return
+        undoRedo.redo(currentSnapshot(), ::applySnapshot) ?: return
         historyState += 1
-        applySnapshot(restored)
         persistProject()
         session.updateStatus("Redo")
     }
@@ -448,6 +445,9 @@ fun StudioApp() {
             val file = withContext(Dispatchers.IO) { projectStore.load(id) }
             if (file == null) {
                 session.updateStatus("The project file could not be read")
+                return@launch
+            }
+            if (!restoreStylePreset(file.snapshot.stylePresetName, file.snapshot.styleIntensity)) {
                 return@launch
             }
             projectId = file.projectId
@@ -470,9 +470,6 @@ fun StudioApp() {
             session.updateMasterLimiter(file.snapshot.masterLimiter)
             // Spec 009: restore the saved master reverb as well.
             session.updateMasterReverb(file.snapshot.masterReverb)
-            // Spec 014: restore the applied style preset (dynamic EQ / unmasking / reverb).
-            restoreStylePreset(file.snapshot.stylePresetName)
-            session.updateStyleIntensity(file.snapshot.styleIntensity)
             // Spec 014: restore the measured vocal analysis.
             voiceAnalysis = file.snapshot.voiceAnalysis
             // The waveform envelopes are recalculated on the IO dispatcher.
@@ -1276,7 +1273,7 @@ fun StudioApp() {
                 runCatching {
                     val json = context.assets.open("presets/style/$file.json")
                         .bufferedReader().use { it.readText() }
-                    com.daw.ui.studio.StylePresetParser.parse(org.json.JSONObject(json)).preset?.let { it to file }
+                    com.daw.ui.studio.StylePresetParser.parse(json).preset?.let { it to file }
                 }.getOrNull()
             }
         }
@@ -1336,10 +1333,13 @@ fun StudioApp() {
                 ) {
                     androidx.compose.material3.TextButton(
                         onClick = {
-                            pushUndoStep()
-                            restoreStylePreset(null)
-                            persistProject()
-                            styleDialogOpen = false
+                            val previous = currentSnapshot()
+                            if (restoreStylePreset(null)) {
+                                undoRedo.push(previous)
+                                historyState += 1
+                                persistProject()
+                                styleDialogOpen = false
+                            }
                         },
                         enabled = appliedStylePreset != null,
                         modifier = Modifier
@@ -1405,9 +1405,7 @@ fun StudioApp() {
                                 try {
                                     val json = context.assets.open("presets/style/$file.json")
                                         .bufferedReader().use { it.readText() }
-                                    val result = com.daw.ui.studio.StylePresetParser.parse(
-                                        org.json.JSONObject(json),
-                                    )
+                                    val result = com.daw.ui.studio.StylePresetParser.parse(json)
                                     val parsed = result.preset
                                     val attemptedName = runCatching {
                                         org.json.JSONObject(json).optString("presetName", file)

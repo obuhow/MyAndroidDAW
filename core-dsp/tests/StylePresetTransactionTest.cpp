@@ -22,6 +22,40 @@ TEST(NativeStyleValidation, PayloadShapeIsCheckedBeforeArrayReads) {
     EXPECT_FALSE(dsp::isStylePresetPayloadShapeValid(0, 0, 10));
 }
 
+TEST(NativeStyleValidation, UnmaskBandsUseSpec012LimitsThroughTheFinalBand) {
+    dsp::StyleSnapshotData control;
+    dsp::StyleSnapshot publisher;
+    const std::array<float, 11> reverb{500, 6000, 25, -20, 3, 5, 150, 1.8f, .3f, 2, 0};
+    const std::array<float, 8> upper{8000, 10, 0, 20, 200, 1000, 0, 1};
+    for (int mode : {1, 2}) {
+        SCOPED_TRACE(mode);
+        const float minCut = mode == 1 ? -12.0f : -18.0f;
+        const std::array<float, 8> lower{200, .5f, -60, 1, .5f, 5, minCut, 0};
+        std::array<float, 8 * dsp::SidechainUnmasker::kMaxBands> unmask{};
+        for (std::size_t i = 0; i < unmask.size(); ++i)
+            unmask[i] = (i < 8 ? lower : upper)[i % 8];
+        const auto apply = [&](const auto &bands) {
+            return dsp::applyStylePresetTransaction(control, publisher, {}, bands, reverb, false,
+                                                    true, mode, true);
+        };
+        ASSERT_TRUE(apply(unmask));
+        EXPECT_FLOAT_EQ(publisher.load().wetGainDb, 2.0f);
+        const auto version = publisher.load().version;
+        const auto reject = [&](std::size_t field, float badValue) {
+            auto bad = unmask;
+            bad[bad.size() - 8 + field] = badValue;
+            EXPECT_FALSE(apply(bad)) << "field " << field << ": " << badValue;
+            EXPECT_EQ(publisher.load().version, version);
+        };
+        for (std::size_t field = 0; field < upper.size() - 1; ++field) {
+            reject(field, std::nextafter(lower[field], -std::numeric_limits<float>::infinity()));
+            reject(field, std::nextafter(upper[field], std::numeric_limits<float>::infinity()));
+        }
+        reject(7, .5f);
+        reject(0, std::numeric_limits<float>::quiet_NaN());
+    }
+}
+
 TEST(AtomicStylePresetApplication, InvalidPresetDoesNotChangeOrPublish) {
     dsp::StyleSnapshotData control;
     dsp::StyleSnapshot publisher;

@@ -1,6 +1,7 @@
 package com.daw.ui.studio
 
 import android.content.Context
+import android.content.SharedPreferences
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -32,12 +33,15 @@ data class ProjectSummary(
  * A project file is written atomically: the JSON goes to a temporary file that is
  * renamed afterwards, so a crash in the middle of a save cannot destroy the project.
  */
-class ProjectStore(context: Context) {
+class ProjectStore internal constructor(
+    private val rootDir: File,
+    private val preferences: SharedPreferences,
+) {
 
-    private val appContext = context.applicationContext
-    private val rootDir = File(appContext.filesDir, "projects")
-    private val preferences =
-        appContext.getSharedPreferences("daw_projects", Context.MODE_PRIVATE)
+    constructor(context: Context) : this(
+        File(context.applicationContext.filesDir, "projects"),
+        context.applicationContext.getSharedPreferences("daw_projects", Context.MODE_PRIVATE),
+    )
 
     /**
      * Serialises the writes.

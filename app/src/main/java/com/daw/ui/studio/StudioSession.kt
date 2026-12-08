@@ -741,9 +741,9 @@ class StudioSession(context: Context) {
     }
 
     /** Applies one already parsed and validated author-style model. */
-    fun applyStylePreset(preset: StylePreset): Boolean = synchronized(engineLock) {
-        if (!StylePresetParser.validate(preset)) return@synchronized false
-        val payload = preset.toNativePayload()
+    fun applyStylePreset(preset: StylePreset?): Boolean = synchronized(engineLock) {
+        if (preset != null && !StylePresetParser.validate(preset)) return@synchronized false
+        val payload = stylePresetPayload(preset)
         val applied = AudioEngineBridge.nativeApplyStylePreset(
             engineHandle, payload.dynamicBands, payload.unmaskBands, payload.reverb,
             payload.dynamicEnabled, payload.unmaskEnabled, payload.unmaskMode, payload.reverbEnabled,
@@ -756,18 +756,6 @@ class StudioSession(context: Context) {
     fun applyStylePreset(presetJson: String): Boolean {
         val preset = StylePresetParser.parse(presetJson).preset ?: return false
         return applyStylePreset(preset)
-    }
-
-    /** Clears only style-owned DSP state; project reverb and intensity are independent. */
-    fun clearStylePreset() {
-        synchronized(engineLock) {
-            AudioEngineBridge.nativeApplyStylePreset(
-                engineHandle, floatArrayOf(), floatArrayOf(),
-                floatArrayOf(500f, 6000f, 25f, -20f, 3f, 5f, 150f, 1.8f, 0.3f, -12f, 0f),
-                false, false, 2, false,
-            )
-            styleBypassControl.setBypass(false)
-        }
     }
 
     fun readSpectrumSamples(buffer: FloatArray): Int {

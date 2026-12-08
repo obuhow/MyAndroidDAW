@@ -34,11 +34,13 @@ bool applyStylePresetTransaction(StyleSnapshotData &current, StyleSnapshot &publ
             !inRange(dynamic[i + 6], -24, 12) || (dynamic[i + 7] != 0 && dynamic[i + 7] != 1))
             return false;
     }
+    const bool staticCarve = mode == static_cast<std::int32_t>(UnmaskingMode::StaticCarve);
+    const float minCut = staticCarve ? -12.0f : -18.0f;
     for (std::size_t i = 0; i < unmask.size(); i += kUnmaskRecord) {
-        if (!inRange(unmask[i], 20, 20000) || !inRange(unmask[i + 1], .1f, 20) ||
-            !inRange(unmask[i + 2], -60, 0) || !inRange(unmask[i + 3], .1f, 20) ||
-            !inRange(unmask[i + 4], .1f, 200) || !inRange(unmask[i + 5], 1, 2000) ||
-            !inRange(unmask[i + 6], -24, 0) || (unmask[i + 7] != 0 && unmask[i + 7] != 1))
+        if (!inRange(unmask[i], 200, 8000) || !inRange(unmask[i + 1], .5f, 10) ||
+            !inRange(unmask[i + 2], -60, 0) || !inRange(unmask[i + 3], 1, 20) ||
+            !inRange(unmask[i + 4], .5f, 200) || !inRange(unmask[i + 5], 5, 1000) ||
+            !inRange(unmask[i + 6], minCut, 0) || (unmask[i + 7] != 0 && unmask[i + 7] != 1))
             return false;
     }
     const std::array<std::pair<float, float>, 11> ranges{{{20, 2000},
@@ -66,10 +68,7 @@ bool applyStylePresetTransaction(StyleSnapshotData &current, StyleSnapshot &publ
     next.unmaskBandCount = next.styleUnmaskBandCount = next.sidechainBandCount =
         next.numSidechainBands = next.numUnmaskBands = unmask.size() / kUnmaskRecord;
     next.staticCarveBandCount = next.styleStaticCarveBandCount = next.numStaticBands =
-        next.numStaticCarveBands =
-            (unmaskEnabled && mode == static_cast<std::int32_t>(dsp::UnmaskingMode::StaticCarve))
-                ? unmask.size() / kUnmaskRecord
-                : 0;
+        next.numStaticCarveBands = unmaskEnabled && staticCarve ? unmask.size() / kUnmaskRecord : 0;
     for (auto &band : next.staticCarveBands)
         band = {};
     for (auto &band : next.styleStaticCarveBands)

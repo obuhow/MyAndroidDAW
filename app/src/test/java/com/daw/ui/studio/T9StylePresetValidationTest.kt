@@ -40,11 +40,8 @@ class T9StylePresetValidationTest {
         val r1 = StylePresetParser.parse("{")
         assertTrue(r1.errors.isNotEmpty())
         assertNull(r1.preset)
-        val r2 = StylePresetParser.parse("""{"schemaVersion":4,"presetName":"x","style":{}}""")
-        // extra bracket via string parse
-        val r3 = StylePresetParser.parse("{{}")
-        assertTrue(r3.errors.isNotEmpty())
-        assertNull(r3.preset)
+        val trailing = StylePresetParser.parse("""{"schemaVersion":4,"presetName":"x","style":{}}{}""")
+        assertNull(trailing.preset)
     }
 
     @Test
@@ -94,6 +91,81 @@ class T9StylePresetValidationTest {
         val r = StylePresetParser.parse(json)
         assertEquals(3, r.errors.size)
         assertNull(r.preset)
+    }
+
+    @Test
+    fun unmaskingRangesFollowSpec012() {
+        val outOfRange = StylePresetParser.parse(
+            """{"schemaVersion":4,"presetName":"X","style":{"synthUnmasking":{"bands":[{"frequencyHz":199,"q":0.49,"ratio":0.99,"attackMs":0.49,"releaseMs":4.99,"maxReductionDb":-18.01}]}}}""",
+        )
+        assertNull(outOfRange.preset)
+        assertEquals(6, outOfRange.errors.size)
+
+        val inclusiveBoundaries = StylePresetParser.parse(
+            """{"schemaVersion":4,"presetName":"X","style":{"synthUnmasking":{"bands":[{"frequencyHz":200,"q":0.5,"ratio":1,"attackMs":0.5,"releaseMs":5,"maxReductionDb":-18},{"frequencyHz":8000,"q":10,"ratio":20,"attackMs":200,"releaseMs":1000,"maxReductionDb":0}]}}}""",
+        )
+        assertTrue(inclusiveBoundaries.errors.toString(), inclusiveBoundaries.errors.isEmpty())
+        assertNotNull(inclusiveBoundaries.preset)
+    }
+
+    @Test
+    fun programmaticUnmaskingModelsUseTheSameRangesAsJson() {
+        val preset = StylePresetParser.parse(
+            """{"schemaVersion":4,"presetName":"X","style":{"synthUnmasking":{"bands":[{}]}}}""",
+        ).getOrThrow()
+        val band = preset.unmaskingBands.single()
+        for (invalid in listOf(
+            band.copy(frequencyHz = 8001f), band.copy(q = 10.01f),
+            band.copy(ratio = 0.99f), band.copy(attackMs = 0.49f),
+            band.copy(releaseMs = 1001f), band.copy(maxReductionDb = -18.01f),
+            band.copy(frequencyHz = Float.NaN), band.copy(q = Float.POSITIVE_INFINITY),
+        )) {
+            assertTrue(invalid.toString(), !StylePresetParser.validate(preset.copy(unmaskingBands = listOf(invalid))))
+        }
+    }
+
+    @Test
+    fun staticCarveUsesSpec012StaticGainLimit() {
+        fun parse(gain: String) = StylePresetParser.parse(
+            """{"schemaVersion":4,"presetName":"X","style":{"synthUnmasking":{"mode":"static_carve","bands":[{"maxReductionDb":$gain}]}}}""",
+        )
+        assertNull(parse("-12.01").preset)
+        assertNotNull(parse("-12").preset)
+    }
+
+    @Test
+    fun unmaskingRejectsMalformedFieldTypesAndUnknownModes() {
+        val cases = listOf(
+            """"mode":0""" to "mode",
+            """"mode":"off"""" to "mode",
+            """"bands":{}""" to "bands",
+            """"bands":[null]""" to "bands[0]",
+            """"bands":[{"isActive":"false"}]""" to "isActive",
+            """"bands":[{"frequencyHz":1e1000}]""" to "frequencyHz",
+            """"vocalFormants":[720.5]""" to "vocalFormants[0]",
+            """"vocalFormants":[720,720,720,720,720,720,720]""" to "vocalFormants",
+        )
+        for ((fields, field) in cases) {
+            val result = StylePresetParser.parse(
+                """{"schemaVersion":4,"presetName":"X","style":{"synthUnmasking":{$fields}}}""",
+            )
+            assertNull(fields, result.preset)
+            assertTrue(result.errors.toString(), result.errors.any { field in it })
+        }
+    }
+
+    @Test
+    fun unmaskingRejectsOverCapacityAndInvalidFinalBand() {
+        for ((bands, expected) in listOf(
+            List(7) { "{}" } to "at most 6",
+            (List(5) { "{}" } + """{"isActive":1}""") to "bands[5].isActive",
+        )) {
+            val result = StylePresetParser.parse(
+                """{"schemaVersion":4,"presetName":"X","style":{"synthUnmasking":{"bands":[${bands.joinToString()}]}}}""",
+            )
+            assertNull(result.preset)
+            assertTrue(result.errors.toString(), result.errors.any { expected in it })
+        }
     }
 
     @Test

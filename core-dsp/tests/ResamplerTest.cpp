@@ -188,14 +188,20 @@ TEST(ResamplerTest, OneKilohertz44kTo48kPreservesAmplitude) {
     const std::size_t end = static_cast<std::size_t>(outFrames * 0.9);
     double sumSq = 0.0;
     std::size_t count = 0;
+    std::size_t risingZeroCrossings = 0;
     for (std::size_t i = start; i < end; ++i) {
         sumSq += static_cast<double>(output[i]) * static_cast<double>(output[i]);
+        if (output[i - 1] <= 0.0F && output[i] > 0.0F) {
+            ++risingZeroCrossings;
+        }
         ++count;
     }
     const double rms = std::sqrt(sumSq / static_cast<double>(count));
     const double expectedRms = 0.5 / std::sqrt(2.0);
     const double ratioDb = 20.0 * std::log10(rms / expectedRms);
     EXPECT_LE(std::fabs(ratioDb), 0.1);
+    const double measuredHz = static_cast<double>(risingZeroCrossings) * 48000.0 / count;
+    EXPECT_NEAR(measuredHz, freq, 1.25); // One crossing at the window boundary.
 }
 
 TEST(ResamplerTest, ThirtyKilohertz96kTo48kIsRejected) {

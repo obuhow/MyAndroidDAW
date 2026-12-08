@@ -190,8 +190,8 @@ AudioEngine::AudioEngine() {
 
 AudioEngine::~AudioEngine() {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    stopPlaybackLocked();
     stopRecordingLocked();
+    stopPlaybackLocked();
 }
 
 bool AudioEngine::startRecording(const std::string &filePath, dsp::InputSource source,
@@ -227,8 +227,12 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         return false;
     }
     const std::int32_t requestedDeviceId = inputDeviceId == 0 ? oboe::kUnspecified : inputDeviceId;
-    stopPlaybackLocked();
-    stopRecordingLocked();
+    if (workerMode_ == WorkerMode::Recording) {
+        recordingError_ = "A recording is already open";
+        return false;
+    }
+    const bool transportRunning = isPlaying_.load(std::memory_order_acquire);
+    const auto stoppedPosition = playheadFrames();
     captureBuffer_.reset();
     rawInputPeakLeft_.store(0.0F, std::memory_order_relaxed);
     rawInputPeakRight_.store(0.0F, std::memory_order_relaxed);
@@ -245,12 +249,6 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     recordedFrames_.store(0, std::memory_order_relaxed);
     inputStreamError_.store(false, std::memory_order_relaxed);
     recordingTrackIndex_.store(trackIndex, std::memory_order_relaxed);
-    playheadFrames_.store(std::max<std::int64_t>(0, startFrame), std::memory_order_relaxed);
-    metronome_.reset();
-    for (auto &peak : trackPeak_) {
-        peak.store(0.0F, std::memory_order_relaxed);
-    }
-
     const oboe::Result openResult = openInputStream(requestedDeviceId, captureProfile);
     if (openResult != oboe::Result::OK || !inputStream_) {
         recordingError_ = "Could not open input stream (Oboe result " +
@@ -262,8 +260,6 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     const std::int32_t actualChannels = inputStream_->getChannelCount();
     const std::int32_t actualDeviceId = inputStream_->getDeviceId();
     const std::int32_t actualSampleRate = inputStream_->getSampleRate();
-    latencySampleRate_.store(actualSampleRate > 0 ? actualSampleRate : kDefaultOutputSampleRate,
-                             std::memory_order_relaxed);
     const oboe::AudioApi actualApi = inputStream_->getAudioApi();
     const oboe::SharingMode actualSharingMode = inputStream_->getSharingMode();
     const std::int32_t actualFramesPerBurst = inputStream_->getFramesPerBurst();
@@ -302,8 +298,9 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         closeInputStream();
         return false;
     }
-    if (inputStream_->getFormat() != oboe::AudioFormat::Float || actualSampleRate <= 0) {
-        recordingError_ = "Input stream format or sample rate is unsupported";
+    if (inputStream_->getFormat() != oboe::AudioFormat::Float ||
+        actualSampleRate != kDefaultOutputSampleRate) {
+        recordingError_ = "Input must deliver float PCM at the 48000 Hz project rate";
         closeInputStream();
         return false;
     }
@@ -327,6 +324,19 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
         }
     }
 
+    if (!transportRunning && !prepareTransportOutputLocked(kDefaultOutputSampleRate)) {
+        closeInputStream();
+        return false;
+    }
+    recordingOwnsOutput_ = !transportRunning;
+    recordingFromStop_ = !transportRunning;
+    recordStartFrame_ = transportRunning ? stoppedPosition : std::max<std::int64_t>(0, startFrame);
+    firstCaptureFrame_.store(-1, std::memory_order_relaxed);
+    takeAutoOffset_.reset();
+    inputCallbackFrames_.reset();
+    inputClockDeviceId_ = actualDeviceId;
+    outputClockDeviceId_ = outputStream_->getDeviceId();
+    invalidateAlignment();
     const auto sampleRate = static_cast<std::uint32_t>(actualSampleRate);
     const auto channels = recordingChannels_;
     {
@@ -337,6 +347,7 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
     // Mark the target track as recording before the output stream starts: its previous
     // clip must not be audible while the new take is being captured.
     recordingActive_.store(true, std::memory_order_release);
+    workerMode_ = WorkerMode::Recording;
     workerThread_ = std::thread([this, filePath, sampleRate, channels]() {
         dsp::WavWriter writer;
         const bool opened = writer.open(filePath, sampleRate, channels, dsp::WavFormat::Pcm24);
@@ -369,32 +380,40 @@ bool AudioEngine::startRecordingLocked(const std::string &filePath, dsp::InputSo
             static_cast<void>(std::remove(filePath.c_str()));
         }
     });
-    workerMode_ = WorkerMode::Recording;
-
     if (!waitForWorkerResult()) {
         recordingActive_.store(false, std::memory_order_release);
         if (workerThread_.joinable())
             workerThread_.join();
         workerMode_ = WorkerMode::None;
         closeInputStream();
+        if (recordingOwnsOutput_) {
+            closeOutputStream();
+            recordingOwnsOutput_ = false;
+        }
         return false;
     }
 
-    // Overdubbing monitor: mix every other track and the metronome while capturing. The
-    // monitor runs at the capture sample rate, so the recorded frames line up with the
-    // transport playhead one-to-one. The output stream is optional; a failure is reported
-    // but must not block the capture.
-    openTransportOutputLocked(static_cast<std::int32_t>(sampleRate));
-
-    if (inputStream_->requestStart() != oboe::Result::OK) {
+    if (recordingOwnsOutput_) {
+        playheadFrames_.store(recordStartFrame_, std::memory_order_relaxed);
+    }
+    if ((recordingOwnsOutput_ && !startPreparedOutputLocked()) ||
+        inputStream_->requestStart() != oboe::Result::OK) {
         recordingActive_.store(false, std::memory_order_release);
         stopRecordingLocked();
+        if (!transportRunning) {
+            playheadFrames_.store(stoppedPosition, std::memory_order_relaxed);
+        }
         return false;
     }
     return true;
 }
 
 void AudioEngine::stopRecordingLocked() {
+    if (workerMode_ != WorkerMode::Recording) {
+        return;
+    }
+    refreshAlignmentLocked();
+    finishedClipStartFrame_ = recordingClipStartFrameLocked();
     recordingActive_.store(false, std::memory_order_release);
     closeInputStream();
     if (workerMode_ == WorkerMode::Recording) {
@@ -403,9 +422,11 @@ void AudioEngine::stopRecordingLocked() {
         workerMode_ = WorkerMode::None;
         captureBuffer_.reset();
     }
-    // The output stream only carries the metronome while the capture is running.
-    closeOutputStream();
-    isPlaying_.store(false, std::memory_order_release);
+    if (recordingOwnsOutput_) {
+        isPlaying_.store(false, std::memory_order_release);
+        closeOutputStream();
+        recordingOwnsOutput_ = false;
+    }
     rawInputPeakLeft_.store(0.0F, std::memory_order_relaxed);
     rawInputPeakRight_.store(0.0F, std::memory_order_relaxed);
     routedPeak_.store(0.0F, std::memory_order_relaxed);
@@ -419,9 +440,18 @@ void AudioEngine::stopRecordingLocked() {
 bool AudioEngine::startPlaybackLocked(const std::string &filePath) {
     // Legacy single-take entry point: load it as the first timeline track. The studio UI
     // drives the mixer through addTrackClip() and startTransport() instead.
-    clearTrackClipsLocked(0);
-    if (!filePath.empty() && !addTrackClipLocked(0, 0, filePath, 0, 0, 0)) {
-        return false;
+    if (!filePath.empty()) {
+        auto payload = loadClipPayloadLocked(filePath);
+        if (!payload) {
+            recordingError_ = "Clip must contain readable PCM at the 48000 Hz project rate";
+            return false;
+        }
+        clearTrackClipsLocked(0);
+        auto &slot = trackClips_[0][0];
+        publishClipSlotLocked(slot, std::move(payload), 0, 0, 0);
+        slot.clipId = 0;
+    } else {
+        clearTrackClipsLocked(0);
     }
     return startTransportLocked();
 }
@@ -454,13 +484,15 @@ void AudioEngine::rewindTransport() {
     rewindTransportLocked();
 }
 
-void AudioEngine::setPlayheadFrames(std::int64_t frame) noexcept {
-    // Lock-free seek: no allocation, no mutex, no I/O - only the preallocated
-    // atomic playhead is exchanged, so the audio thread picks the new position
-    // up at the next block boundary. The metronome click scheduler is driven by
-    // the transport frames as well and therefore stays in sync with the new
-    // position without any extra state.
-    playheadFrames_.store(std::max<std::int64_t>(0, frame), std::memory_order_relaxed);
+void AudioEngine::setPlayheadFrames(std::int64_t frame) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    const auto position = std::max<std::int64_t>(0, frame);
+    if (isPlaying_.load(std::memory_order_acquire)) {
+        pendingSeekFrame_.store(position, std::memory_order_release);
+    } else {
+        playheadFrames_.store(position, std::memory_order_relaxed);
+    }
+    invalidateAlignment();
     // Spec 008: a seek must not leave a filter/limiter tail ringing from the old
     // position; the reset itself happens on the audio thread at the next block.
     requestFxReset();
@@ -477,8 +509,12 @@ std::int64_t AudioEngine::barBeatTickToFrame(int bar, int beat, int tick) const 
 }
 
 bool AudioEngine::startTransportLocked() {
+    if (isPlaying_.load(std::memory_order_acquire)) {
+        return true;
+    }
     stopRecordingLocked();
     stopPlaybackLocked();
+    recordingError_.clear();
     playbackUnderrunCount_.store(0, std::memory_order_relaxed);
     outputStreamError_.store(false, std::memory_order_relaxed);
     playbackActive_.store(false, std::memory_order_relaxed);
@@ -493,7 +529,7 @@ bool AudioEngine::startTransportLocked() {
     metronome_.reset();
 
     const std::int32_t sampleRate = loadedTrackSampleRateLocked();
-    if (sampleRate <= 0) {
+    if (sampleRate != kDefaultOutputSampleRate) {
         recordingError_ = "Track clips use different sample rates; export or convert them first";
         return false;
     }
@@ -515,6 +551,7 @@ void AudioEngine::stopTransportLocked() {
     stopRecordingLocked();
     stopPlaybackLocked();
     isPlaying_.store(false, std::memory_order_release);
+    invalidateAlignment();
     reductionPublication_.invalidate();
     // Spec 008: the GR meter reads 0 dB while the transport is stopped.
     masterGainReductionDb_.store(0.0F, std::memory_order_relaxed);
@@ -534,8 +571,12 @@ void AudioEngine::stopTransportLocked() {
 
 void AudioEngine::rewindTransportLocked() {
     // The clips stay prepared in memory, so rewinding is just a transport-clock reset.
-    playheadFrames_.store(0, std::memory_order_relaxed);
-    metronome_.reset();
+    if (isPlaying_.load(std::memory_order_acquire)) {
+        pendingSeekFrame_.store(0, std::memory_order_release);
+    } else {
+        playheadFrames_.store(0, std::memory_order_relaxed);
+    }
+    invalidateAlignment();
     // Spec 008: drop the EQ/limiter tails on the next audio block.
     requestFxReset();
     // Spec 014 T4: clear stale spectrum data on rewind.
@@ -543,20 +584,20 @@ void AudioEngine::rewindTransportLocked() {
 }
 
 bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
-    closeOutputStream();
-    if (openOutputStream(sampleRate) != oboe::Result::OK || !outputStream_) {
-        closeOutputStream();
+    return prepareTransportOutputLocked(sampleRate) && startPreparedOutputLocked();
+}
+
+bool AudioEngine::prepareTransportOutputLocked(std::int32_t sampleRate) {
+    std::shared_ptr<oboe::AudioStream> candidate;
+    if (openOutputStream(sampleRate, candidate) != oboe::Result::OK || !candidate) {
+        recordingError_ = "Could not open an output stream at the project rate";
         outputStreamError_.store(true, std::memory_order_release);
-        isPlaying_.store(false, std::memory_order_release);
         return false;
     }
-    const auto actualSampleRate = outputStream_->getSampleRate();
-    if (actualSampleRate > 0) {
-        latencySampleRate_.store(actualSampleRate, std::memory_order_relaxed);
-    }
-    const std::int32_t actualChannels = outputStream_->getChannelCount();
-    const oboe::AudioFormat actualFormat = outputStream_->getFormat();
-    const std::int32_t actualFramesPerBurst = outputStream_->getFramesPerBurst();
+    const auto actualSampleRate = candidate->getSampleRate();
+    const std::int32_t actualChannels = candidate->getChannelCount();
+    const oboe::AudioFormat actualFormat = candidate->getFormat();
+    const std::int32_t actualFramesPerBurst = candidate->getFramesPerBurst();
     __android_log_print(
         ANDROID_LOG_INFO, "DAW",
         "Output stream: rate=%d channels=%d format=%s framesPerBurst=%d (requested rate=%d)",
@@ -564,19 +605,20 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
         sampleRate);
     if (actualSampleRate != sampleRate || actualChannels != 2 ||
         actualFormat != oboe::AudioFormat::Float) {
-        // Oboe converts between the callback contract (float/stereo) and the device, but
-        // a mismatch is always worth seeing in logcat when chasing playback artefacts.
-        __android_log_print(ANDROID_LOG_WARN, "DAW",
-                            "Output stream differs from the requested transport format");
+        recordingError_ = "Output cannot deliver stereo float PCM at the project rate";
+        static_cast<void>(candidate->close());
+        outputStreamError_.store(true, std::memory_order_release);
+        return false;
     }
+    closeOutputStream();
+    outputStream_ = std::move(candidate);
     // Keep a safety margin of two bursts so HyperOS scheduler jitter cannot drain the
     // queue between callbacks: a starving stream underruns into constant crackle.
     if (actualFramesPerBurst > 0) {
         static_cast<void>(outputStream_->setBufferSizeInFrames(2 * actualFramesPerBurst));
     }
-    const double preparedRate = actualSampleRate > 0
-                                    ? static_cast<double>(actualSampleRate)
-                                    : static_cast<double>(kDefaultOutputSampleRate);
+    const auto preparedRate = static_cast<double>(actualSampleRate);
+    referenceOutputRate_.store(actualSampleRate, std::memory_order_relaxed);
     metronome_.prepare(preparedRate);
     tempoGrid_.setSampleRate(preparedRate);
     // Spec 008: prepare the master limiter for the actual stream rate.
@@ -586,6 +628,12 @@ bool AudioEngine::openTransportOutputLocked(std::int32_t sampleRate) {
     signalPath_.prepare(preparedRate);
     reductionPublication_.invalidate();
     fxResetRequested_.store(false, std::memory_order_relaxed);
+    outputCallbackFrames_.reset();
+    return true;
+}
+
+bool AudioEngine::startPreparedOutputLocked() {
+    outputStreamError_.store(false, std::memory_order_release);
     isPlaying_.store(true, std::memory_order_release);
     if (outputStream_->requestStart() != oboe::Result::OK) {
         closeOutputStream();
@@ -684,7 +732,7 @@ AudioEngine::loadClipPayloadLocked(const std::string &wavPath) {
 
     dsp::WavReader reader;
     if (!reader.open(wavPath) || (reader.channels() != 1 && reader.channels() != 2) ||
-        reader.sampleRate() == 0 || reader.totalFrames() == 0) {
+        reader.sampleRate() != kDefaultOutputSampleRate || reader.totalFrames() == 0) {
         return {};
     }
 
@@ -745,10 +793,14 @@ bool AudioEngine::addTrackClipLocked(std::int32_t trackIndex, std::int64_t clipI
 
     // The WAV is decoded here, on the control thread - never inside the audio callback.
     auto payload = loadClipPayloadLocked(wavPath);
+    if (!payload) {
+        recordingError_ = "Clip must contain readable PCM at the 48000 Hz project rate";
+        return false;
+    }
     publishClipSlotLocked(slots[freeIndex], payload, startFrame, trimStartFrames, lengthFrames);
     slots[freeIndex].clipId = clipId;
     reapRetiredPayloadsLocked();
-    return payload != nullptr;
+    return true;
 }
 
 void AudioEngine::clearTrackClips(std::int32_t trackIndex) {
@@ -1143,7 +1195,7 @@ oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t ca
     builder.setDirection(oboe::Direction::Input)
         ->setFormat(oboe::AudioFormat::Float)
         ->setFormatConversionAllowed(true)
-        ->setSampleRate(48000)
+        ->setSampleRate(kDefaultOutputSampleRate)
         ->setChannelConversionAllowed(false)
         ->setDeviceId(deviceId)
         ->setInputPreset(inputPreset)
@@ -1182,7 +1234,8 @@ oboe::Result AudioEngine::openInputStream(std::int32_t deviceId, std::int32_t ca
     return builder.openStream(inputStream_);
 }
 
-oboe::Result AudioEngine::openOutputStream(std::int32_t sampleRate) {
+oboe::Result AudioEngine::openOutputStream(std::int32_t sampleRate,
+                                           std::shared_ptr<oboe::AudioStream> &stream) {
     oboe::AudioStreamBuilder builder;
     builder.setDirection(oboe::Direction::Output)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
@@ -1195,7 +1248,7 @@ oboe::Result AudioEngine::openOutputStream(std::int32_t sampleRate) {
         ->setSampleRate(sampleRate)
         ->setDataCallback(this)
         ->setErrorCallback(this);
-    return builder.openStream(outputStream_);
+    return builder.openStream(stream);
 }
 
 void AudioEngine::closeInputStream() noexcept {
@@ -1203,6 +1256,7 @@ void AudioEngine::closeInputStream() noexcept {
         static_cast<void>(inputStream_->requestStop());
         static_cast<void>(inputStream_->close());
         inputStream_.reset();
+        invalidateAlignment();
     }
 }
 
@@ -1211,6 +1265,11 @@ void AudioEngine::closeOutputStream() noexcept {
         static_cast<void>(outputStream_->requestStop());
         static_cast<void>(outputStream_->close());
         outputStream_.reset();
+        invalidateAlignment();
+        const auto seek = pendingSeekFrame_.exchange(-1);
+        if (seek >= 0) {
+            playheadFrames_.store(seek, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1221,6 +1280,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     }
 
     if (stream->getDirection() == oboe::Direction::Input) {
+        const auto blockFrame = inputCallbackFrames_.advance(numFrames);
         if (!recordingActive_.load(std::memory_order_acquire) ||
             stream->getFormat() != oboe::AudioFormat::Float || stream->getChannelCount() != 2) {
             return oboe::DataCallbackResult::Continue;
@@ -1249,7 +1309,17 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             for (std::size_t i = 0; i < sampleCount; ++i) {
                 routedPeak = std::max(routedPeak, std::abs(callbackScratch_[i]));
             }
+            const auto generation = clockGeneration_.load(std::memory_order_acquire);
             const std::size_t written = captureBuffer_.write(callbackScratch_.data(), sampleCount);
+            if (written >= recordingChannels_ &&
+                firstCaptureFrame_.load(std::memory_order_relaxed) < 0) {
+                firstCaptureProjectFrame_.store(recordingFromStop_ ? recordStartFrame_
+                                                                   : playheadFrames(),
+                                                std::memory_order_relaxed);
+                firstCaptureGeneration_.store(generation, std::memory_order_relaxed);
+                firstCaptureFrame_.store(blockFrame + static_cast<std::int64_t>(offset),
+                                         std::memory_order_release);
+            }
             if (written < sampleCount) {
                 captureOverrunCount_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1293,10 +1363,25 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         return oboe::DataCallbackResult::Continue;
     }
     const std::size_t totalFrames = static_cast<std::size_t>(numFrames);
+    const auto outputFrame = outputCallbackFrames_.advance(numFrames);
     const std::uint64_t telemetryEpoch = reductionPublication_.epoch();
     const bool transportActive = isPlaying_.load(std::memory_order_acquire);
+    const auto generation = clockGeneration_.load(std::memory_order_acquire);
+    const auto seek = transportActive ? pendingSeekFrame_.exchange(-1) : -1;
     std::int64_t currentPlayhead =
         transportActive ? playheadFrames_.load(std::memory_order_relaxed) : 0;
+    if (seek >= 0) {
+        currentPlayhead = seek;
+        playheadFrames_.store(seek, std::memory_order_relaxed);
+        metronome_.reset();
+    }
+    if (transportActive && outputAnchorGeneration_.load() != generation) {
+        outputAnchorSequence_.fetch_add(1);
+        outputAnchorFrame_.store(outputFrame);
+        outputAnchorProjectFrame_.store(currentPlayhead);
+        outputAnchorGeneration_.store(generation);
+        outputAnchorSequence_.fetch_add(1);
+    }
     if (!transportActive) {
         std::fill(output, output + totalFrames * 2, 0.0F);
         // Spec 008: no limiter is running while the transport is stopped, so the GR
@@ -1372,7 +1457,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         while (offset < totalFrames) {
             const std::size_t chunkFrames = std::min(kMaxCallbackFrames, totalFrames - offset);
             float *chunkOutput = output + offset * 2;
-            const std::int64_t blockEnd = currentPlayhead + static_cast<std::int64_t>(chunkFrames);
+            const std::int64_t blockEnd =
+                currentPlayhead +
+                std::min(static_cast<std::int64_t>(chunkFrames),
+                         std::numeric_limits<std::int64_t>::max() - currentPlayhead);
             std::size_t activeTracks = 0;
 
             for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
@@ -1575,7 +1663,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 chunkOutput[sample] = std::clamp(chunkOutput[sample], -1.0F, 1.0F);
             }
 
-            currentPlayhead += static_cast<std::int64_t>(chunkFrames);
+            currentPlayhead = blockEnd;
             offset += chunkFrames;
         }
         for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
@@ -1587,7 +1675,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
     const std::int32_t remaining = refToneFramesRemaining_.load(std::memory_order_relaxed);
     if (remaining > 0) {
         const float freq = refToneFreqHz_.load(std::memory_order_relaxed);
-        const std::int32_t srVal = latencySampleRate_.load(std::memory_order_relaxed);
+        const std::int32_t srVal = referenceOutputRate_.load(std::memory_order_relaxed);
         const std::int32_t sampleRate = srVal > 0 ? srVal : kDefaultOutputSampleRate;
         const std::int32_t total = refToneTotalFrames_.load(std::memory_order_relaxed);
         const std::int32_t done = total - remaining;
@@ -1685,6 +1773,7 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result erro
     static_cast<void>(error);
     if (stream == nullptr)
         return;
+    invalidateAlignment();
     if (stream->getDirection() == oboe::Direction::Input) {
         inputStreamError_.store(true, std::memory_order_release);
         recordingActive_.store(false, std::memory_order_release);
@@ -1752,80 +1841,106 @@ bool AudioEngine::isPlaybackActive() const noexcept {
     return playbackActive_.load(std::memory_order_acquire);
 }
 
+void AudioEngine::invalidateAlignment() noexcept {
+    clockGeneration_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void AudioEngine::refreshAlignmentLocked() {
+    alignedGeneration_.store(0, std::memory_order_release);
+    const auto generation = clockGeneration_.load(std::memory_order_acquire);
+    const auto frame = firstCaptureFrame_.load(std::memory_order_acquire);
+    if (!inputStream_ || !outputStream_ || inputStreamError_.load(std::memory_order_acquire) ||
+        outputStreamError_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (inputClockDeviceId_ != inputStream_->getDeviceId() ||
+        outputClockDeviceId_ != outputStream_->getDeviceId()) {
+        inputClockDeviceId_ = inputStream_->getDeviceId();
+        outputClockDeviceId_ = outputStream_->getDeviceId();
+        invalidateAlignment();
+        return;
+    }
+    if (frame < 0 || firstCaptureGeneration_.load(std::memory_order_relaxed) != generation ||
+        inputStream_->getSampleRate() != kDefaultOutputSampleRate ||
+        outputStream_->getSampleRate() != kDefaultOutputSampleRate) {
+        return;
+    }
+    const auto seq = outputAnchorSequence_.load();
+    const dsp::PlaybackAnchor playback{outputAnchorFrame_.load(), outputAnchorProjectFrame_.load(),
+                                       outputAnchorGeneration_.load()};
+    if ((seq & 1U) != 0 || outputAnchorSequence_.load() != seq ||
+        playback.generation != generation) {
+        return;
+    }
+
+    const auto in = inputStream_->getTimestamp(CLOCK_MONOTONIC);
+    const auto out = outputStream_->getTimestamp(CLOCK_MONOTONIC);
+    timespec now{};
+    if (!in || !out || clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return;
+    }
+    const auto nowNanos = static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+    const dsp::StreamTimestamp input{in.value().position, in.value().timestamp,
+                                     inputStream_->getSampleRate()};
+    const dsp::StreamTimestamp output{out.value().position, out.value().timestamp,
+                                      outputStream_->getSampleRate()};
+    const dsp::CaptureAnchor capture{frame, firstCaptureProjectFrame_.load(), generation};
+
+    if (timestampGeneration_ != generation) {
+        previousInputTimestamp_.reset();
+        previousOutputTimestamp_.reset();
+        takeAutoOffset_.reset();
+        timestampGeneration_ = generation;
+        clockDiscontinuous_ = false;
+    }
+    if (clockDiscontinuous_ || !dsp::timestampFresh(input, nowNanos) ||
+        !dsp::timestampFresh(output, nowNanos)) {
+        return;
+    }
+    // A backend may insert/drop frames, or expose a counter in a different
+    // origin than its callbacks. Never use such a counter as our stream anchor.
+    const auto inputAppFrame = inputStream_->getFramesRead();
+    const auto outputAppFrame = outputStream_->getFramesWritten();
+    if (inputAppFrame < 0 || outputAppFrame < 0 || !inputCallbackFrames_.matches(inputAppFrame) ||
+        !outputCallbackFrames_.matches(outputAppFrame) ||
+        std::abs(static_cast<double>(input.frame - inputAppFrame)) > input.rate / 2.0 ||
+        std::abs(static_cast<double>(output.frame - outputAppFrame)) > output.rate / 2.0) {
+        return;
+    }
+    if (!dsp::timestampContinuous(previousInputTimestamp_, input) ||
+        !dsp::timestampContinuous(previousOutputTimestamp_, output)) {
+        clockDiscontinuous_ = true;
+        return;
+    }
+    previousInputTimestamp_ = input;
+    previousOutputTimestamp_ = output;
+    // Fix the offset using the earliest usable pair. A later poll must not
+    // extrapolate a slightly different hardware clock over the entire take.
+    if (!takeAutoOffset_ &&
+        std::abs(static_cast<double>(frame - input.frame)) <= input.rate / 2.0) {
+        takeAutoOffset_ = dsp::captureOffset(capture, playback, input, output,
+                                             kDefaultOutputSampleRate, nowNanos);
+    }
+    if (takeAutoOffset_ && clockGeneration_.load(std::memory_order_acquire) == generation) {
+        autoLatencyOffsetFrames_.store(*takeAutoOffset_, std::memory_order_relaxed);
+        alignedGeneration_.store(generation, std::memory_order_release);
+    }
+}
+
 double AudioEngine::estimatedLatencyMs() {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    const auto stream = outputStream_ ? outputStream_ : inputStream_;
-    double estimate = 0.0;
-    if (stream) {
-        const auto latency = stream->calculateLatencyMillis();
-        if (latency) {
-            estimate = latency.value();
-        } else {
-            const auto timestamp = stream->getTimestamp(CLOCK_MONOTONIC);
-            const std::int32_t sampleRate = stream->getSampleRate();
-            timespec now{};
-            if (timestamp && sampleRate > 0 && clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-                const std::int64_t nowNs =
-                    static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000LL + now.tv_nsec;
-                const std::int64_t elapsedNs = nowNs - timestamp.value().timestamp;
-                if (elapsedNs >= 0) {
-                    const std::int64_t elapsedFrames =
-                        static_cast<std::int64_t>(sampleRate) * elapsedNs / 1'000'000'000LL;
-                    const std::int64_t currentFrame = timestamp.value().position + elapsedFrames;
-                    const std::int64_t latencyFrames =
-                        stream->getDirection() == oboe::Direction::Output
-                            ? stream->getFramesWritten() - currentFrame
-                            : currentFrame - stream->getFramesRead();
-                    if (latencyFrames >= 0) {
-                        estimate = static_cast<double>(latencyFrames) * 1000.0 / sampleRate;
-                    }
-                }
-            }
-        }
-    }
-    const std::int32_t sampleRate =
-        stream ? stream->getSampleRate() : latencySampleRate_.load(std::memory_order_relaxed);
-    if (stream && sampleRate > 0) {
-        const std::int64_t autoFrames =
-            static_cast<std::int64_t>(estimate * static_cast<double>(sampleRate) / 1000.0);
-        autoLatencyOffsetFrames_.store(autoFrames, std::memory_order_relaxed);
-        autoLatencyAvailable_.store(true, std::memory_order_relaxed);
-        latencySampleRate_.store(sampleRate, std::memory_order_relaxed);
-    }
-    // Keep the core-dsp mirror consistent with the latest estimate.
-    {
-        dsp::LatencyState state = overdubEngine_.latencyState();
-        state.autoOffsetFrames = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
-        state.autoAvailable = autoLatencyAvailable_.load(std::memory_order_relaxed);
-        state.autoEnabled = autoLatencyEnabled_.load(std::memory_order_relaxed);
-        state.manualOffsetMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
-        state.sampleRate = latencySampleRate_.load(std::memory_order_relaxed);
-        overdubEngine_.updateLatencyState(state);
-    }
-    return estimate + static_cast<double>(manualLatencyOffsetMs_.load(std::memory_order_relaxed));
+    refreshAlignmentLocked();
+    return static_cast<double>(totalLatencyOffsetFrames()) * 1000.0 / kDefaultOutputSampleRate;
 }
 
 void AudioEngine::setManualLatencyOffsetMs(float offsetMs) noexcept {
-    manualLatencyOffsetMs_.store(std::clamp(offsetMs, -50.0F, 100.0F), std::memory_order_relaxed);
-    dsp::LatencyState state = overdubEngine_.latencyState();
-    state.manualOffsetMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
-    state.sampleRate = latencySampleRate_.load(std::memory_order_relaxed);
-    state.autoOffsetFrames = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
-    state.autoAvailable = autoLatencyAvailable_.load(std::memory_order_relaxed);
-    state.autoEnabled = autoLatencyEnabled_.load(std::memory_order_relaxed);
-    overdubEngine_.updateLatencyState(state);
+    manualLatencyOffsetMs_.store(std::isfinite(offsetMs) ? std::clamp(offsetMs, -50.0F, 100.0F)
+                                                         : 0.0F,
+                                 std::memory_order_relaxed);
 }
 
 void AudioEngine::setAutoLatencyEnabled(bool enabled) noexcept {
     autoLatencyEnabled_.store(enabled, std::memory_order_relaxed);
-    // Keep the core-dsp mirror in sync on the control thread.
-    dsp::LatencyState state = overdubEngine_.latencyState();
-    state.autoEnabled = enabled;
-    state.manualOffsetMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
-    state.autoOffsetFrames = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
-    state.autoAvailable = autoLatencyAvailable_.load(std::memory_order_relaxed);
-    state.sampleRate = latencySampleRate_.load(std::memory_order_relaxed);
-    overdubEngine_.updateLatencyState(state);
 }
 
 bool AudioEngine::isAutoLatencyEnabled() const noexcept {
@@ -1833,31 +1948,44 @@ bool AudioEngine::isAutoLatencyEnabled() const noexcept {
 }
 
 std::int64_t AudioEngine::autoLatencyOffsetFrames() const noexcept {
-    return autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
+    return autoLatencyAvailable() ? autoLatencyOffsetFrames_.load(std::memory_order_relaxed) : 0;
 }
 
 bool AudioEngine::autoLatencyAvailable() const noexcept {
-    return autoLatencyAvailable_.load(std::memory_order_relaxed);
+    return alignedGeneration_.load(std::memory_order_acquire) ==
+           clockGeneration_.load(std::memory_order_acquire);
 }
 
 std::int64_t AudioEngine::totalLatencyOffsetFrames() const noexcept {
-    const std::int32_t sampleRate = latencySampleRate_.load(std::memory_order_relaxed) > 0
-                                        ? latencySampleRate_.load(std::memory_order_relaxed)
-                                        : kDefaultOutputSampleRate;
-    const float manualMs = manualLatencyOffsetMs_.load(std::memory_order_relaxed);
-    const std::int64_t manualFrames =
-        std::llround(static_cast<double>(manualMs) * static_cast<double>(sampleRate) / 1000.0);
-    std::int64_t automatic = 0;
-    if (autoLatencyEnabled_.load(std::memory_order_relaxed) &&
-        autoLatencyAvailable_.load(std::memory_order_relaxed)) {
-        automatic = autoLatencyOffsetFrames_.load(std::memory_order_relaxed);
-    }
-    return automatic + manualFrames;
+    const dsp::LatencyState state{autoLatencyOffsetFrames(), autoLatencyAvailable(),
+                                  isAutoLatencyEnabled(), manualLatencyOffsetMs_.load(),
+                                  kDefaultOutputSampleRate};
+    return state.totalOffsetFrames();
 }
 
 std::int64_t
 AudioEngine::computeClipStartFrame(std::int64_t engineFrameAtRecordStart) const noexcept {
-    return engineFrameAtRecordStart - totalLatencyOffsetFrames();
+    return dsp::placeCapture(engineFrameAtRecordStart, totalLatencyOffsetFrames(), 0);
+}
+
+std::int64_t AudioEngine::recordingClipStartFrameLocked() const noexcept {
+    const auto frame = firstCaptureFrame_.load(std::memory_order_acquire);
+    return computeClipStartFrame(frame < 0 ? recordStartFrame_ : firstCaptureProjectFrame_.load());
+}
+
+std::int64_t AudioEngine::recordingClipStartFrame() {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return workerMode_ == WorkerMode::Recording ? recordingClipStartFrameLocked()
+                                                : finishedClipStartFrame_;
+}
+
+std::array<std::int32_t, 3> AudioEngine::calibrationRoute() {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    if (!inputStream_ || !outputStream_ || inputStreamError_.load() || outputStreamError_.load()) {
+        return {};
+    }
+    return {inputStream_->getDeviceId(), outputStream_->getDeviceId(),
+            inputStream_->getSampleRate()};
 }
 
 void AudioEngine::setMetronomeEnabled(bool enabled) noexcept { metronome_.setEnabled(enabled); }
@@ -1895,23 +2023,23 @@ void AudioEngine::playReferenceTone(float freqHz, std::int32_t durationMs) noexc
         refToneFramesRemaining_.store(0, std::memory_order_relaxed);
         return;
     }
-    const std::int32_t sr = latencySampleRate_.load(std::memory_order_relaxed);
+    const std::int32_t sr = referenceOutputRate_.load(std::memory_order_relaxed);
     const std::int32_t sampleRate = sr > 0 ? sr : kDefaultOutputSampleRate;
     // Ensure the output stream is running even when the transport is stopped, so the
     // reference tone is actually audible.
     {
         std::lock_guard<std::mutex> lock(controlMutex_);
         if (!outputStream_) {
-            if (openOutputStream(sampleRate) == oboe::Result::OK && outputStream_) {
+            if (openOutputStream(sampleRate, outputStream_) == oboe::Result::OK && outputStream_) {
                 const auto actualSampleRate = outputStream_->getSampleRate();
                 if (actualSampleRate > 0) {
-                    latencySampleRate_.store(actualSampleRate, std::memory_order_relaxed);
+                    referenceOutputRate_.store(actualSampleRate, std::memory_order_relaxed);
                 }
                 static_cast<void>(outputStream_->requestStart());
             }
         }
     }
-    const std::int32_t actualSr = latencySampleRate_.load(std::memory_order_relaxed);
+    const std::int32_t actualSr = referenceOutputRate_.load(std::memory_order_relaxed);
     const std::int32_t rate = actualSr > 0 ? actualSr : sampleRate;
     const std::int32_t total =
         static_cast<std::int32_t>(static_cast<std::int64_t>(durationMs) * rate / 1000);
@@ -1921,7 +2049,8 @@ void AudioEngine::playReferenceTone(float freqHz, std::int32_t durationMs) noexc
     refToneFramesRemaining_.store(total, std::memory_order_release);
 }
 std::int64_t AudioEngine::playheadFrames() const noexcept {
-    return playheadFrames_.load(std::memory_order_relaxed);
+    const auto seek = pendingSeekFrame_.load(std::memory_order_acquire);
+    return seek >= 0 ? seek : playheadFrames_.load(std::memory_order_relaxed);
 }
 std::int64_t AudioEngine::recordedFrames() const noexcept {
     return recordedFrames_.load(std::memory_order_relaxed);
@@ -1929,8 +2058,7 @@ std::int64_t AudioEngine::recordedFrames() const noexcept {
 
 std::array<std::int32_t, 3> AudioEngine::barBeatTick() const {
     std::lock_guard<std::mutex> lock(controlMutex_);
-    const dsp::BarBeatTick position =
-        tempoGrid_.frameToBarBeatTick(playheadFrames_.load(std::memory_order_relaxed));
+    const dsp::BarBeatTick position = tempoGrid_.frameToBarBeatTick(playheadFrames());
     return {static_cast<std::int32_t>(position.bar), position.beat, position.tick};
 }
 

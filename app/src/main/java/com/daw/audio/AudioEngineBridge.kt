@@ -105,7 +105,9 @@ object AudioEngineBridge {
     external fun nativeClearTrackClips(handle: Long, trackIndex: Int)
     external fun nativeRetireTrack(handle: Long, trackIndex: Int)
 
-    /** Returns false when the WAV file is missing (the clip slot stays silent). */
+    external fun nativeReadWavSampleRate(path: String): Int
+
+    /** Returns false when the WAV cannot be loaded at the project rate. */
     external fun nativeAddTrackClip(
         handle: Long,
         trackIndex: Int,
@@ -333,7 +335,9 @@ object AudioEngineBridge {
     external fun nativeGetAutoLatencyOffsetFrames(handle: Long): Long
     external fun nativeIsAutoLatencyAvailable(handle: Long): Boolean
     external fun nativeGetTotalLatencyOffsetFrames(handle: Long): Long
-    external fun nativeComputeClipStartFrame(handle: Long, engineFrameAtRecordStart: Long): Long
+    external fun nativeGetRecordingClipStartFrame(handle: Long): Long
+    external fun nativeInvalidateAlignment(handle: Long)
+    external fun nativeGetCalibrationRoute(handle: Long): IntArray?
 
     external fun nativePlayReferenceTone(handle: Long, freqHz: Float, durationMs: Int)
 

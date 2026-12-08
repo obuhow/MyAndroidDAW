@@ -461,6 +461,7 @@ fun StudioApp() {
                 session.updateStatus("The project file could not be read")
                 return@launch
             }
+            if (!session.validateTimelineRates(file.snapshot.clips)) return@launch
             if (!restoreStylePreset(file.snapshot.stylePresetName, file.snapshot.styleIntensity)) {
                 return@launch
             }
@@ -565,6 +566,7 @@ fun StudioApp() {
             clips.map { clip ->
                 if (clip.wavPath == take.wavPath) {
                     clip.copy(
+                        startFrame = if (snapshot.recordingActive) take.startFrame else clip.startFrame,
                         lengthFrames = length,
                         totalFrames = length,
                         waveformPeaks = peaks.ifEmpty { clip.waveformPeaks },
@@ -805,8 +807,8 @@ fun StudioApp() {
                 onRewind = { scope.launch { session.rewindTransport() } },
                 onPlay = {
                     scope.launch {
+                        if (!session.syncTracks(tracks, clips)) return@launch
                         if (snapshot.transportActive) session.stopTransport()
-                        session.syncTracks(tracks, clips)
                         session.startTransport()
                     }
                 },
@@ -819,7 +821,7 @@ fun StudioApp() {
                                 val clip = clips.firstOrNull {
                                     it.wavPath == finished.wavPath
                                 }?.copy(
-                                    startFrame = session.computeClipStartFrame(finished.startFrame),
+                                    startFrame = finished.startFrame,
                                     lengthFrames = finished.lengthFrames,
                                     totalFrames = finished.lengthFrames,
                                     waveformPeaks = session.takeWaveformPeaks,
@@ -827,7 +829,7 @@ fun StudioApp() {
                                     id = nextClipId,
                                     trackId = finished.trackId,
                                     name = "Take · Track ${finished.trackId}",
-                                    startFrame = session.computeClipStartFrame(finished.startFrame),
+                                    startFrame = finished.startFrame,
                                     lengthFrames = finished.lengthFrames,
                                     totalFrames = finished.lengthFrames,
                                     waveformPeaks = session.takeWaveformPeaks,
@@ -869,11 +871,10 @@ fun StudioApp() {
                             }
                             selectedClipId = null
                             pushUndoStep()
-                            session.syncTracks(tracks, clips)
+                            if (!session.syncTracks(tracks, clips)) return@launch
                             session.startRecording(
                                 target.id,
                                 target.input.toInputSource(),
-                                snapshot.playheadFrames,
                             )
                         }
                     }
@@ -1102,7 +1103,7 @@ fun StudioApp() {
                 session.selectInputDevice(id)
             },
             selectedProfile = session.selectedProfile,
-            onSelectProfile = { session.selectedProfile = it },
+            onSelectProfile = session::selectCaptureProfile,
             selectedSource = session.selectedSource,
             onSelectSource = { session.selectedSource = it },
             allowDuplicatedCapture = session.allowDuplicatedCapture,

@@ -17,6 +17,7 @@
 
 #include "dsp/ChannelEq.h"
 #include "dsp/InputRouter.h"
+#include "dsp/LatencyAlignment.h"
 #include "dsp/MasterLimiter.h"
 #include "dsp/Metronome.h"
 #include "dsp/Mixer.h"
@@ -152,11 +153,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     bool startTransport();
     void stopTransport();
     void rewindTransport();
-    // Spec 006: lock-free transport seek. The playhead is published through the
-    // lock-free atomic, so the audio callback (and the metronome click scheduler,
-    // which is driven by the same transport frames) continues from the new position
-    // on the next block, even while the transport is running.
-    void setPlayheadFrames(std::int64_t frame) noexcept;
+    // Spec 006: control publishes an atomic seek command, which the callback and
+    // metronome consume at the next block boundary.
+    void setPlayheadFrames(std::int64_t frame);
     // Converts a 1-based Bar.Beat.Tick position into transport frames with the
     // same dsp::TempoGrid the timeline uses, so the manual input matches the grid.
     [[nodiscard]] std::int64_t barBeatTickToFrame(int bar, int beat, int tick) const;
@@ -194,6 +193,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::int64_t autoLatencyOffsetFrames() const noexcept;
     [[nodiscard]] bool autoLatencyAvailable() const noexcept;
     [[nodiscard]] std::int64_t totalLatencyOffsetFrames() const noexcept;
+    [[nodiscard]] std::int64_t recordingClipStartFrame();
+    [[nodiscard]] std::array<std::int32_t, 3> calibrationRoute();
+    void invalidateAlignment() noexcept;
     [[nodiscard]] std::int64_t
     computeClipStartFrame(std::int64_t engineFrameAtRecordStart) const noexcept;
 
@@ -283,9 +285,36 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void publishWorkerResult(bool succeeded) noexcept;
     bool waitForWorkerResult();
     oboe::Result openInputStream(std::int32_t deviceId, std::int32_t captureProfile);
-    oboe::Result openOutputStream(std::int32_t sampleRate);
+    oboe::Result openOutputStream(std::int32_t sampleRate,
+                                  std::shared_ptr<oboe::AudioStream> &stream);
     void closeInputStream() noexcept;
     void closeOutputStream() noexcept;
+    bool prepareTransportOutputLocked(std::int32_t sampleRate);
+    bool startPreparedOutputLocked();
+    void refreshAlignmentLocked();
+    [[nodiscard]] std::int64_t recordingClipStartFrameLocked() const noexcept;
+
+    struct CallbackFrames {
+        std::atomic<std::int64_t> begin{0};
+        std::atomic<std::int64_t> end{0};
+
+        std::int64_t advance(std::int32_t frames) noexcept {
+            const auto start = end.load(std::memory_order_relaxed);
+            begin.store(start, std::memory_order_relaxed);
+            end.store(start + frames, std::memory_order_release);
+            return start;
+        }
+
+        void reset() noexcept {
+            begin.store(0, std::memory_order_relaxed);
+            end.store(0, std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] bool matches(std::int64_t appFrame) const noexcept {
+            return appFrame == end.load(std::memory_order_acquire) ||
+                   appFrame == begin.load(std::memory_order_relaxed);
+        }
+    };
 
     enum class WorkerMode { None, Recording };
     enum class RecordingFailure : std::uint8_t { None, ChannelDuplication };
@@ -324,18 +353,41 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::uint64_t> captureOverrunCount_{0};
     std::atomic<std::uint64_t> playbackUnderrunCount_{0};
     std::atomic<float> manualLatencyOffsetMs_{0.0F};
+    std::atomic<std::int32_t> referenceOutputRate_{kDefaultOutputSampleRate};
     std::atomic<bool> autoLatencyEnabled_{true};
-    std::atomic<bool> autoLatencyAvailable_{false};
     std::atomic<std::int64_t> autoLatencyOffsetFrames_{0};
-    std::atomic<std::int32_t> latencySampleRate_{kDefaultOutputSampleRate};
+    std::atomic<std::uint64_t> clockGeneration_{1};
+    std::atomic<std::uint64_t> alignedGeneration_{0};
+    // Each callback owns its stream counter. Control resets it only with the stream closed.
+    CallbackFrames inputCallbackFrames_;
+    CallbackFrames outputCallbackFrames_;
+    std::atomic<std::int64_t> firstCaptureFrame_{-1};
+    std::atomic<std::int64_t> firstCaptureProjectFrame_{0};
+    std::atomic<std::uint64_t> firstCaptureGeneration_{0};
+    std::atomic<std::uint64_t> outputAnchorSequence_{0};
+    std::atomic<std::uint64_t> outputAnchorGeneration_{0};
+    std::atomic<std::int64_t> outputAnchorFrame_{0};
+    std::atomic<std::int64_t> outputAnchorProjectFrame_{0};
+    // Control-only take and timestamp state.
+    bool recordingOwnsOutput_{false};
+    bool recordingFromStop_{false};
+    std::int64_t recordStartFrame_{0};
+    std::int64_t finishedClipStartFrame_{0};
+    std::optional<std::int64_t> takeAutoOffset_;
+    std::optional<dsp::StreamTimestamp> previousInputTimestamp_;
+    std::optional<dsp::StreamTimestamp> previousOutputTimestamp_;
+    std::uint64_t timestampGeneration_{0};
+    bool clockDiscontinuous_{false};
+    std::int32_t inputClockDeviceId_{0};
+    std::int32_t outputClockDeviceId_{0};
 
     // Spec 004/005: realtime transport state. Every value below is exchanged with the
     // audio thread through lock-free atomics only.
     dsp::Metronome metronome_;
-    dsp::OverdubEngine overdubEngine_{};
     dsp::TempoGrid tempoGrid_{static_cast<double>(kDefaultOutputSampleRate), dsp::kDefaultBpm,
                               dsp::TimeSignature{}};
     std::atomic<std::int64_t> playheadFrames_{0};
+    std::atomic<std::int64_t> pendingSeekFrame_{-1};
     std::atomic<std::int64_t> recordedFrames_{0};
     std::atomic<bool> isPlaying_{false};
     std::atomic<float> masterPeakLeft_{0.0F};

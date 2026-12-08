@@ -601,12 +601,30 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetTotalLatencyOffsetFrames(JNIEnv *,
     return 0;
 }
 
-extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeComputeClipStartFrame(
-    JNIEnv *, jobject, jlong handle, jlong engineFrameAtRecordStart) {
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetRecordingClipStartFrame(JNIEnv *, jobject,
+                                                                      jlong handle) {
     if (auto engine = fromHandle(handle))
-        return static_cast<jlong>(
-            engine->computeClipStartFrame(static_cast<std::int64_t>(engineFrameAtRecordStart)));
-    return engineFrameAtRecordStart;
+        return engine->recordingClipStartFrame();
+    return 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeInvalidateAlignment(JNIEnv *, jobject, jlong handle) {
+    if (auto engine = fromHandle(handle))
+        engine->invalidateAlignment();
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetCalibrationRoute(JNIEnv *env, jobject, jlong handle) {
+    if (auto engine = fromHandle(handle)) {
+        const auto route = engine->calibrationRoute();
+        auto result = env->NewIntArray(static_cast<jsize>(route.size()));
+        if (result)
+            env->SetIntArrayRegion(result, 0, static_cast<jsize>(route.size()), route.data());
+        return result;
+    }
+    return nullptr;
 }
 
 // --- Spec 005/006: multitrack clips, realtime mix and offline export -----------------
@@ -621,6 +639,16 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRet
     JNIEnv *, jobject, jlong handle, jint trackIndex) {
     if (auto engine = fromHandle(handle)) {
         engine->retireTrack(static_cast<std::int32_t>(trackIndex));
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeReadWavSampleRate(JNIEnv *env, jobject, jstring path) {
+    try {
+        dsp::WavReader reader;
+        return reader.open(copyString(env, path)) ? static_cast<jint>(reader.sampleRate()) : 0;
+    } catch (...) {
+        return 0;
     }
 }
 

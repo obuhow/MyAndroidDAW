@@ -19,6 +19,7 @@ add_library(core_dsp STATIC
     src/FftAnalyzer.cpp
     src/DynamicBiquadEQ.cpp
     src/OverdubEngine.cpp
+    src/LatencyAlignment.cpp
     src/SidechainUnmasker.cpp
     src/SmartReverb.cpp
     src/StylePresetTransaction.cpp
@@ -30,6 +31,7 @@ add_library(android_daw::core_dsp ALIAS core_dsp)
 
 target_include_directories(core_dsp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(core_dsp PUBLIC cxx_std_20)
+set_target_properties(core_dsp PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CORE_DSP_BUILD_TESTS)
     enable_testing()
@@ -66,6 +68,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/FftAnalyzerTest.cpp
         tests/DynamicBiquadEQTest.cpp
         tests/OverdubEngineTest.cpp
+        tests/LatencyAlignmentTest.cpp
+        tests/AudioEngineRecordingTest.cpp
         tests/SidechainUnmaskerTest.cpp
         tests/SignalPathBusTest.cpp
         tests/SignalPathTest.cpp
@@ -82,6 +86,10 @@ if(CORE_DSP_BUILD_TESTS)
             Threads::Threads
     )
     target_compile_features(core_dsp_tests PRIVATE cxx_std_20)
+    set_target_properties(core_dsp_tests PROPERTIES CXX_EXTENSIONS OFF)
+    set(android_engine_dir "${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/cpp")
+    target_sources(core_dsp_tests PRIVATE "${android_engine_dir}/AudioEngine.cpp")
+    target_include_directories(core_dsp_tests PRIVATE "${android_engine_dir}" tests/support)
     set(factory_style_dir "${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/assets/presets/style")
     set(factory_style_fixture "${CMAKE_CURRENT_BINARY_DIR}/FactorySmartReverbPresets.inc")
     add_custom_command(

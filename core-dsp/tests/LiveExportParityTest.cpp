@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <numbers>
 #include <span>
@@ -175,6 +176,52 @@ class LiveExportParityTest : public testing::Test {
         EXPECT_LE(error, 2e-6f);
     }
 };
+
+TEST_F(LiveExportParityTest, ExportRejectsUnsupportedBlockSize) {
+    constexpr std::size_t frames = 4800;
+    add(Samples(frames, 0.25f));
+    const auto existing = directory.path() / "existing.wav";
+    std::filesystem::copy_file(specs.front().wavPath, existing);
+    const auto readBytes = [](const std::filesystem::path &path) {
+        std::ifstream stream(path, std::ios::binary);
+        EXPECT_TRUE(stream.is_open());
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto original = readBytes(existing);
+    ASSERT_FALSE(original.empty());
+
+    for (const std::size_t blockSize : {4800, 4097}) {
+        SCOPED_TRACE(blockSize);
+        const auto output = directory.path() / (std::to_string(blockSize) + ".wav");
+        const auto exportTo = [&](const std::filesystem::path &path) {
+            return dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f,
+                                       blockSize);
+        };
+        const auto result = exportTo(output);
+        EXPECT_FALSE(result.ok);
+        EXPECT_FALSE(result.error.empty());
+        EXPECT_FALSE(std::filesystem::exists(output));
+
+        const auto overwrite = exportTo(existing);
+        EXPECT_FALSE(overwrite.ok);
+        EXPECT_FALSE(overwrite.error.empty());
+        EXPECT_TRUE(readBytes(existing) == original);
+    }
+}
+
+TEST_F(LiveExportParityTest, ExportProcessesAllFramesAtMaximumBlockSize) {
+    constexpr auto blockSize = dsp::SignalPath::kMaxFrames;
+    constexpr std::size_t frames = 4800;
+    add(Samples(frames, 0.25f));
+    const auto expected = live(frames, {}, false, false, blockSize);
+    const auto actual = offline({}, false, {}, blockSize);
+
+    ASSERT_EQ(actual.size(), 2 * frames);
+    ASSERT_GT(rms(expected, blockSize, frames), 0.0);
+    std::cout << "Float32 WAV frames=" << actual.size() / 2
+              << ", final block frames=" << frames - blockSize << '\n';
+    near(expected, actual, "SignalPath vs Float32 export at maximum block size");
+}
 
 TEST_F(LiveExportParityTest, VocalStateSurvivesLiveListCompaction) {
     auto shortVocal = tone(0.45f, 1000.0f);

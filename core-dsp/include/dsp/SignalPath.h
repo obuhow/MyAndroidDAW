@@ -87,6 +87,9 @@ struct SignalPathTrack {
 // AudioEngine и OfflineMixdown вызывают только этот класс.
 class SignalPath {
   public:
+    // Maximum number of frames processed in a single call to process().
+    static constexpr std::size_t kMaxFrames = 4096;
+
     SignalPath() = default;
     ~SignalPath() = default;
 
@@ -169,7 +172,6 @@ class SignalPath {
     };
     std::array<TrackState, kMaxTracks> trackStates_{};
 
-    static constexpr std::size_t kMaxFrames = 4096;
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
     std::vector<float> vocalBus_;
     std::vector<float> keysBus_;

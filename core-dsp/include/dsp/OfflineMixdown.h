@@ -75,6 +75,8 @@ struct ExportRange {
 // (Spec 009) and the style intensity (Spec 014, 0..2) default to disabled,
 // so every existing call site stays source-compatible. The export range
 // (Spec 013.1) defaults to auto.
+// blockSize is in frames, defaults to 1024, and must be in [1, SignalPath::kMaxFrames].
+// An unsupported block size is rejected without opening the destination.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,

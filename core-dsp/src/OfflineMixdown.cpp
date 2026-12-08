@@ -65,6 +65,12 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
+    if (blockSize > SignalPath::kMaxFrames) {
+        result.error = "Block size exceeds SignalPath capacity of " +
+                       std::to_string(SignalPath::kMaxFrames) + " frames";
+        return result;
+    }
+
     if (masterGain < 0.0f || !std::isfinite(masterGain)) {
         result.error = "Invalid master gain";
         return result;

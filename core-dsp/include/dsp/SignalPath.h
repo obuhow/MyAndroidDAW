@@ -191,7 +191,7 @@ class SignalPath {
     // with a one-pole 10 ms so an A/B switch or an intensity jump cannot step the cuts.
     float styleAmount_ = 1.0f;
     bool styleAmountPrimed_ = false;
-    // SmartReverb wet is additionally ramped per sample; a block-rate step on the wet
+    // SmartReverb wet is ramped per stereo frame; a block-rate step on the wet
     // return is audible even when the EQ cuts are already smooth.
     float reverbStyleGain_ = 1.0f;
     float reverbRampCoeff_ = 1.0f;

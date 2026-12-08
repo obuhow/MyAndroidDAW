@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <numbers>
 #include <string>
 #include <utility>
@@ -360,6 +361,152 @@ TEST(SignalPathTest, StyleBypassSilencesSmartReverbOnly) {
         masterTail += std::abs(outMaster[i]);
     }
     EXPECT_GT(masterTail, 1e-4f);
+}
+
+namespace {
+
+struct WetRampSection {
+    std::size_t frames;
+    float intensity;
+    bool bypass = false;
+};
+
+// Measure each channel against its own unity wet PCM, removing the dry mix first.
+std::vector<float> measureWetRamp(int rate, std::size_t block,
+                                  std::span<const WetRampSection> sections) {
+    auto ramp = std::make_unique<dsp::SignalPath>();
+    auto unity = std::make_unique<dsp::SignalPath>();
+    auto dry = std::make_unique<dsp::SignalPath>();
+    ramp->prepare(rate);
+    unity->prepare(rate);
+    dry->prepare(rate);
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = true;
+    reverb.reverb = {true, 0.5f, 0.45f, 1.0f, 0.5f};
+    reverb.wetEqEnabled = false;
+    reverb.duckingEnabled = false;
+    std::vector<float> input(2 * block), rampPcm(2 * block), unityPcm(2 * block), dryPcm(2 * block);
+    dsp::SignalPathTrack track{};
+    track.data = input.data();
+    track.channels = 2;
+    track.reverbSend = 1.0f;
+    const std::span tracks(&track, 1);
+    std::vector<float> result;
+    for (const auto &section : sections) {
+        for (std::size_t offset = 0; offset < section.frames; offset += block) {
+            const auto count = std::min(block, section.frames - offset);
+            track.numFrames = count;
+            for (std::size_t f = 0; f < count; ++f) {
+                input[2 * f] = 0.25f;
+                input[2 * f + 1] = 0.125f;
+            }
+            ramp->process(tracks, rampPcm.data(), count, 1.0f, {}, reverb, section.intensity,
+                          section.bypass);
+            // Disable SmartReverb without moving the unity path's ramp during the gap.
+            auto reference = reverb;
+            reference.enabled = !section.bypass;
+            reference.reverb.enabled = !section.bypass;
+            unity->process(tracks, unityPcm.data(), count, 1.0f, {}, reference);
+            dry->process(tracks, dryPcm.data(), count, 1.0f, {}, {});
+            float minimumWet = 1.0f;
+            float maxBypassError = 0.0f;
+            for (std::size_t i = 0; i < 2 * count; ++i) {
+                const float wet = unityPcm[i] - dryPcm[i];
+                if (section.bypass) {
+                    maxBypassError = std::max(maxBypassError, std::abs(rampPcm[i] - dryPcm[i]));
+                    result.push_back(0.0f);
+                } else {
+                    minimumWet = std::min(minimumWet, std::abs(wet));
+                    result.push_back(wet != 0.0f ? (rampPcm[i] - dryPcm[i]) / wet : 0.0f);
+                }
+            }
+            EXPECT_EQ(maxBypassError, 0.0f);
+            // The reverb has not filled during the first section. All later
+            // active frames must carry enough wet PCM to measure both channels.
+            if (&section != sections.data() && !section.bypass) {
+                EXPECT_GT(minimumWet, 0.001f);
+            }
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+TEST(SignalPathTest, ReverbWetRampUsesOneStepPerStereoFrame) {
+    constexpr int rate = 48000;
+    constexpr std::size_t warmup = rate;
+    constexpr std::size_t frames = 4096;
+    const std::array sections{WetRampSection{warmup, 1.0f}, WetRampSection{frames, 0.0f}};
+    const auto gains = measureWetRamp(rate, frames, sections);
+    double maxChannelDelta = 0.0;
+    std::size_t crossing = 0;
+    for (std::size_t frame = 1; frame <= frames; ++frame) {
+        const auto i = 2 * (warmup + frame - 1);
+        maxChannelDelta =
+            std::max(maxChannelDelta, static_cast<double>(std::abs(gains[i] - gains[i + 1])));
+        if (crossing == 0 && gains[i] <= std::exp(-1.0)) {
+            crossing = frame;
+        }
+    }
+    RecordProperty("first_L", std::to_string(gains[2 * warmup]));
+    RecordProperty("first_R", std::to_string(gains[2 * warmup + 1]));
+    RecordProperty("crossing_frames", static_cast<int>(crossing));
+    RecordProperty("max_LR_delta", std::to_string(maxChannelDelta));
+    EXPECT_LE(maxChannelDelta, 2e-5);
+    // 1 - exp(-1) is 63.212% of the step. Allow one frame for discrete sampling
+    // and float rounding when the threshold lands exactly on a sample.
+    EXPECT_NEAR(static_cast<double>(crossing), rate * 0.010, 1.0);
+}
+
+TEST(SignalPathTest, ReverbWetRampRespectsSampleRateAndBlockPartition) {
+    for (const int rate : {44100, 48000, 96000}) {
+        const auto tau = static_cast<std::size_t>(rate / 100);
+        const std::array sections{
+            WetRampSection{static_cast<std::size_t>(rate), 1.0f},
+            WetRampSection{3 * tau, 0.0f},
+            WetRampSection{2 * tau, 1.0f},
+            WetRampSection{tau, 1.0f, true},
+            WetRampSection{3 * tau, 1.0f},
+            WetRampSection{12 * tau, 0.5f},
+        };
+        const auto reference = measureWetRamp(rate, 128, sections);
+        for (const std::size_t block : {128, 191, 256, 1024}) {
+            SCOPED_TRACE(testing::Message() << "rate=" << rate << ", block=" << block);
+            const auto gains = block == 128 ? reference : measureWetRamp(rate, block, sections);
+            std::size_t offset = sections.front().frames;
+            double start = 1.0;
+            double maxPartitionError = 0.0;
+            double maxEnvelopeError = 0.0;
+            for (const auto &section : std::span(sections).subspan(1)) {
+                const double target = section.bypass ? 0.0 : section.intensity;
+                for (std::size_t frame = 1; frame <= section.frames; ++frame) {
+                    const double expected =
+                        target + (start - target) * std::exp(-static_cast<double>(frame) / tau);
+                    for (std::size_t ch = 0; ch < 2; ++ch) {
+                        const auto i = 2 * (offset + frame - 1) + ch;
+                        maxPartitionError =
+                            std::max(maxPartitionError,
+                                     static_cast<double>(std::abs(gains[i] - reference[i])));
+                        if (!section.bypass) {
+                            maxEnvelopeError =
+                                std::max(maxEnvelopeError, std::abs(gains[i] - expected));
+                        }
+                    }
+                }
+                start = target +
+                        (start - target) * std::exp(-static_cast<double>(section.frames) / tau);
+                offset += section.frames;
+            }
+            const auto label = std::to_string(rate) + "_" + std::to_string(block);
+            RecordProperty("partition_" + label, std::to_string(maxPartitionError));
+            RecordProperty("envelope_" + label, std::to_string(maxEnvelopeError));
+            EXPECT_LE(maxPartitionError, 2e-5);
+            // Near 0.5 at 96 kHz, float rounding in the recurrence can leave
+            // about half an ULP / coefficient (2.9e-5) of residual gain.
+            EXPECT_LE(maxEnvelopeError, 4e-5);
+        }
+    }
 }
 
 TEST(SignalPathTest, StereoReverbRespondsToImpulse) {

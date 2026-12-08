@@ -121,7 +121,7 @@ class LiveExportParityTest : public testing::Test {
     }
 
     Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
-                 bool compact = false, std::size_t blockSize = block) {
+                 bool compact = false, std::size_t blockSize = block, float intensity = 1.0f) {
         dsp::SignalPath path;
         path.prepare(rate);
         Samples out(frames * 2);
@@ -159,7 +159,7 @@ class LiveExportParityTest : public testing::Test {
                 std::copy_n(s.staticCarveBands, s.staticCarveBandCount, t.staticCarveBands);
             }
             path.process(std::span(tracks).first(activeTracks), out.data() + offset * 2, count,
-                         1.0f, {}, reverb, 1.0f, bypass);
+                         1.0f, {}, reverb, intensity, bypass);
         }
         return out;
     }
@@ -549,7 +549,7 @@ TEST_F(LiveExportParityTest, SmartReverbPreservesWetAndTail) {
     ASSERT_GE(result.framesWritten, rate + rate / 4);
 
     const auto rendered = live(result.framesWritten, reverb);
-    near(rendered, exported);
+    near(rendered, exported, "SmartReverb unity Live/Float32 Export");
     expectFiniteAndWithinFullScale(exported, "raw Float32 export");
     const auto dry = live(result.framesWritten);
     auto withoutDucking = reverb;
@@ -564,10 +564,23 @@ TEST_F(LiveExportParityTest, SmartReverbPreservesWetAndTail) {
         return rms(mix, rate / 2, rate);
     };
     const double wet = wetRms(rendered);
+    RecordProperty("steady_unity_wet_rms", std::to_string(wet));
     EXPECT_GT(wet, 1e-5);
     EXPECT_LT(wet, 0.9 * wetRms(unducked));
     EXPECT_LT(wetRms(unducked), 0.25 * wetRms(unfiltered));
     EXPECT_GT(rms(rendered, rate, rate + rate / 4), 1e-5);
+
+    constexpr float intensity = 0.5f;
+    const auto half = dsp::exportMixToWav(specs, outPath.string(), dsp::WavFormat::Float32, 1.0f,
+                                          1024, {}, {}, {}, reverb, intensity);
+    ASSERT_TRUE(half.ok) << half.error;
+    Samples halfExported;
+    ASSERT_NO_FATAL_FAILURE(readRawStereoFloatWav(outPath, halfExported));
+    near(live(half.framesWritten, reverb, false, false, 191, intensity), halfExported,
+         "SmartReverb half intensity Live/Float32 Export");
+    const double halfWet = wetRms(halfExported);
+    RecordProperty("steady_half_wet_rms", std::to_string(halfWet));
+    EXPECT_NEAR(halfWet / wet, intensity, 3e-5);
 }
 
 TEST_F(LiveExportParityTest, T1ThreeTracksWithMasterReverb) {

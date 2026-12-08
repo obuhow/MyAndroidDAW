@@ -76,7 +76,7 @@ void SignalPath::prepare(double sampleRate) {
     const double safeRate = sampleRate > 0.0 ? sampleRate : 48000.0;
     gateRampStep_ = static_cast<float>(1.0 / (0.010 * safeRate));
 
-    // One-pole coefficient for the per-sample SmartReverb wet ramp (10 ms).
+    // One-pole coefficient for the per-frame SmartReverb wet ramp (10 ms).
     reverbRampCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.010 * safeRate)));
     reverbStyleGain_ = 1.0f;
     styleAmount_ = 1.0f;
@@ -464,8 +464,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         outStereo[i] = (vocalBus_[i] + keysBus_[i] + otherBus_[i]) * dryMasterGain;
     }
 
-    // Only the SmartReverb return follows the smoothed style amount.
-    const float styleWetTarget = std::clamp(intensity, 0.0f, 1.0f);
+    // SmartReverb smooths its wet gain per frame; avoid cascading it with the
+    // block-rate style smoothing used by the other modules.
+    const float styleWetTarget = std::clamp(styleTarget, 0.0f, 1.0f);
 
     if (reverbActive) {
         if (smartMode) {
@@ -480,9 +481,10 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             // Smooth changes in style wet gain while SmartReverb owns the bus.
             float gain = reverbStyleGain_;
             const float coeff = reverbRampCoeff_;
-            for (std::size_t i = 0; i < sampleCount; ++i) {
+            for (std::size_t i = 0; i < sampleCount; i += 2) {
                 gain += (styleWetTarget - gain) * coeff;
                 outStereo[i] += sendBuffer_[i] * masterGain * gain;
+                outStereo[i + 1] += sendBuffer_[i + 1] * masterGain * gain;
             }
             reverbStyleGain_ = gain;
         } else {
@@ -493,14 +495,11 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     }
     if (reverbParams.enabled && !smartMode) {
         // Keep the SmartReverb ramp current even while its return is disconnected.
-        const double frames = static_cast<double>(2 * numFrames);
+        const double frames = static_cast<double>(numFrames);
         const double decay =
             std::exp(-frames / (0.010 * (sampleRate_ > 0.0 ? sampleRate_ : 48000.0)));
         reverbStyleGain_ =
             styleWetTarget + (reverbStyleGain_ - styleWetTarget) * static_cast<float>(decay);
-        if (std::abs(styleWetTarget - reverbStyleGain_) < 1.0e-4f) {
-            reverbStyleGain_ = styleWetTarget;
-        }
     }
 
     // Limiter.

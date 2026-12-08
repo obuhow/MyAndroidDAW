@@ -1,4 +1,6 @@
 #include "dsp/SignalPath.h"
+#include "TemporaryPath.h"
+#include "dsp/OfflineMixdown.h"
 #include "dsp/ReductionPublication.h"
 
 #include <gtest/gtest.h>
@@ -1176,7 +1178,7 @@ TEST(SignalPathTest, DetectorTelemetryMatchesThresholdInput) {
         std::fill(vocal.begin(), vocal.end(), 0.0f);
         path.reset();
         path.process(tracks, out.data(), frames, 1.0f, {}, {});
-        EXPECT_TRUE(std::isnan(path.trackReductionFrame(2, 41).dynamicDetector[0]));
+        EXPECT_FLOAT_EQ(path.trackReductionFrame(2, 41).dynamicDetector[0], -120.0f);
         EXPECT_FLOAT_EQ(path.keysReductionFrame().unmaskDetector[0], -120.0f);
         bus.unmaskMode = dsp::UnmaskingMode::StaticCarve;
         bus.staticCarveBandCount = 1;
@@ -1260,6 +1262,215 @@ TEST(SignalPathTest, DetectorTelemetryRespectsTrackIdentityAndEpoch) {
     EXPECT_EQ(result.epoch, restart);
     EXPECT_NEAR(result.dynamicDetector[right], formerRight, 1e-5f);
     EXPECT_TRUE(std::isnan(result.dynamicDetector[1]));
+}
+
+namespace {
+constexpr std::size_t kVocalFrames = 256;
+constexpr int kVocalWarmBlocks = 48;
+constexpr int kVocalPauseBlocks = 48; // 256 ms, over six 40 ms release constants.
+using VocalBlock = std::array<float, kVocalFrames * 2>;
+
+VocalBlock vocalSine(int block, float amplitude) {
+    VocalBlock pcm{};
+    for (std::size_t f = 0; f < kVocalFrames; ++f) {
+        const double phase = 2.0 * kTestPi * 1000.0 * (block * kVocalFrames + f) / kTestSr;
+        pcm[2 * f] = amplitude * static_cast<float>(std::sin(phase));
+        pcm[2 * f + 1] = pcm[2 * f] * 0.5f;
+    }
+    return pcm;
+}
+
+dsp::SignalPathTrack vocalTrack() {
+    dsp::SignalPathTrack track{};
+    track.trackIndex = 2;
+    track.trackId = 41;
+    track.role = dsp::TrackRole::Vocal;
+    track.dynamicEqBandCount = 1;
+    auto &band = track.dynamicEqBands[0];
+    band.frequencyHz = 1000.0f;
+    band.thresholdDb = -35.0f;
+    band.ratio = 4.0f;
+    band.depthDb = -16.0f;
+    band.attackMs = 5.0f;
+    band.releaseMs = 40.0f;
+    return track;
+}
+
+class VocalPauseComparison {
+  public:
+    VocalPauseComparison() { path.prepare(kTestSr); }
+
+    void process(const VocalBlock &pcm, float target, bool hasClip = true) {
+        if (!primed) {
+            scale = target;
+            primed = true;
+        } else {
+            scale += (target - scale) *
+                     (1.0f - std::exp(-static_cast<float>(kVocalFrames / kTestSr) / 0.010f));
+            if (std::abs(target - scale) < 1.0e-4f) {
+                scale = target;
+            }
+        }
+        track.data = pcm.data();
+        const std::span tracks(&track, hasClip ? 1u : 0u);
+        path.process(tracks, output.data(), kVocalFrames, 1.0f, {}, {}, target);
+        auto band = track.dynamicEqBands[0];
+        band.reductionScale = scale;
+        reference.updateBands(&band, 1);
+        expected = pcm;
+        reference.processStereoInPlace(expected.data(), kVocalFrames);
+        frame = path.trackReductionFrame(track.trackIndex, track.trackId);
+    }
+
+    void compareDetector() const {
+        ASSERT_TRUE(frame.valid);
+        for (std::size_t ch = 0; ch < 2; ++ch) {
+            EXPECT_NEAR(frame.dynamicDetector[ch * dsp::DynamicBiquadEQ::kMaxBands],
+                        reference.lastBandDetectorDb(0, ch), 1e-5f);
+        }
+    }
+
+    void compareOutput(const VocalBlock &pcm, bool dry) const {
+        float maxError = 0.0f;
+        for (std::size_t i = 0; i < pcm.size(); ++i) {
+            maxError = std::max(maxError, std::abs(output[i] - pcm[i] * std::sqrt(0.5f)));
+        }
+        EXPECT_LE(maxError, 1e-7f);
+        for (std::size_t ch = 0; ch < 2; ++ch) {
+            EXPECT_NEAR(frame.dynamic[ch * dsp::DynamicBiquadEQ::kMaxBands],
+                        dry ? 0.0f : reference.lastBandReductionDb(0, ch), 1e-5f);
+        }
+    }
+
+    dsp::SignalPath path;
+    dsp::SignalPathTrack track = vocalTrack();
+    dsp::DynamicBiquadEQ reference;
+    VocalBlock output{}, expected{};
+    dsp::ReductionFrame frame{};
+    float scale = 0.0f;
+    bool primed = false;
+};
+} // namespace
+
+TEST(SignalPathTest, VocalDetectorReleasesDuringQuietBlocks) {
+    for (const float intensity : {0.0f, 1.0f}) {
+        for (const float quietAmplitude : {0.0f, 0.002f}) {
+            SCOPED_TRACE(::testing::Message() << intensity << ", " << quietAmplitude);
+            VocalPauseComparison run;
+            const auto record = [&](const std::string &stage) {
+                for (std::size_t ch = 0; ch < 2; ++ch) {
+                    const auto index = ch * dsp::DynamicBiquadEQ::kMaxBands;
+                    const std::string key = stage + (intensity == 0.0f ? "_zero" : "_full") +
+                                            (quietAmplitude == 0.0f ? "_silence" : "_quiet") +
+                                            (ch == 0 ? "_L" : "_R");
+                    RecordProperty(key + "_det", std::to_string(run.frame.dynamicDetector[index]));
+                    RecordProperty(key + "_ref_det",
+                                   std::to_string(run.reference.lastBandDetectorDb(0, ch)));
+                    RecordProperty(key + "_gain", std::to_string(run.frame.dynamic[index]));
+                    RecordProperty(key + "_ref_gain",
+                                   std::to_string(run.reference.lastBandReductionDb(0, ch)));
+                    RecordProperty(key + "_pcm", std::to_string(run.output[14 + ch]));
+                    RecordProperty(key + "_ref_pcm",
+                                   std::to_string(run.expected[14 + ch] * std::sqrt(0.5f)));
+                }
+            };
+            for (int b = 0; b < kVocalWarmBlocks; ++b) {
+                run.process(vocalSine(b, 0.5f), 1.0f);
+            }
+            record("warm");
+            run.compareDetector();
+            EXPECT_LT(run.frame.dynamic[0], -10.0f);
+            for (int b = 0; b < kVocalPauseBlocks; ++b) {
+                const auto quiet = vocalSine(b + kVocalWarmBlocks, quietAmplitude);
+                run.process(quiet, intensity);
+                run.compareOutput(quiet, true);
+            }
+            record("pause");
+            run.compareDetector();
+            run.process(vocalSine(kVocalWarmBlocks + kVocalPauseBlocks, 0.01f), intensity);
+            record("first_weak");
+            run.compareDetector();
+            run.compareOutput(run.expected, false);
+            run.process(vocalSine(kVocalWarmBlocks + kVocalPauseBlocks + 1, 0.01f), 1.0f);
+            record("first_full_target");
+            run.compareDetector();
+            run.compareOutput(run.expected, false);
+        }
+    }
+}
+
+TEST(SignalPathTest, VocalDetectorDoesNotCarryStaleReductionIntoNextPhrase) {
+    dsp::test::UniqueTempDirectory temp("vocal_detector_pause");
+    const auto loudFile = temp.path() / "loud.wav";
+    const auto weakFile = temp.path() / "weak.wav";
+    const auto exportedFile = temp.path() / "export.wav";
+    dsp::WavWriter loud, weak;
+    ASSERT_TRUE(loud.open(loudFile, 48000, 2, dsp::WavFormat::Float32));
+    ASSERT_TRUE(weak.open(weakFile, 48000, 2, dsp::WavFormat::Float32));
+
+    VocalPauseComparison run;
+    std::vector<float> live;
+    const auto append = [&] { live.insert(live.end(), run.output.begin(), run.output.end()); };
+    for (int b = 0; b < kVocalWarmBlocks; ++b) {
+        const auto pcm = vocalSine(b, 0.5f);
+        ASSERT_TRUE(loud.writeFrames(pcm.data(), kVocalFrames));
+        run.process(pcm, 1.0f);
+        append();
+    }
+    ASSERT_TRUE(loud.close());
+    constexpr int phraseStart = kVocalWarmBlocks + kVocalPauseBlocks;
+    for (int b = kVocalWarmBlocks; b < phraseStart; ++b) {
+        run.process({}, 1.0f, false);
+        EXPECT_FALSE(run.frame.valid);
+        append();
+    }
+    for (int b = phraseStart; b < phraseStart + 2; ++b) {
+        const auto pcm = vocalSine(b, 0.01f);
+        ASSERT_TRUE(weak.writeFrames(pcm.data(), kVocalFrames));
+        run.process(pcm, 1.0f);
+        run.compareDetector();
+        run.compareOutput(run.expected, false);
+        EXPECT_FLOAT_EQ(run.frame.dynamic[0], 0.0f);
+        EXPECT_FLOAT_EQ(run.frame.dynamic[dsp::DynamicBiquadEQ::kMaxBands], 0.0f);
+        EXPECT_FALSE(
+            run.path.trackReductionFrame(run.track.trackIndex, run.track.trackId + 1).valid);
+        append();
+    }
+    ASSERT_TRUE(weak.close());
+
+    std::array<dsp::MixdownTrackSpec, 2> clips{};
+    for (auto &clip : clips) {
+        clip.trackIndex = run.track.trackIndex;
+        clip.trackId = run.track.trackId;
+        clip.role = run.track.role;
+        clip.dynamicEqBandCount = 1;
+        clip.dynamicEqBands[0] = run.track.dynamicEqBands[0];
+    }
+    clips[0].wavPath = loudFile.string();
+    clips[1].wavPath = weakFile.string();
+    clips[1].startFrame = phraseStart * kVocalFrames;
+    const auto result = dsp::exportMixToWav(clips, exportedFile.string(), dsp::WavFormat::Float32,
+                                            1.0f, kVocalFrames);
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_EQ(result.framesWritten * 2, live.size());
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(exportedFile));
+    ASSERT_EQ(reader.format(), dsp::WavFormat::Float32);
+    std::vector<float> exported(live.size());
+    ASSERT_EQ(reader.readFrames(exported.data(), result.framesWritten), result.framesWritten);
+    EXPECT_EQ(live, exported);
+
+    // Reusing the slot with a different identity must start from a fresh detector.
+    const auto pcm = vocalSine(phraseStart + 2, 0.01f);
+    const auto previousId = run.track.trackId++;
+    VocalPauseComparison fresh;
+    fresh.track.trackId = run.track.trackId;
+    fresh.process(pcm, 1.0f);
+    run.process(pcm, 1.0f);
+    EXPECT_EQ(run.frame.dynamicDetector[0], fresh.frame.dynamicDetector[0]);
+    EXPECT_EQ(run.frame.dynamicDetector[dsp::DynamicBiquadEQ::kMaxBands],
+              fresh.frame.dynamicDetector[dsp::DynamicBiquadEQ::kMaxBands]);
+    EXPECT_FALSE(run.path.trackReductionFrame(run.track.trackIndex, previousId).valid);
 }
 
 // Item 3: below the -50 dBFS silence threshold neither a sine nor noise may produce

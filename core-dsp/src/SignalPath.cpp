@@ -198,6 +198,16 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
     }
 
+    const auto updateVocalBands = [intensity](DynamicBiquadEQ &eq, const DynamicBandConfig *bands,
+                                              std::size_t count) {
+        std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
+        for (std::size_t b = 0; b < count; ++b) {
+            scaledBands[b] = bands[b];
+            scaledBands[b].reductionScale = intensity;
+        }
+        eq.updateBands(scaledBands.data(), count);
+    };
+
     // Copy raw track data into scratch, apply DynamicBiquadEQ (vocals) and ChannelEq.
     std::array<bool, kMaxTracks> presentNow{};
     for (std::size_t i = 0; i < n; ++i) {
@@ -254,30 +264,29 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
 
-        // Spec 014: the silence gate is decided once per block from the track level,
-        // and the same decision drives both processing and the published reductions.
+        // The silence gate controls audible processing and applied reduction telemetry.
         const float trackLevelDb = blockPeakDb(scratch.data(), numFrames, ch);
         const bool aboveSilence = trackLevelDb >= silenceThresholdDb_;
 
         // DynamicBiquadEQ (insert, only vocals).
-        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0 && aboveSilence) {
+        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0) {
             const std::size_t bandCount =
                 std::min(t.dynamicEqBandCount, DynamicBiquadEQ::kMaxBands);
-            std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
-            for (std::size_t b = 0; b < bandCount; ++b) {
-                scaledBands[b] = t.dynamicEqBands[b];
-                scaledBands[b].reductionScale = intensity;
-            }
-            state.vocalEq.updateBands(scaledBands.data(), bandCount);
+            updateVocalBands(state.vocalEq, t.dynamicEqBands, bandCount);
             state.detectorChannels = ch;
+            if (!aboveSilence) {
+                // Keep the insert dry while its detector and filter histories advance.
+                state.vocalEq.advance(scratch.data(), ch, numFrames);
+            }
+        }
+        if (state.detectorChannels != 0 && aboveSilence) {
             if (ch == 1) {
                 state.vocalEq.processMonoInPlace(scratch.data(), numFrames);
             } else {
                 state.vocalEq.processStereoInPlace(scratch.data(), numFrames);
             }
-            for (std::size_t b = 0; b < bandCount; ++b) {
-                const std::size_t channels = ch == 1 ? 1 : 2;
-                for (std::size_t channel = 0; channel < channels; ++channel) {
+            for (std::size_t b = 0; b < state.vocalEq.numBands(); ++b) {
+                for (std::size_t channel = 0; channel < ch; ++channel) {
                     const float r = state.vocalEq.lastBandReductionDb(b, channel);
                     state.dynamicReductionDb[b][channel] = r;
                     if (r < lastDynamicReductionDb_[b][channel]) {
@@ -380,7 +389,15 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
     }
     for (std::size_t slot = 0; slot < trackStates_.size(); ++slot) {
-        trackStates_[slot].wasPresent = presentNow[slot];
+        auto &state = trackStates_[slot];
+        state.wasPresent = presentNow[slot];
+        if (!state.wasPresent && state.detectorChannels != 0) {
+            // Live omits tracks between clips. Advance the last known insert on
+            // silence; ownership is still checked when a track claims this slot.
+            auto &eq = state.vocalEq;
+            updateVocalBands(eq, eq.bands().data(), eq.numBands());
+            eq.advance(nullptr, state.detectorChannels, numFrames);
+        }
     }
 
     if (keysStyle != nullptr) {

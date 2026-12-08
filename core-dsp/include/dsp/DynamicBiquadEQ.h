@@ -133,6 +133,9 @@ class DynamicBiquadEQ final {
         processMonoInPlace(mono, static_cast<std::size_t>(frames));
     }
 
+    // Advance detectors and filters without writing audio. A null input means silence.
+    void advance(const float *interleaved, std::size_t channels, std::size_t frames) noexcept;
+
     std::vector<float> getFrequencyResponse(std::size_t numPoints = 512) const noexcept;
     template <typename N> std::vector<float> getFrequencyResponse(N numPoints) const noexcept {
         if (numPoints <= 0) {

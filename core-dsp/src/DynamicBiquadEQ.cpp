@@ -346,6 +346,17 @@ void DynamicBiquadEQ::processMonoInPlace(float *mono, std::size_t frames) noexce
     }
 }
 
+void DynamicBiquadEQ::advance(const float *interleaved, std::size_t channels,
+                              std::size_t frames) noexcept {
+    const auto activeChannels = std::min(channels, static_cast<std::size_t>(maxChannels_));
+    for (std::size_t f = 0; f < frames; ++f) {
+        for (std::size_t ch = 0; ch < activeChannels; ++ch) {
+            const float sample = interleaved != nullptr ? interleaved[f * channels + ch] : 0.0f;
+            processSample(static_cast<std::int32_t>(ch), sample);
+        }
+    }
+}
+
 std::vector<float> DynamicBiquadEQ::getFrequencyResponse(std::size_t numPoints) const noexcept {
     std::vector<float> result;
     if (numPoints <= 0) {

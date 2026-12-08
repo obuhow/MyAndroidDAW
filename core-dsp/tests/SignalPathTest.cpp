@@ -9,6 +9,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <numbers>
 #include <string>
 #include <utility>
 #include <vector>
@@ -646,6 +648,131 @@ void processStaticCarveBlocks(dsp::SignalPath &path, const dsp::SignalPathTrack 
     }
 }
 } // namespace
+
+TEST(SignalPathTest, StaticCarveIntensitySweepPreservesState) {
+    constexpr std::size_t frames = 256;
+    constexpr int blocksPerStep = 24;
+    constexpr float nominalGain = -4.0f; // Vintage Warmth's 900 Hz StaticCarve band.
+    constexpr std::array sweep{0.5f, 1.0f, 1.5f, 2.0f, 1.0f, 0.5f, 1.0f, 0.0f, 1.0f};
+    std::vector<float> keys;
+    dsp::SignalPathTrack track{};
+    configureStaticCarveTrack(keys, track, frames);
+    track.staticCarveBands[0] = {900, nominalGain, 2, true};
+    auto dryTrack = track;
+    dryTrack.unmaskMode = dsp::UnmaskingMode::Off;
+    dryTrack.staticCarveBandCount = 0;
+    dsp::SignalPath live, dry;
+    live.prepare(48000);
+    dry.prepare(48000);
+    dsp::BiquadFilter reference;
+    std::vector<float> actual(keys.size()), expected(keys.size());
+    std::size_t frame = 0;
+    float amount = sweep.front();
+    std::size_t step = 0;
+    for (const float target : sweep) {
+        SCOPED_TRACE(step);
+        const float startAmount = amount;
+        float peak = 0, boundaryPeak = 0;
+        double squaredError = 0;
+        int dryBlocks = 0;
+        for (int block = 0; block < blocksPerStep; ++block) {
+            for (std::size_t i = 0; i < frames; ++i, ++frame) {
+                const float sample =
+                    static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 900 * frame / 48000));
+                keys[2 * i] = keys[2 * i + 1] = sample;
+            }
+            const double decay = std::exp(-(block + 1.0) * frames / (48000.0 * 0.010));
+            amount = static_cast<float>(target + (startAmount - target) * decay);
+            if (std::abs(amount - target) < 1e-4f) {
+                amount = target;
+            }
+            const float gain = nominalGain * amount;
+            processStaticCarveBlocks(live, track, actual, 1, false, target);
+            EXPECT_NEAR(live.styleAmount(), amount, 5e-7f);
+            EXPECT_NEAR(live.lastUnmaskBandReductionDb(0), gain, 2e-6f);
+            if (block == 0) {
+                RecordProperty("step" + std::to_string(step) + "_first_gain",
+                               std::to_string(live.lastUnmaskBandReductionDb(0)));
+            }
+
+            processStaticCarveBlocks(dry, dryTrack, expected, 1);
+            if (amount == 0.0f) {
+                ++dryBlocks;
+                EXPECT_EQ(
+                    std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+            } else {
+                reference.configure(dsp::BiquadType::Peaking, 48000, 900, 2, gain);
+                reference.processStereoInPlace(expected.data(), frames);
+            }
+            boundaryPeak = std::max(boundaryPeak, std::abs(actual[0] - expected[0]));
+            for (std::size_t i = 0; i < actual.size(); ++i) {
+                const float error = actual[i] - expected[i];
+                peak = std::max(peak, std::abs(error));
+                squaredError += static_cast<double>(error) * error;
+            }
+        }
+        const auto key = "step" + std::to_string(step++);
+        RecordProperty(key + "_peak", testing::PrintToString(peak));
+        RecordProperty(key + "_boundary_peak", testing::PrintToString(boundaryPeak));
+        const double rms = std::sqrt(squaredError / (blocksPerStep * actual.size()));
+        RecordProperty(key + "_rms", testing::PrintToString(rms));
+        EXPECT_LE(peak, 2e-6f) << "Boundary peak: " << boundaryPeak << ", RMS: " << rms;
+        EXPECT_EQ(live.styleAmount(), target);
+        if (target == 0.0f) {
+            EXPECT_GT(dryBlocks, 0);
+            RecordProperty("bit_exact_dry_blocks", dryBlocks);
+        }
+    }
+
+    // Offline mixdown accepts one intensity for the whole render.
+    dsp::test::UniqueTempDirectory temp("static_carve_sweep");
+    const auto source = temp.path() / "keys.wav";
+    const auto destination = temp.path() / "mix.wav";
+    std::vector<float> input(frames * 2 * 4);
+    for (std::size_t i = 0; i < input.size() / 2; ++i) {
+        const float sample =
+            static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 900 * i / 48000));
+        input[2 * i] = input[2 * i + 1] = sample;
+    }
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(source, 48000, 2, dsp::WavFormat::Float32));
+    ASSERT_TRUE(writer.writeFrames(input.data(), input.size() / 2));
+    ASSERT_TRUE(writer.close());
+    dsp::MixdownTrackSpec clip{};
+    clip.wavPath = source.string();
+    clip.params = track.mix;
+    clip.role = track.role;
+    clip.unmaskMode = track.unmaskMode;
+    clip.staticCarveBandCount = 1;
+    clip.staticCarveBands[0] = track.staticCarveBands[0];
+    track.trackIndex = clip.trackIndex;
+    track.trackId = clip.trackId;
+    for (const float intensity : {0.0f, 0.5f, 1.0f, 1.5f, 2.0f}) {
+        SCOPED_TRACE(intensity);
+        const auto result =
+            dsp::exportMixToWav(std::span(&clip, 1), destination.string(), dsp::WavFormat::Float32,
+                                1, frames, {}, {}, {}, {}, intensity);
+        ASSERT_TRUE(result.ok) << result.error;
+        ASSERT_EQ(result.framesWritten, input.size() / 2);
+        dsp::WavReader reader;
+        ASSERT_TRUE(reader.open(destination));
+        ASSERT_EQ(reader.format(), dsp::WavFormat::Float32);
+        std::vector<float> exported(input.size());
+        ASSERT_EQ(reader.readFrames(exported.data(), result.framesWritten), result.framesWritten);
+        live.reset();
+        float parity = 0;
+        for (std::size_t offset = 0; offset < input.size(); offset += actual.size()) {
+            track.data = input.data() + offset;
+            processStaticCarveBlocks(live, track, actual, 1, false, intensity);
+            for (std::size_t i = 0; i < actual.size(); ++i) {
+                parity = std::max(parity, std::abs(actual[i] - exported[offset + i]));
+            }
+        }
+        RecordProperty("parity_" + std::to_string(static_cast<int>(100 * intensity)),
+                       std::to_string(parity));
+        EXPECT_LE(parity, 2e-6f);
+    }
+}
 
 TEST(SignalPathTest, StaticCarveTelemetryReportsSettledAppliedGain) {
     constexpr std::size_t n = 960; // ten exact 500 Hz periods at 48 kHz

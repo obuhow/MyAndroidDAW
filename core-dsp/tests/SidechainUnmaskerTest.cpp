@@ -25,6 +25,54 @@ float maxPcmError(const float *a, const float *b, std::size_t samples) {
 
 } // namespace
 
+TEST(SidechainUnmaskerTest, StaticCarvePreservesFilterHistoryOnGainChange) {
+    constexpr std::size_t frames = 256;
+    SidechainUnmasker unmasker;
+    unmasker.prepare(48000);
+    unmasker.setMode(UnmaskingMode::StaticCarve);
+    StaticCarveBand band{900, -2, 2, true};
+    unmasker.updateStaticBands(&band, 1);
+    BiquadFilter reference;
+    reference.configure(BiquadType::Peaking, 48000, 900, 2, -2);
+
+    std::size_t frame = 0;
+    const auto compareBlock = [&] {
+        std::array<float, 2 * frames> actual{};
+        for (std::size_t i = 0; i < frames; ++i, ++frame) {
+            actual[2 * i] =
+                static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 900 * frame / 48000));
+            actual[2 * i + 1] = -0.5f * actual[2 * i];
+        }
+        auto expected = actual;
+        reference.processStereoInPlace(expected.data(), frames);
+        unmasker.processStereoInPlace(nullptr, actual.data(), frames);
+        double squaredError = 0;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const double error = actual[i] - expected[i];
+            squaredError += error * error;
+        }
+        return std::array<double, 4>{actual[0], expected[0],
+                                     maxPcmError(actual.data(), expected.data(), actual.size()),
+                                     std::sqrt(squaredError / actual.size())};
+    };
+    for (int block = 0; block < 12; ++block) {
+        EXPECT_LE(compareBlock()[2], 2e-6);
+    }
+    int step = 0;
+    for (const float gain : {-4.0f, -6.0f, -4.0f, -2.0f}) {
+        SCOPED_TRACE(gain);
+        band.gainDb = gain;
+        unmasker.updateStaticBands(&band, 1);
+        reference.configure(BiquadType::Peaking, 48000, 900, 2, gain);
+        const auto [actual, expected, peak, rms] = compareBlock();
+        const auto key = "step" + std::to_string(++step);
+        RecordProperty(key + "_first", std::to_string(actual) + "/" + std::to_string(expected));
+        RecordProperty(key + "_peak", std::to_string(peak));
+        RecordProperty(key + "_rms", std::to_string(rms));
+        EXPECT_LE(peak, 2e-6) << "First PCM: " << actual << " vs " << expected << ", RMS: " << rms;
+    }
+}
+
 class SidechainZeroIntensityIsTransparent : public ::testing::TestWithParam<UnmaskingMode> {};
 
 TEST_P(SidechainZeroIntensityIsTransparent, WarmedFiltersMatchDryAtZero) {

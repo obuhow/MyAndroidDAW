@@ -64,6 +64,7 @@ class SidechainUnmasker {
     // configurations keep their filter/envelope runtime state. The audio callback
     // re-publishes the same preset bands every block, so calling the plain setters
     // there would reset the detector before it can reach a reduction.
+    // Static gain-only updates also retain the biquad delay state.
     void updateStaticBands(const StaticCarveBand *bands, std::size_t count) noexcept;
     void updateStaticBands(const std::vector<StaticCarveBand> &bands) noexcept;
     // Newly active sidechain bands start fresh; reduction limit and scale updates

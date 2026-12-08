@@ -22,9 +22,8 @@ inline float clampf(float v, float lo, float hi) noexcept {
     return std::clamp(v, lo, hi);
 }
 
-inline bool sameStaticConfig(const StaticCarveBand &a, const StaticCarveBand &b) noexcept {
-    return a.frequencyHz == b.frequencyHz && a.gainDb == b.gainDb && a.q == b.q &&
-           a.isActive == b.isActive;
+inline bool sameStaticShape(const StaticCarveBand &a, const StaticCarveBand &b) noexcept {
+    return a.frequencyHz == b.frequencyHz && a.q == b.q && a.isActive == b.isActive;
 }
 
 inline bool sameSidechainConfig(const SidechainBandConfig &a,
@@ -128,23 +127,24 @@ void SidechainUnmasker::updateStaticBands(const std::vector<StaticCarveBand> &ba
 void SidechainUnmasker::updateStaticBands(const StaticCarveBand *bands,
                                           std::size_t count) noexcept {
     const std::size_t n = std::min(count, kMaxBands);
-    for (std::size_t i = 0; i < kMaxBands; ++i) {
-        StaticCarveBand cfg = (i < n && bands != nullptr) ? bands[i] : StaticCarveBand{};
+    for (std::size_t i = 0; i < n; ++i) {
+        StaticCarveBand cfg = bands != nullptr ? bands[i] : StaticCarveBand{};
         clampStatic(cfg);
-        if (i >= n) {
-            if (!sameStaticConfig(staticBands_[i], cfg)) {
-                staticBands_[i] = cfg;
-                staticRuntime_[i].carveFilter.reset();
-                staticRuntime_[i].lastAppliedDb = 0.0f;
-            }
+        const bool sameShape = i < staticCount_ && sameStaticShape(staticBands_[i], cfg);
+        if (sameShape && staticBands_[i].gainDb == cfg.gainDb) {
             continue;
         }
-        if (sameStaticConfig(staticBands_[i], cfg)) {
-            continue;
+        if (!sameShape || n != staticCount_) {
+            staticRuntime_[i].carveFilter.reset();
         }
         staticBands_[i] = cfg;
-        staticRuntime_[i].carveFilter.reset();
+        // configure replaces coefficients without touching the delay state.
         configureStaticBand(i);
+    }
+    for (std::size_t i = n; i < staticCount_; ++i) {
+        staticBands_[i] = StaticCarveBand{};
+        staticRuntime_[i].carveFilter.reset();
+        staticRuntime_[i].lastAppliedDb = 0.0f;
     }
     staticCount_ = n;
 }

@@ -32,6 +32,7 @@ target_compile_features(core_dsp PUBLIC cxx_std_20)
 
 if(CORE_DSP_BUILD_TESTS)
     enable_testing()
+    target_compile_definitions(core_dsp PRIVATE CORE_DSP_TEST_WAV_READ_HOOK)
 
     include(FetchContent)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)

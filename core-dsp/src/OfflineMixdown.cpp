@@ -3,14 +3,52 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dsp {
 
 namespace {
+
+class TemporaryExport {
+  public:
+    TemporaryExport() = default;
+    TemporaryExport(const TemporaryExport &) = delete;
+    TemporaryExport &operator=(const TemporaryExport &) = delete;
+
+    bool create(const std::filesystem::path &destination) {
+        auto pattern = (destination.parent_path() / ".mixdown-XXXXXX").string();
+        // Reserve a private directory atomically so WavWriter can open its file
+        // by name without colliding with another export.
+        if (::mkdtemp(pattern.data()) == nullptr) {
+            return false;
+        }
+        directory_ = std::move(pattern);
+        path_ = std::filesystem::path(directory_) / "render.wav";
+        return true;
+    }
+
+    ~TemporaryExport() {
+        if (!directory_.empty()) {
+            std::error_code error;
+            if (!path_.empty()) {
+                std::filesystem::remove(path_, error);
+            }
+            std::filesystem::remove(directory_, error);
+        }
+    }
+
+    const std::filesystem::path &path() const noexcept { return path_; }
+
+  private:
+    std::string directory_;
+    std::filesystem::path path_;
+};
 
 // Spec 009: the send bus applies the same equal-power pan law as the dry mix
 // (see Mixer.cpp computePanGains), minus the master gain: the send is tapped
@@ -285,8 +323,10 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     signalPath.prepare(static_cast<double>(commonSampleRate));
     signalPath.reset();
 
+    TemporaryExport temporary;
     WavWriter writer;
-    if (!writer.open(outputWavPath, commonSampleRate, 2, outputFormat)) {
+    if (!temporary.create(outputWavPath) ||
+        !writer.open(temporary.path(), commonSampleRate, 2, outputFormat)) {
         result.error = "Failed to create output file: " + outputWavPath;
         return result;
     }
@@ -376,10 +416,15 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                     clipBuffer.resize(needed);
                 const std::size_t framesRead =
                     tr->reader.readFrames(clipBuffer.data(), framesWanted);
-                tr->remainingFrames -= framesRead;
                 if (framesRead < framesWanted) {
-                    tr->exhausted = true;
+                    result.error = "Short read from input file: " + tracks[idx].wavPath +
+                                   " (read " + std::to_string(framesRead) + " of " +
+                                   std::to_string(framesWanted) +
+                                   " requested frames after writing " +
+                                   std::to_string(totalFramesWritten) + ")";
+                    return result;
                 }
+                tr->remainingFrames -= framesRead;
 
                 // Sum clip into track buffer (convert mono<->track channels).
                 for (std::size_t f = 0; f < framesRead; ++f) {
@@ -458,7 +503,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         if (!writer.writeFrames(outputBuffer.data(), framesThisBlock)) {
             result.error = "Failed to write to output file";
-            writer.close();
             return result;
         }
 
@@ -468,6 +512,14 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     if (!writer.close()) {
         result.error = "Failed to finalize output file";
+        return result;
+    }
+
+    std::error_code publishError;
+    std::filesystem::rename(temporary.path(), outputWavPath, publishError);
+    if (publishError) {
+        result.error =
+            "Failed to publish output file: " + outputWavPath + ": " + publishError.message();
         return result;
     }
 

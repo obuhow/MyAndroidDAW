@@ -13,7 +13,18 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef CORE_DSP_TEST_WAV_READ_HOOK
+#include <functional>
+#include <utility>
+#endif
+
 namespace dsp {
+#ifdef CORE_DSP_TEST_WAV_READ_HOOK
+namespace test {
+thread_local std::function<void()> beforeNextPcmRead;
+} // namespace test
+#endif
+
 namespace {
 
 constexpr std::uint64_t kRiffHeaderBytes = 44;
@@ -541,6 +552,11 @@ std::size_t WavReader::readFrames(float *interleavedDest, std::size_t maxFrames)
         return 0;
     }
 
+#ifdef CORE_DSP_TEST_WAV_READ_HOOK
+    if (auto hook = std::exchange(test::beforeNextPcmRead, {})) {
+        hook();
+    }
+#endif
     file_.read(reinterpret_cast<char *>(encoded.data()), static_cast<std::streamsize>(byteCount));
     const std::streamsize bytesRead = file_.gcount();
     if (bytesRead < 0) {

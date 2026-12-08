@@ -3,6 +3,7 @@
 #include "dsp/FftAnalyzer.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/PitchTracker.h"
+#include "dsp/StylePresetTransaction.h"
 #include "dsp/VoiceAnalyzer.h"
 #include "dsp/WavFile.h"
 #include "dsp/WavImporter.h"
@@ -762,6 +763,15 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
     if (engine == nullptr || dynamicArray == nullptr || unmaskArray == nullptr ||
         reverbArray == nullptr)
         return JNI_FALSE;
+    const auto dynamicSize = static_cast<std::size_t>(env->GetArrayLength(dynamicArray));
+    const auto unmaskSize = static_cast<std::size_t>(env->GetArrayLength(unmaskArray));
+    const auto reverbSize = static_cast<std::size_t>(env->GetArrayLength(reverbArray));
+    if (env->ExceptionCheck() ||
+        !dsp::isStylePresetPayloadShapeValid(dynamicSize, unmaskSize, reverbSize)) {
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+        return JNI_FALSE;
+    }
     const auto copyArray = [env](jfloatArray array, std::vector<float> &out) {
         const jsize size = env->GetArrayLength(array);
         out.resize(static_cast<std::size_t>(size));
@@ -788,141 +798,6 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetUnmaskReductionDb(JNIEnv *, jobjec
     if (auto *engine = fromHandle(handle))
         return engine->unmaskReductionDb();
     return 0.0F;
-}
-
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleDynamicEq(
-    JNIEnv *env, jobject, jlong handle, jboolean enabled, jfloatArray freqs, jfloatArray qs,
-    jfloatArray thresholds, jfloatArray ratios, jfloatArray attacks, jfloatArray releases,
-    jfloatArray depths, jint count) {
-    if (auto *engine = fromHandle(handle)) {
-        std::vector<dsp::DynamicBandConfig> bands(count > 0 ? count : 0);
-        for (int i = 0; i < count && i < static_cast<int>(dsp::DynamicBiquadEQ::kMaxBands); ++i) {
-            dsp::DynamicBandConfig &b = bands[static_cast<std::size_t>(i)];
-            if (freqs) {
-                jfloat v;
-                env->GetFloatArrayRegion(freqs, i, 1, &v);
-                b.frequencyHz = v;
-            }
-            if (qs) {
-                jfloat v;
-                env->GetFloatArrayRegion(qs, i, 1, &v);
-                b.q = v;
-            }
-            if (thresholds) {
-                jfloat v;
-                env->GetFloatArrayRegion(thresholds, i, 1, &v);
-                b.thresholdDb = v;
-            }
-            if (ratios) {
-                jfloat v;
-                env->GetFloatArrayRegion(ratios, i, 1, &v);
-                b.ratio = v;
-            }
-            if (attacks) {
-                jfloat v;
-                env->GetFloatArrayRegion(attacks, i, 1, &v);
-                b.attackMs = v;
-            }
-            if (releases) {
-                jfloat v;
-                env->GetFloatArrayRegion(releases, i, 1, &v);
-                b.releaseMs = v;
-            }
-            if (depths) {
-                jfloat v;
-                env->GetFloatArrayRegion(depths, i, 1, &v);
-                b.depthDb = v;
-            }
-            b.isActive = true;
-        }
-        engine->setStyleDynamicEq(enabled == JNI_TRUE, bands.data(),
-                                  count > 0 ? static_cast<std::size_t>(count) : 0);
-    }
-}
-
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleUnmasking(
-    JNIEnv *env, jobject, jlong handle, jint mode, jfloatArray staticFreqs, jfloatArray staticGains,
-    jfloatArray staticQs, jint staticCount, jfloatArray sideFreqs, jfloatArray sideQs,
-    jfloatArray sideThresholds, jfloatArray sideRatios, jfloatArray sideAttacks,
-    jfloatArray sideReleases, jfloatArray sideMaxReductions, jint sideCount) {
-    if (auto *engine = fromHandle(handle)) {
-        std::vector<dsp::StaticCarveBand> staticBands(staticCount > 0 ? staticCount : 0);
-        for (int i = 0; i < staticCount && i < static_cast<int>(dsp::SidechainUnmasker::kMaxBands);
-             ++i) {
-            dsp::StaticCarveBand &b = staticBands[static_cast<std::size_t>(i)];
-            if (staticFreqs) {
-                jfloat v;
-                env->GetFloatArrayRegion(staticFreqs, i, 1, &v);
-                b.frequencyHz = v;
-            }
-            if (staticGains) {
-                jfloat v;
-                env->GetFloatArrayRegion(staticGains, i, 1, &v);
-                b.gainDb = v;
-            }
-            if (staticQs) {
-                jfloat v;
-                env->GetFloatArrayRegion(staticQs, i, 1, &v);
-                b.q = v;
-            }
-            b.isActive = true;
-        }
-        std::vector<dsp::SidechainBandConfig> sideBands(sideCount > 0 ? sideCount : 0);
-        for (int i = 0; i < sideCount && i < static_cast<int>(dsp::SidechainUnmasker::kMaxBands);
-             ++i) {
-            dsp::SidechainBandConfig &b = sideBands[static_cast<std::size_t>(i)];
-            if (sideFreqs) {
-                jfloat v;
-                env->GetFloatArrayRegion(sideFreqs, i, 1, &v);
-                b.frequencyHz = v;
-            }
-            if (sideQs) {
-                jfloat v;
-                env->GetFloatArrayRegion(sideQs, i, 1, &v);
-                b.q = v;
-            }
-            if (sideThresholds) {
-                jfloat v;
-                env->GetFloatArrayRegion(sideThresholds, i, 1, &v);
-                b.thresholdDb = v;
-            }
-            if (sideRatios) {
-                jfloat v;
-                env->GetFloatArrayRegion(sideRatios, i, 1, &v);
-                b.ratio = v;
-            }
-            if (sideAttacks) {
-                jfloat v;
-                env->GetFloatArrayRegion(sideAttacks, i, 1, &v);
-                b.attackMs = v;
-            }
-            if (sideReleases) {
-                jfloat v;
-                env->GetFloatArrayRegion(sideReleases, i, 1, &v);
-                b.releaseMs = v;
-            }
-            if (sideMaxReductions) {
-                jfloat v;
-                env->GetFloatArrayRegion(sideMaxReductions, i, 1, &v);
-                b.maxReductionDb = v;
-            }
-            b.isActive = true;
-        }
-        engine->setStyleUnmasking(
-            mode, staticBands.data(), staticCount > 0 ? static_cast<std::size_t>(staticCount) : 0,
-            sideBands.data(), sideCount > 0 ? static_cast<std::size_t>(sideCount) : 0);
-    }
-}
-
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleSmartReverb(
-    JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat wetHpfFreqHz, jfloat wetLpfFreqHz,
-    jfloat preDelayMs, jfloat duckThresholdDb, jfloat duckRatio, jfloat duckAttackMs,
-    jfloat duckReleaseMs, jfloat decayTime, jfloat damping, jfloat wetGainDb, jfloat dryGainDb) {
-    if (auto *engine = fromHandle(handle)) {
-        engine->setStyleSmartReverb(enabled == JNI_TRUE, wetHpfFreqHz, wetLpfFreqHz, preDelayMs,
-                                    duckThresholdDb, duckRatio, duckAttackMs, duckReleaseMs,
-                                    decayTime, damping, wetGainDb, dryGainDb);
-    }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleIntensity(

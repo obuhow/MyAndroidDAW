@@ -100,15 +100,6 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     bool applyStylePreset(std::span<const float> dynamicBands, std::span<const float> unmaskBands,
                           std::span<const float> reverb, bool dynamicEnabled, bool unmaskEnabled,
                           std::int32_t unmaskMode, bool reverbEnabled) noexcept;
-    void setStyleDynamicEq(bool enabled, const dsp::DynamicBandConfig *bands,
-                           std::size_t count) noexcept;
-    void setStyleUnmasking(std::int32_t mode, const dsp::StaticCarveBand *staticBands,
-                           std::size_t staticCount, const dsp::SidechainBandConfig *sideBands,
-                           std::size_t sideCount) noexcept;
-    void setStyleSmartReverb(bool enabled, float wetHpfFreqHz, float wetLpfFreqHz, float preDelayMs,
-                             float duckThresholdDb, float duckRatio, float duckAttackMs,
-                             float duckReleaseMs, float decayTime, float damping, float wetGainDb,
-                             float dryGainDb) noexcept;
     // Spec 014: "выраженность" 0..2 (0 = style bypass, 1 = preset, 2 = double depth).
     void setStyleIntensity(float intensity) noexcept;
     [[nodiscard]] float styleIntensity() const noexcept;

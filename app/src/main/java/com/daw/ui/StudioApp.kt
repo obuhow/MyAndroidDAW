@@ -1416,14 +1416,18 @@ fun StudioApp() {
                                         val reason = result.errors.firstOrNull() ?: "невалидный пресет"
                                         error = "Пресет не применён: $attemptedName. $reason"
                                     } else {
-                                        if (session.applyStylePreset(parsed)) {
-                                            pushUndoStep()
-                                            appliedStylePresetName = parsed.presetName
-                                            appliedStylePreset = parsed
-                                            persistProject()
-                                            error = null
-                                            styleDialogOpen = false
-                                        } else {
+                                        val accepted =
+                                            com.daw.ui.studio.applyStylePresetIfNativeAccepted(
+                                                { session.applyStylePreset(parsed) },
+                                            ) {
+                                                pushUndoStep()
+                                                appliedStylePresetName = parsed.presetName
+                                                appliedStylePreset = parsed
+                                                persistProject()
+                                                error = null
+                                                styleDialogOpen = false
+                                            }
+                                        if (!accepted) {
                                             error = "Пресет не применён: $attemptedName. Native validation failed"
                                         }
                                     }

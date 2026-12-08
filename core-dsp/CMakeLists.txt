@@ -21,6 +21,7 @@ add_library(core_dsp STATIC
     src/OverdubEngine.cpp
     src/SidechainUnmasker.cpp
     src/SmartReverb.cpp
+    src/StylePresetTransaction.cpp
     src/SignalPath.cpp
     src/PitchTracker.cpp
     src/VoiceAnalyzer.cpp
@@ -69,6 +70,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/SignalPathBusTest.cpp
         tests/SignalPathTest.cpp
         tests/SmartReverbTest.cpp
+        tests/StylePresetTransactionTest.cpp
         tests/PitchTrackerTest.cpp
         tests/VoiceAnalyzerTest.cpp
     )

@@ -182,55 +182,6 @@ object AudioEngineBridge {
     /** Spec 014: published unmasking attenuation for the UI (dB, <= 0). */
     external fun nativeGetUnmaskReductionDb(handle: Long): Float
 
-    /** Spec 014: style dynamic EQ bands for the realtime engine. */
-    external fun nativeSetStyleDynamicEq(
-        handle: Long,
-        enabled: Boolean,
-        freqs: FloatArray?,
-        qs: FloatArray?,
-        thresholds: FloatArray?,
-        ratios: FloatArray?,
-        attacks: FloatArray?,
-        releases: FloatArray?,
-        depths: FloatArray?,
-        count: Int,
-    )
-
-    /** Spec 014: style unmasking bands for the realtime engine. */
-    external fun nativeSetStyleUnmasking(
-        handle: Long,
-        mode: Int,
-        staticFreqs: FloatArray?,
-        staticGains: FloatArray?,
-        staticQs: FloatArray?,
-        staticCount: Int,
-        sideFreqs: FloatArray?,
-        sideQs: FloatArray?,
-        sideThresholds: FloatArray?,
-        sideRatios: FloatArray?,
-        sideAttacks: FloatArray?,
-        sideReleases: FloatArray?,
-        sideMaxReductions: FloatArray?,
-        sideCount: Int,
-    )
-
-    /** Spec 014: style smart reverb parameters for the realtime engine. */
-    external fun nativeSetStyleSmartReverb(
-        handle: Long,
-        enabled: Boolean,
-        wetHpfFreqHz: Float,
-        wetLpfFreqHz: Float,
-        preDelayMs: Float,
-        duckThresholdDb: Float,
-        duckRatio: Float,
-        duckAttackMs: Float,
-        duckReleaseMs: Float,
-        decayTime: Float,
-        damping: Float,
-        wetGainDb: Float,
-        dryGainDb: Float,
-    )
-
     /** Spec 014: style intensity 0..2 (1 = preset, 0 = bypass). */
     external fun nativeSetStyleIntensity(handle: Long, intensity: Float)
 

@@ -14,3 +14,17 @@ fun applyStylePresetPreservingIntensity(
     applyPreset()
     restoreIntensity(intensity)
 }
+
+/**
+ * Runs the project/UI commit only after native has accepted the preset transaction.
+ * Keeping the success effects behind this gate prevents a rejected native apply from
+ * touching preset selection, history, project state, or autosave.
+ */
+fun applyStylePresetIfNativeAccepted(
+    applyNative: () -> Boolean,
+    commitAcceptedPreset: () -> Unit,
+): Boolean {
+    if (!applyNative()) return false
+    commitAcceptedPreset()
+    return true
+}

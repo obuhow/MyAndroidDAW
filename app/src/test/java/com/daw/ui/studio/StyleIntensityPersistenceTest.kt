@@ -7,6 +7,46 @@ import org.json.JSONObject
 
 class StyleIntensityPersistenceTest {
     @Test
+    fun NativeApplyFailurePreservesStudioControlStateAndDoesNotRequestSave() {
+        val project = ProjectSnapshot(
+            tracks = emptyList(),
+            clips = emptyList(),
+            bpm = 120.0,
+            timeSignature = TimeSignatureUi(4, 4),
+            masterGainDb = 0f,
+            stylePresetName = "Vintage Warmth",
+            styleIntensity = 1.75f,
+        )
+        val activePreset = "Vintage Warmth"
+        val intensity = 1.75f
+        val abBypass = true
+        val undo = listOf(project)
+        val redo = listOf(project.copy(stylePresetName = "Wide Ambient"))
+        var persistedProject = project
+        var saveRequests = 0
+        var commitCalls = 0
+
+        val accepted = applyStylePresetIfNativeAccepted(
+            applyNative = { false },
+            commitAcceptedPreset = {
+                commitCalls++
+                persistedProject = project.copy(stylePresetName = "Rejected")
+                saveRequests++
+            },
+        )
+
+        assertEquals(false, accepted)
+        assertEquals(0, commitCalls)
+        assertEquals(activePreset, persistedProject.stylePresetName)
+        assertEquals(project, persistedProject)
+        assertEquals(intensity, persistedProject.styleIntensity)
+        assertEquals(true, abBypass)
+        assertEquals(listOf(project), undo)
+        assertEquals(listOf(project.copy(stylePresetName = "Wide Ambient")), redo)
+        assertEquals(0, saveRequests)
+    }
+
+    @Test
     fun StylePresetApplicationPreservesIntensity() {
         var projectIntensity = 1.75f
         var nativeIntensity = 1.75f

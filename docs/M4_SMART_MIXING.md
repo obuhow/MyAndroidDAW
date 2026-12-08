@@ -1,6 +1,7 @@
 # M4 — Smart Mixing, Vocal Assistant & Overdubbing
 
-> **Статус:** инженерная спецификация этапа M4 (планируемый после M3)  
+> **Статус:** функции M4 реализованы; кандидат `0.4.0-m4-rc1`. Результаты host/JVM и сборки Android APK — в [FIX-7](reports/M4-FINAL-FIX-7.md). Android JNI/SAF/MediaStore E2E и физическая HIL-приёмка открыты.
+>
 > **Зависимости:** M1 (Audio Core), M2 (Timeline & Rhythm), M3 (Mixing & Presets)  
 > **Связанные документы:** [PRD](PRD.md), [Архитектура](ARCHITECTURE.md), [Стратегия тестирования](TEST_STRATEGY.md)
 
@@ -508,6 +509,10 @@ private:
 ---
 
 ## 6. Definition of Done (DoD) для M4
+
+Статус каждого критерия и ссылки на доказательства — в
+[матрице M4-FINAL-AUDIT §3](reports/M4-FINAL-AUDIT.md#3-матрица-готовности-m4).
+Открытые проверки кандидата — в [FIX-7](reports/M4-FINAL-FIX-7.md).
 
 ### 6.1 Full-Duplex Overdubbing & Metronome
 - [ ] Oboe duplex engine поддерживает одновременный capture + playback с метрономом только в output.

@@ -4,7 +4,7 @@
 [![Allure Report](https://img.shields.io/badge/Allure-Test%20Report-brightgreen)](https://obuhow.github.io/MyAndroidDAW/)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Compose-purple)
-![Platform](https://img.shields.io/badge/Platform-Android%2014%2B-green)
+![Platform](https://img.shields.io/badge/Platform-Android%2010%2B-green)
 
 Лёгкая нативная DAW под Android-планшет (ориентир — **Xiaomi Pad 7** + **Focusrite Scarlett Solo 3rd Gen**). Делаю её для записи голоса и синтезатора, базового монтажа и сведения без лишней мишуры и задержек.
 
@@ -19,8 +19,9 @@ flowchart LR
     C -->|Disk I/O Thread| D[WAV 24-bit / 32-bit]
     D -->|Prepared clips| E[dsp::Mixer<br/>Gain • Pan • Mute • Solo]
     C -->|Overdub monitor| E
-    E --> F[Выход + метроном<br/>Peak Meters + Compose UI]
-    E -->|OfflineMixdown| G[Export WAV<br/>Downloads/MyAndroidDAW]
+    E --> H[Общий Live / Export SignalPath]
+    H --> F[Выход + метроном<br/>Peak Meters + Compose UI]
+    H -->|OfflineMixdown| G[Export WAV<br/>Downloads/MyAndroidDAW]
 ```
 
 ## Прогресс (Milestones)
@@ -54,16 +55,18 @@ flowchart LR
 - [x] График АЧХ в UI (`sampleChannelEqCurve` через JNI), JSON-персистентность FX в проектах, оффлайн-миксдаун с эффектами
 - [ ] JSON-пресеты эффектов (импорт/экспорт пользовательских пресетов)
 
-### M4: Smart Mixing, Vocal Assistant & Overdubbing
+### M4: Smart Mixing, Vocal Assistant & Overdubbing (`0.4.0-m4-rc1`)
 
-- [ ] Full-Duplex Overdubbing: запись с воспроизведением дорожек и метрономом только в монитор
-- [ ] Latency Compensation: авто-оценка через `Oboe::getTimestamp()` + ручная поправка в мс
-- [x] Spectral Analysis: Radix-2 FFT (2048/4096), LTAS, детекция проблемных зон вокала — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md)
-- [x] Dynamic EQ: Biquad + envelope detector для частотно-селективной компрессии — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md)
-- [ ] Vocal–Synth Unmasking: Static Carve + Sidechain Dynamic EQ режимы
-- [x] Vocal Pitch Tracker: YIN/MPM → MIDI + cents, Piano Roll визуализация в Compose — [Spec 013](docs/specs/013-vocal-pitch-tracker-piano-roll.md)
-- [ ] Smart Reverb: Abbey Road Trick (HPF/LPF на wet), Pre-delay, Ducking Reverb
-- [ ] Author Style Presets: составной JSON (Dynamic EQ + Unmasking + Smart Reverb)
+- Запись поверх существующих дорожек (full-duplex overdubbing). Метроном слышен только на выходе и не подмешивается в записываемый WAV. Позиция дубля учитывает автоматическое выравнивание задержки и ручную поправку.
+- Спектральный анализ FFT/LTAS выявляет проблемные зоны вокала. PitchTracker (YIN/MPM) показывает высоту и отклонение в центах на Piano Roll.
+- Smart Mixing: Dynamic EQ, разделение вокала и синтезатора в режимах Static Carve и `SidechainDynamic`, SmartReverb с фильтрами на wet-сигнале, pre-delay и ducking.
+- Четыре заводских пресета стиля (JSON v4) с регулировкой intensity от 0 до 200%. Воспроизведение и экспорт используют общий `SignalPath`.
+- Импорт и экспорт WAV. Проектная частота — **48 кГц**; импорт пересчитывает частоту автоматически. Старые проекты открываются, но ранее сохранённые WAV другой частоты нужно импортировать повторно.
+
+Готовность кандидата: функции реализованы, host/JVM-проверки и сборка APK
+учитываются отдельно от сквозных Android JNI/SAF/MediaStore и физических HIL-проверок.
+До HIL кандидат не готов к релизу. Результаты и открытые критерии:
+[M4-FINAL-FIX-7](docs/reports/M4-FINAL-FIX-7.md).
 
 ### M5: Adaptive Acoustics & Voice-Driven Arrangement
 
@@ -136,6 +139,7 @@ ctest --test-dir build --output-on-failure
 
 ## QA & Quality Gates
 
-План QA включает строгую сборку C++ (`-Werror`), GoogleTest/JUnit 5, ASan/UBSan, TSan, статический анализ и AI-ревью real-time audio diff. Аппаратная приёмка M1 выполняется на целевой связке Xiaomi Pad 7 + Focusrite Scarlett Solo 3rd Gen. Подробности — в [Test Strategy](docs/TEST_STRATEGY.md) и [HIL checklist](docs/HIL_CHECKLIST.md).
+CI проверяет форматирование C++, сборку с `-Werror`, GoogleTest в Release, ASan/UBSan и TSan, сборку Android APK и Kotlin-тесты (JUnit). Аппаратная приёмка выполняется отдельно на Xiaomi Pad 7 + Focusrite Scarlett Solo 3rd Gen. Подробности — в [Test Strategy](docs/TEST_STRATEGY.md) и [HIL checklist](docs/HIL_CHECKLIST.md).
 
-**Allure Report:** [онлайн-отчёт с историей прогонов](https://obuhow.github.io/MyAndroidDAW/) — публикуется в `gh-pages` после каждого push в `main`.
+**Allure Report:** [история прогонов `main`](https://obuhow.github.io/MyAndroidDAW/).
+Для кандидата M4 используйте отчёт и JUnit XML прогона CI его ветки.

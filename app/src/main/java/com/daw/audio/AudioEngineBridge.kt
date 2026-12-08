@@ -173,8 +173,11 @@ object AudioEngineBridge {
     /** Spec 014: role of a track in the mix (0=Vocal..6=Other). */
     external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int)
 
-    /** Spec 014: apply an author style preset (JSON string) outside the audio callback. */
-    external fun nativeApplyStylePreset(handle: Long, presetJson: String)
+    /** Spec 014: validate and publish one complete author-style snapshot. */
+    external fun nativeApplyStylePreset(
+        handle: Long, dynamicBands: FloatArray, unmaskBands: FloatArray, reverb: FloatArray,
+        dynamicEnabled: Boolean, unmaskEnabled: Boolean, unmaskMode: Int, reverbEnabled: Boolean,
+    ): Boolean
 
     /** Spec 014: published unmasking attenuation for the UI (dB, <= 0). */
     external fun nativeGetUnmaskReductionDb(handle: Long): Float

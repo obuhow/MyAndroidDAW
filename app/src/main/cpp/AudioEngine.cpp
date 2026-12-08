@@ -894,8 +894,115 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
                                                            std::memory_order_relaxed);
 }
 
-void AudioEngine::applyStylePreset(const std::string &presetJson) noexcept {
-    lastStylePresetJson_ = presetJson;
+bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<const float> unmask,
+                                   std::span<const float> reverb, bool dynamicEnabled,
+                                   bool unmaskEnabled, std::int32_t mode,
+                                   bool reverbEnabled) noexcept {
+    constexpr std::size_t kDynamicRecord = 8;
+    constexpr std::size_t kUnmaskRecord = 8;
+    const auto finite = [](std::span<const float> values) {
+        return std::all_of(values.begin(), values.end(),
+                           [](float value) { return std::isfinite(value); });
+    };
+    if (dynamic.size() % kDynamicRecord != 0 || unmask.size() % kUnmaskRecord != 0 ||
+        dynamic.size() > dsp::DynamicBiquadEQ::kMaxBands * kDynamicRecord ||
+        unmask.size() > dsp::SidechainUnmasker::kMaxBands * kUnmaskRecord || reverb.size() != 11 ||
+        (mode != 1 && mode != 2) || !finite(dynamic) || !finite(unmask) || !finite(reverb))
+        return false;
+    const auto inRange = [](float v, float lo, float hi) { return v >= lo && v <= hi; };
+    for (std::size_t i = 0; i < dynamic.size(); i += kDynamicRecord) {
+        if (!inRange(dynamic[i], 20, 20000) || !inRange(dynamic[i + 1], .1f, 20) ||
+            !inRange(dynamic[i + 2], -60, 0) || !inRange(dynamic[i + 3], .1f, 20) ||
+            !inRange(dynamic[i + 4], .1f, 200) || !inRange(dynamic[i + 5], 1, 2000) ||
+            !inRange(dynamic[i + 6], -24, 12) || (dynamic[i + 7] != 0 && dynamic[i + 7] != 1))
+            return false;
+    }
+    for (std::size_t i = 0; i < unmask.size(); i += kUnmaskRecord) {
+        if (!inRange(unmask[i], 20, 20000) || !inRange(unmask[i + 1], .1f, 20) ||
+            !inRange(unmask[i + 2], -60, 0) || !inRange(unmask[i + 3], .1f, 20) ||
+            !inRange(unmask[i + 4], .1f, 200) || !inRange(unmask[i + 5], 1, 2000) ||
+            !inRange(unmask[i + 6], -24, 0) || (unmask[i + 7] != 0 && unmask[i + 7] != 1))
+            return false;
+    }
+    const std::array<std::pair<float, float>, 11> ranges{{{20, 2000},
+                                                          {1000, 20000},
+                                                          {0, 200},
+                                                          {-60, 0},
+                                                          {.1f, 20},
+                                                          {.1f, 200},
+                                                          {1, 2000},
+                                                          {.1f, 20},
+                                                          {0, 1},
+                                                          {-60, 12},
+                                                          {-60, 12}}};
+    for (std::size_t i = 0; i < ranges.size(); ++i)
+        if (!inRange(reverb[i], ranges[i].first, ranges[i].second))
+            return false;
+
+    auto next = currentStyleSnapshot_;
+    next.dynamicEqEnabled = next.styleDynamicEqEnabled = dynamicEnabled;
+    next.dynamicEqBandCount = next.styleDynamicEqBandCount = dynamic.size() / kDynamicRecord;
+    next.dynamicBandCount = next.numDynamicBands = next.numDynamicEqBands =
+        dynamic.size() / kDynamicRecord;
+    next.unmaskMode = next.mode = next.unmaskingMode = next.styleUnmaskMode =
+        unmaskEnabled ? mode : 0;
+    next.unmaskBandCount = next.styleUnmaskBandCount = next.sidechainBandCount =
+        next.numSidechainBands = next.numUnmaskBands = unmask.size() / kUnmaskRecord;
+    next.staticCarveBandCount = next.styleStaticCarveBandCount = next.numStaticBands =
+        next.numStaticCarveBands =
+            (unmaskEnabled && mode == static_cast<std::int32_t>(dsp::UnmaskingMode::StaticCarve))
+                ? unmask.size() / kUnmaskRecord
+                : 0;
+    for (auto &band : next.staticCarveBands)
+        band = {};
+    for (auto &band : next.styleStaticCarveBands)
+        band = {};
+    for (auto &band : next.dynamicEqBands)
+        band = {};
+    for (auto &band : next.styleDynamicEqBands)
+        band = {};
+    for (auto &band : next.unmaskBands)
+        band = {};
+    for (auto &band : next.styleUnmaskBands)
+        band = {};
+    for (auto &band : next.sidechainBands)
+        band = {};
+    for (auto &band : next.sideBands)
+        band = {};
+    for (std::size_t i = 0; i < next.dynamicEqBandCount; ++i) {
+        const auto p = i * kDynamicRecord;
+        dsp::DynamicBandConfig b{dynamic[p],     dynamic[p + 1],     dynamic[p + 2],
+                                 dynamic[p + 3], dynamic[p + 4],     dynamic[p + 5],
+                                 dynamic[p + 6], dynamic[p + 7] != 0};
+        next.dynamicEqBands[i] = next.styleDynamicEqBands[i] = b;
+    }
+    for (std::size_t i = 0; i < next.unmaskBandCount; ++i) {
+        const auto p = i * kUnmaskRecord;
+        dsp::SidechainBandConfig b{unmask[p],     unmask[p + 1],      unmask[p + 2],
+                                   unmask[p + 3], unmask[p + 4],      unmask[p + 5],
+                                   unmask[p + 6], unmask[p + 7] != 0, 1.0f};
+        next.unmaskBands[i] = next.styleUnmaskBands[i] = next.sidechainBands[i] =
+            next.sideBands[i] = b;
+        if (next.staticCarveBandCount != 0) {
+            const dsp::StaticCarveBand carve{b.frequencyHz, b.maxReductionDb, b.q, b.isActive};
+            next.staticCarveBands[i] = next.styleStaticCarveBands[i] = carve;
+        }
+    }
+    next.smartReverbEnabled = next.reverbEnabled = next.styleSmartReverbEnabled = reverbEnabled;
+    next.wetHpfFreqHz = next.styleWetHpfFreqHz = reverb[0];
+    next.wetLpfFreqHz = next.styleWetLpfFreqHz = reverb[1];
+    next.preDelayMs = next.stylePreDelayMs = reverb[2];
+    next.duckThresholdDb = next.styleDuckThresholdDb = reverb[3];
+    next.duckRatio = next.styleDuckRatio = reverb[4];
+    next.duckAttackMs = next.styleDuckAttackMs = reverb[5];
+    next.duckReleaseMs = next.styleDuckReleaseMs = reverb[6];
+    next.decayTime = next.styleDecayTime = reverb[7];
+    next.damping = next.styleDamping = reverb[8];
+    next.wetGainDb = next.styleWetGainDb = reverb[9];
+    next.dryGainDb = next.styleDryGainDb = reverb[10];
+    currentStyleSnapshot_ = next;
+    styleSnapshot_.publish(next);
+    return true;
 }
 
 void AudioEngine::setStyleDynamicEq(bool enabled, const dsp::DynamicBandConfig *bands,

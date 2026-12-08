@@ -97,7 +97,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void setMasterReverbParams(const dsp::ReverbParams &params) noexcept;
     // Spec 014: track role + style preset application (control thread only).
     void setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept;
-    void applyStylePreset(const std::string &presetJson) noexcept;
+    bool applyStylePreset(std::span<const float> dynamicBands, std::span<const float> unmaskBands,
+                          std::span<const float> reverb, bool dynamicEnabled, bool unmaskEnabled,
+                          std::int32_t unmaskMode, bool reverbEnabled) noexcept;
     void setStyleDynamicEq(bool enabled, const dsp::DynamicBandConfig *bands,
                            std::size_t count) noexcept;
     void setStyleUnmasking(std::int32_t mode, const dsp::StaticCarveBand *staticBands,
@@ -396,7 +398,6 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
     std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackRole_{};
     std::atomic<float> unmaskReductionDb_{0.0F};
-    std::string lastStylePresetJson_;
 
     // Spec 014 style preset parameters are published as one atomic POD snapshot
     // (double-buffered) instead of many loose atomics/arrays.

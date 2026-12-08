@@ -754,11 +754,33 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeApplyStylePreset(
-    JNIEnv *env, jobject, jlong handle, jstring presetJson) {
-    if (auto *engine = fromHandle(handle)) {
-        engine->applyStylePreset(copyString(env, presetJson));
-    }
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeApplyStylePreset(
+    JNIEnv *env, jobject, jlong handle, jfloatArray dynamicArray, jfloatArray unmaskArray,
+    jfloatArray reverbArray, jboolean dynamicEnabled, jboolean unmaskEnabled, jint mode,
+    jboolean reverbEnabled) {
+    auto *engine = fromHandle(handle);
+    if (engine == nullptr || dynamicArray == nullptr || unmaskArray == nullptr ||
+        reverbArray == nullptr)
+        return JNI_FALSE;
+    const auto copyArray = [env](jfloatArray array, std::vector<float> &out) {
+        const jsize size = env->GetArrayLength(array);
+        out.resize(static_cast<std::size_t>(size));
+        if (size > 0)
+            env->GetFloatArrayRegion(array, 0, size, out.data());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return true;
+    };
+    std::vector<float> dynamic, unmask, reverb;
+    if (!copyArray(dynamicArray, dynamic) || !copyArray(unmaskArray, unmask) ||
+        !copyArray(reverbArray, reverb))
+        return JNI_FALSE;
+    return engine->applyStylePreset(dynamic, unmask, reverb, dynamicEnabled == JNI_TRUE,
+                                    unmaskEnabled == JNI_TRUE, mode, reverbEnabled == JNI_TRUE)
+               ? JNI_TRUE
+               : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jfloat JNICALL

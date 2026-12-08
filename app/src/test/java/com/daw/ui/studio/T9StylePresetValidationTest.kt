@@ -10,6 +10,19 @@ import java.io.File
 
 class T9StylePresetValidationTest {
 
+    @Test
+    fun nativePayloadPreservesInactiveBandsAndAllComponents() {
+        val preset = requireNotNull(StylePresetParser.parse(
+            """{"schemaVersion":4,"presetName":"T","style":{"vocalDynamicEq":{"bands":[{"isActive":false},{"isActive":true}]},"synthUnmasking":{"bands":[{"isActive":false}]},"smartReverb":{"wetGainDb":-9}}}""",
+        ).preset)
+        val payload = preset.toNativePayload()
+        assertEquals(16, payload.dynamicBands.size)
+        assertEquals(0f, payload.dynamicBands[7], 0f)
+        assertEquals(1f, payload.dynamicBands[15], 0f)
+        assertEquals(0f, payload.unmaskBands[7], 0f)
+        assertEquals(-9f, payload.reverb[9], 0f)
+    }
+
     private fun readPreset(file: String): String {
         val candidates = listOf(
             "app/src/main/assets/presets/style/$file.json",
@@ -88,6 +101,23 @@ class T9StylePresetValidationTest {
         val json = """{"schemaVersion":3,"presetName":"X","style":{}}"""
         val r = StylePresetParser.parse(json)
         assertTrue(r.errors.isNotEmpty())
+        assertNull(r.preset)
+    }
+
+    @Test
+    fun fractionalSchemaVersionRejected() {
+        val r = StylePresetParser.parse("""{"schemaVersion":4.5,"presetName":"X","style":{}}""")
+        assertTrue(r.errors.any { it.contains("schemaVersion") && it.contains("integer 4") })
+        assertNull(r.preset)
+    }
+
+    @Test
+    fun arraysOverNativeCapacityRejectedWithoutTruncation() {
+        val bands = (0..8).joinToString(",") { """{"frequencyHz":${100 + it}}""" }
+        val r = StylePresetParser.parse(
+            """{"schemaVersion":4,"presetName":"X","style":{"vocalDynamicEq":{"bands":[$bands]}}}""",
+        )
+        assertTrue(r.errors.any { it.contains("vocalDynamicEq.bands") && it.contains("at most 8") })
         assertNull(r.preset)
     }
 

@@ -740,104 +740,22 @@ class StudioSession(context: Context) {
         }
     }
 
-    /** Applies an author style preset (JSON) to the realtime engine (Spec 014). */
-    fun applyStylePreset(presetJson: String) = synchronized(engineLock) {
-        styleBypassControl.applyPreset {
-            AudioEngineBridge.nativeApplyStylePreset(engineHandle, presetJson)
-            val json = org.json.JSONObject(presetJson)
-            val style = json.optJSONObject("style")
-            val vde = style?.optJSONObject("vocalDynamicEq")
-            val vdeEnabled = vde?.optBoolean("enabled", true) ?: true
-            val bands = vde?.optJSONArray("bands")
-            val count = bands?.length() ?: 0
-            val freqs = FloatArray(count)
-            val qs = FloatArray(count)
-            val thresholds = FloatArray(count)
-            val ratios = FloatArray(count)
-            val attacks = FloatArray(count)
-            val releases = FloatArray(count)
-            val depths = FloatArray(count)
-            for (i in 0 until count) {
-                val o = bands?.optJSONObject(i) ?: continue
-                freqs[i] = o.optDouble("frequencyHz", 1000.0).toFloat()
-                qs[i] = o.optDouble("q", 2.0).toFloat()
-                thresholds[i] = o.optDouble("thresholdDb", -18.0).toFloat()
-                ratios[i] = o.optDouble("ratio", 3.0).toFloat()
-                attacks[i] = o.optDouble("attackMs", 5.0).toFloat()
-                releases[i] = o.optDouble("releaseMs", 50.0).toFloat()
-                depths[i] = o.optDouble("depthDb", -6.0).toFloat()
-            }
-            AudioEngineBridge.nativeSetStyleDynamicEq(
-                engineHandle, vdeEnabled,
-                if (count > 0) freqs else null,
-                if (count > 0) qs else null,
-                if (count > 0) thresholds else null,
-                if (count > 0) ratios else null,
-                if (count > 0) attacks else null,
-                if (count > 0) releases else null,
-                if (count > 0) depths else null,
-                count,
-            )
+    /** Applies one already parsed and validated author-style model. */
+    fun applyStylePreset(preset: StylePreset): Boolean = synchronized(engineLock) {
+        if (!StylePresetParser.validate(preset)) return@synchronized false
+        val payload = preset.toNativePayload()
+        val applied = AudioEngineBridge.nativeApplyStylePreset(
+            engineHandle, payload.dynamicBands, payload.unmaskBands, payload.reverb,
+            payload.dynamicEnabled, payload.unmaskEnabled, payload.unmaskMode, payload.reverbEnabled,
+        )
+        if (applied) styleBypassControl.applyPreset { }
+        applied
+    }
 
-            val su = style?.optJSONObject("synthUnmasking")
-            val suEnabled = su?.optBoolean("enabled", true) ?: true
-            val modeStr = su?.optString("mode", "sidechain_dynamic") ?: "sidechain_dynamic"
-            val mode = if (modeStr == "static_carve") 1 else 2
-            val staticBands = su?.optJSONArray("bands") // reuse? static carve bands not separate in json?
-            // Static carve bands come from same bands array in preset? Spec uses synthUnmasking.bands for sidechain; static carve uses formants?
-            // We'll pass empty static; sidechain bands from bands.
-            val ubands = su?.optJSONArray("bands")
-            val ucount = if (suEnabled) (ubands?.length() ?: 0) else 0
-            val sfreqs = FloatArray(ucount)
-            val sqs = FloatArray(ucount)
-            val sthrs = FloatArray(ucount)
-            val sratios = FloatArray(ucount)
-            val sattacks = FloatArray(ucount)
-            val sreleases = FloatArray(ucount)
-            val smax = FloatArray(ucount)
-            for (i in 0 until ucount) {
-                val o = ubands?.optJSONObject(i) ?: continue
-                sfreqs[i] = o.optDouble("frequencyHz", 1000.0).toFloat()
-                sqs[i] = o.optDouble("q", 3.0).toFloat()
-                sthrs[i] = o.optDouble("thresholdDb", -18.0).toFloat()
-                sratios[i] = o.optDouble("ratio", 3.0).toFloat()
-                sattacks[i] = o.optDouble("attackMs", 5.0).toFloat()
-                sreleases[i] = o.optDouble("releaseMs", 50.0).toFloat()
-                smax[i] = o.optDouble("maxReductionDb", -6.0).toFloat()
-            }
-            val actualMode = if (!suEnabled) 0 else mode
-            AudioEngineBridge.nativeSetStyleUnmasking(
-                engineHandle,
-                actualMode,
-                null, null, null, 0,
-                if (ucount > 0) sfreqs else null,
-                if (ucount > 0) sqs else null,
-                if (ucount > 0) sthrs else null,
-                if (ucount > 0) sratios else null,
-                if (ucount > 0) sattacks else null,
-                if (ucount > 0) sreleases else null,
-                if (ucount > 0) smax else null,
-                ucount,
-            )
-
-            val sr = style?.optJSONObject("smartReverb")
-            val smartEnabled = sr?.optBoolean("enabled", true) ?: true
-            AudioEngineBridge.nativeSetStyleSmartReverb(
-                engineHandle,
-                smartEnabled && (sr != null),
-                (sr?.optDouble("wetHpfFreqHz", 500.0) ?: 500.0).toFloat(),
-                (sr?.optDouble("wetLpfFreqHz", 6000.0) ?: 6000.0).toFloat(),
-                (sr?.optDouble("preDelayMs", 25.0) ?: 25.0).toFloat(),
-                (sr?.optDouble("duckThresholdDb", -20.0) ?: -20.0).toFloat(),
-                (sr?.optDouble("duckRatio", 3.0) ?: 3.0).toFloat(),
-                (sr?.optDouble("duckAttackMs", 5.0) ?: 5.0).toFloat(),
-                (sr?.optDouble("duckReleaseMs", 150.0) ?: 150.0).toFloat(),
-                (sr?.optDouble("decayTime", 1.8) ?: 1.8).toFloat(),
-                (sr?.optDouble("damping", 0.3) ?: 0.3).toFloat(),
-                (sr?.optDouble("wetGainDb", -12.0) ?: -12.0).toFloat(),
-                (sr?.optDouble("dryGainDb", 0.0) ?: 0.0).toFloat(),
-            )
-        }
+    /** Compatibility entry point; JSON is parsed once before native state can change. */
+    fun applyStylePreset(presetJson: String): Boolean {
+        val preset = StylePresetParser.parse(presetJson).preset ?: return false
+        return applyStylePreset(preset)
     }
 
     /** Clears only style-owned DSP state; project reverb and intensity are independent. */

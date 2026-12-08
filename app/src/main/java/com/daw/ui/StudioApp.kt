@@ -294,7 +294,7 @@ fun StudioApp() {
         if (found == null) {
             session.clearStylePreset()
         } else {
-            session.applyStylePreset(found.first)
+            if (!session.applyStylePreset(found.second)) return
         }
         appliedStylePresetName = found?.second?.presetName
         appliedStylePreset = found?.second
@@ -1416,17 +1416,16 @@ fun StudioApp() {
                                         val reason = result.errors.firstOrNull() ?: "невалидный пресет"
                                         error = "Пресет не применён: $attemptedName. $reason"
                                     } else {
-                                        pushUndoStep()
-                                        com.daw.ui.studio.applyStylePresetPreservingIntensity(
-                                            session.styleIntensity,
-                                            applyPreset = { session.applyStylePreset(json) },
-                                            restoreIntensity = session::updateStyleIntensity,
-                                        )
-                                        appliedStylePresetName = parsed.presetName
-                                        appliedStylePreset = parsed
-                                        persistProject()
-                                        error = null
-                                        styleDialogOpen = false
+                                        if (session.applyStylePreset(parsed)) {
+                                            pushUndoStep()
+                                            appliedStylePresetName = parsed.presetName
+                                            appliedStylePreset = parsed
+                                            persistProject()
+                                            error = null
+                                            styleDialogOpen = false
+                                        } else {
+                                            error = "Пресет не применён: $attemptedName. Native validation failed"
+                                        }
                                     }
                                 } catch (e: Exception) {
                                     error = e.message ?: "Ошибка"

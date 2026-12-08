@@ -92,9 +92,14 @@ No device/HIL gesture, audio, or Android JNI E2E run was possible.
 - ASan/UBSan C++ build and ctest: **328/328 passed**.
 - TSan C++ build and ctest under `setarch "$(uname -m)" -R`: **328/328 passed**.
 - `clang-format --dry-run --Werror`: passed.
-- `git diff --check`: passed before the audit status update; final check is pending.
-- Final Android rerun, remote CI and artifact links are recorded only after they
-  actually complete.
+- `git diff --check`: passed after the final documentation updates.
+- Final `testDebugUnitTest` rerun and `assembleDebug`: passed; JUnit XML totals
+  remained 169 tests, 0 failures/errors/skips across 24 files.
+- GitHub Actions run for the implementation commit: all five jobs passed:
+  [CI run 48047111530](https://github.com/obuhow/MyAndroidDAW/actions/runs/48047111530).
+- Artifacts from that run:
+  [Kotlin JUnit XML](https://github.com/obuhow/MyAndroidDAW/actions/runs/48047111530/artifacts/16159834571),
+  [debug APK](https://github.com/obuhow/MyAndroidDAW/actions/runs/48047111530/artifacts/16160648220).
 
 The existing 328 C++ tests and 160 previously reported Kotlin tests remain
 present; this change adds nine JVM tests (169 total). The suite does not cover

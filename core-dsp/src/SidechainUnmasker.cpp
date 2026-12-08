@@ -308,14 +308,21 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
         return;
     }
 
-    // SidechainDynamic
-    const float *vocal = vocalKeyStereo;
+    processDynamic<true>(vocalKeyStereo, synthStereoInOut, numFrames);
+}
+
+template <bool Stereo>
+void SidechainUnmasker::processDynamic(const float *vocalKey, float *target,
+                                       std::size_t numFrames) noexcept {
+    constexpr std::size_t channels = Stereo ? 2 : 1;
     for (std::size_t frame = 0; frame < numFrames; ++frame) {
+        const std::size_t offset = channels * frame;
         float vocalLevel = 0.0f;
-        if (vocal != nullptr) {
-            const float l = vocal[2 * frame];
-            const float r = vocal[2 * frame + 1];
-            vocalLevel = std::max(std::fabs(l), std::fabs(r));
+        if (vocalKey != nullptr) {
+            vocalLevel = std::fabs(vocalKey[offset]);
+            if constexpr (Stereo) {
+                vocalLevel = std::max(vocalLevel, std::fabs(vocalKey[offset + 1]));
+            }
             flushDenormal(vocalLevel);
         }
 
@@ -324,7 +331,7 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
                 continue;
             }
             BandRuntime &rt = sideRuntime_[b];
-            SidechainBandConfig &cfg = sideBands_[b];
+            const SidechainBandConfig &cfg = sideBands_[b];
 
             // envelope follower
             rt.envelope = envelopeStep(rt.envelope, vocalLevel, rt.attackCoeff, rt.releaseCoeff);
@@ -341,14 +348,8 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
 
             rt.lastReductionDb = reductionDb;
 
-            // update coefficients periodically
-            bool update = false;
-            if (rt.updateCounter == 0) {
-                update = true;
-            } else if (std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
-                update = true;
-            }
-            if (update) {
+            // Early gain changes do not reset the 16-frame phase.
+            if (rt.updateCounter == 0 || std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
                 rt.sideFilter.configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q,
                                         reductionDb);
                 rt.lastAppliedDb = reductionDb;
@@ -357,18 +358,14 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
             if (rt.updateCounter >= 16) {
                 rt.updateCounter = 0;
             }
-        }
 
-        // apply filters per band - but we process whole buffer at once below; instead
-        // track. We'll apply after envelope? Need per-sample filtering.
-    }
-
-    // Apply sidechain filters to synth buffer in place, per band.
-    for (std::size_t b = 0; b < sideCount_; ++b) {
-        if (!sideBands_[b].isActive) {
-            continue;
+            // Apply this frame's coefficients before reading the next key frame.
+            if constexpr (Stereo) {
+                rt.sideFilter.processStereoInPlace(target + offset, 1);
+            } else {
+                rt.sideFilter.processMonoInPlace(target + offset, 1);
+            }
         }
-        sideRuntime_[b].sideFilter.processStereoInPlace(synthStereoInOut, numFrames);
     }
 }
 
@@ -398,58 +395,7 @@ void SidechainUnmasker::processMonoInPlace(const float *vocalKeyMono, float *syn
         return;
     }
 
-    const float *vocal = vocalKeyMono;
-    for (std::size_t frame = 0; frame < numFrames; ++frame) {
-        float vocalLevel = 0.0f;
-        if (vocal != nullptr) {
-            vocalLevel = std::fabs(vocal[frame]);
-            flushDenormal(vocalLevel);
-        }
-
-        for (std::size_t b = 0; b < sideCount_; ++b) {
-            if (!sideBands_[b].isActive) {
-                continue;
-            }
-            BandRuntime &rt = sideRuntime_[b];
-            SidechainBandConfig &cfg = sideBands_[b];
-
-            rt.envelope = envelopeStep(rt.envelope, vocalLevel, rt.attackCoeff, rt.releaseCoeff);
-
-            float levelDb = -120.0f;
-            if (rt.envelope > 1e-12f) {
-                levelDb = 20.0f * std::log10(rt.envelope);
-                if (!std::isfinite(levelDb)) {
-                    levelDb = -120.0f;
-                }
-            }
-            rt.lastDetectorDb = levelDb;
-            float reductionDb = sidechainReductionDb(cfg, levelDb);
-            rt.lastReductionDb = reductionDb;
-
-            bool update = false;
-            if (rt.updateCounter == 0) {
-                update = true;
-            } else if (std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
-                update = true;
-            }
-            if (update) {
-                rt.sideFilter.configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q,
-                                        reductionDb);
-                rt.lastAppliedDb = reductionDb;
-            }
-            rt.updateCounter++;
-            if (rt.updateCounter >= 16) {
-                rt.updateCounter = 0;
-            }
-        }
-    }
-
-    for (std::size_t b = 0; b < sideCount_; ++b) {
-        if (!sideBands_[b].isActive) {
-            continue;
-        }
-        sideRuntime_[b].sideFilter.processMonoInPlace(synthMonoInOut, numFrames);
-    }
+    processDynamic<false>(vocalKeyMono, synthMonoInOut, numFrames);
 }
 
 float SidechainUnmasker::lastBandDetectorDb(std::size_t bandIndex) const noexcept {

@@ -97,6 +97,8 @@ class SidechainUnmasker {
     void clampSidechain(SidechainBandConfig &cfg) const noexcept;
     void configureStaticBand(std::size_t index) noexcept;
     void configureSidechainBand(std::size_t index) noexcept;
+    template <bool Stereo>
+    void processDynamic(const float *vocalKey, float *target, std::size_t numFrames) noexcept;
     float envelopeStep(float env, float level, float attackCoeff,
                        float releaseCoeff) const noexcept;
     float sidechainReductionDb(const SidechainBandConfig &cfg, float levelDb) const noexcept;

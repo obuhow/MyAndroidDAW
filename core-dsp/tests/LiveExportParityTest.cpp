@@ -109,10 +109,10 @@ class LiveExportParityTest : public testing::Test {
     }
 
     Samples offline(const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
-                    const dsp::ReverbParams &legacy = {}) {
+                    const dsp::ReverbParams &legacy = {}, std::size_t blockSize = block) {
         const auto path = directory.path() / "out.wav";
         const auto result = dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f,
-                                                block, {}, legacy, {}, reverb, 1.0f, bypass);
+                                                blockSize, {}, legacy, {}, reverb, 1.0f, bypass);
         EXPECT_TRUE(result.ok) << result.error;
         Samples samples;
         readRawStereoFloatWav(path, samples);
@@ -120,14 +120,14 @@ class LiveExportParityTest : public testing::Test {
     }
 
     Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
-                 bool compact = false) {
+                 bool compact = false, std::size_t blockSize = block) {
         dsp::SignalPath path;
         path.prepare(rate);
         Samples out(frames * 2);
-        std::vector<Samples> buffers(specs.size(), Samples(block));
+        std::vector<Samples> buffers(specs.size(), Samples(blockSize));
         std::vector<dsp::SignalPathTrack> tracks(specs.size());
-        for (std::size_t offset = 0; offset < frames; offset += block) {
-            const auto count = std::min(block, frames - offset);
+        for (std::size_t offset = 0; offset < frames; offset += blockSize) {
+            const auto count = std::min(blockSize, frames - offset);
             std::size_t activeTracks = 0;
             for (std::size_t i = 0; i < specs.size(); ++i) {
                 const auto &s = specs[i];
@@ -689,6 +689,31 @@ TEST_F(LiveExportParityTest, T5KeysSidechainMatchesLive) {
               << " export without=" << rms(without, rate / 2, rate, 1)
               << " with=" << rms(with, rate / 2, rate, 1) << '\n';
     EXPECT_LT(rms(with, rate / 2, rate, 1), rms(without, rate / 2, rate, 1) * 0.8);
+}
+
+TEST_F(LiveExportParityTest, SidechainLiveAndFloatExportAreBlockSizeIndependent) {
+    constexpr std::size_t frames = 12357;
+    Samples vocal(frames), keys(frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        vocal[i] = (i / 2203) % 2 ? 0.4f * std::sin(0.094f * i) : 0.0f;
+        keys[i] = 0.2f * std::cos(0.094f * i);
+    }
+    add(std::move(vocal), dsp::TrackRole::Vocal);
+    add(std::move(keys), dsp::TrackRole::Keys);
+    specs[0].params.pan = -1;
+    specs[1].params.pan = 1;
+    specs[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    specs[1].unmaskBandCount = 1;
+    specs[1].unmaskBands[0] = {720, 2, -24, 4, 2, 8, -10};
+    const auto reference = live(frames, {}, false, false, 128);
+    for (const std::size_t blockSize : {128, 191, 256, 1024, 4096}) {
+        const auto label = std::to_string(blockSize);
+        SCOPED_TRACE(label);
+        const auto livePcm = live(frames, {}, false, false, blockSize);
+        const auto exportPcm = offline({}, false, {}, blockSize);
+        near(reference, livePcm, "SignalPath block=" + label);
+        near(reference, exportPcm, "Float32 export block=" + label);
+    }
 }
 
 TEST_F(LiveExportParityTest, SharedDryKeyIgnoresVocalInsert) {

@@ -6,10 +6,137 @@
 #include <array>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <iostream>
+#include <numbers>
 #include <numeric>
 #include <vector>
 
 using namespace dsp;
+
+namespace {
+
+float maxPcmError(const float *a, const float *b, std::size_t samples) {
+    float error = 0.0f;
+    for (std::size_t i = 0; i < samples; ++i) {
+        error = std::max(error, std::abs(a[i] - b[i]));
+    }
+    return error;
+}
+
+} // namespace
+
+TEST(SidechainUnmaskerTest, SidechainDoesNotReactBeforeKeyOnset) {
+    constexpr std::size_t frames = 4096, onset = 2048;
+    const SidechainBandConfig band{1000, 2, -20, 4, 2, 50, -12};
+    std::vector<float> dry(frames), key(frames), silence(frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        dry[i] = 0.1f * std::cos(2 * std::numbers::pi_v<float> * i / 48);
+        key[i] = i < onset ? 0.0f : 0.5f;
+    }
+    const auto render = [&](const std::vector<float> &vocal, std::size_t blockSize) {
+        SidechainUnmasker effect;
+        effect.prepare(48000);
+        effect.setMode(UnmaskingMode::SidechainDynamic);
+        effect.setSidechainBands(&band, 1);
+        auto pcm = dry;
+        for (std::size_t offset = 0; offset < frames; offset += blockSize) {
+            effect.processMonoInPlace(vocal.data() + offset, pcm.data() + offset, blockSize);
+        }
+        return pcm;
+    };
+    const auto whole = render(key, frames);
+    const auto split = render(key, onset);
+    const auto control = render(silence, frames);
+    const float pre = maxPcmError(whole.data(), control.data(), onset);
+    const float post = maxPcmError(whole.data() + onset, control.data() + onset, frames - onset);
+    const float partitionError = maxPcmError(whole.data(), split.data(), frames);
+    std::cout << "First sample (whole/split/control): " << whole[0] << '/' << split[0] << '/'
+              << control[0] << "; key vs control pre/post=" << pre << '/' << post
+              << "; whole vs split=" << partitionError << '\n';
+    EXPECT_EQ(pre, 0.0f);
+    EXPECT_LE(partitionError, 2e-6f);
+    EXPECT_EQ(whole[onset], control[onset]);
+    EXPECT_GT(post, 0.01f);
+    const auto energy = [](const auto &pcm) {
+        return std::inner_product(pcm.end() - 480, pcm.end(), pcm.end() - 480, 0.0);
+    };
+    EXPECT_LT(energy(whole), 0.6 * energy(control));
+}
+
+TEST(SidechainUnmaskerTest, SidechainProcessingIsBlockSizeIndependent) {
+    constexpr std::size_t frames = 12357;
+    const std::array<SidechainBandConfig, 2> bands{
+        {{720, 2, -24, 4, 2, 8, -10}, {1240, 3, -22, 3, 4, 12, -9}}};
+    using Telemetry = std::array<float, 6>;
+    std::vector<Telemetry> monoReference;
+    for (const std::size_t channels : {1, 2}) {
+        std::vector<float> key(frames * channels), dry(frames * channels);
+        for (std::size_t i = 0; i < frames; ++i) {
+            const float level = (i / 2203) % 2 ? 0.5f : 0.0f;
+            key[i * channels] = level;
+            dry[i * channels] = 0.1f * std::cos(0.094f * i);
+            if (channels == 2) {
+                key[2 * i] *= 0.25f;
+                key[2 * i + 1] = -level;
+                dry[2 * i + 1] = 0.2f * std::sin(0.163f * i);
+            }
+        }
+        const auto render = [&](std::size_t blockSize, std::vector<Telemetry> &telemetry) {
+            SidechainUnmasker effect;
+            effect.prepare(48000);
+            effect.setMode(UnmaskingMode::SidechainDynamic);
+            effect.setSidechainBands(bands.data(), bands.size());
+            auto pcm = dry;
+            for (std::size_t offset = 0; offset < frames; offset += blockSize) {
+                const std::size_t count = std::min(blockSize, frames - offset);
+                const auto *input = key.data() + offset * channels;
+                auto *output = pcm.data() + offset * channels;
+                if (channels == 1) {
+                    effect.processMonoInPlace(input, output, count);
+                } else {
+                    effect.processStereoInPlace(input, output, count);
+                }
+                Telemetry state{};
+                for (std::size_t b = 0; b < bands.size(); ++b) {
+                    state[3 * b] = effect.lastBandDetectorDb(b);
+                    state[3 * b + 1] = effect.lastBandReductionDb(b);
+                    state[3 * b + 2] = effect.lastBandAppliedGainDb(b);
+                }
+                telemetry[offset + count - 1] = state;
+            }
+            return pcm;
+        };
+        std::vector<Telemetry> reference(frames);
+        const auto expected = render(1, reference);
+        if (channels == 1) {
+            monoReference = reference;
+        } else {
+            EXPECT_EQ(reference, monoReference);
+        }
+        for (std::size_t i = 0; i < frames; ++i) {
+            for (std::size_t b = 0; b < bands.size(); ++b) {
+                const float reduction = reference[i][3 * b + 1];
+                const float previous = i == 0 ? 0.0f : reference[i - 1][3 * b + 2];
+                const auto applied =
+                    i % 16 == 0 || std::abs(reduction - previous) >= 0.05f ? reduction : previous;
+                ASSERT_EQ(reference[i][3 * b + 2], applied) << "frame " << i << ", band " << b;
+            }
+        }
+        for (const std::size_t blockSize : {128, 191, 256, 1024, 4096}) {
+            SCOPED_TRACE(::testing::Message() << channels << " channels, block=" << blockSize);
+            std::vector<Telemetry> actual(frames);
+            const auto pcm = render(blockSize, actual);
+            const float error = maxPcmError(expected.data(), pcm.data(), pcm.size());
+            std::cout << channels << " channels, block=" << blockSize << ", PCM error=" << error
+                      << '\n';
+            EXPECT_LE(error, 2e-6f);
+            for (std::size_t end = 0; end < frames;) {
+                end += std::min(blockSize, frames - end);
+                EXPECT_EQ(actual[end - 1], reference[end - 1]) << "frame " << end - 1;
+            }
+        }
+    }
+}
 
 TEST(SidechainUnmaskerTest, LegacyBandAggregateInitializationPreservesIsActive) {
     const SidechainBandConfig band{1000.0f, 2.0f, -40.0f, 4.0f, 2.0f, 50.0f, -9.0f, false};

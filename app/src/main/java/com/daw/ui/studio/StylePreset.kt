@@ -626,6 +626,14 @@ object StylePresetParser {
         applier: (String) -> Unit,
         onSuccess: ((StylePreset) -> Unit)? = null,
     ): String? = applyIfValid(json, applier, onSuccess)
+
+    // Minimal production serializer aliases.
+    fun serialize(preset: StylePreset): JSONObject = StylePresetSerializer.serialize(preset)
+    fun serializeOrNull(preset: StylePreset): JSONObject? = StylePresetSerializer.serializeOrNull(preset)
+    fun toJson(preset: StylePreset): JSONObject = StylePresetSerializer.serialize(preset)
+    fun toJsonOrNull(preset: StylePreset): JSONObject? = StylePresetSerializer.serializeOrNull(preset)
+    fun serializeToString(preset: StylePreset): String = StylePresetSerializer.serializeToString(preset)
+    fun toJsonString(preset: StylePreset): String = StylePresetSerializer.toJsonString(preset)
 }
 
 
@@ -635,3 +643,113 @@ fun applyStylePresetIfValid(
     applier: (String) -> Unit,
     onSuccess: ((com.daw.ui.studio.StylePreset) -> Unit)? = null,
 ): String? = com.daw.ui.studio.StylePresetParser.applyIfValid(json, applier, onSuccess)
+
+/**
+ * Minimal production serializer for the StylePreset v4 document.
+ *
+ * It is the inverse of [StylePresetParser]: it emits the same schema, performs
+ * validation before producing any output, and never writes a model that
+ * [StylePresetParser.validate] rejects. Unknown fields are intentionally not
+ * preserved (they are ignored by the parser by contract).
+ */
+object StylePresetSerializer {
+    fun validate(preset: StylePreset): Boolean = StylePresetParser.validate(preset)
+
+    fun serialize(preset: StylePreset): JSONObject {
+        if (!StylePresetParser.validate(preset)) {
+            throw IllegalArgumentException("Invalid StylePreset: cannot serialize")
+        }
+        return toJsonUnchecked(preset)
+    }
+
+    fun serializeOrNull(preset: StylePreset): JSONObject? =
+        if (StylePresetParser.validate(preset)) toJsonUnchecked(preset) else null
+
+    fun toJson(preset: StylePreset): JSONObject = serialize(preset)
+
+    fun toJsonOrNull(preset: StylePreset): JSONObject? = serializeOrNull(preset)
+
+    fun serializeToString(preset: StylePreset): String = serialize(preset).toString()
+
+    fun toJsonString(preset: StylePreset): String = serialize(preset).toString()
+
+    fun toString(preset: StylePreset): String = serialize(preset).toString()
+
+    private fun toJsonUnchecked(preset: StylePreset): JSONObject {
+        val vdeBands = JSONArray()
+        preset.vocalDynamicEqBands.forEach { b ->
+            vdeBands.put(
+                JSONObject()
+                    .put("frequencyHz", b.frequencyHz.toDouble())
+                    .put("q", b.q.toDouble())
+                    .put("thresholdDb", b.thresholdDb.toDouble())
+                    .put("ratio", b.ratio.toDouble())
+                    .put("attackMs", b.attackMs.toDouble())
+                    .put("releaseMs", b.releaseMs.toDouble())
+                    .put("depthDb", b.depthDb.toDouble())
+                    .put("isActive", b.isActive),
+            )
+        }
+        val vde = JSONObject()
+            .put("enabled", preset.vocalDynamicEqEnabled)
+            .put("bands", vdeBands)
+
+        val formants = JSONArray()
+        preset.vocalFormants.forEach { formants.put(it) }
+
+        val unmaskBands = JSONArray()
+        preset.unmaskingBands.forEach { b ->
+            unmaskBands.put(
+                JSONObject()
+                    .put("frequencyHz", b.frequencyHz.toDouble())
+                    .put("q", b.q.toDouble())
+                    .put("thresholdDb", b.thresholdDb.toDouble())
+                    .put("ratio", b.ratio.toDouble())
+                    .put("attackMs", b.attackMs.toDouble())
+                    .put("releaseMs", b.releaseMs.toDouble())
+                    .put("maxReductionDb", b.maxReductionDb.toDouble())
+                    .put("isActive", b.isActive),
+            )
+        }
+        val unmasking = JSONObject()
+            .put("enabled", preset.unmaskingEnabled)
+            .put("mode", preset.unmaskingMode)
+            .put("vocalFormants", formants)
+            .put("bands", unmaskBands)
+
+        val sr = preset.smartReverb
+        val reverb = JSONObject()
+            .put("enabled", sr.enabled)
+            .put("wetHpfFreqHz", sr.wetHpfFreqHz.toDouble())
+            .put("wetLpfFreqHz", sr.wetLpfFreqHz.toDouble())
+            .put("preDelayMs", sr.preDelayMs.toDouble())
+            .put("duckThresholdDb", sr.duckThresholdDb.toDouble())
+            .put("duckRatio", sr.duckRatio.toDouble())
+            .put("duckAttackMs", sr.duckAttackMs.toDouble())
+            .put("duckReleaseMs", sr.duckReleaseMs.toDouble())
+            .put("decayTime", sr.decayTime.toDouble())
+            .put("damping", sr.damping.toDouble())
+            .put("wetGainDb", sr.wetGainDb.toDouble())
+            .put("dryGainDb", sr.dryGainDb.toDouble())
+
+        val style = JSONObject()
+            .put("vocalDynamicEq", vde)
+            .put("synthUnmasking", unmasking)
+            .put("smartReverb", reverb)
+
+        return JSONObject()
+            .put("schemaVersion", preset.schemaVersion)
+            .put("presetName", preset.presetName)
+            .put("author", preset.author)
+            .put("description", preset.description)
+            .put("createdAt", preset.createdAt)
+            .put("style", style)
+    }
+}
+
+// Compatibility shims: keep serializer reachable through the model.
+fun StylePreset.toJson(): JSONObject = StylePresetSerializer.serialize(this)
+fun StylePreset.serialize(): JSONObject = StylePresetSerializer.serialize(this)
+fun StylePreset.toJSONObject(): JSONObject = StylePresetSerializer.serialize(this)
+fun StylePreset.toJsonString(): String = StylePresetSerializer.toJsonString(this)
+fun StylePreset.serializeOrNull(): JSONObject? = StylePresetSerializer.serializeOrNull(this)

@@ -158,7 +158,7 @@ SmartReverb добавляет задержку только в wet-путь (se
       клипов и параметров.
 - [x] Парсинг и валидация пресета v4: отклонение невалидного,
       неизвестные поля, 4 factory-пресета загружаются.
-- [ ] Round-trip самого JSON пресета v4 (отдельно от round-trip `ProjectStore`).
+- [x] Round-trip самого JSON пресета v4 (отдельно от round-trip `ProjectStore`).
 - [x] Kotlin: чтение проекта без `role`, сохранение и загрузка роли, один шаг
       Undo на пресет.
 - [x] Release (-Werror), ASan+UBSan, TSan — зелёные.

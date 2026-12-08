@@ -77,16 +77,33 @@ the history implementation.
 | 21 | Request IDs are checked after load, validation work and lock acquisition; failed candidate leaves accepted state unchanged | Base `openProject` had no request identity; reverse completion was verified by source-order analysis, not a Compose integration test. |
 | 22 | `ProjectStoreRevisionTest` verifies actual files for stale save/delete, stale autosave/rename and out-of-order revisions | Base synchronized individual saves but delete/rename did not invalidate delayed queued saves; tests added for the revised commit contract. |
 
-The regressions above are the executed JVM coverage. The remaining requested RED
+The regressions above describe the original FIX-4 verification. At that point, the remaining requested RED
 cases (complete delayed-I/O/open/New/Delete/Save-As matrix, all loader cache
 consumer races, and full session fake-JNI invocation) are not represented by
 deterministic integration tests in this change. The base comparison for several
 items is code-path reproduction rather than a retained failing executable test.
 No device/HIL gesture, audio, or Android JNI E2E run was possible.
 
-## Verification
+### Follow-up file-store coverage (172 Kotlin tests)
 
-- `testDebugUnitTest`: **169 tests**, 24 JUnit XML files, 0 failures/errors/skips.
+`ProjectStoreRevisionTest` now additionally exercises a Styled A → independently
+created clean B → save/reopen B round trip, verifies project-owned style,
+intensity, reverb, track EQ/role and voice analysis are absent from B, checks
+that deleting A leaves a separately saved project intact, and verifies writes
+to A do not alter B's file. These are real temporary-filesystem tests against
+`ProjectStore`; they do not invoke StudioApp's fresh-project reset or autosave
+queue.
+
+At that point the M4-FINAL-21 open-request race, failure rollback across native
+application, delayed-save `lastProjectId` guard, device/latency preference
+preservation, and M4-FINAL-09/10 publication-and-persistence races are still
+not covered by executable production-path tests. The three supplemental
+file-store tests are retained in the final suite.
+
+## Verification at FIX-4 implementation
+
+- `testDebugUnitTest`: **169 tests**, 24 JUnit XML files, 0 failures/errors/skips
+  at the implementation commit; the follow-up acceptance attempt runs 172 tests.
 - `assembleDebug`: passed.
 - Release C++ configure/build/ctest with CI flags: **328/328 passed**.
 - ASan/UBSan C++ build and ctest: **328/328 passed**.
@@ -104,3 +121,38 @@ No device/HIL gesture, audio, or Android JNI E2E run was possible.
 The existing 328 C++ tests and 160 previously reported Kotlin tests remain
 present; this change adds nine JVM tests (169 total). The suite does not cover
 physical audio-device behavior or Compose pointer injection.
+
+## M4-FINAL-FIX-4-SEAMS acceptance
+
+- **Open:** `StudioApp` calls `ProjectOperationCoordinator`. Loading and preparation
+  can overlap; the shared clip commit lock serializes native timeline replacement
+  and rollback. The coordinator checks the request again after native replacement.
+  A stale request or a rejected replacement restores the active timeline before
+  the lock is released. Style rejection is atomic; master controls follow only
+  after style acceptance. Missing WAVs retain legacy silent playback; rejection
+  of an existing WAV triggers rollback. An unsuccessful rollback is reported.
+- **New, Delete, Save As, autosave:** New and active Delete share the replacement
+  path and fresh defaults. Delete removes the manifest and invalidates queued
+  writes while retaining user WAVs. Save As keeps pending saves bound to their
+  original project. The writer commits on IO, then checks project generation and
+  revision on the editor dispatcher before publishing success or failure.
+- **Voice analysis:** `StudioApp` calls `ProjectVoiceAnalysis` using the existing
+  voice clip request identity. Only the current request for the same project
+  generation, clip ID and WAV slice can publish a result and enqueue autosave.
+  Disposal invalidates pending analysis before releasing the session.
+
+The 14 added JVM tests execute those production coordinators with a real
+`ProjectStore`, real undo history and gated fakes at the editor/native and analyzer
+boundaries. They cover B-first opens, supersession during native application,
+preparation/partial-application failures, fresh/reopen defaults, active Delete,
+Save As with pending autosave, late and failed saves, WAV and route-keyed latency
+calibration preservation, and accepted/rejected analysis through persistence.
+Native assertions cover command ordering and rollback at the bridge boundary;
+the tests do not perform JNI calls, exercise Android device routing or Compose
+instrumentation, or verify realtime audio or HIL behavior.
+
+- Local `testDebugUnitTest`: **186 tests** across **24 JUnit XML files**,
+  **0 failures, 0 errors, 0 skipped**. All 172 existing Kotlin tests are retained.
+- Local `assembleDebug` and `git diff --check`: passed.
+- No C++ sources changed. The existing 328 C++ tests are retained; the three
+  full C++ builds were not repeated locally for this follow-up.

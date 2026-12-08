@@ -347,6 +347,7 @@ class StudioSession(context: Context) {
         tracks: List<TrackUi>,
         clips: List<ClipUi>,
         replaceProject: Boolean = false,
+        rejectUnreadableAudio: Boolean = false,
     ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
@@ -361,12 +362,16 @@ class StudioSession(context: Context) {
                         }
                     }
                     syncedTrackIds = incomingIds
+                    var accepted = true
                     tracks.forEach { track ->
                         val engineIndex = track.id - 1
                         if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
                             return@forEach
                         }
-                        syncTrackClipsLocked(engineHandle, engineIndex, clips.filter { it.trackId == track.id })
+                        val clipsAccepted = syncTrackClipsLocked(
+                            engineHandle, engineIndex, clips.filter { it.trackId == track.id },
+                        )
+                        accepted = accepted && clipsAccepted
                         // Reusing a slot restores every setting owned by the new strip.
                         applyTrackNativeState(
                             track,
@@ -385,7 +390,7 @@ class StudioSession(context: Context) {
                             },
                         )
                     }
-                    true
+                    accepted || !rejectUnreadableAudio
                 } ?: false
             }
         }
@@ -563,9 +568,10 @@ class StudioSession(context: Context) {
         }
     }
 
-    private fun syncTrackClipsLocked(engineHandle: Long, engineIndex: Int, clipList: List<ClipUi>) {
+    private fun syncTrackClipsLocked(engineHandle: Long, engineIndex: Int, clipList: List<ClipUi>): Boolean {
         AudioEngineBridge.nativeClearTrackClips(engineHandle, engineIndex)
         var missing = 0
+        var unreadableAudio = false
         clipList.forEach { clip ->
             val loaded = AudioEngineBridge.nativeAddTrackClip(
                 engineHandle,
@@ -578,8 +584,10 @@ class StudioSession(context: Context) {
             )
             if (!loaded) {
                 missing++
+                unreadableAudio = unreadableAudio || clip.wavPath?.let { File(it).isFile } == true
             }
         }
+        return !unreadableAudio
         if (missing > 0) {
             // A WAV file that is not on the disk anymore does not crash the app: the clip
             // stays in the project, but it does not produce any sound.

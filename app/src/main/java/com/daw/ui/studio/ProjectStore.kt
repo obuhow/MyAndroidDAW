@@ -51,6 +51,7 @@ class ProjectStore internal constructor(
      * project would destroy each other's file.
      */
     private val writeLock = Any()
+    private val lastProjectLock = Any()
     private val saveRevisions = mutableMapOf<String, Long>()
 
     /**
@@ -63,6 +64,10 @@ class ProjectStore internal constructor(
         revision
     }
 
+    fun isCurrentSave(projectId: String, revision: Long): Boolean = synchronized(writeLock) {
+        saveRevisions[projectId] == revision
+    }
+
     /** New unique id of a project. */
     fun newProjectId(): String = UUID.randomUUID().toString()
 
@@ -70,7 +75,7 @@ class ProjectStore internal constructor(
     fun lastProjectId(): String? = preferences.getString(KEY_LAST_PROJECT, null)
 
     /** Remembers the project that has to be restored on the next start. */
-    fun setLastProjectId(projectId: String) {
+    fun setLastProjectId(projectId: String) = synchronized(lastProjectLock) {
         preferences.edit().putString(KEY_LAST_PROJECT, projectId).apply()
     }
 
@@ -147,15 +152,17 @@ class ProjectStore internal constructor(
         }
     }
 
-    /** Removes a project and its directory. */
-    fun delete(projectId: String) = synchronized(writeLock) {
+    /** Removes the manifest, retaining any user audio stored alongside it. */
+    fun delete(projectId: String): Boolean = synchronized(writeLock) {
         saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
         val directory = File(rootDir, projectId)
-        directory.listFiles()?.forEach { it.delete() }
+        val manifest = File(directory, PROJECT_FILE_NAME)
+        if (manifest.exists() && !manifest.delete()) return@synchronized false
         directory.delete()
-        if (lastProjectId() == projectId) {
-            setLastProjectId("")
+        synchronized(lastProjectLock) {
+            if (lastProjectId() == projectId) setLastProjectId("")
         }
+        true
     }
 
     /** Renames an existing project under the same commit lock used by autosaves. */

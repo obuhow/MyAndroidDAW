@@ -51,6 +51,17 @@ class ProjectStore internal constructor(
      * project would destroy each other's file.
      */
     private val writeLock = Any()
+    private val saveRevisions = mutableMapOf<String, Long>()
+
+    /**
+     * Reserves the newest write for a project. A delayed request is accepted only if
+     * its revision is still current when it reaches the serialized file commit.
+     */
+    fun reserveSave(projectId: String): Long = synchronized(writeLock) {
+        val revision = (saveRevisions[projectId] ?: 0L) + 1L
+        saveRevisions[projectId] = revision
+        revision
+    }
 
     /** New unique id of a project. */
     fun newProjectId(): String = UUID.randomUUID().toString()
@@ -88,7 +99,17 @@ class ProjectStore internal constructor(
         name: String,
         snapshot: ProjectSnapshot,
         updatedAt: Long = System.currentTimeMillis(),
+    ): Boolean = commitReservedSave(projectId, name, snapshot, reserveSave(projectId), updatedAt)
+
+    /** Writes only if [revision] is still current; delete/rename/save serialize here. */
+    fun commitReservedSave(
+        projectId: String,
+        name: String,
+        snapshot: ProjectSnapshot,
+        revision: Long,
+        updatedAt: Long = System.currentTimeMillis(),
     ): Boolean = synchronized(writeLock) {
+        if (saveRevisions[projectId] != revision) return@synchronized false
         val directory = File(rootDir, projectId)
         if (!directory.isDirectory && !directory.mkdirs()) {
             return@synchronized false
@@ -127,12 +148,31 @@ class ProjectStore internal constructor(
     }
 
     /** Removes a project and its directory. */
-    fun delete(projectId: String) {
+    fun delete(projectId: String) = synchronized(writeLock) {
+        saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
         val directory = File(rootDir, projectId)
         directory.listFiles()?.forEach { it.delete() }
         directory.delete()
         if (lastProjectId() == projectId) {
             setLastProjectId("")
+        }
+    }
+
+    /** Renames an existing project under the same commit lock used by autosaves. */
+    fun rename(projectId: String, name: String): Boolean = synchronized(writeLock) {
+        val target = File(File(rootDir, projectId), PROJECT_FILE_NAME)
+        if (!target.isFile) return@synchronized false
+        val file = runCatching { parseProject(target) }.getOrNull()
+            ?: return@synchronized false
+        saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
+        val temporary = File(target.parentFile, "$PROJECT_FILE_NAME.${System.nanoTime()}.tmp")
+        try {
+            temporary.writeText(serialize(projectId, name, file.updatedAt, file.snapshot).toString())
+            moveReplacing(temporary, target)
+            true
+        } catch (error: Exception) {
+            temporary.delete()
+            false
         }
     }
 

@@ -502,7 +502,11 @@ fun ChannelEqSheet(
                         valueText = "${(styleIntensity * 100f).roundToInt()} %",
                         position = (styleIntensity / 2f).coerceIn(0f, 1f),
                         onPositionChange = { onStyleIntensityChange(it * 2f) },
-                        onReset = { onStyleIntensityChange(1f) },
+                        onReset = {
+                            onEditStart()
+                            onStyleIntensityChange(1f)
+                            onEditEnd()
+                        },
                         onDragStart = onEditStart,
                         onDragEnd = onEditEnd,
                         testTag = "style_intensity_slider",

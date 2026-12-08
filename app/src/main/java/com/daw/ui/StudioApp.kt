@@ -108,6 +108,8 @@ private data class ProjectSaveRequest(
     val projectId: String,
     val name: String,
     val snapshot: ProjectSnapshot,
+    val generation: Long,
+    val revision: Long,
 )
 
 /** Built-in author style presets (Spec 014). */
@@ -171,9 +173,13 @@ fun StudioApp() {
     val clipCommitMutex = remember { Mutex() }
     // Bumped after every history change, so the Undo / Redo buttons follow the stack.
     var historyState by remember { mutableIntStateOf(0) }
+    val projectEditController = remember { com.daw.ui.studio.ProjectEditController<ProjectSnapshot>() }
     val canUndo = remember(historyState) { undoRedo.canUndo }
     val canRedo = remember(historyState) { undoRedo.canRedo }
     var projectId by remember { mutableStateOf(projectStore.newProjectId()) }
+    var projectGeneration by remember { mutableStateOf(0L) }
+    var openProjectRequestId by remember { mutableStateOf(0L) }
+    var voiceAnalysisRequestId by remember { mutableStateOf(0L) }
     var projectName by remember { mutableStateOf("Untitled") }
     var projectsDialogOpen by remember { mutableStateOf(false) }
     var projectList by remember { mutableStateOf(emptyList<ProjectSummary>()) }
@@ -217,8 +223,21 @@ fun StudioApp() {
     LaunchedEffect(saveRequests) {
         for (request in saveRequests) {
             withContext(Dispatchers.IO) {
-                projectStore.save(request.projectId, request.name, request.snapshot)
-                projectStore.setLastProjectId(request.projectId)
+                val saved = projectStore.commitReservedSave(
+                    request.projectId,
+                    request.name,
+                    request.snapshot,
+                    request.revision,
+                )
+                if (saved && request.projectId == projectId &&
+                    request.generation == projectGeneration
+                ) {
+                    projectStore.setLastProjectId(request.projectId)
+                } else if (!saved && request.projectId == projectId &&
+                    request.generation == projectGeneration
+                ) {
+                    session.updateStatus("Project could not be saved; retry to save your changes")
+                }
             }
         }
     }
@@ -329,8 +348,25 @@ fun StudioApp() {
         // writes happen one after another, so a slow save can never overwrite a newer
         // state with an older one.
         saveRequests.trySend(
-            ProjectSaveRequest(projectId, projectName, currentSnapshot()),
+            ProjectSaveRequest(
+                projectId,
+                projectName,
+                currentSnapshot(),
+                projectGeneration,
+                projectStore.reserveSave(projectId),
+            ),
         )
+    }
+
+    fun beginProjectEdit() {
+        projectEditController.begin(currentSnapshot())
+    }
+
+    fun endProjectEdit() {
+        val before = projectEditController.finish(currentSnapshot()) ?: return
+        undoRedo.push(before)
+        historyState += 1
+        persistProject()
     }
 
     suspend fun replaceClipProject(restored: List<ClipUi>) {
@@ -390,14 +426,28 @@ fun StudioApp() {
             voiceAnalysisError = "Нет вокальной дорожки с записью"
             return
         }
+        val requestId = ++voiceAnalysisRequestId
+        val requestProjectId = projectId
+        val requestGeneration = projectGeneration
+        val requestClipId = clip.id
+        val requestPath = clip.wavPath
+        val requestTrim = clip.trimStartFrames
+        val requestLength = clip.lengthFrames
         voiceAnalysisBusy = true
         voiceAnalysisError = null
         scope.launch {
             val result = session.analyzeVoice(
-                clip.wavPath,
-                clip.trimStartFrames,
-                clip.lengthFrames,
+                requestPath,
+                requestTrim,
+                requestLength,
             )
+            val stillCurrent = requestId == voiceAnalysisRequestId &&
+                requestProjectId == projectId && requestGeneration == projectGeneration &&
+                clips.any {
+                    it.id == requestClipId && it.wavPath == requestPath &&
+                        it.trimStartFrames == requestTrim && it.lengthFrames == requestLength
+                }
+            if (!stillCurrent) return@launch
             voiceAnalysisBusy = false
             if (result == null) {
                 voiceAnalysisError = "Голос не проанализирован: нет формант"
@@ -454,6 +504,8 @@ fun StudioApp() {
     /** Applies a snapshot from the undo history to the UI and to the engine. */
     fun applySnapshot(state: ProjectSnapshot): Boolean {
         if (!restoreStylePreset(state.stylePresetName, state.styleIntensity)) return false
+        voiceAnalysisRequestId++
+        pitchLoader.cancel()
         tracks = state.tracks
         clipOperations.observe(state.clips)
         clips = state.clips
@@ -470,8 +522,12 @@ fun StudioApp() {
         session.updateMasterReverb(state.masterReverb)
         // ... and the measured vocal analysis.
         voiceAnalysis = state.voiceAnalysis
+        voiceAnalysisBusy = false
+        voiceAnalysisError = null
+        val restoredTracks = tracks
+        val restoredClips = clips
         scope.launch {
-            clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
+            clipCommitMutex.withLock { session.syncTracks(restoredTracks, restoredClips) }
         }
         return true
     }
@@ -499,8 +555,10 @@ fun StudioApp() {
 
     /** Opens a saved project and restores its clips into the engine. */
     fun openProject(id: String) {
+        val requestId = ++openProjectRequestId
         scope.launch {
             val file = withContext(Dispatchers.IO) { projectStore.load(id) }
+            if (requestId != openProjectRequestId) return@launch
             if (file == null) {
                 session.updateStatus("The project file could not be read")
                 return@launch
@@ -509,18 +567,36 @@ fun StudioApp() {
             val peaks = withContext(Dispatchers.IO) {
                 file.snapshot.clips.associate { clip -> clip.id to session.loadClipPeaks(clip) }
             }
+            if (requestId != openProjectRequestId) return@launch
             clipCommitMutex.withLock {
+                if (requestId != openProjectRequestId) return@withLock
+                val previousStyleName = appliedStylePresetName
+                val previousStyleIntensity = session.styleIntensity
                 if (!restoreStylePreset(file.snapshot.stylePresetName, file.snapshot.styleIntensity)) {
                     return@launch
                 }
-                projectId = file.projectId
-                projectName = file.name
-                tracks = file.snapshot.tracks.ifEmpty {
+                val restoredTracks = file.snapshot.tracks.ifEmpty {
                     listOf(TrackUi(id = 1, name = "Track 1", armed = true))
                 }
-                replaceClipProject(file.snapshot.clips.map { clip ->
+                val restoredClips = file.snapshot.clips.map { clip ->
                     clip.copy(waveformPeaks = peaks[clip.id].orEmpty())
-                })
+                }
+                if (!session.syncTracks(restoredTracks, restoredClips, replaceProject = true)) {
+                    restoreStylePreset(previousStyleName, previousStyleIntensity)
+                    return@launch
+                }
+                if (requestId != openProjectRequestId) {
+                    session.syncTracks(tracks, clips, replaceProject = true)
+                    restoreStylePreset(previousStyleName, previousStyleIntensity)
+                    return@withLock
+                }
+                projectGeneration++
+                voiceAnalysisRequestId++
+                pitchLoader.cancel()
+                projectId = file.projectId
+                projectName = file.name
+                tracks = restoredTracks
+                replaceClipProject(restoredClips)
                 undoRedo.clear()
                 historyState += 1
                 selectedClipId = null
@@ -533,12 +609,42 @@ fun StudioApp() {
                 session.updateMasterLimiter(file.snapshot.masterLimiter)
                 session.updateMasterReverb(file.snapshot.masterReverb)
                 voiceAnalysis = file.snapshot.voiceAnalysis
-                session.syncTracks(tracks, clips, replaceProject = true)
+                voiceAnalysisBusy = false
+                voiceAnalysisError = null
             }
             projectStore.setLastProjectId(projectId)
             session.updateStatus("Project opened: ${file.name}")
             projectsDialogOpen = false
         }
+    }
+
+    suspend fun initializeFreshProject(id: String = projectStore.newProjectId()) {
+        openProjectRequestId++
+        voiceAnalysisRequestId++
+        pitchLoader.cancel()
+        if (!restoreStylePreset(null, intensity = 1f)) return
+        projectGeneration++
+        undoRedo.clear()
+        historyState += 1
+        projectId = id
+        projectName = "Untitled"
+        pendingTempoSnapshot = null
+        tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
+        replaceClipProject(emptyList())
+        clips = emptyList()
+        selectedClipId = null
+        voiceAnalysis = null
+        voiceAnalysisBusy = false
+        voiceAnalysisError = null
+        session.updateStyleIntensity(1f)
+        session.updateMasterGainDb(0f)
+        session.updateMasterLimiter(MasterLimiterUi())
+        session.updateMasterReverb(MasterReverbUi())
+        session.updateBpm(120.0)
+        session.updateTimeSignature(4, 4)
+        session.setSpectrumTrackIndex(-1)
+        eqSheetTrackId = null
+        session.syncTracks(tracks, clips, replaceProject = true)
     }
 
     // Cold start: the last active project is restored automatically.
@@ -598,6 +704,7 @@ fun StudioApp() {
 
     /** Committed EQ change (toggle / reset / double tap reset): one undo step at once. */
     fun commitTrackEq(trackId: Int, eq: ChannelEqUi) {
+        if (tracks.firstOrNull { it.id == trackId }?.eq == eq) return
         pushUndoStep()
         updateTrackEq(trackId, eq)
         persistProject()
@@ -605,6 +712,7 @@ fun StudioApp() {
 
     /** Committed limiter change (toggle / reset): one undo step at once. */
     fun commitMasterLimiter(limiter: MasterLimiterUi) {
+        if (session.masterLimiter == limiter) return
         pushUndoStep()
         session.updateMasterLimiter(limiter)
         persistProject()
@@ -619,8 +727,17 @@ fun StudioApp() {
 
     /** Committed reverb change (toggle / preset / reset): one undo step at once. */
     fun commitMasterReverb(reverb: MasterReverbUi) {
+        if (session.masterReverb == reverb) return
         pushUndoStep()
         session.updateMasterReverb(reverb)
+        persistProject()
+    }
+
+    fun commitStyleIntensity(intensity: Float) {
+        val clamped = intensity.coerceIn(0f, 2f)
+        if (session.styleIntensity == clamped) return
+        pushUndoStep()
+        session.updateStyleIntensity(clamped)
         persistProject()
     }
 
@@ -936,6 +1053,9 @@ fun StudioApp() {
                                         wavPath = clip.wavPath!!,
                                         trimStartFrames = clip.trimStartFrames,
                                         lengthFrames = clip.lengthFrames,
+                                        projectId = projectId,
+                                        projectGeneration = projectGeneration,
+                                        sourceVersion = "${clip.id}:${clip.wavPath}:${clip.totalFrames}",
                                     ),
                                     pitchAlgo,
                                 )
@@ -1000,8 +1120,8 @@ fun StudioApp() {
                         onOpenStyle = { styleDialogOpen = true },
                         stylePresetApplied = appliedStylePreset != null,
                         activeStylePresetName = appliedStylePresetName,
-                        onMixEditStart = { pushUndoStep() },
-                        onMixEditEnd = { persistProject() },
+                        onMixEditStart = { beginProjectEdit() },
+                        onMixEditEnd = { endProjectEdit() },
                         onTrackInputChange = { trackId, input ->
                             pushUndoStep()
                             updateTrack(trackId) { it.copy(input = input) }
@@ -1174,8 +1294,8 @@ fun StudioApp() {
                 trackName = eqTrack.name,
                 eq = eqTrack.eq,
                 onEqChange = { updateTrackEq(trackId, it) },
-                onEditStart = { pushUndoStep() },
-                onEditEnd = { persistProject() },
+                onEditStart = { beginProjectEdit() },
+                onEditEnd = { endProjectEdit() },
                 onCommit = { commitTrackEq(trackId, it) },
                 sampleCurve = { eq ->
                     session.sampleEqCurve(
@@ -1250,8 +1370,8 @@ fun StudioApp() {
         MasterLimiterDialog(
             limiter = session.masterLimiter,
             onLimiterChange = { session.updateMasterLimiter(it) },
-            onEditStart = { pushUndoStep() },
-            onEditEnd = { persistProject() },
+            onEditStart = { beginProjectEdit() },
+            onEditEnd = { endProjectEdit() },
             onCommit = { commitMasterLimiter(it) },
             onDismiss = { limiterDialogOpen = false },
             stylePresetName = appliedStylePresetName,
@@ -1262,8 +1382,8 @@ fun StudioApp() {
         MasterReverbDialog(
             reverb = session.masterReverb,
             onReverbChange = { session.updateMasterReverb(it) },
-            onEditStart = { pushUndoStep() },
-            onEditEnd = { persistProject() },
+            onEditStart = { beginProjectEdit() },
+            onEditEnd = { endProjectEdit() },
             onCommit = { commitMasterReverb(it) },
             onDismiss = { reverbDialogOpen = false },
             stylePresetName = appliedStylePresetName,
@@ -1493,16 +1613,7 @@ fun StudioApp() {
             onNewProject = {
                 scope.launch {
                     clipCommitMutex.withLock {
-                        undoRedo.clear()
-                        historyState += 1
-                        projectId = projectStore.newProjectId()
-                        projectName = "Untitled"
-                        tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
-                        replaceClipProject(emptyList())
-                        selectedClipId = null
-                        session.updateMasterLimiter(MasterLimiterUi())
-                        eqSheetTrackId = null
-                        session.syncTracks(tracks, clips, replaceProject = true)
+                        initializeFreshProject()
                         persistProject()
                         refreshProjectList()
                         projectsDialogOpen = false
@@ -1513,6 +1624,10 @@ fun StudioApp() {
             onSaveAs = { name ->
                 scope.launch {
                     clipCommitMutex.withLock {
+                        projectGeneration++
+                        openProjectRequestId++
+                        voiceAnalysisRequestId++
+                        pitchLoader.cancel()
                         projectId = projectStore.newProjectId()
                         projectName = name
                         replaceClipProject(clips)
@@ -1524,31 +1639,27 @@ fun StudioApp() {
                 }
             },
             onRename = { id, name ->
-                scope.launch(Dispatchers.IO) {
-                    val file = projectStore.load(id) ?: return@launch
-                    projectStore.save(id, name, file.snapshot, file.updatedAt)
-                }
-                if (id == projectId) {
-                    projectName = name
+                scope.launch {
+                    val renamed = withContext(Dispatchers.IO) { projectStore.rename(id, name) }
+                    if (!renamed) {
+                        session.updateStatus("Project could not be renamed")
+                        return@launch
+                    }
+                    if (id == projectId) {
+                        projectName = name
+                        persistProject()
+                    }
                 }
                 refreshProjectList()
             },
             onOpen = { id -> openProject(id) },
             onDelete = { id ->
-                scope.launch(Dispatchers.IO) { projectStore.delete(id) }
                 scope.launch {
                     clipCommitMutex.withLock {
+                        withContext(Dispatchers.IO) { projectStore.delete(id) }
                         if (id == projectId) {
-                            undoRedo.clear()
-                            historyState += 1
-                            projectId = projectStore.newProjectId()
-                            projectName = "Untitled"
-                            tracks = listOf(TrackUi(id = 1, name = "Track 1", armed = true))
-                            replaceClipProject(emptyList())
-                            selectedClipId = null
-                            session.updateMasterLimiter(MasterLimiterUi())
-                            session.updateMasterReverb(MasterReverbUi())
-                            session.syncTracks(tracks, clips, replaceProject = true)
+                            initializeFreshProject()
+                            persistProject()
                             session.updateStatus("Project deleted")
                         }
                         refreshProjectList()

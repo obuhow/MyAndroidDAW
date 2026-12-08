@@ -28,6 +28,21 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+/** Maps the persisted strip owner into the exact native commands used by restore paths. */
+internal fun applyTrackNativeState(
+    track: TrackUi,
+    engineIndex: Int,
+    setMix: (Int, Float, Float, Boolean, Boolean) -> Unit,
+    setEq: (Int, ChannelEqUi) -> Unit,
+    setReverbSend: (Int, Float) -> Unit,
+    setRole: (Int, Int) -> Unit,
+) {
+    setMix(engineIndex, dbToLinearGain(track.gainDb), track.pan, track.muted, track.solo)
+    setEq(engineIndex, track.eq)
+    setReverbSend(engineIndex, track.reverbSend.coerceIn(0f, 1f))
+    setRole(engineIndex, track.role.nativeValue)
+}
+
 /**
  * Live peak envelope of the take that is being recorded.
  *
@@ -352,19 +367,22 @@ class StudioSession(context: Context) {
                             return@forEach
                         }
                         syncTrackClipsLocked(engineHandle, engineIndex, clips.filter { it.trackId == track.id })
-                        AudioEngineBridge.nativeSetTrackMixParams(
-                            engineHandle,
+                        // Reusing a slot restores every setting owned by the new strip.
+                        applyTrackNativeState(
+                            track,
                             engineIndex,
-                            dbToLinearGain(track.gainDb),
-                            track.pan,
-                            track.muted,
-                            track.solo,
-                        )
-                        // Spec 009: the reverb send resyncs with the rest of the strip.
-                        AudioEngineBridge.nativeSetTrackReverbSend(
-                            engineHandle,
-                            engineIndex,
-                            track.reverbSend.coerceIn(0f, 1f),
+                            setMix = { index, gain, pan, muted, solo ->
+                                AudioEngineBridge.nativeSetTrackMixParams(
+                                    engineHandle, index, gain, pan, muted, solo,
+                                )
+                            },
+                            setEq = { index, eq -> updateTrackEqLocked(engineHandle, index, eq) },
+                            setReverbSend = { index, send ->
+                                AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, index, send)
+                            },
+                            setRole = { index, role ->
+                                AudioEngineBridge.nativeSetTrackRole(engineHandle, index, role)
+                            },
                         )
                     }
                     true
@@ -742,28 +760,19 @@ class StudioSession(context: Context) {
     /** Pushes every fader / pan / mute / solo change to the realtime mixer immediately. */
     fun updateTrackMix(track: TrackUi) {
         engineCommand { engineHandle ->
-            AudioEngineBridge.nativeSetTrackMixParams(
-                engineHandle,
+            applyTrackNativeState(
+                track,
                 track.id - 1,
-                dbToLinearGain(track.gainDb),
-                track.pan,
-                track.muted,
-                track.solo,
-            )
-            // Spec 008: the EQ travels with the track, so the strip and the engine are
-            // always in sync after an Undo / Redo or a project load.
-            updateTrackEqLocked(engineHandle, track.id - 1, track.eq)
-            // Spec 009: the reverb send travels with the track as well.
-            AudioEngineBridge.nativeSetTrackReverbSend(
-                engineHandle,
-                track.id - 1,
-                track.reverbSend.coerceIn(0f, 1f),
-            )
-            // Spec 014: track role drives the role-based buses / unmasking.
-            AudioEngineBridge.nativeSetTrackRole(
-                engineHandle,
-                track.id - 1,
-                track.role.nativeValue,
+                setMix = { index, gain, pan, muted, solo ->
+                    AudioEngineBridge.nativeSetTrackMixParams(
+                        engineHandle, index, gain, pan, muted, solo,
+                    )
+                },
+                setEq = { index, eq -> updateTrackEqLocked(engineHandle, index, eq) },
+                setReverbSend = { index, send ->
+                    AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, index, send)
+                },
+                setRole = { index, role -> AudioEngineBridge.nativeSetTrackRole(engineHandle, index, role) },
             )
         }
     }

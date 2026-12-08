@@ -24,6 +24,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -100,7 +103,7 @@ private class LivePeakAccumulator(private val maxSamples: Int = 4096) {
 /**
  * Owns the native audio engine and the studio session state.
  *
- * Every JNI call is serialised through [engineLock]; the control calls that open or close
+ * AudioEngine control calls are serialised through [engineLock]; calls that open or close
  * Oboe streams and prepare WAV clips run on [Dispatchers.IO] so the UI thread never blocks
  * on the audio backend. The realtime audio callback itself never calls into this layer.
  */
@@ -310,7 +313,7 @@ class StudioSession(context: Context) {
                 ),
                 masterPeakLeft = peaks.getOrElse(0) { 0f },
                 masterPeakRight = peaks.getOrElse(1) { 0f },
-                trackPeaks = trackPeaks.toList(),
+                trackPeaks = trackPeaks?.toList().orEmpty(),
                 bpm = AudioEngineBridge.nativeGetBpm(engineHandle),
                 metronomeEnabled = AudioEngineBridge.nativeIsMetronomeEnabled(engineHandle),
                 masterGainReductionDb =
@@ -433,11 +436,19 @@ class StudioSession(context: Context) {
         }
 
     /** Adds one accepted source without clearing or reloading the existing lane. */
-    internal suspend fun appendClip(clip: ClipUi, isCurrent: () -> Boolean): Boolean =
+    internal suspend fun appendClip(
+        clip: ClipUi, preparedToken: Long = 0L, isCurrent: () -> Boolean,
+    ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
                 engineCommand { handle ->
                     if (!isCurrent()) return@engineCommand false
+                    if (preparedToken != 0L) {
+                        return@engineCommand AudioEngineBridge.nativeAddPreparedClip(
+                            handle, preparedToken, clip.trackId - 1, clip.id.toLong(),
+                            clip.startFrame, clip.lengthFrames,
+                        )
+                    }
                     AudioEngineBridge.nativeAddTrackClip(
                         handle, clip.trackId - 1, clip.id.toLong(), clip.wavPath.orEmpty(),
                         clip.startFrame, clip.trimStartFrames, clip.lengthFrames,
@@ -501,70 +512,68 @@ class StudioSession(context: Context) {
      * peak envelope of the normalized file is computed on the IO dispatcher, so the
      * returned clip can be drawn immediately. The status line carries the result.
      *
-     * @return metadata of the imported clip, or `null` on failure (status set).
+     * Owns the normalized WAV and decoded PCM until [commit] accepts the clip.
      */
-    suspend fun importWav(
+    internal suspend fun importWav(
         sourceUri: Uri,
         trackId: Int,
-        startFrame: Long,
-    ): WavImportSuccess? = readyOnIo<WavImportSuccess?>(null) {
-        assertNotOnMainThread()
-        if (trackId < 1 || trackId > MAX_TRACKS) {
-            updateStatus("Track $trackId does not exist")
-            return@readyOnIo null
-        }
-        val temp = File(appContext.cacheDir, "import_${System.nanoTime()}.src")
+        isCurrent: () -> Boolean,
+        commit: suspend (WavImportSuccess, Long, accept: () -> Unit) -> Unit,
+    ) {
+        if (!isReady || !isCurrent() || trackId !in 1..MAX_TRACKS) return
+        var destination: File? = null
+        var preparedToken = 0L
+        var displayName = ""
         try {
-            appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
-                temp.outputStream().use { output -> input.copyTo(output) }
-            } ?: run {
-                updateStatus(WavImportError.FILE_NOT_FOUND.message)
-                return@readyOnIo null
-            }
-            if (temp.length() <= 44L) {
-                updateStatus(WavImportError.BAD_HEADER.message)
-                return@readyOnIo null
-            }
-            // Best-effort pre-check on the project directory; the native importer
-            // re-checks 1.2× the expected output size before writing.
-            if (temp.length() * 2L > sessionDir.usableSpace) {
-                updateStatus(WavImportError.NOT_ENOUGH_SPACE.message)
-                return@readyOnIo null
-            }
-            val displayName = queryDisplayName(sourceUri) ?: temp.name
-            val dstPath = uniqueImportPath(trackId, displayName)
-            val response = engineCommand {
-                AudioEngineBridge.nativeImportWav(
-                    temp.absolutePath,
-                    dstPath,
-                    PROJECT_SAMPLE_RATE,
-                )
-            } ?: return@readyOnIo null
-            val code = response.getOrElse(0) { WavImportError.BAD_HEADER.code }
-            if (code != WavImportError.OK.code) {
-                updateStatus(WavImportError.fromCode(code).message)
-                return@readyOnIo null
-            }
-            val channels = response.getOrElse(1) { 1 }
-            val sampleRate = response.getOrElse(2) { PROJECT_SAMPLE_RATE }
-            val framesLow = response.getOrElse(3) { 0 }.toLong() and 0xFFFFFFFFL
-            val framesHigh = response.getOrElse(4) { 0 }.toLong()
-            val frames = (framesHigh shl 32) or framesLow
-            if (frames <= 0L) {
-                updateStatus(WavImportError.NO_FRAMES.message)
-                return@readyOnIo null
-            }
-            val peaks = WaveformPeaks.compute(File(dstPath))
-            updateStatus("Импортировано: $displayName")
-            WavImportSuccess(
-                dstPath = dstPath,
-                channels = channels,
-                sampleRate = sampleRate,
-                frames = frames,
-                waveformPeaks = peaks,
+            val accepted = commitPreparedWavImport(
+                isCurrent = { isReady && isCurrent() },
+                prepare = {
+                    val temp = File.createTempFile("import_", ".src", appContext.cacheDir)
+                    try {
+                        appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
+                            temp.outputStream().use { output -> input.copyTo(output) }
+                        } ?: throw IOException(WavImportError.FILE_NOT_FOUND.message)
+                        displayName = queryDisplayName(sourceUri) ?: temp.name
+                        val dstPath = uniqueImportPath(trackId, displayName)
+                        val file = File(dstPath)
+                        destination = file
+                        val response = AudioEngineBridge.nativeImportWav(
+                            temp.absolutePath, dstPath, PROJECT_SAMPLE_RATE,
+                        ) ?: throw IOException("WAV import failed")
+                        val code = WavImportError.fromCode(response[0])
+                        if (code != WavImportError.OK) throw IOException(code.message)
+                        val frames = (response[4].toLong() shl 32) or
+                            (response[3].toLong() and 0xFFFFFFFFL)
+                        check(frames > 0)
+                        currentCoroutineContext().ensureActive()
+                        preparedToken = AudioEngineBridge.nativePrepareClip(dstPath)
+                        if (preparedToken == 0L) throw IOException(WavImportError.BAD_HEADER.message)
+                        WavImportSuccess(
+                            dstPath, response[1], response[2], frames, WaveformPeaks.compute(file),
+                        )
+                    } finally {
+                        temp.delete()
+                    }
+                },
+                commit = { imported, accept ->
+                    commit(imported, preparedToken) {
+                        accept()
+                        updateStatus("Импортировано: $displayName")
+                    }
+                },
+                finish = { committed ->
+                    if (preparedToken != 0L) AudioEngineBridge.nativeReleasePreparedClip(preparedToken)
+                    destination?.let {
+                        File("${it.path}.tmp").delete()
+                        if (!committed) it.delete()
+                    }
+                },
             )
-        } finally {
-            temp.delete()
+            if (!accepted && isCurrent()) updateStatus("Import could not be added to the current track")
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (isCurrent()) updateStatus(error.message ?: "WAV import failed")
         }
     }
 
@@ -1105,36 +1114,55 @@ class StudioSession(context: Context) {
         tracks: List<TrackUi>,
         clips: List<ClipUi>,
         formatId: Int,
-        masterLimiter: MasterLimiterUi,
-        masterReverb: MasterReverbUi = MasterReverbUi(),
         exportRange: ExportRangeUi = ExportRangeUi(),
-    ): WavExportResult = readyOnIo(unavailableExport) {
-        val trackById = tracks.associateBy { it.id }
-        val exportClips = clips.filter { clip ->
-            val path = clip.wavPath
-            if (path.isNullOrBlank()) {
-                return@filter false
-            }
-            val file = File(path)
-            file.isFile && file.length() > 44L
+        isCurrent: () -> Boolean = { true },
+    ): WavExportResult {
+        var styleToken = 0L
+        try {
+            val settings = engineCommand { handle ->
+                val gain = dbToLinearGain(masterGainDb)
+                val range = exportRangeFrames(exportRange, bpm, timeSignature)
+                styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
+                ExportSettings(gain, masterLimiter, range, styleToken)
+            } ?: return unavailableExport
+            if (styleToken == 0L) return unavailableExport
+            return renderExport(
+                tracks.toList(), clips.toList(), formatId, exportRange.auto,
+                settings, isCurrent,
+            )
+        } finally {
+            if (styleToken != 0L) AudioEngineBridge.nativeReleaseExportStyle(styleToken)
         }
+    }
+
+    private data class ExportSettings(
+        val masterGain: Float,
+        val limiter: MasterLimiterUi,
+        val frames: Pair<Long, Long>,
+        val styleToken: Long,
+    )
+
+    private suspend fun renderExport(
+        tracks: List<TrackUi>,
+        clips: List<ClipUi>,
+        formatId: Int,
+        autoRange: Boolean,
+        settings: ExportSettings,
+        isCurrent: () -> Boolean,
+    ): WavExportResult {
+        val trackById = tracks.associateBy { it.id }
+        val exportClips = clips
         if (exportClips.isEmpty()) {
-            return@readyOnIo WavExportResult(
+            return WavExportResult(
                 ok = false,
                 error = "Record at least one clip before exporting",
             )
         }
 
         val wavPaths = Array(exportClips.size) { exportClips[it].wavPath.orEmpty() }
-        val startFrames = LongArray(exportClips.size) {
-            exportClips[it].startFrame.coerceAtLeast(0L)
-        }
-        val trimStartFrames = LongArray(exportClips.size) {
-            exportClips[it].trimStartFrames.coerceAtLeast(0L)
-        }
-        val lengthFrames = LongArray(exportClips.size) {
-            exportClips[it].lengthFrames.coerceAtLeast(0L)
-        }
+        val startFrames = LongArray(exportClips.size) { exportClips[it].startFrame }
+        val trimStartFrames = LongArray(exportClips.size) { exportClips[it].trimStartFrames }
+        val lengthFrames = LongArray(exportClips.size) { exportClips[it].lengthFrames }
         val gains = FloatArray(exportClips.size) {
             dbToLinearGain(trackById[exportClips[it].trackId]?.gainDb ?: 0f)
         }
@@ -1180,82 +1208,81 @@ class StudioSession(context: Context) {
         val trackRoles = IntArray(exportClips.size) {
             trackById[exportClips[it].trackId]?.role?.nativeValue ?: TrackRole.OTHER.nativeValue
         }
+        val trackIndices = IntArray(exportClips.size) { index ->
+            tracks.indexOfFirst { it.id == exportClips[index].trackId }
+        }
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
-        val temp = File(appContext.cacheDir, "export_${System.nanoTime()}.wav")
+        val temp = File(appContext.cacheDir, "export_${java.util.UUID.randomUUID()}.wav")
         // Spec 013.1: the custom bar range is converted with the timeline grid, so the
         // exported window matches exactly what the ruler shows. Auto passes 0/0 and
         // lets the native side derive the length from the audible clips.
-        val (rangeStartFrame, rangeEndFrame) =
-            exportRangeFrames(exportRange, bpm, timeSignature)
-        try {
-            val response = engineCommand { engineHandle ->
-                AudioEngineBridge.nativeExportMixToWav(
-                    engineHandle,
-                    wavPaths,
-                    startFrames,
-                    trimStartFrames,
-                    lengthFrames,
-                    gains,
-                    pans,
-                    muted,
-                    solo,
-                    dbToLinearGain(masterGainDb),
-                    temp.absolutePath,
-                    formatId,
-                    eqEnabled,
-                    eqHpfEnabled,
-                    eqHpfFreqHz,
-                    eqLowGainDb,
-                    eqMidGainDb,
-                    eqMidFreqHz,
-                    eqHighGainDb,
-                    masterLimiter.enabled,
-                    masterLimiter.ceilingDb,
-                    masterLimiter.releaseMs,
-                    reverbSends,
-                    trackRoles,
-                    IntArray(exportClips.size) { index ->
-                        tracks.indexOfFirst { it.id == exportClips[index].trackId }
-                    },
-                    masterReverb.enabled,
-                    masterReverb.roomSize,
-                    masterReverb.damping,
-                    masterReverb.width,
-                    masterReverb.returnGain,
-                    rangeStartFrame,
-                    rangeEndFrame,
-                    exportRange.auto,
-                )
-            } ?: return@readyOnIo unavailableExport
-            val parts = response.split("|", limit = 5)
-            if (parts.firstOrNull() != "OK") {
-                return@readyOnIo WavExportResult(
-                    ok = false,
-                    error = parts.getOrElse(1) { response }.ifBlank { "Offline mixdown failed" },
-                )
-            }
-            val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L
-            val peakLinear = parts.getOrNull(2)?.toFloatOrNull() ?: 0.0f
-            val renderedPath = parts.getOrNull(3)?.takeIf { it.isNotBlank() }
-                ?: temp.absolutePath
-            val sampleRate = parts.getOrNull(4)?.toIntOrNull()?.takeIf { it > 0 } ?: 48_000
-            if (!isReady) return@readyOnIo unavailableExport
-            val location = publishToDownloads(File(renderedPath), fileName)
-            WavExportResult(
-                ok = true,
-                fileName = fileName,
-                location = location,
-                durationSeconds = framesWritten.toDouble() / sampleRate,
-                peakLinear = peakLinear,
+        val (rangeStartFrame, rangeEndFrame) = settings.frames
+        return try {
+            runProjectExport(
+                unavailable = unavailableExport,
+                isCurrent = { isReady && isCurrent() },
+                render = {
+                    AudioEngineBridge.nativeExportMixToWav(
+                        settings.styleToken,
+                        wavPaths,
+                        startFrames,
+                        trimStartFrames,
+                        lengthFrames,
+                        gains,
+                        pans,
+                        muted,
+                        solo,
+                        settings.masterGain,
+                        temp.absolutePath,
+                        formatId,
+                        eqEnabled,
+                        eqHpfEnabled,
+                        eqHpfFreqHz,
+                        eqLowGainDb,
+                        eqMidGainDb,
+                        eqMidFreqHz,
+                        eqHighGainDb,
+                        settings.limiter.enabled,
+                        settings.limiter.ceilingDb,
+                        settings.limiter.releaseMs,
+                        reverbSends,
+                        trackRoles,
+                        trackIndices,
+                        rangeStartFrame,
+                        rangeEndFrame,
+                        autoRange,
+                    )
+                },
+                publish = publish@ { response, validate ->
+                    val parts = response.orEmpty().split("|", limit = 5)
+                    if (parts.firstOrNull() != "OK") {
+                        return@publish WavExportResult(
+                            ok = false,
+                            error = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "Offline mixdown failed",
+                        )
+                    }
+                    val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val peakLinear = parts.getOrNull(2)?.toFloatOrNull() ?: 0.0f
+                    val sampleRate = parts.getOrNull(4)?.toIntOrNull()?.takeIf { it > 0 } ?: PROJECT_SAMPLE_RATE
+                    val location = publishToDownloads(temp, fileName, validate)
+                    WavExportResult(
+                        ok = true,
+                        fileName = fileName,
+                        location = location,
+                        durationSeconds = framesWritten.toDouble() / sampleRate,
+                        peakLinear = peakLinear,
+                    )
+                },
+                cleanup = { temp.delete() },
             )
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Exception) {
             WavExportResult(
                 ok = false,
                 error = error.message ?: "Export failed",
             )
-        } finally {
-            temp.delete()
         }
     }
 
@@ -1293,7 +1320,8 @@ class StudioSession(context: Context) {
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
-    private fun publishToDownloads(source: File, fileName: String): String {
+    private fun publishToDownloads(source: File, fileName: String, validate: () -> Unit): String {
+        validate()
         val resolver = appContext.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -1312,7 +1340,10 @@ class StudioSession(context: Context) {
             } ?: throw IOException("Could not open the MediaStore output stream")
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            validate()
+            if (resolver.update(uri, values, null, null) != 1) {
+                throw IOException("MediaStore did not publish the export")
+            }
         } catch (error: Exception) {
             resolver.delete(uri, null, null)
             throw error

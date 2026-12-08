@@ -88,7 +88,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              float masterGain, std::size_t blockSize,
                              const MasterLimiterParams &masterLimiter, const ReverbParams &reverb,
                              const ExportRange &range, const SmartReverbParams &smartReverb,
-                             float styleIntensity, bool styleBypass) {
+                             float styleIntensity, bool styleBypass,
+                             std::uint32_t expectedSampleRate) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -150,6 +151,10 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         if (!tr->reader.open(spec.wavPath)) {
             result.error = "Failed to open input file: " + spec.wavPath;
+            return result;
+        }
+        if (expectedSampleRate != 0 && tr->reader.sampleRate() != expectedSampleRate) {
+            result.error = "Input WAV is not at the project sample rate: " + spec.wavPath;
             return result;
         }
 
@@ -250,7 +255,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         // skipped, clips crossing a boundary are cut.
         std::size_t projectEnd = 0;
         for (const auto &tr : readers) {
-            if (tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
+            constexpr auto maxFrame = static_cast<std::uint64_t>(INT64_MAX);
+            if (tr->startFrame > maxFrame || tr->remainingFrames > maxFrame - tr->startFrame ||
+                tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
                 result.error = "Track start frame is out of range";
                 return result;
             }
@@ -292,6 +299,12 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     if (maxFrames == 0) {
         result.error = "All input tracks are empty";
+        return result;
+    }
+    // A stereo RIFF WAV has at least four bytes per frame. Reject an impossible
+    // timeline before allocating DSP state or writing billions of silent frames.
+    if (maxFrames > (std::numeric_limits<std::uint32_t>::max() - 36U) / 4U) {
+        result.error = "Export timeline exceeds RIFF capacity";
         return result;
     }
 

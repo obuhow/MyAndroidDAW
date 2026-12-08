@@ -139,7 +139,7 @@ object AudioEngineBridge {
         solo: Boolean,
     )
 
-    external fun nativeGetTrackPeaks(handle: Long, count: Int): FloatArray
+    external fun nativeGetTrackPeaks(handle: Long, count: Int): FloatArray?
 
     // Spec 008: real-time channel EQ and master limiter (lock-free atomics in the engine).
     external fun nativeSetTrackEqParams(
@@ -272,16 +272,24 @@ object AudioEngineBridge {
         midFreqHz: Float,
         highGainDb: Float,
         freqsHz: DoubleArray,
-    ): FloatArray
+    ): FloatArray?
 
     external fun nativeImportWav(
         srcPath: String,
         dstPath: String,
         targetSampleRate: Int,
-    ): IntArray
+    ): IntArray?
 
+    external fun nativePrepareClip(path: String): Long
+    external fun nativeReleasePreparedClip(token: Long)
+    external fun nativeAddPreparedClip(
+        handle: Long, token: Long, trackIndex: Int, clipId: Long, startFrame: Long, lengthFrames: Long,
+    ): Boolean
+
+    external fun nativeCaptureExportStyle(handle: Long): Long
+    external fun nativeReleaseExportStyle(token: Long)
     external fun nativeExportMixToWav(
-        handle: Long,
+        styleToken: Long,
         wavPaths: Array<String>,
         startFrames: LongArray,
         trimStartFrames: LongArray,
@@ -306,15 +314,10 @@ object AudioEngineBridge {
         reverbSends: FloatArray?,
         trackRoles: IntArray,
         trackIndices: IntArray,
-        reverbEnabled: Boolean,
-        reverbRoomSize: Float,
-        reverbDamping: Float,
-        reverbWidth: Float,
-        reverbReturnGain: Float,
         exportStartFrame: Long,
         exportEndFrame: Long,
         autoRange: Boolean,
-    ): String
+    ): String?
 
     external fun nativeGetRawInputPeakLeft(handle: Long): Float
     external fun nativeGetRawInputPeakRight(handle: Long): Float

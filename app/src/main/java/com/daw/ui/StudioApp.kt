@@ -99,6 +99,8 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.log10
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -349,13 +351,21 @@ fun StudioApp() {
         persistProject()
     }
 
-    suspend fun commitNewClip(identity: ClipOperations.Reservation, clip: ClipUi): Boolean =
+    suspend fun commitNewClip(
+        identity: ClipOperations.Reservation,
+        clip: ClipUi,
+        preparedToken: Long = 0L,
+        isCurrent: () -> Boolean = { true },
+        onAccepted: () -> Unit = {},
+    ): Boolean =
         clipCommitMutex.withLock {
-            fun canCommit() = tracks.any { it.id == clip.trackId } &&
+            fun canCommit() = session.isReady && isCurrent() && tracks.any { it.id == clip.trackId } &&
                 clipOperations.canCommit(identity, clip.trackId, clips)
 
             if (!canCommit()) return@withLock false
-            val loaded = session.appendClip(clip) { clipOperations.isCurrent(identity) }
+            val loaded = session.appendClip(clip, preparedToken) {
+                isCurrent() && clipOperations.isCurrent(identity)
+            }
             if (!loaded) return@withLock false
             val updated = if (canCommit()) {
                 clipOperations.commit(identity, clip, clips, ::pushUndoStep)
@@ -365,6 +375,7 @@ fun StudioApp() {
                 return@withLock false
             }
             clips = updated
+            onAccepted()
             selectedClipId = clip.id
             persistProject()
             true
@@ -415,39 +426,41 @@ fun StudioApp() {
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val identity = clipOperations.reserve() ?: return@rememberLauncherForActivityResult
+        val generation = projectOperations.generation
         val startFrame = session.snapshot.playheadFrames.coerceAtLeast(0L)
         scope.launch {
-            if (!clipOperations.isCurrent(identity)) return@launch
+            if (generation != projectOperations.generation) return@launch
             // Target track: the armed one, otherwise the first track (the same rule
             // as recording). A full lane refuses the import before any file work.
-            val target = tracks.firstOrNull { it.armed }
-                ?: tracks.firstOrNull()
-                ?: TrackUi(id = 1, name = "Track 1")
-            if (tracks.none { it.id == target.id }) {
-                tracks = tracks + target
-            }
+            val target = tracks.firstOrNull { it.armed } ?: tracks.firstOrNull() ?: return@launch
             if (clips.count { it.trackId == target.id } >= MAX_CLIPS_PER_TRACK) {
                 session.updateStatus(
                     "Дорожка ${target.id} заполнена: $MAX_CLIPS_PER_TRACK клипов",
                 )
                 return@launch
             }
-            val imported = session.importWav(uri, target.id, startFrame)
-            if (imported != null) {
-                val clip = ClipUi(
-                    id = identity.id,
-                    trackId = target.id,
-                    name = File(imported.dstPath).nameWithoutExtension,
-                    startFrame = startFrame,
-                    lengthFrames = imported.frames,
-                    totalFrames = imported.frames,
-                    waveformPeaks = imported.waveformPeaks,
-                    wavPath = imported.dstPath,
-                )
-                if (!commitNewClip(identity, clip)) {
-                    discardUncommittedWav(identity, imported.dstPath, "Import could not be added to the current track")
+            val identity = clipOperations.reserve() ?: return@launch
+            val caller = currentCoroutineContext()
+            val isCurrent = {
+                caller.isActive && generation == projectOperations.generation &&
+                    clipOperations.isCurrent(identity)
+            }
+            try {
+                session.importWav(uri, target.id, isCurrent) { imported, token, accept ->
+                    val clip = ClipUi(
+                        id = identity.id,
+                        trackId = target.id,
+                        name = File(imported.dstPath).nameWithoutExtension,
+                        startFrame = startFrame,
+                        lengthFrames = imported.frames,
+                        totalFrames = imported.frames,
+                        waveformPeaks = imported.waveformPeaks,
+                        wavPath = imported.dstPath,
+                    )
+                    commitNewClip(identity, clip, token, isCurrent, accept)
                 }
+            } finally {
+                clipOperations.discard(identity)
             }
         }
     }
@@ -1594,18 +1607,22 @@ fun StudioApp() {
                 }
             },
             onExport = { format, exportRange ->
+                val generation = projectOperations.generation
                 exportInProgress = true
                 exportResultText = null
                 scope.launch {
-                    val result = session.exportMix(
-                        tracks,
-                        clips,
-                        format.nativeValue,
-                        session.masterLimiter,
-                        session.masterReverb,
-                        exportRange,
-                    )
-                    exportInProgress = false
+                    val result = try {
+                        session.exportMix(
+                            tracks,
+                            clips,
+                            format.nativeValue,
+                            exportRange,
+                            isCurrent = { generation == projectOperations.generation },
+                        )
+                    } finally {
+                        exportInProgress = false
+                    }
+                    if (generation != projectOperations.generation || !session.isReady) return@launch
                     exportResultText = if (result.ok) {
                         val peakDb = if (result.peakLinear > 0.00001f) {
                             20f * log10(result.peakLinear)

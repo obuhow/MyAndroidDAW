@@ -1,4 +1,5 @@
 #include "AudioEngine.h"
+#include "JniValidation.h"
 #include "TemporaryPath.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/WavFile.h"
@@ -13,6 +14,8 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <semaphore>
 #include <thread>
@@ -21,6 +24,7 @@
 namespace dsp::test {
 extern void (*beforeWavWrite)(std::ostream &);
 extern void (*beforeWavFlush)(std::ostream &);
+extern thread_local std::function<void()> beforeNextPcmRead;
 } // namespace dsp::test
 namespace daw::test {
 extern void (*beforeOutputTelemetry)();
@@ -253,6 +257,129 @@ TEST_F(AudioEngineRecording, ReorderedTrimmedClipsMatchFloatExport) {
     ASSERT_EQ(wav.readFrames(offline.data(), 64), 40U);
     for (std::size_t i = 0; i < live.size(); ++i)
         EXPECT_NEAR(live[i], offline[i], 2e-6F) << i;
+}
+
+TEST_F(AudioEngineRecording, PreparedImportPublishesWithoutReopeningTheWav) {
+    const auto source = makeClip(48000);
+    const auto payload = daw::AudioEngine::decodeClip(source);
+    ASSERT_TRUE(payload);
+    const auto original = directory.path() / "retained-original.wav";
+    std::filesystem::rename(source, original);
+    EXPECT_FALSE(daw::AudioEngine::decodeClip(source));
+    for (std::size_t index = 0; index < daw::AudioEngine::kMaxClipsPerTrack; ++index) {
+        ASSERT_TRUE(engine->addPreparedClip(0, index + 1, payload, index * 64, 0, 64));
+    }
+    EXPECT_FALSE(engine->addPreparedClip(0, 100, payload, 0, 1584, 64));
+    EXPECT_FALSE(engine->addPreparedClip(-1, 100, payload, 0, 0, 64));
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 128> out{};
+    Streams::output->process(out.data(), 64);
+    EXPECT_NEAR(out.front(), .125F * std::sqrt(.5F), 2e-6F);
+    EXPECT_TRUE(std::filesystem::exists(original));
+}
+
+TEST_F(AudioEngineRecording, ExportSnapshotSurvivesLiveEditsAndEngineDestruction) {
+    const auto input = makeClip(48000);
+    const auto output = (directory.path() / "snapshot.wav").string();
+    std::array<dsp::MixdownTrackSpec, 1> clips{};
+    auto &clip = clips.front();
+    clip.wavPath = input;
+    clip.trackIndex = 0;
+    clip.role = dsp::TrackRole::Vocal;
+    clip.lengthFrames = 128;
+    clip.params.gain = 0.8F;
+    clip.params.pan = -0.25F;
+    clip.eq.enabled = true;
+    clip.eq.lowGainDb = 4.0F;
+    const std::array<float, 8> band{1000, 1, -20, 2, 10, 100, -6, 1};
+    const std::array<float, 11> reverb{500, 6000, 25, -20, 3, 5, 150, 1.8F, .3F, -12, 0};
+    constexpr float masterGain = 0.6F;
+    ASSERT_TRUE(engine->applyStylePreset(band, {}, reverb, true, false, 2, false));
+    engine->setStyleIntensity(1.4F);
+    engine->setTrackRole(0, clip.role);
+    engine->setTrackMixParams(0, clip.params.gain, clip.params.pan, false, false);
+    engine->setTrackEqParams(0, clip.eq);
+    engine->setMasterGain(masterGain);
+    ASSERT_TRUE(engine->addTrackClip(0, 1, input, 0, 0, clip.lengthFrames));
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 256> live{}, offline{};
+    Streams::output->process(live.data(), 128);
+
+    const auto style = engine->exportStyle();
+    dsp::SmartReverbParams smart{};
+    style.apply(clips, smart);
+    EXPECT_EQ(clips.front().dynamicEqBandCount, 1U);
+    EXPECT_FLOAT_EQ(style.intensity, 1.4F);
+    EXPECT_FALSE(style.bypass);
+    std::binary_semaphore reading(0), proceed(0);
+    dsp::MixdownResult rendered;
+    std::jthread worker([&] {
+        dsp::test::beforeNextPcmRead = [&] {
+            reading.release();
+            proceed.acquire();
+        };
+        rendered = dsp::exportMixToWav(clips, output, dsp::WavFormat::Float32, masterGain, 1024, {},
+                                       smart.masterReverb, {}, smart, style.intensity, style.bypass,
+                                       48000);
+    });
+    if (reading.try_acquire_for(std::chrono::seconds(5))) {
+        // The worker already opened the source. Unlink cannot revoke its open reader.
+        std::error_code error;
+        EXPECT_TRUE(std::filesystem::remove(input, error));
+        EXPECT_NE(engine->masterPeaks()[0], 0.0F);
+        engine->setTrackMixParams(0, 0.0F, 1.0F, true, false);
+        engine->setTrackEqParams(0, {});
+        engine->setMasterGain(0.0F);
+        engine->setStyleIntensity(0.0F);
+        engine->setStyleBypass(true);
+        EXPECT_TRUE(engine->applyStylePreset({}, {}, reverb, false, false, 2, false));
+        engine.reset();
+    } else {
+        ADD_FAILURE() << "Renderer did not reach its read gate";
+    }
+    proceed.release();
+    worker.join();
+    ASSERT_TRUE(rendered.ok) << rendered.error;
+    dsp::WavReader wav;
+    ASSERT_TRUE(wav.open(output));
+    ASSERT_EQ(wav.readFrames(offline.data(), 128), 128U);
+    float maxAbsError = 0.0F;
+    for (std::size_t i = 0; i < live.size(); ++i)
+        maxAbsError = std::max(maxAbsError, std::abs(live[i] - offline[i]));
+    RecordProperty("maxAbsErrorTimes1e9", std::to_string(static_cast<double>(maxAbsError) * 1e9));
+    EXPECT_LE(maxAbsError, 2e-6F);
+}
+
+TEST(JniValidation, RejectsMismatchedRequiredAndOptionalArrayLengths) {
+    using daw::jni::validArrayShape;
+    constexpr std::size_t maxClips = dsp::kMaxTracks * daw::AudioEngine::kMaxClipsPerTrack;
+    EXPECT_TRUE(validArrayShape(3, maxClips, std::array{3, 3, 3}));
+    EXPECT_FALSE(validArrayShape(3, maxClips, std::array{3, 2, 3}));
+    EXPECT_FALSE(validArrayShape(3, maxClips, std::array{3, -1, 3}));
+    EXPECT_FALSE(validArrayShape(-1, maxClips, std::array{-1}));
+    EXPECT_FALSE(
+        validArrayShape(maxClips + 1, maxClips, std::array{static_cast<int>(maxClips) + 1}));
+}
+
+TEST(JniValidation, ChecksIndexEnumsNumericsFrameOverflowAndRate) {
+    using namespace daw::jni;
+    constexpr auto max = std::numeric_limits<std::int64_t>::max();
+    EXPECT_FALSE(validTrack(-1));
+    EXPECT_FALSE(validTrack(dsp::kMaxTracks));
+    EXPECT_TRUE(validTrack(dsp::kMaxTracks - 1));
+    EXPECT_FALSE(validRole(-1));
+    EXPECT_FALSE(validRole(7));
+    EXPECT_TRUE(validRole(6));
+    EXPECT_FALSE(allFinite(std::numeric_limits<float>::quiet_NaN(), 1.0F));
+    EXPECT_FALSE(allFinite(1.0F, std::numeric_limits<double>::infinity()));
+    EXPECT_TRUE(validGeometry(max - 1, max - 1, 1));
+    EXPECT_FALSE(validGeometry(max - 1, 0, 2));
+    EXPECT_FALSE(validGeometry(0, max - 1, 2));
+    EXPECT_FALSE(validGeometry(0, 0, -1));
+    EXPECT_TRUE(validWavRate(48000, 6));
+    EXPECT_FALSE(validWavRate(0, 6));
+    EXPECT_FALSE(validWavRate(-48000, 6));
+    EXPECT_FALSE(validWavRate(std::numeric_limits<std::uint32_t>::max(), 6));
 }
 
 TEST_F(AudioEngineRecording, ReferenceRestartAndMetronomeSeekRenderDeterministically) {

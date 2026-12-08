@@ -12,6 +12,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -128,6 +129,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::uint64_t trackTelemetryGeneration(std::int32_t trackIndex) const noexcept;
     [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max,
                                                   std::int64_t *stamp = nullptr) noexcept;
+    [[nodiscard]] static constexpr std::size_t spectrumFrameSamples() noexcept {
+        return kMaxCallbackFrames * 2;
+    }
     void setSpectrumTrackIndex(std::int32_t trackIndex) noexcept;
     void setAnalysisTrackIndex(std::int32_t trackIndex) noexcept;
     [[nodiscard]] std::int64_t spectrumFrameStamp() noexcept;
@@ -212,6 +216,23 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void onErrorBeforeClose(oboe::AudioStream *stream, oboe::Result error) override;
     void onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error) override;
 
+    struct ClipPayload;
+    static constexpr std::size_t kMaxClipsPerTrack = 16;
+    static std::shared_ptr<const ClipPayload> decodeClip(const std::string &wavPath);
+    bool addPreparedClip(std::int32_t trackIndex, std::int64_t clipId,
+                         std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,
+                         std::int64_t trimStartFrames, std::int64_t lengthFrames);
+
+    struct ExportStyle {
+        dsp::StyleSnapshotData snapshot;
+        float intensity;
+        bool bypass;
+
+        void apply(std::span<dsp::MixdownTrackSpec> tracks,
+                   dsp::SmartReverbParams &reverb) const noexcept;
+    };
+    [[nodiscard]] ExportStyle exportStyle() const noexcept;
+
   private:
     static constexpr std::size_t kMaxCallbackFrames = 4096;
     static constexpr std::size_t kCaptureCapacity = 1U << 20U;
@@ -220,12 +241,11 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     static constexpr std::uint64_t kDuplicatedBlocksToFail = 8U;
     static constexpr std::int32_t kDefaultOutputSampleRate = 48000;
     static constexpr float kMaxMasterGainDb = 12.0F;
-    // Spec 006: one track holds up to 16 clips (split takes, repeated overdubs).
-    static constexpr std::size_t kMaxClipsPerTrack = 16;
     // Budget of the control-thread WAV cache. The cache lets a split clip reuse the PCM
     // of its source file instead of reading the file again.
     static constexpr std::size_t kPayloadCacheBytes = 64U * 1024U * 1024U;
 
+  public:
     // Immutable PCM payload of one clip.
     //
     // The control thread fills it (file I/O) and never touches it again; the realtime
@@ -242,6 +262,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         }
     };
 
+  private:
     // One clip slot of a track.
     //
     struct ClipDescriptor {
@@ -286,6 +307,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                                std::int64_t startFrame, std::int64_t trimStartFrames,
                                std::int64_t lengthFrames);
     std::shared_ptr<const ClipPayload> loadClipPayloadLocked(const std::string &wavPath);
+    bool addPreparedClipLocked(std::int32_t trackIndex, std::int64_t clipId,
+                               std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,
+                               std::int64_t trimStartFrames, std::int64_t lengthFrames);
     void reapRetiredPayloadsLocked() noexcept;
     [[nodiscard]] TrackClipSlot *findClipSlotLocked(std::int32_t trackIndex,
                                                     std::int64_t clipId) noexcept;
@@ -368,7 +392,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<std::int64_t> acceptedCaptureFrames_{0};
     std::atomic<std::int64_t> lostCaptureFrames_{0};
     std::string ownedRecordingPath_;
-    std::string recordingCleanupError_;
+    std::error_code recordingCleanupError_;
     std::atomic<bool> playbackActive_{false};
     std::atomic<bool> inputStreamError_{false};
     std::atomic<oboe::AudioStream *> captureStream_{nullptr};

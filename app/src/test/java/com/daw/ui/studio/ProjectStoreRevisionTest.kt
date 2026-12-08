@@ -3,12 +3,17 @@ package com.daw.ui.studio
 import android.content.SharedPreferences
 import java.io.File
 import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -192,7 +197,7 @@ class ProjectStoreRevisionTest {
 
     private inner class Lifecycle(root: File = folder.root) {
         val store = store(root)
-        val wav = folder.newFile("user.wav").apply { writeText("user audio") }
+        val wav = File.createTempFile("user-", ".wav", folder.root).apply { writeText("user audio") }
         val clip = ClipUi(id = 1, trackId = 1, name = "Voice", startFrame = 0, lengthFrames = 480,
             wavPath = wav.path)
         val styled = snapshot("Vocal").copy(
@@ -222,6 +227,184 @@ class ProjectStoreRevisionTest {
         fun activeSave() = operations.reserveSave(editor.current.name, editor.snapshot())
 
         suspend fun open(id: String) = operations.open(operations.begin(), id, store::load, editor)
+    }
+
+    @Test
+    fun gatedImportLetsControlAndProjectOpenFinishFirst() = runBlocking {
+        withTimeout(5_000) {
+            val flow = Lifecycle()
+            assertTrue(flow.store.save("B", "B", snapshot("B")))
+            val engine = EngineLifecycle(create = { 9 }, destroy = {})
+            engine.initialize()
+            val generation = flow.operations.generation
+            val ready = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            val output = File(folder.root, "pending.wav")
+            val import = async {
+                commitPreparedWavImport(
+                    isCurrent = { flow.operations.isCurrent("A", generation) && engine.readyToken() != 0L },
+                    prepare = {
+                        flow.wav.copyTo(output)
+                        ready.complete(Unit)
+                        resume.await()
+                        output
+                    },
+                    commit = { _, _ -> error("Stale import must not commit") },
+                    finish = { accepted -> if (!accepted) output.delete() },
+                )
+            }
+            ready.await()
+            assertEquals(9L, engine.runReady { it })
+            assertTrue(flow.open("B"))
+            assertFalse(import.isCompleted)
+            resume.complete(Unit)
+            assertFalse(import.await())
+            assertFalse(output.exists())
+            assertTrue(flow.editor.snapshot().clips.isEmpty())
+            assertEquals("user audio", flow.wav.readText())
+            engine.release()
+        }
+    }
+
+    @Test
+    fun cancelledOrReleasedImportCleansOnlyItsUnacceptedWav() = runBlocking {
+        withTimeout(5_000) {
+            val source = folder.newFile("original.wav").apply { writeText("source") }
+            val accepted = folder.newFile("accepted.wav").apply { writeText("earlier import") }
+            for (cancel in listOf(true, false)) {
+                val engine = EngineLifecycle(create = { 4 }, destroy = {})
+                engine.initialize()
+                val ready = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val output = File(folder.root, "pending.wav")
+                val import = launch {
+                    commitPreparedWavImport(
+                        isCurrent = { engine.readyToken() != 0L },
+                        prepare = {
+                            withContext(NonCancellable) {
+                                source.copyTo(output)
+                                ready.complete(Unit)
+                                resume.await()
+                            }
+                            output
+                        },
+                        commit = { _, _ -> error("Cancelled or released import must not commit") },
+                        finish = { committed -> if (!committed) output.delete() },
+                    )
+                }
+                ready.await()
+                if (cancel) import.cancel() else engine.release()
+                resume.complete(Unit)
+                import.join()
+                engine.release()
+                assertFalse(output.exists())
+                assertEquals("source", source.readText())
+                assertEquals("earlier import", accepted.readText())
+            }
+        }
+    }
+
+    @Test
+    fun concurrentGatedImportsKeepDistinctReservationsAndFiles() = runBlocking {
+        withTimeout(5_000) {
+            val flow = Lifecycle()
+            val identity = ClipOperations()
+            var clips = emptyList<ClipUi>()
+            val generation = flow.operations.generation
+            val entered = List(2) { CompletableDeferred<Unit>() }
+            val resume = List(2) { CompletableDeferred<Unit>() }
+            val paths = List(2) { File(folder.root, "import-$it.wav") }
+            val imports = paths.mapIndexed { index, path ->
+                val reservation = checkNotNull(identity.reserve())
+                async {
+                    commitPreparedWavImport(
+                        isCurrent = { flow.operations.isCurrent("A", generation) && identity.isCurrent(reservation) },
+                        prepare = {
+                            flow.wav.copyTo(path)
+                            entered[index].complete(Unit)
+                            resume[index].await()
+                            path
+                        },
+                        commit = { file, accept ->
+                            val clip = flow.clip.copy(id = reservation.id, wavPath = file.path)
+                            clips = checkNotNull(identity.commit(reservation, clip, clips) {
+                                flow.history.push(flow.styled.copy(clips = clips))
+                            })
+                            accept()
+                            flow.enqueue(flow.operations.reserveSave("A", flow.styled.copy(clips = clips)))
+                        },
+                        finish = { accepted -> if (!accepted) path.delete() },
+                    )
+                }
+            }
+            entered.forEach { it.await() }
+            resume[1].complete(Unit)
+            assertTrue(imports[1].await())
+            resume[0].complete(Unit)
+            assertTrue(imports[0].await())
+            assertEquals(listOf(2, 1), clips.map { it.id })
+            assertEquals(listOf(paths[1].path, paths[0].path), clips.map { it.wavPath })
+            assertTrue(paths.all { it.readText() == "user audio" })
+            assertTrue(flow.history.canUndo)
+            assertTrue(flow.save(flow.pending.last()))
+            assertEquals(clips.map { it.id }, flow.store.load("A")?.snapshot?.clips?.map { it.id })
+        }
+    }
+
+    @Test
+    fun gatedExportAllowsControlAndSuppressesPublicationAfterOpenReleaseOrCancel() = runBlocking {
+        withTimeout(15_000) {
+            for (invalidate in listOf("open", "release", "cancel")) {
+                val flow = Lifecycle(folder.newFolder(invalidate))
+                assertTrue(flow.store.save("B", "B", snapshot("B")))
+                val engine = EngineLifecycle(create = { 12 }, destroy = {})
+                engine.initialize()
+                val generation = flow.operations.generation
+                val entered = CompletableDeferred<Unit>()
+                val resume = CountDownLatch(1)
+                val temp = File(folder.root, "render-$invalidate.wav")
+                val published = File(folder.root, "previous-$invalidate.wav").apply { writeText("previous") }
+                val export = async {
+                    runProjectExport(
+                        unavailable = "obsolete",
+                        isCurrent = { flow.operations.isCurrent("A", generation) && engine.readyToken() != 0L },
+                        render = {
+                            temp.writeText("rendered PCM")
+                            entered.complete(Unit)
+                            check(resume.await(5, TimeUnit.SECONDS))
+                            temp
+                        },
+                        publish = { complete, validate ->
+                            validate()
+                            complete.copyTo(published, overwrite = true)
+                            "published"
+                        },
+                        cleanup = { temp.delete() },
+                    )
+                }
+                entered.await()
+                try {
+                    assertEquals(12L, engine.runReady { it })
+                    when (invalidate) {
+                        "open" -> assertTrue(flow.open("B"))
+                        "release" -> engine.release()
+                        "cancel" -> export.cancel()
+                    }
+                    assertFalse(export.isCompleted)
+                } finally {
+                    resume.countDown()
+                }
+                if (invalidate == "cancel") {
+                    export.join()
+                    assertTrue(export.isCancelled)
+                } else {
+                    assertEquals("obsolete", export.await())
+                }
+                assertFalse(temp.exists())
+                assertEquals("previous", published.readText())
+                engine.release()
+            }
+        }
     }
 
     @Test

@@ -475,8 +475,7 @@ void AudioEngine::finishRecordingFile() {
     if (!path.empty() &&
         recordingFailure_.load(std::memory_order_acquire) != RecordingFailure::None &&
         ::unlink(path.c_str()) != 0 && errno != ENOENT) {
-        const std::error_code error(errno, std::generic_category());
-        recordingCleanupError_ = "; could not remove failed WAV: " + error.message();
+        recordingCleanupError_ = std::error_code(errno, std::generic_category());
     }
 }
 
@@ -695,6 +694,9 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
         return;
     }
     auto &slots = trackClips_[static_cast<std::size_t>(trackIndex)];
+    const auto occupied = std::count_if(slots.begin(), slots.end(),
+                                        [](const auto &slot) { return slot.owner != nullptr; });
+    retiredPayloads_.reserve(retiredPayloads_.size() + static_cast<std::size_t>(occupied));
     for (auto &slot : slots) {
         if (slot.owner) {
             // Stop the audio thread from picking the payload up before it is retired.
@@ -749,6 +751,21 @@ AudioEngine::loadClipPayloadLocked(const std::string &wavPath) {
         }
     }
 
+    auto payload = decodeClip(wavPath);
+    if (!payload) {
+        return {};
+    }
+    payloadCache_.emplace_back(wavPath, payload);
+    payloadCacheBytes_ += payload->byteSize();
+    while (payloadCache_.size() > 1 && payloadCacheBytes_ > kPayloadCacheBytes) {
+        payloadCacheBytes_ -= payloadCache_.front().second->byteSize();
+        payloadCache_.erase(payloadCache_.begin());
+    }
+    return payload;
+}
+
+std::shared_ptr<const AudioEngine::ClipPayload>
+AudioEngine::decodeClip(const std::string &wavPath) {
     dsp::WavReader reader;
     if (!reader.open(wavPath) || (reader.channels() != 1 && reader.channels() != 2) ||
         reader.sampleRate() != kDefaultOutputSampleRate || reader.totalFrames() == 0) {
@@ -768,12 +785,6 @@ AudioEngine::loadClipPayloadLocked(const std::string &wavPath) {
         return {};
     }
 
-    payloadCache_.emplace_back(wavPath, payload);
-    payloadCacheBytes_ += payload->byteSize();
-    while (payloadCache_.size() > 1 && payloadCacheBytes_ > kPayloadCacheBytes) {
-        payloadCacheBytes_ -= payloadCache_.front().second->byteSize();
-        payloadCache_.erase(payloadCache_.begin());
-    }
     return payload;
 }
 
@@ -790,6 +801,32 @@ bool AudioEngine::addTrackClipLocked(std::int32_t trackIndex, std::int64_t clipI
                                      const std::string &wavPath, std::int64_t startFrame,
                                      std::int64_t trimStartFrames, std::int64_t lengthFrames) {
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
+        return false;
+    }
+    auto payload = loadClipPayloadLocked(wavPath);
+    if (!payload) {
+        if (workerMode_ != WorkerMode::Recording)
+            recordingError_ = "Clip must contain readable PCM at the 48000 Hz project rate";
+        return false;
+    }
+    return addPreparedClipLocked(trackIndex, clipId, std::move(payload), startFrame,
+                                 trimStartFrames, lengthFrames);
+}
+
+bool AudioEngine::addPreparedClip(std::int32_t trackIndex, std::int64_t clipId,
+                                  std::shared_ptr<const ClipPayload> payload,
+                                  std::int64_t startFrame, std::int64_t trimStartFrames,
+                                  std::int64_t lengthFrames) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return addPreparedClipLocked(trackIndex, clipId, std::move(payload), startFrame,
+                                 trimStartFrames, lengthFrames);
+}
+
+bool AudioEngine::addPreparedClipLocked(std::int32_t trackIndex, std::int64_t clipId,
+                                        std::shared_ptr<const ClipPayload> payload,
+                                        std::int64_t startFrame, std::int64_t trimStartFrames,
+                                        std::int64_t lengthFrames) {
+    if (!payload || trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
         return false;
     }
     auto &slots = trackClips_[static_cast<std::size_t>(trackIndex)];
@@ -810,14 +847,8 @@ bool AudioEngine::addTrackClipLocked(std::int32_t trackIndex, std::int64_t clipI
         return false;
     }
 
-    // The WAV is decoded here, on the control thread - never inside the audio callback.
-    auto payload = loadClipPayloadLocked(wavPath);
-    if (!payload) {
-        if (workerMode_ != WorkerMode::Recording)
-            recordingError_ = "Clip must contain readable PCM at the 48000 Hz project rate";
-        return false;
-    }
-    publishClipSlotLocked(slots[freeIndex], payload, startFrame, trimStartFrames, lengthFrames);
+    publishClipSlotLocked(slots[freeIndex], std::move(payload), startFrame, trimStartFrames,
+                          lengthFrames);
     slots[freeIndex].clipId = clipId;
     reapRetiredPayloadsLocked();
     return true;
@@ -888,6 +919,8 @@ bool AudioEngine::removeTrackClip(std::int32_t trackIndex, std::int64_t clipId) 
     if (slot == nullptr) {
         return false;
     }
+    // Allocate before unpublishing so a failed retirement leaves the slot intact.
+    retiredPayloads_.reserve(retiredPayloads_.size() + 1);
     slot->descriptor.writable() = {};
     slot->descriptor.publish();
     retiredPayloads_.push_back(std::move(slot->owner));
@@ -994,9 +1027,17 @@ bool AudioEngine::styleBypass() const noexcept {
 
 void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
                                       dsp::SmartReverbParams &reverb) const noexcept {
-    // JNI export and control setters are serialized by StudioSession.engineLock.
-    // Only the audio callback consumes the SPSC publisher.
-    const auto style = currentStyleSnapshot_;
+    exportStyle().apply(tracks, reverb);
+}
+
+AudioEngine::ExportStyle AudioEngine::exportStyle() const noexcept {
+    // Called on the serialized control path; only the callback consumes the SPSC publisher.
+    return {currentStyleSnapshot_, styleIntensity(), styleBypass()};
+}
+
+void AudioEngine::ExportStyle::apply(std::span<dsp::MixdownTrackSpec> tracks,
+                                     dsp::SmartReverbParams &reverb) const noexcept {
+    const auto &style = snapshot;
     const bool dynamicEnabled = style.dynamicEqEnabled;
     const std::size_t dynamicCount =
         std::min(style.dynamicEqBandCount, dsp::DynamicBiquadEQ::kMaxBands);
@@ -1958,7 +1999,12 @@ std::string AudioEngine::recordingError() const {
         reason = "Recording failed: not all captured frames were written";
         break;
     }
-    return *reason == '\0' ? recordingError_ : reason + recordingCleanupError_;
+    if (*reason == '\0')
+        return recordingError_;
+    if (recordingCleanupError_)
+        return std::string(reason) +
+               "; could not remove failed WAV: " + recordingCleanupError_.message();
+    return reason;
 }
 
 std::uint64_t AudioEngine::captureOverrunCount() const noexcept {

@@ -58,9 +58,7 @@ class TemporaryExport {
 struct TrackReader {
     WavReader reader;
     TrackMixParams params;
-    // Per-track channel EQ (Spec 007). Owned here so its filter state persists
-    // across blocks. Allocated before the block loop, never inside it.
-    ChannelEq eq;
+    // Settings for the clip-summed insert owned by SignalPath.
     ChannelEqParams eqParams{};
     bool eqActive = false;
     std::size_t startFrame = 0;
@@ -169,10 +167,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         // loop performs no allocation.
         tr->eqActive = spec.eq.enabled;
         tr->eqParams = spec.eq;
-        if (tr->eqActive) {
-            tr->eq.prepare(tr->reader.sampleRate());
-            tr->eq.setParams(spec.eq);
-        }
 
         // Non-destructive trim: skip the frames before the clip and stop after the
         // requested length. The source file itself is never modified.
@@ -331,17 +325,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
-    const bool limiterActive = masterLimiter.enabled;
-    (void)limiterActive;
-
-    std::vector<TrackBufferView> trackViews;
-    trackViews.resize(trackGroups.size());
-
     std::vector<std::vector<float>> trackBuffers;
     trackBuffers.resize(trackGroups.size());
-
-    std::vector<TrackMixParams> mixParams;
-    mixParams.reserve(readers.size());
 
     std::vector<float> outputBuffer(2 * blockSize);
 
@@ -362,8 +347,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     while (framesProcessed < hardRenderLimit && (framesProcessed < maxFrames || !tailFinished)) {
         const std::size_t framesThisBlock = std::min(blockSize, hardRenderLimit - framesProcessed);
 
-        mixParams.clear();
-        mixParams.reserve(trackGroups.size());
         std::vector<SignalPathTrack> spTracks(trackGroups.size());
 
         // Preallocate clip read buffer.
@@ -442,13 +425,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                     }
                 }
             }
-
-            auto &view = trackViews[g];
-            view.data = buffer.data();
-            view.channels = static_cast<std::uint32_t>(channels);
-            view.numFrames = framesThisBlock;
-
-            mixParams.push_back(firstReader->params);
 
             auto &spt = spTracks[g];
             spt.trackIndex = g;

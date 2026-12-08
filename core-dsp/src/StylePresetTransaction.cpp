@@ -53,7 +53,7 @@ bool applyStylePresetTransaction(StyleSnapshotData &current, StyleSnapshot &publ
                                                           {.1f, 20},
                                                           {0, 1},
                                                           {-60, 12},
-                                                          {-60, 12}}};
+                                                          {-60, 12}}}; // Legacy dryGainDb.
     for (std::size_t i = 0; i < ranges.size(); ++i)
         if (!inRange(reverb[i], ranges[i].first, ranges[i].second))
             return false;
@@ -115,7 +115,6 @@ bool applyStylePresetTransaction(StyleSnapshotData &current, StyleSnapshot &publ
     next.decayTime = next.styleDecayTime = reverb[7];
     next.damping = next.styleDamping = reverb[8];
     next.wetGainDb = next.styleWetGainDb = reverb[9];
-    next.dryGainDb = next.styleDryGainDb = reverb[10];
     current = next;
     publisher.publish(next);
     return true;

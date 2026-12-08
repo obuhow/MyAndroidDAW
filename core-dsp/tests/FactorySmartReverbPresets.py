@@ -16,6 +16,8 @@ def fixture(name, directory):
     yield "{"
     yield f'    auto &preset = presets.emplace_back();\n    preset.name = "{name}";'
     for key, value in style["smartReverb"].items():
+        if key == "dryGainDb":
+            continue  # Schema compatibility only; no wet DSP parameter.
         member = "smartReverbEnabled" if key == "enabled" else key
         yield f"    preset.snapshot.{member} = {cpp(value)};"
     eq = style["vocalDynamicEq"]

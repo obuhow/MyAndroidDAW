@@ -379,6 +379,51 @@ TEST(SignalPathTest, StyleBypassKeepsChannelEq) {
     EXPECT_TRUE(equal);
 }
 
+TEST(SignalPathTest, ChannelEqTransitionFollowsSlotOwnerAcrossReorderAndReuse) {
+    constexpr std::size_t frames = 191;
+    std::array<float, frames * 2> input{}, actual{}, expected{};
+    std::array<dsp::SignalPathTrack, 2> tracks{};
+    auto &eqTrack = tracks[0];
+    eqTrack.trackIndex = 3;
+    eqTrack.trackId = 12;
+    eqTrack.channels = 2;
+    eqTrack.data = input.data();
+    eqTrack.numFrames = frames;
+    eqTrack.mix.gain = 1.0f;
+    eqTrack.eqActive = true;
+    eqTrack.eq = {true, true, 100.0f, 3.0f, -6.0f, 1000.0f, -2.0f};
+    tracks[1].trackIndex = 1;
+    tracks[1].trackId = 13;
+    tracks[1].mix.gain = 0.0f;
+
+    dsp::SignalPath reordered;
+    dsp::SignalPath reference;
+    reordered.prepare(48000);
+    reference.prepare(48000);
+    const auto run = [&](bool reverse) {
+        const std::array reversed{tracks[1], tracks[0]};
+        reordered.process(reverse ? reversed : tracks, actual.data(), frames, 1.0f, {}, {});
+        reference.process(std::span(tracks).first(1), expected.data(), frames, 1.0f, {}, {});
+        EXPECT_EQ(actual, expected);
+    };
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        input[i] = 0.1f * static_cast<float>(std::sin(i * 0.13));
+    }
+    run(false);
+    eqTrack.eq = {true, true, 250.0f, -5.0f, 8.0f, 2400.0f, 6.0f};
+    run(true);
+    run(false);
+
+    // The old owner's cascade still has both history and a pending ramp.
+    // A new owner with identical settings must start clean at the target.
+    eqTrack.trackId = 14;
+    reordered.process(tracks, actual.data(), frames, 1.0f, {}, {});
+    dsp::SignalPath fresh;
+    fresh.prepare(48000);
+    fresh.process(std::span(tracks).first(1), expected.data(), frames, 1.0f, {}, {});
+    EXPECT_EQ(actual, expected);
+}
+
 // The SmartReverb belongs to the style: the A/B bypass fades its wet to silence,
 // while the plain master stereo reverb (Spec 009) keeps its level.
 TEST(SignalPathTest, StyleBypassSilencesSmartReverbOnly) {

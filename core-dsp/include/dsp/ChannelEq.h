@@ -2,6 +2,7 @@
 
 #include "dsp/BiquadFilter.h"
 
+#include <cmath>
 #include <cstddef>
 
 namespace dsp {
@@ -32,8 +33,8 @@ inline bool operator!=(const ChannelEqParams &a, const ChannelEqParams &b) noexc
 // HPF -> Low Shelf -> Mid Peak -> High Shelf, with independent left/right
 // states plus a mono path. All processing methods are strictly real-time
 // safe: no allocations, no locks, no I/O, no exceptions. Coefficients are
-// only recomputed when the parameters or the sample rate actually change,
-// so setParams() may be called on the block boundary of an audio stream.
+// recomputed only for affected sections. Scalar edits during playback are
+// smoothed once per frame in Hz/dB before designing the biquad.
 class ChannelEq final {
   public:
     ChannelEq() noexcept = default;
@@ -62,20 +63,30 @@ class ChannelEq final {
     float magnitudeDbAt(double freqHz) const noexcept;
 
   private:
-    void updateCoefficients() noexcept;
+    struct Band {
+        BiquadFilter filter;
+        double freqHz = 0.0;
+        double gainDb = 0.0;
+        bool active = false;
+    };
+
+    bool updateBand(Band &band, BiquadType type, double freqHz, double q, double gainDb,
+                    bool enabled, bool immediate) noexcept;
+    void updateCoefficients(bool immediate) noexcept;
+    template <std::size_t Channels>
+    void processInPlace(float *samples, std::size_t numFrames) noexcept;
 
     ChannelEqParams params_{};
     double sampleRate_ = 48000.0;
+    double smoothingStep_ = -std::expm1(-1.0 / 480.0);
     bool coefficientsDirty_ = true;
-    bool hpfActive_ = false;
-    bool lowActive_ = false;
-    bool midActive_ = false;
-    bool highActive_ = false;
+    bool hasProcessed_ = false;
+    bool transitioning_ = false;
 
-    BiquadFilter hpf_;
-    BiquadFilter lowShelf_;
-    BiquadFilter midPeak_;
-    BiquadFilter highShelf_;
+    Band hpf_;
+    Band lowShelf_;
+    Band midPeak_;
+    Band highShelf_;
 };
 
 } // namespace dsp

@@ -73,8 +73,6 @@ struct StyleSnapshotData {
     float styleDamping = 0.3f;
     float wetGainDb = -12.0f;
     float styleWetGainDb = -12.0f;
-    float dryGainDb = 0.0f;
-    float styleDryGainDb = 0.0f;
 
     // Intensity / bypass (style amount).
     float styleIntensity = 1.0f;

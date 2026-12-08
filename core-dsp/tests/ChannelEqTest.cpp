@@ -1,8 +1,11 @@
 #include "dsp/ChannelEq.h"
 #include "dsp/BiquadFilter.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <vector>
 
@@ -259,6 +262,96 @@ TEST(ChannelEqTest, ParameterJumpsAndExtremeValuesStayFinite) {
     // Null buffers must not crash.
     eq.processStereoInPlace(nullptr, 128);
     eq.processMonoInPlace(nullptr, 128);
+}
+
+TEST(ChannelEqTest, PlaybackEditsFollowTenMillisecondParameterSmoothing) {
+    for (const double rate : {44100.0, 48000.0, 96000.0}) {
+        for (const std::size_t block : {128U, 191U, 256U, 1024U}) {
+            for (const int signal : {0, 1, 2}) {
+                SCOPED_TRACE(testing::Message() << rate << '/' << block << '/' << signal);
+                const std::size_t edit = 3 * block;
+                const auto frames = edit + static_cast<std::size_t>(rate / 4);
+                dsp::ChannelEqParams params;
+                params.enabled = true;
+                params.midGainDb = -6.0f;
+                dsp::ChannelEq stereo;
+                dsp::ChannelEq mono;
+                stereo.prepare(rate);
+                mono.prepare(rate);
+                stereo.setParams(params);
+                mono.setParams(params);
+                std::vector<float> pcm(frames * 2), left(frames), rightReference(frames);
+                std::uint32_t noise = 17;
+                for (std::size_t i = 0; i < frames; ++i) {
+                    noise = 1664525U * noise + 1013904223U;
+                    const float random = static_cast<float>(noise >> 8) / 8388608.0f - 1.0f;
+                    const float sine = static_cast<float>(std::sin(2 * kPi * 2000 * i / rate));
+                    const float impulse = i == edit - 1 ? 1.0f : 0.0f;
+                    left[i] = pcm[2 * i] = 0.1f * (signal == 0   ? sine
+                                                   : signal == 1 ? random
+                                                                 : impulse);
+                    pcm[2 * i + 1] = signal == 1 ? 0.07f * sine : left[i];
+                }
+                // Closed-form exponential, with independently evaluated RBJ
+                // peaking coefficients and separate transposed states for L/R.
+                auto expectedLeft = left;
+                double state[2][2]{};
+                for (std::size_t i = 0; i < frames; ++i) {
+                    const double p =
+                        i < edit ? 0.0
+                                 : -std::expm1(-static_cast<double>(i - edit + 1) / (rate * 0.010));
+                    const double w = 2 * kPi * (1000 + p * 1000) / rate;
+                    const double a = std::sin(w) / 2;
+                    const double amp = std::pow(10.0, (-6 + p * 15) / 40);
+                    const double normalize = 1 + a / amp;
+                    const double c = -2 * std::cos(w) / normalize;
+                    for (std::size_t ch = 0; ch < 2; ++ch) {
+                        const double x = pcm[2 * i + ch];
+                        const double y = (1 + a * amp) / normalize * x + state[ch][0];
+                        state[ch][0] = c * (x - y) + state[ch][1];
+                        state[ch][1] =
+                            (1 - a * amp) / normalize * x - (1 - a / amp) / normalize * y;
+                        (ch == 0 ? expectedLeft : rightReference)[i] = static_cast<float>(y);
+                    }
+                }
+                for (std::size_t i = 0; i < frames; i += block) {
+                    if (i == edit) {
+                        params.midGainDb = 9.0f;
+                        params.midFreqHz = 2000.0f;
+                    }
+                    stereo.setParams(params);
+                    mono.setParams(params);
+                    const auto n = std::min(block, frames - i);
+                    stereo.processStereoInPlace(pcm.data() + 2 * i, n);
+                    mono.processMonoInPlace(left.data() + i, n);
+                }
+                float error = 0.0f, jump = 0.0f, stereoError = 0.0f, boundaryError = 0.0f;
+                for (std::size_t i = 0; i < frames; ++i) {
+                    error = std::max({error, std::abs(pcm[2 * i] - expectedLeft[i]),
+                                      std::abs(pcm[2 * i + 1] - rightReference[i])});
+                    stereoError = std::max(stereoError, std::abs(pcm[2 * i] - left[i]));
+                    if (signal != 1) {
+                        stereoError = std::max(stereoError, std::abs(pcm[2 * i] - pcm[2 * i + 1]));
+                    }
+                    if (i != 0 && i % block == 0) {
+                        const float step = pcm[2 * i] - pcm[2 * (i - 1)];
+                        jump = std::max(jump, std::abs(step));
+                        boundaryError =
+                            std::max(boundaryError,
+                                     std::abs(step - (expectedLeft[i] - expectedLeft[i - 1])));
+                    }
+                }
+                const float response = stereo.magnitudeDbAt(2000.0);
+                std::printf(
+                    "%.0f/%zu/%d error=%.9g jump=%.9g boundaryError=%.9g LR/mono=%.9g dB=%.6f\n",
+                    rate, block, signal, error, jump, boundaryError, stereoError, response);
+                EXPECT_LE(error, 2e-6f);
+                EXPECT_LE(boundaryError, 2e-6f);
+                EXPECT_EQ(stereoError, 0.0f);
+                EXPECT_NEAR(response, 9.0f, 1e-5f);
+            }
+        }
+    }
 }
 
 TEST(BiquadFilterTest, BypassAndResetAreBitExact) {

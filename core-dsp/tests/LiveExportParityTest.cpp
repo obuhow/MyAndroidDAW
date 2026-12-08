@@ -110,10 +110,12 @@ class LiveExportParityTest : public testing::Test {
     }
 
     Samples offline(const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
-                    const dsp::ReverbParams &legacy = {}, std::size_t blockSize = block) {
+                    const dsp::ReverbParams &legacy = {}, std::size_t blockSize = block,
+                    float intensity = 1.0f) {
         const auto path = directory.path() / "out.wav";
-        const auto result = dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f,
-                                                blockSize, {}, legacy, {}, reverb, 1.0f, bypass);
+        const auto result =
+            dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f, blockSize, {},
+                                legacy, {}, reverb, intensity, bypass);
         EXPECT_TRUE(result.ok) << result.error;
         Samples samples;
         readRawStereoFloatWav(path, samples);
@@ -176,6 +178,34 @@ class LiveExportParityTest : public testing::Test {
         EXPECT_LE(error, 2e-6f);
     }
 };
+
+TEST_F(LiveExportParityTest, ConstantChannelEqWithStyleControlsMuteAndSolo) {
+    add(tone(0.1f), dsp::TrackRole::Vocal);
+    add(tone(0.1f, 251.0f), dsp::TrackRole::Other);
+    specs[0].eq = {true, true, 180.0f, -2.0f, -9.0f, 1000.0f, 3.0f};
+    specs[0].dynamicEqBandCount = 1;
+    specs[0].dynamicEqBands[0] = {1000.0f, 1.0f, -35.0f, 3.0f, 5.0f, 100.0f, -6.0f, true};
+    const auto check = [&](float intensity, bool bypass, std::string_view label) {
+        auto withEq = live(rate, {}, bypass, false, 191, intensity);
+        near(withEq, offline({}, bypass, {}, 191, intensity), label);
+        specs[0].eq.enabled = false;
+        const auto flat = live(rate, {}, bypass, false, 191, intensity);
+        specs[0].eq.enabled = true;
+        EXPECT_LT(rms(withEq, rate / 2, rate), rms(flat, rate / 2, rate));
+        return withEq;
+    };
+    specs[0].dynamicEqBandCount = 0;
+    const auto noStyle = check(1.0f, false, "ChannelEq without style");
+    specs[0].dynamicEqBandCount = 1;
+    check(1.0f, false, "ChannelEq with active style");
+    near(noStyle, check(1.0f, true, "ChannelEq with A/B bypass"));
+    near(noStyle, check(0.0f, false, "ChannelEq at 0% style"));
+    specs[1].params.muted = true;
+    const auto mutedOther = check(1.0f, false, "ChannelEq with other track muted");
+    specs[1].params.muted = false;
+    specs[0].params.solo = true;
+    near(mutedOther, check(1.0f, false, "ChannelEq on solo track"));
+}
 
 TEST_F(LiveExportParityTest, ExportRejectsUnsupportedBlockSize) {
     constexpr std::size_t frames = 4800;

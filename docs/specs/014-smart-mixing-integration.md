@@ -68,6 +68,13 @@ SmartReverb добавляет задержку только в wet-путь (se
   проверяет gain каждого канала на каждом сэмпле, SidechainDynamic следует
   периодичности и порогу изменения из Spec 012. Тождественные пересчёты
   исключаются без изменения DSP-состояния и реакции на сигнал.
+- Обычный ChannelEq принимает целевые параметры на границе блока. Во время
+  воспроизведения gain полос сглаживается в дБ, а частоты HPF и mid — в Гц
+  (one-pole, τ = 10 мс при фактической частоте дискретизации). Один шаг на кадр
+  для обоих каналов; RBJ-коэффициенты пересчитываются только для изменившихся
+  активных секций, история L/R сохраняется. При старте или смене владельца
+  слота начальные параметры применяются сразу. Флаги EQ/HPF сохраняют семантику
+  bypass из Spec 007; ChannelEq не зависит от style intensity.
 - В callback запрещены heap allocations, mutex, I/O, JNI, `getTimestamp`,
   системные вызовы и ожидания. Проверка RT-бюджета и xruns на целевом Android
   обязательна (см. §9); host benchmark её не заменяет.
@@ -78,9 +85,9 @@ SmartReverb добавляет задержку только в wet-путь (se
   стиля на управляющей стороне под той же синхронизацией, что и producer.
 - Число полос ограничено kMaxBands = 8; смена числа активных полос — без
   аллокаций.
-- Цель T6: сглаживать скалярные параметры one-pole на 10 мс, включать и
-  выключать модули рампой на границе блока без щелчков. Приёмка T5 не
-  подтверждает реализацию этих требований.
+- Style intensity сглаживается на границах блоков; SmartReverb wet ramp
+  продвигается раз за стереокадр (τ = 10 мс, AUD-10b). Отсутствие щелчков при
+  переключении стиля в звучащем проекте остаётся критерием HIL (§9).
 - Текущее ослабление по полосам и ducking публикуются атомиками для UI.
   Для style Dynamic EQ телеметрия содержит фактическое поканальное ослабление
   (L/R) для дорожки; для unmasking публикуется фактически применённый gain
@@ -99,6 +106,10 @@ SmartReverb добавляет задержку только в wet-путь (se
 - `style.smartReverb`: `enabled`, `wetHpfFreqHz`, `wetLpfFreqHz`,
   `preDelayMs`, `duckThresholdDb`, `duckRatio`, `duckAttackMs`,
   `duckReleaseMs`, `decayTime`, `damping`, `wetGainDb`, `dryGainDb`.
+  `dryGainDb` принимается и валидируется для совместимости schema v4; посыл
+  обрабатывает только wet, поэтому значение не применяется к dry master.
+  При активном SmartReverb `roomSize = clamp(decayTime / 4, 0, 1)`;
+  `decayTime` задаёт размер комнаты, без гарантии равенства измеренному RT60.
 
 Правила:
 
@@ -124,9 +135,9 @@ SmartReverb добавляет задержку только в wet-путь (se
 | Пресет | Vocal Dynamic EQ | Unmasking | Reverb |
 |---|---|---|---|
 | Intimate Vocal | 200 Гц -4 дБ, 600 Гц -5 дБ, 7.5 кГц -6 дБ | sidechain, 720/1240/2650 Гц | SmartReverb, decay 1.6 с, pre-delay 20 мс, ducking вкл. |
-| Wide Ambient | лёгкий де-эссер 7.5 кГц -4 дБ | static_carve, Q 1.5, -2.5 дБ | SmartReverb, decay 2.8 с, pre-delay 35 мс, ducking вкл. |
-| Dry Punchy | 200 Гц -6 дБ, ratio 4, attack 2 мс | sidechain, attack 2 мс | StereoReverb, decay 0.6 с |
-| Vintage Warmth | 200 Гц -3 дБ, 7.5 кГц -5 дБ | static_carve, 720/1800 Гц, -3 дБ | SmartReverb, decay 1.8 с, LPF 6 кГц, ducking выкл. |
+| Wide Ambient | лёгкий де-эссер 7.5 кГц -4 дБ | static_carve, Q 1.5, -2.5 дБ | SmartReverb, decay 3.5 с, pre-delay 35 мс, ducking вкл. |
+| Dry Punchy | 200 Гц -6 дБ, ratio 4, attack 2 мс | sidechain, attack 2 мс | SmartReverb выключен; мастер-реверб проекта, если включён. Значение 0.6 с из пресета не применяется. |
+| Vintage Warmth | 200 Гц -3 дБ, 7.5 кГц -5 дБ | static_carve, 720/1800 Гц, -3 дБ | SmartReverb, decay 2.0 с, LPF 8 кГц, ducking unity (ratio 1). |
 
 Пресеты хранятся в `app/src/main/assets/presets/style/*.json`.
 
@@ -151,6 +162,10 @@ SmartReverb добавляет задержку только в wet-путь (se
 - [x] Kotlin: чтение проекта без `role`, сохранение и загрузка роли, один шаг
       Undo на пресет.
 - [x] Release (-Werror), ASan+UBSan, TSan — зелёные.
+- [x] ChannelEq: переходы gain/частоты с τ = 10 мс, сохранение истории и
+      идентичности дорожки; постоянные настройки Live/Float32 Export в пределах `2e-6`.
+- [x] Измерен decay mapping factory-пресетов на 44,1/48/96 кГц; результаты и
+      ограничения приведены в [отчёте T10](../reports/T10-final.md).
 - [ ] HIL: пресет применяется на звучащем проекте без щелчков; 30 минут при
       48 кГц / 256 frames со всеми модулями — 0 xruns.
 

@@ -326,7 +326,7 @@ object AudioEngineBridge {
     external fun nativeGetRecordingError(handle: Long): String
     external fun nativeGetEstimatedLatencyMs(handle: Long): Double
     external fun nativeGetCaptureOverrunCount(handle: Long): Long
-    external fun nativeGetPlaybackUnderrunCount(handle: Long): Long
+    external fun nativeGetOutputXRunCount(handle: Long): Int
     external fun nativeIsRecordingActive(handle: Long): Boolean
     external fun nativeIsPlaybackActive(handle: Long): Boolean
     external fun nativeSetManualLatencyOffsetMs(handle: Long, offsetMs: Float)

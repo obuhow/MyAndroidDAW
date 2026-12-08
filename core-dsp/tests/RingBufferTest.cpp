@@ -1,4 +1,5 @@
 #include "dsp/RingBuffer.h"
+#include "dsp/LatestPublication.h"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,46 @@
 #include <gtest/gtest.h>
 
 namespace {
+
+TEST(LatestPublicationTest, SlowReaderKeepsWholeFramesAndCatchesUpToLatest) {
+    struct Frame {
+        std::array<unsigned, 8192> pcm{};
+        unsigned stamp = 0;
+    };
+    dsp::LatestPublication<Frame> publication;
+    std::atomic<bool> readerOwnsFrame{false};
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        for (unsigned stamp = 1; stamp <= 2048; ++stamp) {
+            auto &frame = publication.writable();
+            frame.stamp = stamp;
+            frame.pcm.fill(stamp);
+            const bool replaced = publication.publish();
+            if (stamp == 1) {
+                while (!readerOwnsFrame.load())
+                    std::this_thread::yield();
+            } else {
+                EXPECT_EQ(replaced, stamp > 2);
+            }
+        }
+        done.store(true);
+    });
+    const Frame *first = nullptr;
+    while ((first = publication.acquire()) == nullptr)
+        std::this_thread::yield();
+    readerOwnsFrame.store(true);
+    do {
+        EXPECT_EQ(first->stamp, 1U);
+        EXPECT_TRUE(std::all_of(first->pcm.begin(), first->pcm.end(),
+                                [](auto value) { return value == 1U; }));
+    } while (!done.load());
+    producer.join();
+    const auto *latest = publication.acquire();
+    ASSERT_NE(latest, nullptr);
+    EXPECT_EQ(latest->stamp, 2048U);
+    EXPECT_TRUE(std::all_of(latest->pcm.begin(), latest->pcm.end(),
+                            [&](auto value) { return value == latest->stamp; }));
+}
 
 TEST(SpscRingBufferTest, PushPopPreserveFifoOrderAndAvailability) {
     dsp::SpscRingBuffer<float> buffer(4);

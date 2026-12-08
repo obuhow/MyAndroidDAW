@@ -167,10 +167,8 @@ fun DiagnosticsSheet(
             TelemetryRow("FramesPerBurst", telemetry["FramesPerBurst"] ?: "n/a")
             TelemetryRow("SharingMode", telemetry["SharingMode"] ?: "n/a")
             TelemetryRow("Estimated Latency", "%.2f ms".format(snapshot.latencyMs))
-            TelemetryRow(
-                "XRuns",
-                "capture ${snapshot.captureOverruns} · playback ${snapshot.playbackUnderruns}",
-            )
+            TelemetryRow("Capture queue overruns", snapshot.captureOverruns.toString())
+            TelemetryRow("Output device XRuns", snapshot.outputXRuns.takeIf { it >= 0 }?.toString() ?: "n/a")
             TelemetryRow("InputPreset", telemetry["InputPreset"] ?: "n/a")
             TelemetryRow("ChannelMask", telemetry["ChannelMask"] ?: "n/a")
             TelemetryRow("PerformanceMode", telemetry["PerformanceMode"] ?: "n/a")

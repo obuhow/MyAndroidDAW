@@ -18,6 +18,7 @@
 #include "dsp/ChannelEq.h"
 #include "dsp/InputRouter.h"
 #include "dsp/LatencyAlignment.h"
+#include "dsp/LatestPublication.h"
 #include "dsp/MasterLimiter.h"
 #include "dsp/Metronome.h"
 #include "dsp/Mixer.h"
@@ -125,10 +126,11 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                                                dsp::ReductionFrame &frame) const noexcept;
     [[nodiscard]] bool readKeysReductionFrame(dsp::ReductionFrame &frame) const noexcept;
     [[nodiscard]] std::uint64_t trackTelemetryGeneration(std::int32_t trackIndex) const noexcept;
-    [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max) noexcept;
+    [[nodiscard]] std::size_t readSpectrumSamples(float *dest, std::size_t max,
+                                                  std::int64_t *stamp = nullptr) noexcept;
     void setSpectrumTrackIndex(std::int32_t trackIndex) noexcept;
     void setAnalysisTrackIndex(std::int32_t trackIndex) noexcept;
-    [[nodiscard]] std::int64_t spectrumFrameStamp() const noexcept;
+    [[nodiscard]] std::int64_t spectrumFrameStamp() noexcept;
     [[nodiscard]] std::uint64_t spectrumDropCount() const noexcept;
     void requestSpectrumReset() noexcept;
     // Spec 014 diagnostics: [0] spectrum blocks published by the callback,
@@ -190,7 +192,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::string recordingError() const;
     [[nodiscard]] double estimatedLatencyMs();
     [[nodiscard]] std::uint64_t captureOverrunCount() const noexcept;
-    [[nodiscard]] std::uint64_t playbackUnderrunCount() const noexcept;
+    [[nodiscard]] std::int32_t outputXRunCount() const;
     [[nodiscard]] bool isRecordingActive() const noexcept;
     [[nodiscard]] bool isPlaybackActive() const noexcept;
     void setManualLatencyOffsetMs(float offsetMs) noexcept;
@@ -242,20 +244,20 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     // One clip slot of a track.
     //
-    // The geometry is atomic, so Move and Trim can be published while the transport is
-    // running. The payload pointer is atomic as well: the control thread may retire a
-    // payload while the audio callback still reads it, so the payload is only freed once
-    // the audio thread stopped referencing it.
+    struct ClipDescriptor {
+        const ClipPayload *payload = nullptr;
+        std::int64_t start = 0;
+        std::int64_t trim = 0;
+        std::int64_t length = 0;
+    };
+
+    // The callback pins one descriptor at a time and announces PCM access via audioReaders_.
     struct TrackClipSlot {
         // Control-thread ownership of the published payload.
         std::shared_ptr<const ClipPayload> owner;
         // Id of the clip in the project model; the control thread only.
         std::int64_t clipId = 0;
-        // Audio-thread view: atomics only.
-        std::atomic<const ClipPayload *> payload{nullptr};
-        std::atomic<std::int64_t> startFrame{0};
-        std::atomic<std::int64_t> trimStartFrames{0};
-        std::atomic<std::int64_t> lengthFrames{0};
+        dsp::LatestPublication<ClipDescriptor> descriptor;
     };
 
     using TrackClipSlots = std::array<TrackClipSlot, kMaxClipsPerTrack>;
@@ -372,14 +374,18 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::atomic<oboe::AudioStream *> captureStream_{nullptr};
     static_assert(std::atomic<oboe::AudioStream *>::is_always_lock_free);
     std::atomic<std::uint64_t> captureErrorReaders_{0};
-    std::atomic<bool> outputStreamError_{false};
+    // A live Oboe object's address identifies its lifetime; an outstanding error
+    // callback keeps that object alive. Zero is closed, one is failed.
+    static constexpr std::uintptr_t kFailedOutput = 1;
+    static_assert(std::atomic<std::uintptr_t>::is_always_lock_free);
+    std::atomic<std::uintptr_t> outputIdentity_{0};
+    [[nodiscard]] bool hasLiveOutput() const noexcept;
     std::atomic<float> rawInputPeakLeft_{0.0F};
     std::atomic<float> rawInputPeakRight_{0.0F};
     std::atomic<float> routedPeak_{0.0F};
     std::atomic<float> channelDifference_{0.0F};
     std::atomic<std::uint64_t> duplicatedChannelBlocks_{0};
     std::atomic<std::uint64_t> captureOverrunCount_{0};
-    std::atomic<std::uint64_t> playbackUnderrunCount_{0};
     std::atomic<float> manualLatencyOffsetMs_{0.0F};
     std::atomic<std::int32_t> referenceOutputRate_{kDefaultOutputSampleRate};
     std::atomic<bool> autoLatencyEnabled_{true};
@@ -444,6 +450,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<bool>, dsp::kMaxTracks> trackMuted_{};
     std::array<std::atomic<bool>, dsp::kMaxTracks> trackSolo_{};
     std::array<std::atomic<float>, dsp::kMaxTracks> trackPeak_{};
+    std::array<std::atomic<std::uint64_t>, dsp::kMaxTracks> trackPeakOwner_{};
 
     // Spec 008: real-time channel EQ and master limiter. The DSP objects live only on
     // the audio thread (they are touched by setParams()/process...()/reset() there);
@@ -481,11 +488,24 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::array<std::atomic<float>, 2 * dsp::DynamicBiquadEQ::kMaxBands> styleDynamicReductionDb_{};
     std::array<std::atomic<float>, dsp::SidechainUnmasker::kMaxBands> styleUnmaskReductionDb_{};
 
-    dsp::SpscRingBuffer<float> spectrumBuffer_{1U << 18U};
-    std::atomic<std::int32_t> analysisTrackIndex_{-1};
-    std::atomic<std::int64_t> spectrumFrameStamp_{0};
+    struct SpectrumFrame {
+        std::array<float, kMaxCallbackFrames * 2> pcm{};
+        std::int64_t stamp = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t generation = 0;
+        std::int32_t track = -1;
+        std::int32_t sampleRate = 0;
+    };
+    [[nodiscard]] bool isCurrentSpectrumFrame(const SpectrumFrame &frame) const noexcept;
+    dsp::LatestPublication<SpectrumFrame> spectrumBuffer_;
+    std::mutex spectrumReaderMutex_;
+    std::size_t spectrumFramesFilled_ = 0; // Output callback only.
+    std::int64_t spectrumNextFrame_ = 0;
     std::atomic<std::uint64_t> spectrumDroppedBlocks_{0};
-    std::atomic<bool> spectrumResetRequested_{false};
+    // Low byte is track + 1; upper bits advance on selection and invalidation.
+    static constexpr std::uint64_t kSpectrumTrackMask = 0xff;
+    static_assert(dsp::kMaxTracks < kSpectrumTrackMask);
+    std::atomic<std::uint64_t> spectrumSelection_{0};
     std::array<float, kMaxCallbackFrames * 2> analysisTrackBuffer_{};
     std::atomic<std::uint64_t> spectrumPublishedBlocks_{0};
     std::atomic<std::uint64_t> spectrumComputedBlocks_{0};
@@ -495,9 +515,13 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     dsp::SignalPath signalPath_{};
 
     // Spec 013: lock-free reference tone generator state.
-    std::atomic<float> refToneFreqHz_{0.0F};
-    std::atomic<std::int32_t> refToneFramesRemaining_{0};
-    std::atomic<std::int32_t> refToneTotalFrames_{0};
+    struct ReferenceToneCommand {
+        float frequency = 0.0F;
+        std::int32_t frames = 0;
+    };
+    dsp::LatestPublication<ReferenceToneCommand> refToneCommand_;
+    ReferenceToneCommand activeRefTone_{};
+    std::int32_t refToneFramesRemaining_ = 0;
     float refTonePhase_ = 0.0F;
     bool allowDuplicatedCapture_ = false;
     dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;

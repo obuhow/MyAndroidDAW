@@ -57,65 +57,6 @@ template <typename T> class SpscRingBuffer final {
         return countToWrite;
     }
 
-    // Overwrite variant: when the buffer is full, the oldest samples are discarded so
-    // that the freshest signal is always retained. Returns the number of elements stored.
-    [[nodiscard]] std::size_t writeOverwrite(const T *data, std::size_t count) noexcept {
-        std::size_t dropped = 0;
-        return writeOverwrite(data, count, dropped);
-    }
-
-    [[nodiscard]] std::size_t writeOverwrite(const T *data, std::size_t count,
-                                             std::size_t &dropped) noexcept {
-        dropped = 0;
-        if (data == nullptr || count == 0) {
-            return 0;
-        }
-
-        std::size_t writeIndex = writeIndex_.load(std::memory_order_relaxed);
-        std::size_t readIndex = readIndex_.load(std::memory_order_acquire);
-        std::size_t used = writeIndex - readIndex;
-
-        const T *src = data;
-        std::size_t toWrite = count;
-        if (toWrite > capacity_) {
-            const std::size_t skip = toWrite - capacity_;
-            src += skip;
-            toWrite = capacity_;
-            dropped += skip + used;
-            readIndex = writeIndex;
-            used = 0;
-        }
-
-        if (toWrite > capacity_ - used) {
-            const std::size_t drop = toWrite - (capacity_ - used);
-            readIndex += drop;
-            used -= drop;
-            dropped += drop;
-        }
-
-        const std::size_t offset = writeIndex & mask_;
-        const std::size_t firstCount = std::min(toWrite, capacity_ - offset);
-        std::copy_n(src, firstCount, storage_.data() + offset);
-        const std::size_t secondCount = toWrite - firstCount;
-        if (secondCount != 0) {
-            std::copy_n(src + firstCount, secondCount, storage_.data());
-        }
-
-        writeIndex += toWrite;
-        writeIndex_.store(writeIndex, std::memory_order_release);
-        readIndex_.store(readIndex, std::memory_order_release);
-        return toWrite;
-    }
-
-    // Alias kept for callers that prefer the "latest" wording.
-    [[nodiscard]] std::size_t writeLatest(const T *data, std::size_t count) noexcept {
-        return writeOverwrite(data, count);
-    }
-    [[nodiscard]] std::size_t writeLatest(const T *data, std::size_t count,
-                                          std::size_t &dropped) noexcept {
-        return writeOverwrite(data, count, dropped);
-    }
-
     // Reads as many available elements as requested. No allocation or blocking occurs here.
     [[nodiscard]] std::size_t read(T *destination, std::size_t count) noexcept {
         if (destination == nullptr || count == 0) {

@@ -324,7 +324,7 @@ data class EngineSnapshot(
     val autoLatencyOffsetFrames: Long = 0L,
     val totalLatencyOffsetFrames: Long = 0L,
     val captureOverruns: Long = 0,
-    val playbackUnderruns: Long = 0,
+    val outputXRuns: Int = -1,
     val recordingActive: Boolean = false,
     val playbackActive: Boolean = false,
     val transportActive: Boolean = false,

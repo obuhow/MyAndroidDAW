@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <ctime>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace oboe {
@@ -22,7 +23,7 @@ enum class InputPreset {
     VoicePerformance
 };
 enum class Result { OK, ErrorDisconnected };
-enum class DataCallbackResult { Continue };
+enum class DataCallbackResult { Continue, Stop };
 
 class AudioStream;
 struct AudioStreamDataCallback {
@@ -59,6 +60,8 @@ struct AudioStream {
     std::int64_t appFrames = 0;
     AudioStreamDataCallback *callback = nullptr;
     std::optional<Timestamp> timestamp;
+    std::optional<std::int32_t> xruns{0};
+    std::shared_ptr<std::mutex> outputCallbackMutex = std::make_shared<std::mutex>();
 
     auto getDirection() const { return direction; }
     auto getAudioApi() const { return api; }
@@ -79,6 +82,7 @@ struct AudioStream {
     std::optional<double> calculateLatencyMillis() const { return std::nullopt; }
     auto getFramesRead() const { return appFrames; }
     auto getFramesWritten() const { return appFrames; }
+    auto getXRunCount() const { return xruns; }
     auto setBufferSizeInFrames(int size) { return size; }
     Result requestStart() {
         started = true;
@@ -86,11 +90,17 @@ struct AudioStream {
         return Result::OK;
     }
     Result requestStop() {
+        std::unique_lock lock(*outputCallbackMutex, std::defer_lock);
+        if (direction == Direction::Output)
+            lock.lock();
         started = false;
         return Result::OK;
     }
     Result close() { return requestStop(); }
     void process(float *samples, std::int32_t frames) {
+        std::unique_lock lock(*outputCallbackMutex, std::defer_lock);
+        if (direction == Direction::Output)
+            lock.lock();
         callback->onAudioReady(this, samples, frames);
         appFrames += frames;
     }

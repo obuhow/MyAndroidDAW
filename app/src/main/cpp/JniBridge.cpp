@@ -536,12 +536,11 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetCaptureOverrunCount(JNIEnv *, jobj
     return 0;
 }
 
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_daw_audio_AudioEngineBridge_nativeGetPlaybackUnderrunCount(JNIEnv *, jobject,
-                                                                    jlong handle) {
+extern "C" JNIEXPORT jint JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetOutputXRunCount(JNIEnv *, jobject, jlong handle) {
     if (auto engine = fromHandle(handle))
-        return static_cast<jlong>(engine->playbackUnderrunCount());
-    return 0;
+        return engine->outputXRunCount();
+    return -1;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -974,7 +973,8 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRea
         std::vector<float> tmp(len);
         const std::size_t read =
             engine->readSpectrumSamples(tmp.data(), static_cast<std::size_t>(len));
-        env->SetFloatArrayRegion(buffer, 0, static_cast<jsize>(read), tmp.data());
+        if (read > 0)
+            env->SetFloatArrayRegion(buffer, 0, static_cast<jsize>(read), tmp.data());
         return static_cast<jint>(read);
     }
     return 0;

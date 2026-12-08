@@ -306,9 +306,6 @@ fun ChannelEqSheet(
     /** Spec 014: true when [formantFreqs] were measured from the recording. */
     formantsMeasured: Boolean = false,
     transportActive: Boolean = false,
-    transportPlayheadFrames: Long = 0L,
-    sampleRate: Int = 48000,
-    spectrumFrameStampReader: (suspend () -> Long)? = null,
     /** Monotonic engine counter: advances every time reductions are republished. */
     reductionUpdateBlocks: Long = 0L,
     stylePresetName: String? = null,
@@ -340,15 +337,11 @@ fun ChannelEqSheet(
     // Spec 014: the full-screen graph mode (the sheet stays open underneath).
     var fullscreen by remember { mutableStateOf(false) }
     var spectrumPoints by remember { mutableStateOf<List<Float>>(emptyList()) }
-    var lastSpectrumFrameStamp by remember { mutableStateOf(0L) }
     var telemetrySample by remember(selectedTrackKey, selectedTrackRole, transportActive, stylePresetName) {
         mutableStateOf<EqTelemetrySample?>(null)
     }
     val currentSpectrumReader by rememberUpdatedState(spectrumReader)
-    val currentSpectrumFrameStampReader by rememberUpdatedState(spectrumFrameStampReader)
     val currentStyleTelemetryReader by rememberUpdatedState(styleTelemetryReader)
-    val currentPlayheadFrames by rememberUpdatedState(transportPlayheadFrames)
-    val currentSampleRate by rememberUpdatedState(sampleRate)
     // Spec 014: true when the reduction publication counter has not advanced for >1 s
     // while the transport runs. A frozen value must not be shown as a live 0,0 dB.
     var reductionsStale by remember { mutableStateOf(false) }
@@ -374,26 +367,11 @@ fun ChannelEqSheet(
         selectedTrackKey, spectrumEnabled, transportActive,
     ) {
         spectrumPoints = emptyList()
-        lastSpectrumFrameStamp = 0L
-        val initialFrameStamp = currentSpectrumFrameStampReader?.invoke() ?: 0L
         while (isActive && spectrumEnabled) {
             if (transportActive && currentSpectrumReader != null) {
-                val stamp = currentSpectrumFrameStampReader?.invoke() ?: 0L
-                if (stamp > 0L && stamp != initialFrameStamp && shouldAcceptSpectrumFrame(
-                        stamp,
-                        lastSpectrumFrameStamp,
-                        currentPlayheadFrames,
-                        currentSampleRate,
-                    )
-                ) {
-                    spectrumPoints = currentSpectrumReader?.invoke().orEmpty()
-                    if (stamp > 0L) lastSpectrumFrameStamp = stamp
-                } else {
-                    spectrumPoints = emptyList()
-                }
+                spectrumPoints = currentSpectrumReader?.invoke().orEmpty()
             } else {
                 spectrumPoints = emptyList()
-                lastSpectrumFrameStamp = 0L
             }
             delay(34)
         }

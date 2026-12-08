@@ -296,7 +296,7 @@ class StudioSession(context: Context) {
                 autoLatencyOffsetFrames = if (available) measured else calibration.value.autoOffsetFrames,
                 totalLatencyOffsetFrames = AudioEngineBridge.nativeGetTotalLatencyOffsetFrames(engineHandle),
                 captureOverruns = AudioEngineBridge.nativeGetCaptureOverrunCount(engineHandle),
-                playbackUnderruns = AudioEngineBridge.nativeGetPlaybackUnderrunCount(engineHandle),
+                outputXRuns = AudioEngineBridge.nativeGetOutputXRunCount(engineHandle),
                 recordingActive = AudioEngineBridge.nativeIsRecordingActive(engineHandle),
                 playbackActive = AudioEngineBridge.nativeIsPlaybackActive(engineHandle),
                 transportActive = AudioEngineBridge.nativeIsTransportActive(engineHandle),

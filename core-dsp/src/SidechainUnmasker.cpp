@@ -276,18 +276,9 @@ float SidechainUnmasker::sidechainReductionDb(const SidechainBandConfig &cfg,
     if (levelDb <= cfg.thresholdDb) {
         return 0.0f;
     }
-    float reductionDb = -(levelDb - cfg.thresholdDb) * (1.0f - 1.0f / cfg.ratio);
-    reductionDb *= cfg.reductionScale;
-    if (reductionDb < cfg.maxReductionDb) {
-        reductionDb = cfg.maxReductionDb;
-    }
-    if (reductionDb > 0.0f) {
-        reductionDb = 0.0f;
-    }
-    if (!std::isfinite(reductionDb)) {
-        reductionDb = 0.0f;
-    }
-    return reductionDb;
+    const float rawDb = -(levelDb - cfg.thresholdDb) * (1.0f - 1.0f / cfg.ratio);
+    const float nominalDb = std::clamp(rawDb, cfg.maxReductionDb, 0.0f);
+    return std::clamp(nominalDb * cfg.reductionScale, cfg.maxReductionDb, 0.0f);
 }
 
 void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float *synthStereoInOut,

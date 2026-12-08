@@ -259,6 +259,9 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
         float gainDb = 0.0f;
         if (overDb > 0.0f) {
             gainDb = overDb * (1.0f / cfg.ratio - 1.0f);
+            if (cfg.depthDb < 0.0f) {
+                gainDb = std::max(gainDb, cfg.depthDb);
+            }
             gainDb *= cfg.reductionScale;
             if (cfg.depthDb < 0.0f) {
                 gainDb = std::max(gainDb, cfg.depthDb);

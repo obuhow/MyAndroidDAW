@@ -215,6 +215,83 @@ TEST(SignalPathTest, StyleIntensityScalesActualDynamicReductionBeforeLimit) {
     EXPECT_GE(doubled.second, -6.0f);
 }
 
+TEST(SignalPathTest, StyleIntensityScalesBoundedNominalGain) {
+    constexpr std::size_t frames = 256;
+    constexpr float threshold = -25.0f;
+    constexpr float limit = -6.0f;
+    std::array<float, frames * 2> vocal{}, keys{}, wet{}, dry{}, referencePcm{};
+    std::array<dsp::SignalPathTrack, 2> tracks{};
+    auto &[voice, synth] = tracks;
+    voice.data = vocal.data();
+    voice.numFrames = frames;
+    voice.trackIndex = 0;
+    voice.trackId = 1;
+    voice.role = dsp::TrackRole::Vocal;
+    voice.mix.pan = -1.0f;
+    voice.dynamicEqBandCount = 1;
+    voice.dynamicEqBands[0] = {1500, 2, threshold, 2, 1, 1000, limit};
+    synth.data = keys.data();
+    synth.numFrames = frames;
+    synth.role = dsp::TrackRole::Keys;
+    synth.trackIndex = 1;
+    synth.mix.pan = 1.0f;
+    synth.unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    synth.unmaskBandCount = 1;
+    synth.unmaskBands[0] = {1500, 2, threshold, 2, 1, 1000, limit};
+
+    const auto detectors = [](const dsp::SignalPath &path) {
+        return std::array{path.trackReductionFrame(0, 1).dynamicDetector[0],
+                          path.keysReductionFrame().unmaskDetector[0]};
+    };
+    for (const float amplitude : {0.01f, 0.092f, 0.8f}) {
+        SCOPED_TRACE(amplitude);
+        for (std::size_t i = 0; i < frames; ++i) {
+            const auto sine = std::sin(2 * std::numbers::pi * (i % 32) / 32);
+            vocal[2 * i] = vocal[2 * i + 1] = static_cast<float>(amplitude * sine);
+            keys[2 * i] = keys[2 * i + 1] = static_cast<float>(0.2 * sine);
+        }
+
+        dsp::SignalPath path, reference, dryPath;
+        path.prepare(48000);
+        reference.prepare(48000);
+        dryPath.prepare(48000);
+        dryPath.process(tracks, dry.data(), frames, 1, {}, {}, 0);
+        for (const float intensity : {1.0f, 0.5f, 1.5f, 2.0f, 0.0f, 1.0f}) {
+            SCOPED_TRACE(intensity);
+            for (int b = 0; b < 90; ++b) {
+                path.process(tracks, wet.data(), frames, 1, {}, {}, intensity);
+                reference.process(tracks, referencePcm.data(), frames, 1, {}, {}, 1);
+                EXPECT_EQ(detectors(path), detectors(reference)) << "block " << b;
+            }
+            ASSERT_EQ(path.styleAmount(), intensity);
+            const auto level = detectors(path);
+            const std::array applied{path.lastDynamicBandReductionDb(0),
+                                     path.lastUnmaskBandReductionDb(0)};
+            if (intensity == 0) {
+                EXPECT_EQ(std::memcmp(wet.data(), dry.data(), sizeof wet), 0);
+            }
+
+            for (std::size_t channel = 0; channel < 2; ++channel) {
+                SCOPED_TRACE(channel);
+                ASSERT_TRUE(std::isfinite(level[channel]));
+                const float raw = -0.5f * std::max(level[channel] - threshold, 0.0f);
+                const float nominal = std::max(raw, limit);
+                EXPECT_NEAR(applied[channel], std::max(nominal * intensity, limit), 0.001f);
+                EXPECT_GE(applied[channel], limit);
+                EXPECT_LE(applied[channel], 0);
+                double inputEnergy = 0;
+                double outputEnergy = 0;
+                for (std::size_t i = channel; i < wet.size(); i += 2) {
+                    ASSERT_TRUE(std::isfinite(wet[i]));
+                    inputEnergy += dry[i] * dry[i];
+                    outputEnergy += wet[i] * wet[i];
+                }
+                EXPECT_NEAR(10 * std::log10(outputEnergy / inputEnergy), applied[channel], 0.1);
+            }
+        }
+    }
+}
+
 // Spec 014: the A/B bypass silences the whole style chain (Dynamic EQ, unmasking,
 // SmartReverb) in one tap. It is a listening aid only: the saved intensity is not
 // touched by the core, the bypass just targets a style amount of 0.
@@ -1903,6 +1980,38 @@ TEST(SignalPathTest, ZeroStyleIntensityMatchesDryAndFloat32Export) {
                                                                : "sidechain_parity",
                        std::to_string(error));
         EXPECT_LE(error, 2e-6f);
+        if (mode == dsp::UnmaskingMode::SidechainDynamic) {
+            for (const float intensity : {0.5f, 1.0f, 1.5f, 2.0f}) {
+                SCOPED_TRACE(intensity);
+                dsp::SignalPath constantLive;
+                constantLive.prepare(48000);
+                std::vector<float> reference;
+                for (const auto *input : {&tone, &silence}) {
+                    for (auto &track : tracks) {
+                        track.data = input->data();
+                    }
+                    constantLive.process(tracks, wet.data(), frames, 1, {}, {}, intensity);
+                    reference.insert(reference.end(), wet.begin(), wet.end());
+                }
+                const auto constantExport =
+                    dsp::exportMixToWav(clips, destination.string(), dsp::WavFormat::Float32, 1,
+                                        frames, {}, {}, {}, {}, intensity);
+                ASSERT_TRUE(constantExport.ok) << constantExport.error;
+                ASSERT_EQ(constantExport.framesWritten * 2, reference.size());
+                dsp::WavReader constantReader;
+                ASSERT_TRUE(constantReader.open(destination));
+                ASSERT_EQ(constantReader.readFrames(exported.data(), constantExport.framesWritten),
+                          constantExport.framesWritten);
+                float maxError = 0;
+                for (std::size_t i = 0; i < reference.size(); ++i) {
+                    ASSERT_TRUE(std::isfinite(reference[i]));
+                    ASSERT_TRUE(std::isfinite(exported[i]));
+                    maxError = std::max(maxError, std::abs(exported[i] - reference[i]));
+                }
+                RecordProperty("sidechain_parity_" + std::to_string(intensity), maxError);
+                EXPECT_LE(maxError, 2e-6f);
+            }
+        }
     }
 }
 

@@ -438,9 +438,9 @@ TEST(SidechainUnmaskerTest, SidechainInitializesDefaultBand) {
         RecordProperty(scale == 0.5f ? "half_scale" : "full_scale", metrics);
         EXPECT_GT(detector, bands[0].thresholdDb + 8.0f);
         const auto expectedGain = [&](float level, float reductionScale) {
-            return std::max(bands[0].maxReductionDb, (level - bands[0].thresholdDb) *
-                                                         (1.0f / bands[0].ratio - 1.0f) *
-                                                         reductionScale);
+            const float raw = (level - bands[0].thresholdDb) * (1.0f / bands[0].ratio - 1.0f);
+            const float nominal = std::clamp(raw, bands[0].maxReductionDb, 0.0f);
+            return std::max(bands[0].maxReductionDb, nominal * reductionScale);
         };
         EXPECT_NEAR(gain, expectedGain(detector, scale), 0.05f);
         EXPECT_NEAR(pcmGain, gain, 0.15);

@@ -42,6 +42,15 @@ Live (`AudioEngine`) и Export (`dsp::exportMixToWav`) используют об
 `dsp::SignalPath` из `core-dsp`: сборка шин, unmasking, reverb-шина,
 суммирование и лимитер имеют общий порядок обработки.
 
+Для ослабления DynamicBiquadEQ и SidechainDynamic intensity (`0..2`)
+масштабирует ограниченный номинальный gain в дБ:
+`nominalDb = clamp(rawDb, -depthLimitDb, 0)`,
+`appliedDb = clamp(nominalDb * intensity, -depthLimitDb, 0)`,
+где `depthLimitDb > 0`. При 100% действует номинальный gain пресета, при
+50% от предельных −6 дБ применяется −3 дБ, при 200% защитный предел
+сохраняется. SidechainDynamic применяет результат при обновлении
+коэффициентов с действующим 16-кадровым cadence и публикует текущий gain фильтра.
+
 Состояние DSP принадлежит стабильному слоту дорожки (`trackIndex`) и имеет
 отдельную идентичность владельца (`trackId`/generation). Повторное использование
 слота меняет владельца и сбрасывает только его DSP-состояние; временное отсутствие

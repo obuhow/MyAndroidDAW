@@ -185,9 +185,9 @@ TEST(DynamicBiquadEQTest, DynamicEqInitializesDefaultBand) {
         SCOPED_TRACE(metrics);
         RecordProperty(scale == 0.5f ? "half_scale" : "full_scale", metrics);
         EXPECT_GT(detector, band.thresholdDb + 10.0f);
-        const float expectedGain = std::max(band.depthDb, (detector - band.thresholdDb) *
-                                                              (1.0f / band.ratio - 1.0f) * scale);
-        EXPECT_NEAR(gain, expectedGain, 0.01f);
+        const float raw = (detector - band.thresholdDb) * (1.0f / band.ratio - 1.0f);
+        const float nominal = std::clamp(raw, band.depthDb, 0.0f);
+        EXPECT_NEAR(gain, std::max(nominal * scale, band.depthDb), 0.01f);
         EXPECT_NEAR(pcmGain, gain, 0.15);
 
         band.depthDb = -1.0f;
@@ -196,7 +196,7 @@ TEST(DynamicBiquadEQTest, DynamicEqInitializesDefaultBand) {
         EXPECT_EQ(eq.lastBandReductionDb(0), gain);
         output = input;
         eq.processMonoInPlace(output.data(), frames);
-        EXPECT_NEAR(eq.lastBandReductionDb(0), -1.0f, 0.01f);
+        EXPECT_NEAR(eq.lastBandReductionDb(0), band.depthDb * scale, 0.01f);
     }
 }
 

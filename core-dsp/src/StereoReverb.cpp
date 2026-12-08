@@ -1,8 +1,10 @@
 #include "dsp/StereoReverb.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace dsp {
 
@@ -42,6 +44,10 @@ inline float flushDenormal(float value) noexcept {
     return (value > -kDenormalThreshold && value < kDenormalThreshold) ? kMuted : value;
 }
 
+bool sameBits(float a, float b) noexcept {
+    return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+}
+
 } // namespace
 
 void StereoReverb::prepare(double sampleRate) {
@@ -68,6 +74,7 @@ void StereoReverb::prepare(double sampleRate) {
     }
 
     prepared_ = true;
+    coefficientsValid_ = false;
     setParams(params_);
 }
 
@@ -93,33 +100,33 @@ void StereoReverb::reset() noexcept {
 }
 
 void StereoReverb::setParams(const ReverbParams &params) noexcept {
-    params_.enabled = params.enabled;
-
     const float roomSize = clampUnit(params.roomSize);
     const float damping = clampUnit(params.damping);
     const float width = clampUnit(params.width);
     const float returnGain =
         std::isfinite(params.returnGain) ? std::clamp(params.returnGain, 0.0f, 1.5f) : 0.50f;
 
-    params_.roomSize = roomSize;
-    params_.damping = damping;
-    params_.width = width;
-    params_.returnGain = returnGain;
-
-    combFeedback_ = std::min(roomSize * kScaleRoom + kOffsetRoom, kFeedbackCap);
-    damp1_ = damping * kScaleDamp;
-    const float wet = returnGain;
-    // Width cross-blend: width = 0 collapses to mono, width = 1 keeps the full
-    // stereo image (the classic Freeverb wet1/wet2 split).
-    wet1_ = wet * (width / 2.0f + 0.5f);
-    wet2_ = wet * (1.0f - width) / 2.0f;
-    inputScale_ = kFixedGain;
+    if (!coefficientsValid_ || roomSize != params_.roomSize) {
+        combFeedback_ = std::min(roomSize * kScaleRoom + kOffsetRoom, kFeedbackCap);
+    }
+    // Preserve the sign of zero in products involving damping and return gain.
+    if (!coefficientsValid_ || !sameBits(damping, params_.damping)) {
+        damp1_ = damping * kScaleDamp;
+    }
+    if (!coefficientsValid_ || width != params_.width ||
+        !sameBits(returnGain, params_.returnGain)) {
+        // Width cross-blend: width = 0 collapses to mono; width = 1 keeps full stereo.
+        wet1_ = returnGain * (width / 2.0f + 0.5f);
+        wet2_ = returnGain * (1.0f - width) / 2.0f;
+    }
+    params_ = {params.enabled, roomSize, damping, width, returnGain};
+    coefficientsValid_ = true;
 }
 
 void StereoReverb::processChannel(float input, float &outputL, float &outputR) noexcept {
     float outL = kMuted;
     float outR = kMuted;
-    const float in = input * inputScale_;
+    const float in = input * kFixedGain;
 
     for (std::size_t i = 0; i < kCombsPerChannel; ++i) {
         Comb &combL = combsL_[i];

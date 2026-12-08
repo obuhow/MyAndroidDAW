@@ -75,7 +75,7 @@ class StereoReverb final {
     float damp1_ = 0.0f;
     float wet1_ = 0.5f;
     float wet2_ = 0.5f;
-    float inputScale_ = 0.015f;
+    bool coefficientsValid_ = false;
     bool prepared_ = false;
 };
 

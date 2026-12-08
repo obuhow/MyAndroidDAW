@@ -20,6 +20,11 @@ inline float clampf(float v, float lo, float hi) noexcept {
     }
     return std::clamp(v, lo, hi);
 }
+
+float duckCoefficient(float timeMs, double sampleRate) noexcept {
+    const float coeff = 1.0f - std::exp(-1.0f / (timeMs * 0.001f * static_cast<float>(sampleRate)));
+    return std::isfinite(coeff) ? std::clamp(coeff, 0.0f, 1.0f) : 0.0f;
+}
 } // namespace
 
 void SmartReverb::clampParams() noexcept {
@@ -45,27 +50,11 @@ void SmartReverb::prepare(double sampleRate) {
     preDelayR_.assign(maxSamples, 0.0f);
     preDelaySize_ = maxSamples;
     preDelayWrite_ = 0;
-    preDelaySamples_ = 0;
 
     reverb_.prepare(sampleRate);
 
-    wetHpf_.configure(BiquadType::HighPass, sampleRate, params_.wetHpfFreqHz, 0.7071, 0.0);
-    wetLpf_.configure(BiquadType::LowPass, sampleRate, params_.wetLpfFreqHz, 0.7071, 0.0);
-
-    const float attackMs = params_.duckAttackMs;
-    const float releaseMs = params_.duckReleaseMs;
-    duckAttackCoeff_ =
-        1.0f - std::exp(-1.0f / (attackMs * 0.001f * static_cast<float>(sampleRate)));
-    duckReleaseCoeff_ =
-        1.0f - std::exp(-1.0f / (releaseMs * 0.001f * static_cast<float>(sampleRate)));
-    if (!std::isfinite(duckAttackCoeff_)) {
-        duckAttackCoeff_ = 0.0f;
-    }
-    if (!std::isfinite(duckReleaseCoeff_)) {
-        duckReleaseCoeff_ = 0.0f;
-    }
-    duckAttackCoeff_ = std::clamp(duckAttackCoeff_, 0.0f, 1.0f);
-    duckReleaseCoeff_ = std::clamp(duckReleaseCoeff_, 0.0f, 1.0f);
+    prepared_ = false;
+    updateCoefficients(params_);
 
     duckEnvelope_ = 0.0f;
     lastDuckReductionDb_ = 0.0f;
@@ -76,7 +65,6 @@ void SmartReverb::reset() noexcept {
     std::fill(preDelayL_.begin(), preDelayL_.end(), 0.0f);
     std::fill(preDelayR_.begin(), preDelayR_.end(), 0.0f);
     preDelayWrite_ = 0;
-    preDelaySamples_ = 0;
     reverb_.reset();
     wetHpf_.reset();
     wetLpf_.reset();
@@ -85,27 +73,36 @@ void SmartReverb::reset() noexcept {
 }
 
 void SmartReverb::setParams(const SmartReverbParams &params) noexcept {
+    const SmartReverbParams previous = params_;
     params_ = params;
     clampParams();
 
     reverb_.setParams(params_.reverb);
 
-    const double sr = sampleRate_;
-    wetHpf_.configure(BiquadType::HighPass, sr, params_.wetHpfFreqHz, 0.7071, 0.0);
-    wetLpf_.configure(BiquadType::LowPass, sr, params_.wetLpfFreqHz, 0.7071, 0.0);
+    if (prepared_) {
+        updateCoefficients(previous);
+    }
+}
 
-    const float attackMs = params_.duckAttackMs;
-    const float releaseMs = params_.duckReleaseMs;
-    duckAttackCoeff_ = 1.0f - std::exp(-1.0f / (attackMs * 0.001f * static_cast<float>(sr)));
-    duckReleaseCoeff_ = 1.0f - std::exp(-1.0f / (releaseMs * 0.001f * static_cast<float>(sr)));
-    if (!std::isfinite(duckAttackCoeff_)) {
-        duckAttackCoeff_ = 0.0f;
+void SmartReverb::updateCoefficients(const SmartReverbParams &previous) noexcept {
+    const double nyquistLimit = 0.45 * sampleRate_;
+    if (!prepared_ || std::min<double>(params_.wetHpfFreqHz, nyquistLimit) !=
+                          std::min<double>(previous.wetHpfFreqHz, nyquistLimit)) {
+        wetHpf_.configure(BiquadType::HighPass, sampleRate_, params_.wetHpfFreqHz, 0.7071, 0.0);
     }
-    if (!std::isfinite(duckReleaseCoeff_)) {
-        duckReleaseCoeff_ = 0.0f;
+    if (!prepared_ || std::min<double>(params_.wetLpfFreqHz, nyquistLimit) !=
+                          std::min<double>(previous.wetLpfFreqHz, nyquistLimit)) {
+        wetLpf_.configure(BiquadType::LowPass, sampleRate_, params_.wetLpfFreqHz, 0.7071, 0.0);
     }
-    duckAttackCoeff_ = std::clamp(duckAttackCoeff_, 0.0f, 1.0f);
-    duckReleaseCoeff_ = std::clamp(duckReleaseCoeff_, 0.0f, 1.0f);
+    if (!prepared_ || params_.duckAttackMs != previous.duckAttackMs) {
+        duckAttackCoeff_ = duckCoefficient(params_.duckAttackMs, sampleRate_);
+    }
+    if (!prepared_ || params_.duckReleaseMs != previous.duckReleaseMs) {
+        duckReleaseCoeff_ = duckCoefficient(params_.duckReleaseMs, sampleRate_);
+    }
+    if (!prepared_ || params_.preDelayMs != previous.preDelayMs) {
+        preDelaySamples_ = static_cast<std::size_t>(params_.preDelayMs * sampleRate_ / 1000.0);
+    }
 }
 
 float SmartReverb::envelopeStep(float env, float level, float attackCoeff,
@@ -141,8 +138,7 @@ void SmartReverb::processWetStereoInPlace(const float *dryKeyStereo, float *wetS
         return;
     }
 
-    const std::size_t delaySamples =
-        static_cast<std::size_t>(params_.preDelayMs * sampleRate_ / 1000.0);
+    const std::size_t delaySamples = preDelaySamples_;
 
     // Pre-delay ring buffer processing
     if (delaySamples == 0 || preDelaySize_ == 0) {
@@ -168,9 +164,6 @@ void SmartReverb::processWetStereoInPlace(const float *dryKeyStereo, float *wetS
 
     // Core reverb
     if (params_.reverb.enabled) {
-        ReverbParams rp = params_.reverb;
-        rp.enabled = true;
-        reverb_.setParams(rp);
         reverb_.processWetStereoInPlace(wetStereoInOut, numFrames);
     }
 

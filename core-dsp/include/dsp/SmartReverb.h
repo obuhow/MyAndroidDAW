@@ -49,6 +49,7 @@ class SmartReverb {
 
   private:
     void clampParams() noexcept;
+    void updateCoefficients(const SmartReverbParams &previous) noexcept;
     float envelopeStep(float env, float level, float attackCoeff,
                        float releaseCoeff) const noexcept;
 

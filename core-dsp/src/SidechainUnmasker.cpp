@@ -64,7 +64,16 @@ void SidechainUnmasker::prepare(double sampleRate) noexcept {
     if (!std::isfinite(sampleRate) || sampleRate <= 0.0) {
         sampleRate = 48000.0;
     }
-    sampleRate_ = sampleRate;
+    if (sampleRate_ != sampleRate) {
+        sampleRate_ = sampleRate;
+        // Band updates can skip unchanged presets, so rebuild cached coefficients here.
+        for (std::size_t i = 0; i < staticCount_; ++i) {
+            configureStaticBand(i);
+        }
+        for (std::size_t i = 0; i < sideCount_; ++i) {
+            configureSidechainBand(i);
+        }
+    }
     reset();
 }
 

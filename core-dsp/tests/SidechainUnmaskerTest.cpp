@@ -25,6 +25,112 @@ float maxPcmError(const float *a, const float *b, std::size_t samples) {
 
 } // namespace
 
+TEST(SidechainUnmaskerTest, StaticCarveReconfiguresAfterSampleRateChange) {
+    constexpr std::size_t frames = 4096;
+    const StaticCarveBand band{2000, -9, 2, true};
+    double oldRate = 48000;
+    for (const double rate : {96000.0, 44100.0}) {
+        SidechainUnmasker reused;
+        reused.prepare(oldRate);
+        reused.setMode(UnmaskingMode::StaticCarve);
+        reused.updateStaticBands(&band, 1);
+        std::array<float, frames> warm{};
+        for (std::size_t i = 0; i < frames; ++i) {
+            warm[i] = static_cast<float>(
+                0.5 * std::sin(2 * std::numbers::pi * band.frequencyHz * i / oldRate));
+        }
+        reused.processMonoInPlace(nullptr, warm.data(), warm.size());
+        reused.prepare(rate);
+        reused.updateStaticBands(&band, 1);
+
+        SidechainUnmasker fresh;
+        fresh.prepare(rate);
+        fresh.setMode(UnmaskingMode::StaticCarve);
+        fresh.updateStaticBands(&band, 1);
+        for (const int frequency : {1400, 1700, 2000, 2400, 2900}) {
+            SCOPED_TRACE(::testing::Message() << oldRate << " -> " << rate << ", " << frequency);
+            std::array<float, frames> input{};
+            for (std::size_t i = 0; i < frames; ++i) {
+                input[i] =
+                    static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * frequency * i / rate));
+            }
+            auto actual = input;
+            auto expected = input;
+            reused.processMonoInPlace(nullptr, actual.data(), frames);
+            fresh.processMonoInPlace(nullptr, expected.data(), frames);
+            const auto power = [](const auto &samples) {
+                const auto start = samples.begin() + frames / 2;
+                return std::inner_product(start, samples.end(), start, 0.0);
+            };
+            const double actualDb = 10 * std::log10(power(actual) / power(input));
+            const double expectedDb = 10 * std::log10(power(expected) / power(input));
+            const float pcmError = maxPcmError(actual.data(), expected.data(), frames);
+            std::cout << oldRate << " -> " << rate << ", " << frequency << " Hz: response "
+                      << actualDb << " vs " << expectedDb << " dB, maxAbsError PCM " << pcmError
+                      << '\n';
+            EXPECT_LE(pcmError, 2e-6f);
+            EXPECT_NEAR(actualDb, expectedDb, 1e-4);
+        }
+        oldRate = rate;
+    }
+}
+
+TEST(SidechainUnmaskerTest, SidechainDetectorTimeConstantsFollowNewSampleRate) {
+    constexpr int rate = 96000;
+    constexpr int onsetFrames = rate / 20;
+    constexpr int releaseFrames = rate / 10;
+    const SidechainBandConfig band{2000, 2, -30, 4, 5, 20, -9};
+    SidechainUnmasker reused, fresh;
+    const auto applyPreset = [&](SidechainUnmasker &unmasker) {
+        unmasker.setMode(UnmaskingMode::SidechainDynamic);
+        unmasker.updateSidechainBands(&band, 1);
+    };
+    reused.prepare(48000);
+    applyPreset(reused);
+    reused.prepare(rate);
+    applyPreset(reused);
+    fresh.prepare(rate);
+    applyPreset(fresh);
+
+    std::array<int, 2> attack{}, release{};
+    std::array<float, 2> releaseStart{};
+    float envelopeError = 0;
+    float pcmError = 0;
+    for (int i = 0; i < onsetFrames + releaseFrames; ++i) {
+        const float key = i < onsetFrames ? 0.5f : 0.0f;
+        const float input =
+            static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 2000 * i / rate));
+        std::array<float, 2> pcm{input, input};
+        std::array<float, 2> envelope{};
+        const std::array paths{&reused, &fresh};
+        for (std::size_t j = 0; j < paths.size(); ++j) {
+            paths[j]->processMonoInPlace(&key, &pcm[j], 1);
+            envelope[j] = std::pow(10.0f, paths[j]->lastBandDetectorDb(0) / 20.0f);
+            if (i < onsetFrames && attack[j] == 0 && envelope[j] >= key * (1 - std::exp(-1.0))) {
+                attack[j] = i + 1;
+            }
+            if (i == onsetFrames - 1) {
+                releaseStart[j] = envelope[j];
+            }
+            if (i >= onsetFrames && release[j] == 0 &&
+                envelope[j] <= releaseStart[j] * std::exp(-1.0)) {
+                release[j] = i - onsetFrames + 1;
+            }
+        }
+        envelopeError = std::max(envelopeError, std::abs(envelope[0] - envelope[1]));
+        pcmError = std::max(pcmError, std::abs(pcm[0] - pcm[1]));
+    }
+    const auto milliseconds = [](int frames) { return frames * 1000.0 / rate; };
+    std::cout << "Attack " << milliseconds(attack[0]) << " vs " << milliseconds(attack[1])
+              << " ms, release " << milliseconds(release[0]) << " vs " << milliseconds(release[1])
+              << " ms, max envelope error " << envelopeError << ", maxAbsError PCM " << pcmError
+              << '\n';
+    EXPECT_NEAR(milliseconds(attack[0]), band.attackMs, milliseconds(2));
+    EXPECT_NEAR(milliseconds(release[0]), band.releaseMs, milliseconds(2));
+    EXPECT_LE(envelopeError, 2e-6f);
+    EXPECT_LE(pcmError, 2e-6f);
+}
+
 TEST(SidechainUnmaskerTest, StaticCarvePreservesFilterHistoryOnGainChange) {
     constexpr std::size_t frames = 256;
     SidechainUnmasker unmasker;

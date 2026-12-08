@@ -15,6 +15,54 @@
 #include <utility>
 #include <vector>
 
+TEST(SignalPathTest, SidechainDetectorTimeConstantsFollowNewSampleRate) {
+    constexpr int rate = 96000;
+    constexpr std::size_t frames = 96;
+    std::array<float, frames * 2> vocal{}, keys{}, actual{}, expected{};
+    std::array<dsp::SignalPathTrack, 2> tracks{};
+    tracks[0].data = vocal.data();
+    tracks[0].numFrames = frames;
+    tracks[0].role = dsp::TrackRole::Vocal;
+    tracks[1].data = keys.data();
+    tracks[1].numFrames = frames;
+    tracks[1].role = dsp::TrackRole::Keys;
+    tracks[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    tracks[1].unmaskBandCount = 1;
+    tracks[1].unmaskBands[0] = {2000, 2, -30, 4, 5, 20, -9};
+
+    dsp::SignalPath reused, fresh;
+    reused.prepare(48000);
+    vocal.fill(0.25f);
+    keys.fill(0.125f);
+    reused.process(tracks, actual.data(), frames, 1.0f, {}, {}, 1.0f);
+    reused.prepare(rate);
+    fresh.prepare(rate);
+
+    float pcmError = 0;
+    float detectorErrorDb = 0;
+    for (std::size_t block = 0; block < 150; ++block) {
+        vocal.fill(block < 50 ? 0.25f : 0.0f);
+        for (std::size_t i = 0; i < frames; ++i) {
+            const auto phase = 2 * std::numbers::pi * 2000 * (block * frames + i) / rate;
+            keys[2 * i] = keys[2 * i + 1] = static_cast<float>(0.125 * std::sin(phase));
+        }
+        reused.process(tracks, actual.data(), frames, 1.0f, {}, {}, 1.0f);
+        fresh.process(tracks, expected.data(), frames, 1.0f, {}, {}, 1.0f);
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            pcmError = std::max(pcmError, std::abs(actual[i] - expected[i]));
+        }
+        const float actualDb = reused.keysReductionFrame().unmaskDetector[0];
+        const float expectedDb = fresh.keysReductionFrame().unmaskDetector[0];
+        ASSERT_TRUE(std::isfinite(actualDb));
+        ASSERT_TRUE(std::isfinite(expectedDb));
+        detectorErrorDb = std::max(detectorErrorDb, std::abs(actualDb - expectedDb));
+    }
+    RecordProperty("max_abs_pcm_error", std::to_string(pcmError));
+    RecordProperty("max_detector_error_db", std::to_string(detectorErrorDb));
+    EXPECT_LE(pcmError, 2e-6f);
+    EXPECT_LE(detectorErrorDb, 1e-5f);
+}
+
 TEST(SignalPathTest, MixesTwoTracks) {
     dsp::SignalPath sp;
     sp.prepare(48000.0);

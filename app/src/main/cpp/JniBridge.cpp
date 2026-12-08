@@ -1,6 +1,7 @@
 #include "AudioEngine.h"
 
 #include "dsp/FftAnalyzer.h"
+#include "dsp/HandleRegistry.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/PitchTracker.h"
 #include "dsp/StylePresetTransaction.h"
@@ -17,6 +18,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -26,8 +28,13 @@ static_assert(static_cast<int>(dsp::InputSource::MonoIn1) == 0);
 static_assert(static_cast<int>(dsp::InputSource::MonoIn2) == 1);
 static_assert(static_cast<int>(dsp::InputSource::StereoIn12) == 2);
 
-daw::AudioEngine *fromHandle(jlong handle) noexcept {
-    return reinterpret_cast<daw::AudioEngine *>(static_cast<std::uintptr_t>(handle));
+dsp::HandleRegistry<daw::AudioEngine> &engineRegistry() {
+    static dsp::HandleRegistry<daw::AudioEngine> registry;
+    return registry;
+}
+
+std::shared_ptr<daw::AudioEngine> fromHandle(jlong handle) noexcept {
+    return engineRegistry().acquire(static_cast<std::uint64_t>(handle));
 }
 
 std::string copyString(JNIEnv *env, jstring value) {
@@ -105,7 +112,7 @@ std::string voiceAnalysisJson(const dsp::VoiceAnalysis &analysis, std::int32_t s
 // --- Spec 013: reference tone + clip pitch analysis ----------------------------
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativePlayReferenceTone(
     JNIEnv *, jobject, jlong handle, jfloat freqHz, jint durationMs) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->playReferenceTone(freqHz, durationMs);
     }
 }
@@ -248,7 +255,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCr
                                                                                      jobject) {
     try {
         auto engine = std::make_unique<daw::AudioEngine>();
-        return static_cast<jlong>(reinterpret_cast<std::uintptr_t>(engine.release()));
+        return static_cast<jlong>(
+            engineRegistry().insert(std::shared_ptr<daw::AudioEngine>(std::move(engine))));
     } catch (...) {
         return 0;
     }
@@ -257,13 +265,13 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCr
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeDestroy(JNIEnv *,
                                                                                      jobject,
                                                                                      jlong handle) {
-    delete fromHandle(handle);
+    engineRegistry().erase(static_cast<std::uint64_t>(handle));
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartRecording(
     JNIEnv *env, jobject, jlong handle, jstring filePath, jint inputSource, jint inputDeviceId,
     jint captureProfile, jboolean allowDuplicatedCapture, jint trackIndex, jlong startFrame) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
     try {
@@ -298,13 +306,13 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeStopRecording(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->stopRecording();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartPlayback(
     JNIEnv *env, jobject, jlong handle, jstring filePath) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
     try {
@@ -320,38 +328,38 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeStopPlayback(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->stopPlayback();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeStartTransport(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->startTransport() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeStopTransport(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->stopTransport();
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeRewindTransport(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->rewindTransport();
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetPlayheadFrames(
     JNIEnv *, jobject, jlong handle, jlong frame) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setPlayheadFrames(static_cast<std::int64_t>(frame));
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeBarBeatTickToFrame(
     JNIEnv *, jobject, jlong handle, jint bar, jint beat, jint tick) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         return static_cast<jlong>(engine->barBeatTickToFrame(
             static_cast<int>(bar), static_cast<int>(beat), static_cast<int>(tick)));
     }
@@ -360,13 +368,13 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeBa
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMetronomeEnabled(
     JNIEnv *, jobject, jlong handle, jboolean enabled) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setMetronomeEnabled(enabled == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsMetronomeEnabled(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->isMetronomeEnabled() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
@@ -375,53 +383,53 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
                                                                                     jobject,
                                                                                     jlong handle,
                                                                                     jdouble bpm) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setBpm(static_cast<double>(bpm));
 }
 
 extern "C" JNIEXPORT jdouble JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetBpm(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->bpm();
     return 120.0;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTimeSignature(
     JNIEnv *, jobject, jlong handle, jint numerator, jint denominator) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setTimeSignature(static_cast<int>(numerator), static_cast<int>(denominator));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMetronomeGain(
     JNIEnv *, jobject, jlong handle, jfloat gain) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setMetronomeGain(static_cast<float>(gain));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterGainDb(
     JNIEnv *, jobject, jlong handle, jfloat gainDb) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setMasterGainDb(static_cast<float>(gainDb));
 }
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetPlayheadFrames(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return static_cast<jlong>(engine->playheadFrames());
     return 0;
 }
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetRecordedFrames(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return static_cast<jlong>(engine->recordedFrames());
     return 0;
 }
 
 extern "C" JNIEXPORT jintArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetBarBeatTick(JNIEnv *env, jobject, jlong handle) {
-    const auto position = fromHandle(handle) != nullptr ? fromHandle(handle)->barBeatTick()
-                                                        : std::array<std::int32_t, 3>{1, 1, 0};
+    const auto engine = fromHandle(handle);
+    const auto position = engine ? engine->barBeatTick() : std::array<std::int32_t, 3>{1, 1, 0};
     jintArray result = env->NewIntArray(3);
     if (result == nullptr)
         return nullptr;
@@ -431,8 +439,8 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetBarBeatTick(JNIEnv *env, jobject, 
 
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetMasterPeaks(JNIEnv *env, jobject, jlong handle) {
-    const auto peaks = fromHandle(handle) != nullptr ? fromHandle(handle)->masterPeaks()
-                                                     : std::array<float, 2>{0.0F, 0.0F};
+    const auto engine = fromHandle(handle);
+    const auto peaks = engine ? engine->masterPeaks() : std::array<float, 2>{0.0F, 0.0F};
     jfloatArray result = env->NewFloatArray(2);
     if (result == nullptr)
         return nullptr;
@@ -442,42 +450,42 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetMasterPeaks(JNIEnv *env, jobject, 
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsTransportActive(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->isTransportActive() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeHasOutputStreamError(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->hasOutputStreamError() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetRawInputPeakLeft(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->rawInputPeakLeft();
     return 0.0F;
 }
 
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetRawInputPeakRight(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->rawInputPeakRight();
     return 0.0F;
 }
 
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetRoutedPeak(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->routedPeak();
     return 0.0F;
 }
 
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetChannelDifference(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->channelDifference();
     return 0.0F;
 }
@@ -490,7 +498,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetDetectorSelfTest(JNIEnv *, jobject
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsChannelDuplicationDetected(JNIEnv *, jobject,
                                                                         jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->channelDuplicationDetected() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
@@ -498,7 +506,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeIsChannelDuplicationDetected(JNIEnv *
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetInputStreamDiagnostics(JNIEnv *env, jobject,
                                                                      jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         const std::string diagnostics = engine->inputStreamDiagnostics();
         return env->NewStringUTF(diagnostics.c_str());
     }
@@ -507,7 +515,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetInputStreamDiagnostics(JNIEnv *env
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetRecordingError(JNIEnv *env, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         const std::string error = engine->recordingError();
         return env->NewStringUTF(error.c_str());
     }
@@ -516,14 +524,14 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetRecordingError(JNIEnv *env, jobjec
 
 extern "C" JNIEXPORT jdouble JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetEstimatedLatencyMs(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->estimatedLatencyMs();
     return 0.0;
 }
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetCaptureOverrunCount(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return static_cast<jlong>(engine->captureOverrunCount());
     return 0;
 }
@@ -531,21 +539,21 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetCaptureOverrunCount(JNIEnv *, jobj
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetPlaybackUnderrunCount(JNIEnv *, jobject,
                                                                     jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return static_cast<jlong>(engine->playbackUnderrunCount());
     return 0;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsRecordingActive(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->isRecordingActive() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsPlaybackActive(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->isPlaybackActive() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
@@ -553,19 +561,19 @@ Java_com_daw_audio_AudioEngineBridge_nativeIsPlaybackActive(JNIEnv *, jobject, j
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeSetManualLatencyOffsetMs(JNIEnv *, jobject, jlong handle,
                                                                     jfloat offsetMs) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setManualLatencyOffsetMs(offsetMs);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetAutoLatencyEnabled(
     JNIEnv *, jobject, jlong handle, jboolean enabled) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setAutoLatencyEnabled(enabled == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsAutoLatencyEnabled(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->isAutoLatencyEnabled() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
@@ -573,14 +581,14 @@ Java_com_daw_audio_AudioEngineBridge_nativeIsAutoLatencyEnabled(JNIEnv *, jobjec
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetAutoLatencyOffsetFrames(JNIEnv *, jobject,
                                                                       jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return static_cast<jlong>(engine->autoLatencyOffsetFrames());
     return 0;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsAutoLatencyAvailable(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->autoLatencyAvailable() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
@@ -588,14 +596,14 @@ Java_com_daw_audio_AudioEngineBridge_nativeIsAutoLatencyAvailable(JNIEnv *, jobj
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetTotalLatencyOffsetFrames(JNIEnv *, jobject,
                                                                        jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return static_cast<jlong>(engine->totalLatencyOffsetFrames());
     return 0;
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeComputeClipStartFrame(
     JNIEnv *, jobject, jlong handle, jlong engineFrameAtRecordStart) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return static_cast<jlong>(
             engine->computeClipStartFrame(static_cast<std::int64_t>(engineFrameAtRecordStart)));
     return engineFrameAtRecordStart;
@@ -605,13 +613,13 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCo
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeClearTrackClips(
     JNIEnv *, jobject, jlong handle, jint trackIndex) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->clearTrackClips(static_cast<std::int32_t>(trackIndex));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRetireTrack(
     JNIEnv *, jobject, jlong handle, jint trackIndex) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->retireTrack(static_cast<std::int32_t>(trackIndex));
     }
 }
@@ -619,7 +627,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRet
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeAddTrackClip(
     JNIEnv *env, jobject, jlong handle, jint trackIndex, jlong clipId, jstring filePath,
     jlong startFrame, jlong trimStartFrames, jlong lengthFrames) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
     try {
@@ -641,7 +649,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeUpdateTrackClip(
     JNIEnv *, jobject, jlong handle, jint trackIndex, jlong clipId, jlong startFrame,
     jlong trimStartFrames, jlong lengthFrames) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
     return engine->updateTrackClip(
@@ -654,7 +662,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRemoveTrackClip(
     JNIEnv *, jobject, jlong handle, jint trackIndex, jlong clipId) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     if (engine == nullptr)
         return JNI_FALSE;
     return engine->removeTrackClip(static_cast<std::int32_t>(trackIndex),
@@ -666,7 +674,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackMixParams(
     JNIEnv *, jobject, jlong handle, jint trackIndex, jfloat gain, jfloat pan, jboolean muted,
     jboolean solo) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->setTrackMixParams(static_cast<std::int32_t>(trackIndex), gain, pan,
                                   muted == JNI_TRUE, solo == JNI_TRUE);
     }
@@ -674,7 +682,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterGain(
     JNIEnv *, jobject, jlong handle, jfloat gain) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         engine->setMasterGain(gain);
 }
 
@@ -683,7 +691,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackEqParams(
     JNIEnv *, jobject, jlong handle, jint trackIndex, jboolean enabled, jboolean hpfEnabled,
     jfloat hpfFreqHz, jfloat lowGainDb, jfloat midGainDb, jfloat midFreqHz, jfloat highGainDb) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         dsp::ChannelEqParams params;
         params.enabled = enabled == JNI_TRUE;
         params.hpfEnabled = hpfEnabled == JNI_TRUE;
@@ -698,7 +706,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterLimiterParams(
     JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat ceilingDb, jfloat releaseMs) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         dsp::MasterLimiterParams params;
         params.enabled = enabled == JNI_TRUE;
         params.ceilingDb = ceilingDb;
@@ -710,7 +718,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetMasterGainReductionDb(JNIEnv *, jobject,
                                                                     jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->masterGainReductionDb();
     return 0.0F;
 }
@@ -719,14 +727,14 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetMasterGainReductionDb(JNIEnv *, jo
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackReverbSend(
     JNIEnv *, jobject, jlong handle, jint trackIndex, jfloat send) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->setTrackReverbSend(static_cast<std::int32_t>(trackIndex), send);
     }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackRole(
     JNIEnv *, jobject, jlong handle, jint trackIndex, jint role) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         dsp::TrackRole r = dsp::TrackRole::Other;
         switch (role) {
         case 0:
@@ -759,7 +767,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
     JNIEnv *env, jobject, jlong handle, jfloatArray dynamicArray, jfloatArray unmaskArray,
     jfloatArray reverbArray, jboolean dynamicEnabled, jboolean unmaskEnabled, jint mode,
     jboolean reverbEnabled) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     if (engine == nullptr || dynamicArray == nullptr || unmaskArray == nullptr ||
         reverbArray == nullptr)
         return JNI_FALSE;
@@ -795,21 +803,21 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
 
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetUnmaskReductionDb(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle))
+    if (auto engine = fromHandle(handle))
         return engine->unmaskReductionDb();
     return 0.0F;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleIntensity(
     JNIEnv *, jobject, jlong handle, jfloat intensity) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->setStyleIntensity(intensity);
     }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleBypass(
     JNIEnv *, jobject, jlong handle, jboolean bypass) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->setStyleBypass(bypass == JNI_TRUE);
     }
 }
@@ -817,7 +825,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetStyleDynamicReductions(JNIEnv *env, jobject,
                                                                      jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         auto vals = engine->styleDynamicReductions();
         jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
         if (arr) {
@@ -831,7 +839,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetStyleDynamicReductions(JNIEnv *env
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetStyleUnmaskReductions(JNIEnv *env, jobject,
                                                                     jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         auto vals = engine->styleUnmaskReductions();
         jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
         if (arr) {
@@ -845,7 +853,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetStyleUnmaskReductions(JNIEnv *env,
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetStyleUnmaskChannelReductions(JNIEnv *env, jobject,
                                                                            jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         const auto vals = engine->styleUnmaskChannelReductions();
         jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
         if (arr)
@@ -859,7 +867,7 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetTrackTelemetryGeneration(JNIEnv *, jobject,
                                                                        jlong handle,
                                                                        jint trackIndex) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         if (trackIndex < 0 || trackIndex >= static_cast<jint>(dsp::kMaxTracks))
             return 0;
         return static_cast<jlong>(engine->trackTelemetryGeneration(trackIndex));
@@ -875,7 +883,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetTrackStyleDynamicReductions(JNIEnv
     if (trackIndex < 0 || trackIndex >= static_cast<jint>(dsp::kMaxTracks) || trackId < 0) {
         return nullptr;
     }
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         const auto vals =
             engine->trackDynamicReductions(trackIndex, static_cast<std::uint64_t>(trackId));
         jfloatArray arr = env->NewFloatArray(static_cast<jsize>(vals.size()));
@@ -909,7 +917,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetTrackStyleDynamicTelemetry(JNIEnv 
                                                                          jlong handle,
                                                                          jint trackIndex,
                                                                          jlong trackId) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     dsp::ReductionFrame frame{};
     if (engine && trackId >= 0 &&
         engine->readTrackReductionFrame(trackIndex, static_cast<std::uint64_t>(trackId), frame)) {
@@ -921,7 +929,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetTrackStyleDynamicTelemetry(JNIEnv 
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetKeysStyleUnmaskTelemetry(JNIEnv *env, jobject,
                                                                        jlong handle) {
-    auto *engine = fromHandle(handle);
+    auto engine = fromHandle(handle);
     dsp::ReductionFrame frame{};
     if (engine && engine->readKeysReductionFrame(frame)) {
         return detectorTelemetryArray(env, frame.unmaskDetector, frame.unmask);
@@ -933,7 +941,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRea
     JNIEnv *env, jobject, jlong handle, jfloatArray buffer) {
     if (!buffer)
         return 0;
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         const jsize len = env->GetArrayLength(buffer);
         std::vector<float> tmp(len);
         const std::size_t read =
@@ -946,7 +954,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRea
 
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetAnalysisCounters(JNIEnv *env, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         const auto counters = engine->analysisCounters();
         jlongArray arr = env->NewLongArray(static_cast<jsize>(counters.size()));
         if (arr) {
@@ -959,21 +967,21 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetAnalysisCounters(JNIEnv *env, jobj
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetSpectrumTrackIndex(
     JNIEnv *, jobject, jlong handle, jint trackIndex) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->setSpectrumTrackIndex(static_cast<std::int32_t>(trackIndex));
     }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetAnalysisTrackIndex(
     JNIEnv *, jobject, jlong handle, jint trackIndex) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->setAnalysisTrackIndex(static_cast<std::int32_t>(trackIndex));
     }
 }
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumFrameStamp(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         return static_cast<jlong>(engine->spectrumFrameStamp());
     }
     return 0;
@@ -981,7 +989,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumFrameStamp(JNIEnv *, jobje
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumFrameNumber(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         return static_cast<jlong>(engine->spectrumFrameStamp());
     }
     return 0;
@@ -989,7 +997,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumFrameNumber(JNIEnv *, jobj
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumDropCount(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         return static_cast<jlong>(engine->spectrumDropCount());
     }
     return 0;
@@ -997,7 +1005,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetSpectrumDropCount(JNIEnv *, jobjec
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeResetSpectrumBuffer(JNIEnv *, jobject, jlong handle) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->requestSpectrumReset();
     }
 }
@@ -1024,7 +1032,7 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_na
     dsp::FftAnalyzer analyzer(cfg);
     std::vector<float> spectrum = analyzer.computeLtas(mono.data(), mono.size());
 
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         engine->notifySpectrumComputed();
     }
 
@@ -1038,7 +1046,7 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_na
 extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetMasterReverbParams(
     JNIEnv *, jobject, jlong handle, jboolean enabled, jfloat roomSize, jfloat damping,
     jfloat width, jfloat returnGain) {
-    if (auto *engine = fromHandle(handle)) {
+    if (auto engine = fromHandle(handle)) {
         dsp::ReverbParams params;
         params.enabled = enabled == JNI_TRUE;
         params.roomSize = roomSize;
@@ -1089,7 +1097,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeSampleChannelEqCurve(
 
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_daw_audio_AudioEngineBridge_nativeGetTrackPeaks(
     JNIEnv *env, jobject, jlong handle, jint count) {
-    const auto *engine = fromHandle(handle);
+    const auto engine = fromHandle(handle);
     const auto allPeaks =
         engine != nullptr ? engine->trackPeaks() : std::array<float, dsp::kMaxTracks>{};
     const jint requested = std::clamp<jint>(count, 0, static_cast<jint>(dsp::kMaxTracks));
@@ -1274,7 +1282,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         dsp::SmartReverbParams smartReverbParams{};
         float styleIntensity = 1.0F;
         bool styleBypass = false;
-        if (auto *engine = fromHandle(handle)) {
+        if (auto engine = fromHandle(handle)) {
             engine->applyStyleToMixdown(specs, smartReverbParams);
             styleIntensity = engine->styleIntensity();
             styleBypass = engine->styleBypass();

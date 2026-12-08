@@ -80,6 +80,7 @@ import com.daw.ui.studio.MasterReverbUi
 import com.daw.ui.studio.ProjectSnapshot
 import com.daw.ui.studio.ProjectStore
 import com.daw.ui.studio.ProjectSummary
+import com.daw.ui.studio.EngineState
 import com.daw.ui.studio.StudioSession
 import com.daw.ui.studio.StudioTab
 import com.daw.ui.studio.TrackInput
@@ -126,6 +127,23 @@ fun StudioApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val session = remember { StudioSession(context) }
+    val engineState by session.engineState.collectAsState()
+    DisposableEffect(session) {
+        onDispose { session.release() }
+    }
+    LaunchedEffect(session) { session.initialize() }
+    val startupMessage = when (val state = engineState) {
+        EngineState.Initializing -> "Initializing audio engine…"
+        is EngineState.Error -> state.message
+        EngineState.Closed -> "Audio session closed"
+        EngineState.Ready -> null
+    }
+    if (startupMessage != null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(startupMessage)
+        }
+        return
+    }
     val snapshot = session.snapshot
     val projectStore = remember { ProjectStore(context) }
     val undoRedo = remember { UndoRedoManager<ProjectSnapshot>(UndoRedoManager.DEFAULT_MAX_STEPS) }
@@ -223,10 +241,6 @@ fun StudioApp() {
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { session.release() }
-    }
-
     val audioManager = remember {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
@@ -248,7 +262,7 @@ fun StudioApp() {
 
     // Telemetry polling at ~30 Hz, always outside the audio callback.
     LaunchedEffect(session) {
-        while (true) {
+        while (session.isReady) {
             session.poll()
             delay(33)
         }

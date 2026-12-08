@@ -73,6 +73,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/StylePresetTransactionTest.cpp
         tests/PitchTrackerTest.cpp
         tests/VoiceAnalyzerTest.cpp
+        tests/HandleRegistryTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

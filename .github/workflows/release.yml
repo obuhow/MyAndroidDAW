@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to build and publish
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,9 +17,13 @@ jobs:
   release:
     name: GitHub Release with debug APK
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
       - name: Configure Release build
         run: >-
           cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Release
@@ -41,17 +51,17 @@ jobs:
           ./gradlew assembleDebug --stacktrace
       - name: Rename APK
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk"
-          sha256sum "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk" > "MyAndroidDAW-${GITHUB_REF_NAME}-SHA256SUMS.txt"
-          apksigner verify --print-certs "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk" > "MyAndroidDAW-${GITHUB_REF_NAME}-certificate.txt"
-          cat "MyAndroidDAW-${GITHUB_REF_NAME}-certificate.txt" >> "MyAndroidDAW-${GITHUB_REF_NAME}-SHA256SUMS.txt"
+          cp app/build/outputs/apk/debug/app-debug.apk "MyAndroidDAW-${RELEASE_TAG}-debug.apk"
+          sha256sum "MyAndroidDAW-${RELEASE_TAG}-debug.apk" > "MyAndroidDAW-${RELEASE_TAG}-SHA256SUMS.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "MyAndroidDAW-${RELEASE_TAG}-debug.apk" > "MyAndroidDAW-${RELEASE_TAG}-certificate.txt"
+          cat "MyAndroidDAW-${RELEASE_TAG}-certificate.txt" >> "MyAndroidDAW-${RELEASE_TAG}-SHA256SUMS.txt"
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
-          gh release create "${GITHUB_REF_NAME}"
-          "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk"
-          "MyAndroidDAW-${GITHUB_REF_NAME}-SHA256SUMS.txt"
-          "MyAndroidDAW-${GITHUB_REF_NAME}-certificate.txt"
-          --title "MyAndroidDAW ${GITHUB_REF_NAME}"
-          --notes-file "docs/releases/${GITHUB_REF_NAME}.md"
+          gh release create "${RELEASE_TAG}"
+          "MyAndroidDAW-${RELEASE_TAG}-debug.apk"
+          "MyAndroidDAW-${RELEASE_TAG}-SHA256SUMS.txt"
+          "MyAndroidDAW-${RELEASE_TAG}-certificate.txt"
+          --title "MyAndroidDAW ${RELEASE_TAG}"
+          --notes-file "docs/releases/${RELEASE_TAG}.md"

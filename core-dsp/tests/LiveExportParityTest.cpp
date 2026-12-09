@@ -8,12 +8,16 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <numbers>
 #include <span>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -106,10 +110,12 @@ class LiveExportParityTest : public testing::Test {
     }
 
     Samples offline(const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
-                    const dsp::ReverbParams &legacy = {}) {
+                    const dsp::ReverbParams &legacy = {}, std::size_t blockSize = block,
+                    float intensity = 1.0f) {
         const auto path = directory.path() / "out.wav";
-        const auto result = dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f,
-                                                block, {}, legacy, {}, reverb, 1.0f, bypass);
+        const auto result =
+            dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f, blockSize, {},
+                                legacy, {}, reverb, intensity, bypass);
         EXPECT_TRUE(result.ok) << result.error;
         Samples samples;
         readRawStereoFloatWav(path, samples);
@@ -117,14 +123,14 @@ class LiveExportParityTest : public testing::Test {
     }
 
     Samples live(std::size_t frames, const dsp::SmartReverbParams &reverb = {}, bool bypass = false,
-                 bool compact = false) {
+                 bool compact = false, std::size_t blockSize = block, float intensity = 1.0f) {
         dsp::SignalPath path;
         path.prepare(rate);
         Samples out(frames * 2);
-        std::vector<Samples> buffers(specs.size(), Samples(block));
+        std::vector<Samples> buffers(specs.size(), Samples(blockSize));
         std::vector<dsp::SignalPathTrack> tracks(specs.size());
-        for (std::size_t offset = 0; offset < frames; offset += block) {
-            const auto count = std::min(block, frames - offset);
+        for (std::size_t offset = 0; offset < frames; offset += blockSize) {
+            const auto count = std::min(blockSize, frames - offset);
             std::size_t activeTracks = 0;
             for (std::size_t i = 0; i < specs.size(); ++i) {
                 const auto &s = specs[i];
@@ -155,7 +161,7 @@ class LiveExportParityTest : public testing::Test {
                 std::copy_n(s.staticCarveBands, s.staticCarveBandCount, t.staticCarveBands);
             }
             path.process(std::span(tracks).first(activeTracks), out.data() + offset * 2, count,
-                         1.0f, {}, reverb, 1.0f, bypass);
+                         1.0f, {}, reverb, intensity, bypass);
         }
         return out;
     }
@@ -172,6 +178,80 @@ class LiveExportParityTest : public testing::Test {
         EXPECT_LE(error, 2e-6f);
     }
 };
+
+TEST_F(LiveExportParityTest, ConstantChannelEqWithStyleControlsMuteAndSolo) {
+    add(tone(0.1f), dsp::TrackRole::Vocal);
+    add(tone(0.1f, 251.0f), dsp::TrackRole::Other);
+    specs[0].eq = {true, true, 180.0f, -2.0f, -9.0f, 1000.0f, 3.0f};
+    specs[0].dynamicEqBandCount = 1;
+    specs[0].dynamicEqBands[0] = {1000.0f, 1.0f, -35.0f, 3.0f, 5.0f, 100.0f, -6.0f, true};
+    const auto check = [&](float intensity, bool bypass, std::string_view label) {
+        auto withEq = live(rate, {}, bypass, false, 191, intensity);
+        near(withEq, offline({}, bypass, {}, 191, intensity), label);
+        specs[0].eq.enabled = false;
+        const auto flat = live(rate, {}, bypass, false, 191, intensity);
+        specs[0].eq.enabled = true;
+        EXPECT_LT(rms(withEq, rate / 2, rate), rms(flat, rate / 2, rate));
+        return withEq;
+    };
+    specs[0].dynamicEqBandCount = 0;
+    const auto noStyle = check(1.0f, false, "ChannelEq without style");
+    specs[0].dynamicEqBandCount = 1;
+    check(1.0f, false, "ChannelEq with active style");
+    near(noStyle, check(1.0f, true, "ChannelEq with A/B bypass"));
+    near(noStyle, check(0.0f, false, "ChannelEq at 0% style"));
+    specs[1].params.muted = true;
+    const auto mutedOther = check(1.0f, false, "ChannelEq with other track muted");
+    specs[1].params.muted = false;
+    specs[0].params.solo = true;
+    near(mutedOther, check(1.0f, false, "ChannelEq on solo track"));
+}
+
+TEST_F(LiveExportParityTest, ExportRejectsUnsupportedBlockSize) {
+    constexpr std::size_t frames = 4800;
+    add(Samples(frames, 0.25f));
+    const auto existing = directory.path() / "existing.wav";
+    std::filesystem::copy_file(specs.front().wavPath, existing);
+    const auto readBytes = [](const std::filesystem::path &path) {
+        std::ifstream stream(path, std::ios::binary);
+        EXPECT_TRUE(stream.is_open());
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto original = readBytes(existing);
+    ASSERT_FALSE(original.empty());
+
+    for (const std::size_t blockSize : {4800, 4097}) {
+        SCOPED_TRACE(blockSize);
+        const auto output = directory.path() / (std::to_string(blockSize) + ".wav");
+        const auto exportTo = [&](const std::filesystem::path &path) {
+            return dsp::exportMixToWav(specs, path.string(), dsp::WavFormat::Float32, 1.0f,
+                                       blockSize);
+        };
+        const auto result = exportTo(output);
+        EXPECT_FALSE(result.ok);
+        EXPECT_FALSE(result.error.empty());
+        EXPECT_FALSE(std::filesystem::exists(output));
+
+        const auto overwrite = exportTo(existing);
+        EXPECT_FALSE(overwrite.ok);
+        EXPECT_FALSE(overwrite.error.empty());
+        EXPECT_TRUE(readBytes(existing) == original);
+    }
+}
+
+TEST_F(LiveExportParityTest, ExportProcessesAllFramesAtMaximumBlockSize) {
+    constexpr auto blockSize = dsp::SignalPath::kMaxFrames;
+    constexpr std::size_t frames = 4800;
+    add(Samples(frames, 0.25f));
+    const auto expected = live(frames, {}, false, false, blockSize);
+    const auto actual = offline({}, false, {}, blockSize);
+
+    ASSERT_EQ(actual.size(), 2 * frames);
+    ASSERT_GT(rms(expected, blockSize, frames), 0.0);
+    std::cout << "Float32 WAV frames=" << actual.size() / 2
+              << ", final block frames=" << frames - blockSize << '\n';
+    near(expected, actual, "SignalPath vs Float32 export at maximum block size");
+}
 
 TEST_F(LiveExportParityTest, VocalStateSurvivesLiveListCompaction) {
     auto shortVocal = tone(0.45f, 1000.0f);
@@ -499,7 +579,7 @@ TEST_F(LiveExportParityTest, SmartReverbPreservesWetAndTail) {
     ASSERT_GE(result.framesWritten, rate + rate / 4);
 
     const auto rendered = live(result.framesWritten, reverb);
-    near(rendered, exported);
+    near(rendered, exported, "SmartReverb unity Live/Float32 Export");
     expectFiniteAndWithinFullScale(exported, "raw Float32 export");
     const auto dry = live(result.framesWritten);
     auto withoutDucking = reverb;
@@ -514,10 +594,23 @@ TEST_F(LiveExportParityTest, SmartReverbPreservesWetAndTail) {
         return rms(mix, rate / 2, rate);
     };
     const double wet = wetRms(rendered);
+    RecordProperty("steady_unity_wet_rms", std::to_string(wet));
     EXPECT_GT(wet, 1e-5);
     EXPECT_LT(wet, 0.9 * wetRms(unducked));
     EXPECT_LT(wetRms(unducked), 0.25 * wetRms(unfiltered));
     EXPECT_GT(rms(rendered, rate, rate + rate / 4), 1e-5);
+
+    constexpr float intensity = 0.5f;
+    const auto half = dsp::exportMixToWav(specs, outPath.string(), dsp::WavFormat::Float32, 1.0f,
+                                          1024, {}, {}, {}, reverb, intensity);
+    ASSERT_TRUE(half.ok) << half.error;
+    Samples halfExported;
+    ASSERT_NO_FATAL_FAILURE(readRawStereoFloatWav(outPath, halfExported));
+    near(live(half.framesWritten, reverb, false, false, 191, intensity), halfExported,
+         "SmartReverb half intensity Live/Float32 Export");
+    const double halfWet = wetRms(halfExported);
+    RecordProperty("steady_half_wet_rms", std::to_string(halfWet));
+    EXPECT_NEAR(halfWet / wet, intensity, 3e-5);
 }
 
 TEST_F(LiveExportParityTest, T1ThreeTracksWithMasterReverb) {
@@ -686,6 +779,31 @@ TEST_F(LiveExportParityTest, T5KeysSidechainMatchesLive) {
               << " export without=" << rms(without, rate / 2, rate, 1)
               << " with=" << rms(with, rate / 2, rate, 1) << '\n';
     EXPECT_LT(rms(with, rate / 2, rate, 1), rms(without, rate / 2, rate, 1) * 0.8);
+}
+
+TEST_F(LiveExportParityTest, SidechainLiveAndFloatExportAreBlockSizeIndependent) {
+    constexpr std::size_t frames = 12357;
+    Samples vocal(frames), keys(frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        vocal[i] = (i / 2203) % 2 ? 0.4f * std::sin(0.094f * i) : 0.0f;
+        keys[i] = 0.2f * std::cos(0.094f * i);
+    }
+    add(std::move(vocal), dsp::TrackRole::Vocal);
+    add(std::move(keys), dsp::TrackRole::Keys);
+    specs[0].params.pan = -1;
+    specs[1].params.pan = 1;
+    specs[1].unmaskMode = dsp::UnmaskingMode::SidechainDynamic;
+    specs[1].unmaskBandCount = 1;
+    specs[1].unmaskBands[0] = {720, 2, -24, 4, 2, 8, -10};
+    const auto reference = live(frames, {}, false, false, 128);
+    for (const std::size_t blockSize : {128, 191, 256, 1024, 4096}) {
+        const auto label = std::to_string(blockSize);
+        SCOPED_TRACE(label);
+        const auto livePcm = live(frames, {}, false, false, blockSize);
+        const auto exportPcm = offline({}, false, {}, blockSize);
+        near(reference, livePcm, "SignalPath block=" + label);
+        near(reference, exportPcm, "Float32 export block=" + label);
+    }
 }
 
 TEST_F(LiveExportParityTest, SharedDryKeyIgnoresVocalInsert) {
@@ -997,6 +1115,123 @@ TEST_F(LiveExportParityTest, FactorySmartReverbPresetsHaveCalibratedWetLevels) {
         EXPECT_NEAR(afterDb - beforeDb, calibration.afterDb - calibration.beforeDb, 0.1);
     }
 }
+TEST_F(LiveExportParityTest, FactoryStyleThresholdsRespondAtNominalInputLevel) {
+    const auto script =
+        std::filesystem::path(__FILE__).parent_path() / "FactorySmartReverbPresets.py";
+    std::string command = "python3 '";
+    for (const char ch : script.string()) {
+        if (ch == '\'')
+            command += "'\\''";
+        else
+            command += ch;
+    }
+    command += "' --threshold-bands";
+    const auto closePipe = [](std::FILE *stream) { pclose(stream); };
+    std::unique_ptr<std::FILE, decltype(closePipe)> pipe(popen(command.c_str(), "r"), closePipe);
+    ASSERT_NE(pipe, nullptr);
+    std::string rows;
+    std::array<char, 256> line{};
+    while (std::fgets(line.data(), line.size(), pipe.get()))
+        rows += line.data();
+    ASSERT_EQ(pclose(pipe.release()), 0);
+
+    struct Expected {
+        std::string_view preset;
+        std::string_view section;
+        float frequency;
+        float oldThreshold;
+        double pcmGain;
+    };
+    constexpr Expected targets[]{
+        {"intimate_vocal", "vocalDynamicEq", 7500, -18, -1.047},
+        {"dry_punchy", "vocalDynamicEq", 3000, -18, -0.758},
+        {"intimate_vocal", "synthUnmasking", 720, -18, -1.230},
+        {"intimate_vocal", "synthUnmasking", 1240, -18, -1.107},
+        {"dry_punchy", "synthUnmasking", 720, -16, -0.819},
+    };
+    std::istringstream input(rows);
+    std::string preset, section;
+    float frequency, q, threshold, ratio, attack, release, limit;
+    std::array<int, std::size(targets)> matched{};
+    while (input >> preset >> section >> frequency >> q >> threshold >> ratio >> attack >>
+           release >> limit) {
+        for (std::size_t index = 0; index < std::size(targets); ++index) {
+            const auto &target = targets[index];
+            if (preset != target.preset || section != target.section ||
+                frequency != target.frequency)
+                continue;
+            ++matched[index];
+            SCOPED_TRACE(::testing::Message() << preset << ' ' << section << ' ' << frequency);
+            const bool isEq = section == "vocalDynamicEq";
+            const auto measure = [&](float testThreshold, int peakDb) {
+                dsp::DynamicBiquadEQ eq(static_cast<double>(rate), 1);
+                eq.prepare(block);
+                const dsp::DynamicBandConfig eqBand{frequency, q,       testThreshold, ratio,
+                                                    attack,    release, limit};
+                eq.setBands(&eqBand, 1);
+                dsp::SidechainUnmasker unmasker;
+                unmasker.prepare(rate);
+                unmasker.setMode(dsp::UnmaskingMode::SidechainDynamic);
+                const dsp::SidechainBandConfig sideBand{frequency, q,       testThreshold, ratio,
+                                                        attack,    release, limit};
+                unmasker.setSidechainBands(&sideBand, 1);
+                constexpr int warmup = 500;
+                constexpr int measurement = 16;
+                const double amplitude = std::pow(10.0, peakDb / 20.0);
+                const double step = 2.0 * std::numbers::pi * frequency / rate;
+                double dryEnergy = 0.0, wetEnergy = 0.0;
+                for (int b = 0; b < warmup + measurement; ++b) {
+                    std::array<float, block> mono{};
+                    std::array<float, 2 * block> vocal{}, keys{};
+                    for (std::size_t frame = 0; frame < block; ++frame) {
+                        const auto position = b * block + frame;
+                        const double phase = step * (isEq ? position : position % rate);
+                        mono[frame] = static_cast<float>(amplitude * std::sin(phase));
+                        vocal[2 * frame] = vocal[2 * frame + 1] = mono[frame];
+                        keys[2 * frame] = keys[2 * frame + 1] =
+                            static_cast<float>(0.25 * std::cos(phase));
+                        if (b >= warmup) {
+                            const double dry = isEq ? mono[frame] : keys[2 * frame];
+                            dryEnergy += dry * dry;
+                        }
+                    }
+                    if (isEq)
+                        eq.processMonoInPlace(mono.data(), block);
+                    else
+                        unmasker.processStereoInPlace(vocal.data(), keys.data(), block);
+                    const float applied =
+                        isEq ? eq.lastBandReductionDb(0) : unmasker.lastBandAppliedGainDb(0);
+                    if (!(applied >= limit && applied <= 0.0f)) {
+                        ADD_FAILURE() << "Gain outside protective interval: " << applied;
+                        break;
+                    }
+                    if (b >= warmup) {
+                        for (std::size_t frame = 0; frame < block; ++frame) {
+                            const double wet = isEq ? mono[frame] : keys[2 * frame];
+                            wetEnergy += wet * wet;
+                        }
+                    }
+                }
+                return 10.0 * std::log10(wetEnergy / dryEnergy);
+            };
+            const double nominal = measure(threshold, -18);
+            const double previous = measure(target.oldThreshold, -18);
+            const double quiet = measure(threshold, -36);
+            const double stress = measure(threshold, 0);
+            std::cout << preset << ' ' << section << ' ' << frequency << " Hz: nominal=" << nominal
+                      << " dB, old=" << previous << " dB, quiet=" << quiet
+                      << " dB, stress=" << stress << " dB\n";
+            EXPECT_NEAR(nominal, target.pcmGain, 0.1);
+            EXPECT_NEAR(previous, 0.0, 0.01);
+            EXPECT_NEAR(quiet, 0.0, 0.01);
+            EXPECT_NEAR(stress, limit, 0.01);
+        }
+    }
+    ASSERT_TRUE(input.eof());
+    for (const int count : matched)
+        EXPECT_EQ(count, 1);
+}
+
 TEST(StyleSnapshotPublicationTest, ConcurrentMasterReverbSnapshotsStayCoherent) {
     dsp::StyleSnapshot publisher;
     std::atomic<bool> done{false};

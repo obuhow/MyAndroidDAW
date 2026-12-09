@@ -6,7 +6,12 @@ import com.daw.ui.studio.VoiceAnalysisUi
 import com.daw.ui.studio.matchStylePreset
 import com.daw.ui.studio.stylePresetMatchScore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -84,6 +89,33 @@ class VoiceAnalysisLoaderTest {
 
         assertEquals(VoiceAnalysisState.Empty, loader.state.value)
         assertEquals(0, calls)
+    }
+
+    @Test
+    fun oldVoiceAnalysisCannotPublishIntoNewProjectGeneration() = runBlocking {
+        val oldGate = kotlinx.coroutines.CompletableDeferred<VoiceAnalysisUi?>()
+        val old = request.copy(projectId = "project", projectGeneration = 4L)
+        val current = request.copy(projectId = "project", projectGeneration = 5L)
+        val loader = VoiceAnalysisLoader(
+            analyzer = { req ->
+                if (req == old) withContext(NonCancellable) { oldGate.await() }
+                else analysis(formants = listOf(900f))
+            },
+            dispatcher = Dispatchers.Default,
+        )
+
+        loader.load(old)
+        loader.load(current)
+        withTimeout(5_000) {
+            while ((loader.state.value as? VoiceAnalysisState.Ready)?.analysis?.formants != listOf(900f)) {
+                delay(5)
+            }
+        }
+        oldGate.complete(analysis(formants = listOf(300f)))
+        delay(50)
+
+        assertEquals(listOf(900f), (loader.state.value as VoiceAnalysisState.Ready).analysis.formants)
+        loader.cancel()
     }
 
     @Test

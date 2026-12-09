@@ -1,0 +1,777 @@
+#include "AudioEngine.h"
+#include "JniValidation.h"
+#include "TemporaryPath.h"
+#include "dsp/OfflineMixdown.h"
+#include "dsp/WavFile.h"
+
+#include <oboe/AudioStreamBuilder.h>
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <semaphore>
+#include <thread>
+#include <vector>
+
+namespace dsp::test {
+extern void (*beforeWavWrite)(std::ostream &);
+extern void (*beforeWavFlush)(std::ostream &);
+extern thread_local std::function<void()> beforeNextPcmRead;
+} // namespace dsp::test
+namespace daw::test {
+extern void (*beforeOutputTelemetry)();
+}
+
+namespace {
+using Streams = oboe::AudioStreamBuilder;
+std::binary_semaphore writeEntered(0);
+std::binary_semaphore resumeWrite(0);
+std::binary_semaphore telemetryEntered(0);
+std::binary_semaphore resumeTelemetry(0);
+
+void failIo(std::ostream &stream) { stream.setstate(std::ios::badbit); }
+void pauseTelemetry() {
+    telemetryEntered.release();
+    resumeTelemetry.acquire();
+}
+
+class AudioEngineRecording : public testing::Test {
+  protected:
+    void SetUp() override {
+        Streams::actualInputRate = 0;
+        Streams::actualOutputRate = 0;
+        engine = std::make_unique<daw::AudioEngine>();
+    }
+
+    void TearDown() override {
+        engine.reset();
+        dsp::test::beforeWavWrite = nullptr;
+        dsp::test::beforeWavFlush = nullptr;
+        daw::test::beforeOutputTelemetry = nullptr;
+        Streams::input.reset();
+        Streams::output.reset();
+    }
+
+    bool record(std::int64_t requestedFrame) {
+        return recordAt(directory.path() / "take.wav", requestedFrame);
+    }
+
+    bool recordAt(const std::filesystem::path &path, std::int64_t requestedFrame = 0) {
+        return engine->startRecording(path.string(), dsp::InputSource::MonoIn1, 1, 0, false, 1,
+                                      requestedFrame);
+    }
+
+    void capture(int frames) {
+        std::vector<float> input(static_cast<std::size_t>(frames) * 2);
+        for (int i = 0; i < frames; ++i) {
+            input[2 * i] = 0.25F;
+            input[2 * i + 1] = -0.5F;
+        }
+        Streams::input->process(input.data(), frames);
+    }
+
+    void expectFailure(const char *reason, std::int64_t accepted, std::int64_t written,
+                       std::int64_t lost = 0) {
+        EXPECT_NE(engine->recordingError().find(reason), std::string::npos);
+        EXPECT_EQ(engine->acceptedCaptureFrames(), accepted);
+        EXPECT_EQ(engine->recordedFrames(), written);
+        EXPECT_EQ(engine->lostCaptureFrames(), lost);
+        EXPECT_FALSE(std::filesystem::exists(directory.path() / "take.wav"));
+    }
+
+    std::string makeClip(std::uint32_t rate) {
+        const auto path = (directory.path() / (std::to_string(rate) + ".wav")).string();
+        dsp::WavWriter writer;
+        // Distinct amplitudes make replay of the preceding 1584 frames observable.
+        std::array<float, 3168> samples{};
+        std::fill(samples.begin(), samples.begin() + 1584, 0.125F);
+        std::fill(samples.begin() + 1584, samples.end(), 0.375F);
+        EXPECT_TRUE(writer.open(path, rate, 1, dsp::WavFormat::Pcm24));
+        EXPECT_TRUE(writer.writeFrames(samples.data(), samples.size()));
+        EXPECT_TRUE(writer.close());
+        return path;
+    }
+
+    std::unique_ptr<daw::AudioEngine> engine;
+    dsp::test::UniqueTempDirectory directory{"android_daw_recording"};
+};
+
+TEST_F(AudioEngineRecording, RunningRecordDoesNotReplayStale1584Frames) {
+    ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 0, 0, 3168));
+    ASSERT_TRUE(engine->startTransport());
+    const auto output = Streams::output;
+    std::array<float, 1584 * 2> first{};
+    output->process(first.data(), 1584);
+    ASSERT_EQ(engine->playheadFrames(), 1584);
+    ASSERT_TRUE(record(0));
+    EXPECT_EQ(Streams::output, output);
+    EXPECT_TRUE(output->started);
+    EXPECT_EQ(output->starts, 1);
+    EXPECT_EQ(engine->playheadFrames(), 1584);
+    std::array<float, 1584 * 2> second{};
+    Streams::output->process(second.data(), 1584);
+    EXPECT_NEAR(second.front(), first.front() * 3, 1e-5);
+    EXPECT_EQ(engine->playheadFrames(), 3168);
+    engine->stopRecording();
+    EXPECT_TRUE(engine->isTransportActive());
+}
+
+TEST_F(AudioEngineRecording, SpectrumPublishesOnlyCompleteCurrentTrackFrames) {
+    const auto path = (directory.path() / "spectrum.wav").string();
+    std::vector<float> source(24576);
+    for (std::size_t i = 0; i < source.size(); ++i)
+        source[i] = static_cast<float>(i / 4096 + 1) / 16.0F;
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(path, 48000, 1, dsp::WavFormat::Pcm24));
+    ASSERT_TRUE(writer.writeFrames(source.data(), source.size()));
+    ASSERT_TRUE(writer.close());
+    ASSERT_TRUE(engine->addTrackClip(0, 42, path, 0, 0, 0));
+    ASSERT_TRUE(engine->addTrackClip(1, 43, path, 0, 0, 0));
+    engine->setSpectrumTrackIndex(0);
+    ASSERT_TRUE(engine->startTransport());
+
+    std::array<float, 8192> output{}, samples{};
+    auto render = [&](int frames) { Streams::output->process(output.data(), frames); };
+    auto read = [&] {
+        std::int64_t stamp = -1;
+        const auto size = engine->readSpectrumSamples(samples.data(), samples.size(), &stamp);
+        return std::pair{size, stamp};
+    };
+    render(2048);
+    EXPECT_EQ(read().first, 0U);
+    render(2048);
+    EXPECT_EQ(read().second, 4096);
+    render(4096);
+    render(4096);
+    EXPECT_EQ(engine->spectrumDropCount(), 1U);
+    EXPECT_EQ(read().second, 12288);
+    EXPECT_TRUE(std::all_of(samples.begin(), samples.end(),
+                            [](float sample) { return std::abs(sample - 0.1875F) < 2e-6F; }));
+
+    render(2048);
+    engine->setSpectrumTrackIndex(1);
+    EXPECT_EQ(read().first, 0U);
+    render(2048);
+    EXPECT_EQ(read().first, 0U);
+    render(2048);
+    EXPECT_EQ(read().second, 18432);
+    engine->retireTrack(1);
+    ASSERT_TRUE(engine->addTrackClip(1, 44, path, 18432, 0, 4096));
+    EXPECT_EQ(read().first, 0U);
+    render(4096);
+    EXPECT_EQ(read().second, 22528);
+    EXPECT_NEAR(samples.front(), 0.0625F, 2e-6F);
+    render(4096);
+    render(4096);
+    render(4096);
+    EXPECT_EQ(read().first, 0U);
+    engine->stopTransport();
+    EXPECT_EQ(read().first, 0U);
+    engine->rewindTransport();
+    ASSERT_TRUE(engine->startTransport());
+    engine->setSpectrumTrackIndex(0);
+    EXPECT_EQ(read().first, 0U);
+    render(4096);
+    EXPECT_EQ(read().second, 4096);
+}
+
+TEST_F(AudioEngineRecording, ClipMoveAndTrimAreOnePublication) {
+    const auto path = makeClip(48000);
+    ASSERT_TRUE(engine->addTrackClip(0, 42, path, 4, 0, 16));
+    ASSERT_TRUE(engine->startTransport());
+    auto render = [&] {
+        engine->setPlayheadFrames(0);
+        std::array<float, 128> pcm{};
+        Streams::output->process(pcm.data(), 64);
+        return pcm;
+    };
+    const auto a = render();
+    ASSERT_TRUE(engine->updateTrackClip(0, 42, 24, 1584, 32));
+    const auto b = render();
+    EXPECT_GT(a[8], 0.0F);
+    EXPECT_EQ(a[40], 0.0F);
+    EXPECT_EQ(b[46], 0.0F);
+    EXPECT_NEAR(b[48], 3.0F * a[8], 2e-6F);
+    EXPECT_EQ(b[112], 0.0F);
+
+    std::atomic<bool> run{true};
+    std::thread editor([&] {
+        while (run.load()) {
+            EXPECT_TRUE(engine->updateTrackClip(0, 42, 4, 0, 16));
+            EXPECT_TRUE(engine->updateTrackClip(0, 42, 24, 1584, 32));
+        }
+    });
+    for (int i = 0; i < 2048; ++i) {
+        const auto pcm = render();
+        EXPECT_TRUE(pcm == a || pcm == b);
+    }
+    run.store(false);
+    editor.join();
+    ASSERT_TRUE(engine->removeTrackClip(0, 42));
+    EXPECT_EQ(render(), (std::array<float, 128>{}));
+    ASSERT_TRUE(engine->addTrackClip(0, 43, path, 24, 1584, 32));
+    EXPECT_EQ(render(), b);
+    ASSERT_TRUE(engine->updateTrackClip(0, 43, INT64_MAX - 1, 0, INT64_MAX));
+    engine->setPlayheadFrames(INT64_MAX - 2);
+    std::array<float, 128> boundary{};
+    Streams::output->process(boundary.data(), 64);
+    EXPECT_FLOAT_EQ(boundary[0], 0.0F);
+    EXPECT_NEAR(boundary[2], a[8], 2e-6F);
+    EXPECT_EQ(engine->playheadFrames(), INT64_MAX);
+}
+
+TEST_F(AudioEngineRecording, ReorderedTrimmedClipsMatchFloatExport) {
+    const auto input = makeClip(48000);
+    const auto output = (directory.path() / "export.wav").string();
+    std::array<dsp::MixdownTrackSpec, 2> specs{};
+    specs[0].wavPath = input;
+    specs[0].startFrame = 12;
+    specs[0].trimStartFrames = 1584;
+    specs[0].lengthFrames = 28;
+    specs[1].wavPath = input;
+    specs[1].startFrame = 0;
+    specs[1].lengthFrames = 24;
+    for (std::size_t index = 0; index < specs.size(); ++index) {
+        const auto &clip = specs[index];
+        ASSERT_TRUE(engine->addTrackClip(0, index + 1, input, clip.startFrame, clip.trimStartFrames,
+                                         clip.lengthFrames));
+    }
+    std::swap(specs[0], specs[1]);
+    specs[0].trackIndex = 0;
+    specs[1].trackIndex = 0;
+    const auto result = dsp::exportMixToWav(specs, output, dsp::WavFormat::Float32, 1.0F, 64);
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 128> live{}, offline{};
+    Streams::output->process(live.data(), 64);
+    dsp::WavReader wav;
+    ASSERT_TRUE(wav.open(output));
+    ASSERT_EQ(wav.readFrames(offline.data(), 64), 40U);
+    for (std::size_t i = 0; i < live.size(); ++i)
+        EXPECT_NEAR(live[i], offline[i], 2e-6F) << i;
+}
+
+TEST_F(AudioEngineRecording, PreparedImportPublishesWithoutReopeningTheWav) {
+    const auto source = makeClip(48000);
+    const auto payload = daw::AudioEngine::decodeClip(source);
+    ASSERT_TRUE(payload);
+    const auto original = directory.path() / "retained-original.wav";
+    std::filesystem::rename(source, original);
+    EXPECT_FALSE(daw::AudioEngine::decodeClip(source));
+    for (std::size_t index = 0; index < daw::AudioEngine::kMaxClipsPerTrack; ++index) {
+        ASSERT_TRUE(engine->addPreparedClip(0, index + 1, payload, index * 64, 0, 64));
+    }
+    EXPECT_FALSE(engine->addPreparedClip(0, 100, payload, 0, 1584, 64));
+    EXPECT_FALSE(engine->addPreparedClip(-1, 100, payload, 0, 0, 64));
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 128> out{};
+    Streams::output->process(out.data(), 64);
+    EXPECT_NEAR(out.front(), .125F * std::sqrt(.5F), 2e-6F);
+    EXPECT_TRUE(std::filesystem::exists(original));
+}
+
+TEST_F(AudioEngineRecording, ExportSnapshotSurvivesLiveEditsAndEngineDestruction) {
+    const auto input = makeClip(48000);
+    const auto output = (directory.path() / "snapshot.wav").string();
+    std::array<dsp::MixdownTrackSpec, 1> clips{};
+    auto &clip = clips.front();
+    clip.wavPath = input;
+    clip.trackIndex = 0;
+    clip.role = dsp::TrackRole::Vocal;
+    clip.lengthFrames = 128;
+    clip.params.gain = 0.8F;
+    clip.params.pan = -0.25F;
+    clip.eq.enabled = true;
+    clip.eq.lowGainDb = 4.0F;
+    const std::array<float, 8> band{1000, 1, -20, 2, 10, 100, -6, 1};
+    const std::array<float, 11> reverb{500, 6000, 25, -20, 3, 5, 150, 1.8F, .3F, -12, 0};
+    constexpr float masterGain = 0.6F;
+    ASSERT_TRUE(engine->applyStylePreset(band, {}, reverb, true, false, 2, false));
+    engine->setStyleIntensity(1.4F);
+    engine->setTrackRole(0, clip.role);
+    engine->setTrackMixParams(0, clip.params.gain, clip.params.pan, false, false);
+    engine->setTrackEqParams(0, clip.eq);
+    engine->setMasterGain(masterGain);
+    ASSERT_TRUE(engine->addTrackClip(0, 1, input, 0, 0, clip.lengthFrames));
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 256> live{}, offline{};
+    Streams::output->process(live.data(), 128);
+
+    const auto style = engine->exportStyle();
+    dsp::SmartReverbParams smart{};
+    style.apply(clips, smart);
+    EXPECT_EQ(clips.front().dynamicEqBandCount, 1U);
+    EXPECT_FLOAT_EQ(style.intensity, 1.4F);
+    EXPECT_FALSE(style.bypass);
+    std::binary_semaphore reading(0), proceed(0);
+    dsp::MixdownResult rendered;
+    std::jthread worker([&] {
+        dsp::test::beforeNextPcmRead = [&] {
+            reading.release();
+            proceed.acquire();
+        };
+        rendered = dsp::exportMixToWav(clips, output, dsp::WavFormat::Float32, masterGain, 1024, {},
+                                       smart.masterReverb, {}, smart, style.intensity, style.bypass,
+                                       48000);
+    });
+    if (reading.try_acquire_for(std::chrono::seconds(5))) {
+        // The worker already opened the source. Unlink cannot revoke its open reader.
+        std::error_code error;
+        EXPECT_TRUE(std::filesystem::remove(input, error));
+        EXPECT_NE(engine->masterPeaks()[0], 0.0F);
+        engine->setTrackMixParams(0, 0.0F, 1.0F, true, false);
+        engine->setTrackEqParams(0, {});
+        engine->setMasterGain(0.0F);
+        engine->setStyleIntensity(0.0F);
+        engine->setStyleBypass(true);
+        EXPECT_TRUE(engine->applyStylePreset({}, {}, reverb, false, false, 2, false));
+        engine.reset();
+    } else {
+        ADD_FAILURE() << "Renderer did not reach its read gate";
+    }
+    proceed.release();
+    worker.join();
+    ASSERT_TRUE(rendered.ok) << rendered.error;
+    dsp::WavReader wav;
+    ASSERT_TRUE(wav.open(output));
+    ASSERT_EQ(wav.readFrames(offline.data(), 128), 128U);
+    float maxAbsError = 0.0F;
+    for (std::size_t i = 0; i < live.size(); ++i)
+        maxAbsError = std::max(maxAbsError, std::abs(live[i] - offline[i]));
+    RecordProperty("maxAbsErrorTimes1e9", std::to_string(static_cast<double>(maxAbsError) * 1e9));
+    EXPECT_LE(maxAbsError, 2e-6F);
+}
+
+TEST(JniValidation, RejectsMismatchedRequiredAndOptionalArrayLengths) {
+    using daw::jni::validArrayShape;
+    constexpr std::size_t maxClips = dsp::kMaxTracks * daw::AudioEngine::kMaxClipsPerTrack;
+    EXPECT_TRUE(validArrayShape(3, maxClips, std::array{3, 3, 3}));
+    EXPECT_FALSE(validArrayShape(3, maxClips, std::array{3, 2, 3}));
+    EXPECT_FALSE(validArrayShape(3, maxClips, std::array{3, -1, 3}));
+    EXPECT_FALSE(validArrayShape(-1, maxClips, std::array{-1}));
+    EXPECT_FALSE(
+        validArrayShape(maxClips + 1, maxClips, std::array{static_cast<int>(maxClips) + 1}));
+}
+
+TEST(JniValidation, ChecksIndexEnumsNumericsFrameOverflowAndRate) {
+    using namespace daw::jni;
+    constexpr auto max = std::numeric_limits<std::int64_t>::max();
+    EXPECT_FALSE(validTrack(-1));
+    EXPECT_FALSE(validTrack(dsp::kMaxTracks));
+    EXPECT_TRUE(validTrack(dsp::kMaxTracks - 1));
+    EXPECT_FALSE(validRole(-1));
+    EXPECT_FALSE(validRole(7));
+    EXPECT_TRUE(validRole(6));
+    EXPECT_FALSE(allFinite(std::numeric_limits<float>::quiet_NaN(), 1.0F));
+    EXPECT_FALSE(allFinite(1.0F, std::numeric_limits<double>::infinity()));
+    EXPECT_TRUE(validGeometry(max - 1, max - 1, 1));
+    EXPECT_FALSE(validGeometry(max - 1, 0, 2));
+    EXPECT_FALSE(validGeometry(0, max - 1, 2));
+    EXPECT_FALSE(validGeometry(0, 0, -1));
+    EXPECT_TRUE(validWavRate(48000, 6));
+    EXPECT_FALSE(validWavRate(0, 6));
+    EXPECT_FALSE(validWavRate(-48000, 6));
+    EXPECT_FALSE(validWavRate(std::numeric_limits<std::uint32_t>::max(), 6));
+}
+
+TEST_F(AudioEngineRecording, ReferenceRestartAndMetronomeSeekRenderDeterministically) {
+    engine->playReferenceTone(440.0F, 100);
+    std::array<float, 128> tone{}, restarted{};
+    Streams::output->process(tone.data(), 64);
+    engine->playReferenceTone(440.0F, 100);
+    Streams::output->process(restarted.data(), 64);
+    EXPECT_EQ(restarted, tone);
+    EXPECT_GT(tone[2], 0.0F);
+    engine->playReferenceTone(0.0F, 0);
+    Streams::output->process(restarted.data(), 64);
+    EXPECT_EQ(restarted, (std::array<float, 128>{}));
+
+    engine->setMetronomeEnabled(true);
+    ASSERT_TRUE(record(0));
+    std::array<float, 128> click{};
+    Streams::output->process(click.data(), 64);
+    EXPECT_NE(click, (std::array<float, 128>{}));
+    for (int i = 0; i < 20; ++i) {
+        engine->setPlayheadFrames(12000);
+        Streams::output->process(restarted.data(), 64);
+        EXPECT_EQ(restarted, (std::array<float, 128>{}));
+        engine->rewindTransport();
+        Streams::output->process(restarted.data(), 64);
+        EXPECT_EQ(restarted, click);
+    }
+    engine->playReferenceTone(880.0F, 100);
+    Streams::output->process(restarted.data(), 64);
+    capture(64);
+    engine->stopRecording();
+    dsp::WavReader wav;
+    ASSERT_TRUE(wav.open((directory.path() / "take.wav").string()));
+    std::array<float, 64> captured{};
+    ASSERT_EQ(wav.readFrames(captured.data(), captured.size()), captured.size());
+    for (const auto sample : captured)
+        EXPECT_NEAR(sample, 0.25F, 2e-6F);
+}
+
+TEST_F(AudioEngineRecording, OutputFailureInvalidatesTelemetryAndIgnoresRetiredStream) {
+    ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 0, 0, 0));
+    ASSERT_TRUE(engine->startTransport());
+    const auto retired = Streams::output;
+    std::array<float, 128> pcm{};
+    retired->process(pcm.data(), 64);
+    EXPECT_GT(engine->masterPeaks()[0], 0.0F);
+    EXPECT_GT(engine->trackPeaks()[0], 0.0F);
+    dsp::ReductionFrame frame{};
+    ASSERT_TRUE(engine->readTrackReductionFrame(0, engine->trackTelemetryGeneration(0), frame));
+    engine->onErrorAfterClose(retired.get(), oboe::Result::ErrorDisconnected);
+    EXPECT_TRUE(engine->hasOutputStreamError());
+    EXPECT_FALSE(engine->isTransportActive());
+    EXPECT_EQ(engine->masterPeaks()[0], 0.0F);
+    EXPECT_EQ(engine->trackPeaks()[0], 0.0F);
+    EXPECT_FALSE(engine->readTrackReductionFrame(0, engine->trackTelemetryGeneration(0), frame));
+    EXPECT_FALSE(engine->readKeysReductionFrame(frame));
+    ASSERT_TRUE(engine->startTransport());
+    Streams::output->process(pcm.data(), 64);
+    engine->onErrorAfterClose(retired.get(), oboe::Result::ErrorDisconnected);
+    EXPECT_FALSE(engine->hasOutputStreamError());
+    EXPECT_TRUE(engine->isTransportActive());
+    EXPECT_GT(engine->masterPeaks()[0], 0.0F);
+    EXPECT_GT(engine->trackPeaks()[0], 0.0F);
+    engine->stopTransport();
+    EXPECT_EQ(engine->masterPeaks()[0], 0.0F);
+}
+
+TEST_F(AudioEngineRecording, ConcurrentToneCommandsKeepFrequencyAndDurationTogether) {
+    using Block = std::array<float, 256>;
+    auto render = [&] {
+        Block block{};
+        Streams::output->process(block.data(), 128);
+        return block;
+    };
+    engine->playReferenceTone(440.0F, 1);
+    const auto a = render();
+    engine->playReferenceTone(1200.0F, 2);
+    const auto b = render();
+    ASSERT_NE(a, b);
+    EXPECT_NE(a[2], 0.0F);
+    EXPECT_EQ(a[96], 0.0F);
+    EXPECT_NE(b[96], 0.0F);
+    EXPECT_EQ(b[192], 0.0F);
+    std::atomic<bool> run{true};
+    std::thread control([&] {
+        while (run.load()) {
+            engine->playReferenceTone(440.0F, 1);
+            engine->playReferenceTone(1200.0F, 2);
+            engine->playReferenceTone(0.0F, 0);
+        }
+    });
+    for (int i = 0; i < 4096; ++i) {
+        const auto pcm = render();
+        EXPECT_TRUE(pcm == a || pcm == b || pcm == Block{});
+    }
+    run.store(false);
+    control.join();
+}
+
+TEST_F(AudioEngineRecording, RetireAndStopWhileOutputBlockIsAboutToPublish) {
+    const auto path = makeClip(48000);
+    ASSERT_TRUE(engine->addTrackClip(0, 42, path, 0, 0, 0));
+    ASSERT_TRUE(engine->startTransport());
+    const auto stream = Streams::output;
+    const auto ownerA = engine->trackTelemetryGeneration(0);
+    std::array<float, 128> pcm{};
+    daw::test::beforeOutputTelemetry = pauseTelemetry;
+    std::thread oldBlock([&] { stream->process(pcm.data(), 64); });
+    telemetryEntered.acquire();
+    engine->retireTrack(0);
+    const bool added = engine->addTrackClip(0, 43, path, 0, 1584, 1584);
+    const auto ownerB = engine->trackTelemetryGeneration(0);
+    resumeTelemetry.release();
+    oldBlock.join();
+    daw::test::beforeOutputTelemetry = nullptr;
+
+    ASSERT_TRUE(added);
+    ASSERT_NE(ownerA, ownerB);
+    dsp::ReductionFrame frame{};
+    EXPECT_FALSE(engine->readTrackReductionFrame(0, ownerA, frame));
+    EXPECT_FALSE(engine->readTrackReductionFrame(0, ownerB, frame));
+    EXPECT_EQ(engine->trackPeaks()[0], 0.0F);
+    stream->process(pcm.data(), 64);
+    EXPECT_TRUE(engine->readTrackReductionFrame(0, ownerB, frame));
+    EXPECT_GT(engine->trackPeaks()[0], 0.0F);
+
+    daw::test::beforeOutputTelemetry = pauseTelemetry;
+    std::thread lastBlock([&] { stream->process(pcm.data(), 64); });
+    telemetryEntered.acquire();
+    std::thread stop([&] { engine->stopTransport(); });
+    while (engine->isTransportActive())
+        std::this_thread::yield();
+    resumeTelemetry.release();
+    lastBlock.join();
+    stop.join();
+    EXPECT_EQ(engine->masterPeaks()[0], 0.0F);
+    EXPECT_EQ(engine->trackPeaks()[0], 0.0F);
+    EXPECT_FALSE(engine->readTrackReductionFrame(0, ownerB, frame));
+}
+
+TEST_F(AudioEngineRecording, OutputXRunsComeFromTheDeviceNotTimelineSilence) {
+    EXPECT_EQ(engine->outputXRunCount(), -1);
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 128> pcm{};
+    Streams::output->process(pcm.data(), 64);
+    EXPECT_EQ(engine->outputXRunCount(), 0);
+    ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 1024, 0, 0));
+    Streams::output->process(pcm.data(), 64);
+    EXPECT_EQ(engine->outputXRunCount(), 0);
+    Streams::output->xruns = 1;
+    EXPECT_EQ(engine->outputXRunCount(), 1);
+    Streams::output->xruns.reset();
+    EXPECT_EQ(engine->outputXRunCount(), -1);
+}
+
+TEST_F(AudioEngineRecording, DisconnectRejectsTakeWithCapturedAudio) {
+    ASSERT_TRUE(record(0));
+    capture(64);
+    // Wait for one written block, so disconnect is tested with a partial WAV.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (engine->recordedFrames() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_EQ(engine->recordedFrames(), 64);
+    engine->onErrorBeforeClose(Streams::input.get(), oboe::Result::ErrorDisconnected);
+    engine->stopRecording();
+    expectFailure("disconnected", 64, 64);
+}
+
+TEST_F(AudioEngineRecording, DisconnectBeforeCaptureKeepsFirstErrorAndAllowsNextTake) {
+    dsp::test::beforeWavFlush = failIo;
+    ASSERT_TRUE(record(0));
+    const auto retiredInput = Streams::input;
+    engine->onErrorBeforeClose(retiredInput.get(), oboe::Result::ErrorDisconnected);
+    engine->stopRecording();
+    expectFailure("disconnected", 0, 0);
+    dsp::test::beforeWavFlush = nullptr;
+    ASSERT_TRUE(record(0));
+    engine->onErrorBeforeClose(retiredInput.get(), oboe::Result::ErrorDisconnected);
+    capture(64);
+    engine->stopRecording();
+    EXPECT_TRUE(engine->recordingError().empty());
+    EXPECT_EQ(engine->recordedFrames(), 64);
+}
+
+TEST_F(AudioEngineRecording, ShortCaptureWriteRejectsTakeAndCountsLostFrames) {
+    dsp::test::beforeWavWrite = [](std::ostream &) {
+        writeEntered.release();
+        resumeWrite.acquire();
+    };
+    ASSERT_TRUE(record(0));
+    capture(64);
+    if (!writeEntered.try_acquire_for(std::chrono::seconds(2))) {
+        resumeWrite.release();
+        FAIL() << "Writer did not consume the first block";
+    }
+    constexpr int capacity = 1 << 20;
+    capture(capacity + 16);
+    resumeWrite.release();
+    engine->stopRecording();
+    expectFailure("overflow", capacity + 64, 64, 16);
+}
+
+TEST_F(AudioEngineRecording, WriteFailureRejectsTake) {
+    dsp::test::beforeWavWrite = failIo;
+    ASSERT_TRUE(record(0));
+    capture(4096);
+    engine->stopRecording();
+    expectFailure("could not write", 4096, 0);
+}
+
+TEST_F(AudioEngineRecording, CloseFailureRejectsTake) {
+    dsp::test::beforeWavFlush = failIo;
+    ASSERT_TRUE(record(0));
+    capture(64);
+    engine->stopRecording();
+    expectFailure("finalize WAV", 64, 64);
+}
+
+TEST_F(AudioEngineRecording, OpenFailureDoesNotTouchExistingWav) {
+    const auto existing = makeClip(48000);
+    const auto size = std::filesystem::file_size(existing);
+    EXPECT_FALSE(recordAt(existing));
+    EXPECT_NE(engine->recordingError().find("open a new WAV"), std::string::npos);
+    EXPECT_EQ(std::filesystem::file_size(existing), size);
+    EXPECT_FALSE(recordAt(directory.path() / "missing" / "take.wav"));
+    EXPECT_NE(engine->recordingError().find("open a new WAV"), std::string::npos);
+}
+
+TEST_F(AudioEngineRecording, CleanupFailureIsReportedAndDoesNotAcceptTake) {
+    const auto path = directory.path() / "take.wav";
+    auto ownedWav = path;
+    ownedWav += ".original";
+    ASSERT_TRUE(record(0));
+    // Simulate a directory entry that can no longer be removed by the engine.
+    std::filesystem::rename(path, ownedWav);
+    std::filesystem::create_directory(path);
+    std::ofstream(path / "keep") << "unrelated";
+    engine->stopRecording();
+    EXPECT_NE(engine->recordingError().find("no audio"), std::string::npos);
+    EXPECT_NE(engine->recordingError().find("could not remove failed WAV"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::exists(path / "keep"));
+}
+
+TEST_F(AudioEngineRecording, StopDrainsOnlyInputToProjectRatePcm24) {
+    ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 0, 0, 3168));
+    engine->setMetronomeEnabled(true);
+    ASSERT_TRUE(engine->startTransport());
+    ASSERT_TRUE(record(0));
+    std::array<float, 128> output{};
+    Streams::output->process(output.data(), 64);
+    EXPECT_NE(output.front(), 0);
+    capture(65);
+    engine->stopRecording();
+    EXPECT_TRUE(engine->recordingError().empty());
+    EXPECT_EQ(engine->acceptedCaptureFrames(), 65);
+    EXPECT_EQ(engine->recordedFrames(), 65);
+    EXPECT_EQ(engine->lostCaptureFrames(), 0);
+    const auto path = directory.path() / "take.wav";
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(path));
+    EXPECT_EQ(reader.sampleRate(), 48000U);
+    EXPECT_EQ(reader.totalFrames(), 65U);
+    EXPECT_EQ(reader.channels(), 1U);
+    EXPECT_EQ(reader.format(), dsp::WavFormat::Pcm24);
+    EXPECT_EQ(std::filesystem::file_size(path), 240U);
+    std::array<float, 65> pcm{};
+    ASSERT_EQ(reader.readFrames(pcm.data(), pcm.size()), pcm.size());
+    for (const float sample : pcm)
+        EXPECT_FLOAT_EQ(sample, 0.25F);
+}
+
+TEST_F(AudioEngineRecording, EmptyTakeIsRejected) {
+    ASSERT_TRUE(record(0));
+    engine->stopRecording();
+    expectFailure("no audio", 0, 0);
+}
+
+TEST_F(AudioEngineRecording, IncompatibleLiveClipPreservesExistingClip) {
+    ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 0, 0, 3168));
+    ASSERT_TRUE(engine->startTransport());
+    EXPECT_FALSE(engine->addTrackClip(0, 42, makeClip(44100), 0, 0, 3168));
+    EXPECT_FALSE(engine->addTrackClip(0, 43, makeClip(44100), 0, 0, 3168));
+    std::array<float, 128> block{};
+    Streams::output->process(block.data(), 64);
+    EXPECT_NEAR(block.front(), 0.125 / std::sqrt(2.0), 1e-5);
+    EXPECT_EQ(engine->playheadFrames(), 64);
+}
+
+TEST_F(AudioEngineRecording, ActualInputRateMismatchLeavesPlaybackRunning) {
+    ASSERT_TRUE(engine->startTransport());
+    const auto output = Streams::output;
+    std::array<float, 256> block{};
+    output->process(block.data(), 128);
+    Streams::actualInputRate = 44100;
+    EXPECT_FALSE(record(0));
+    EXPECT_TRUE(output->started);
+    EXPECT_EQ(Streams::output, output);
+    EXPECT_EQ(engine->playheadFrames(), 128);
+    EXPECT_FALSE(std::filesystem::exists(directory.path() / "take.wav"));
+}
+
+TEST_F(AudioEngineRecording, ActualOutputRateMismatchRejectsMonitorAndPlayback) {
+    Streams::actualOutputRate = 44100;
+    engine->setPlayheadFrames(1234);
+    EXPECT_FALSE(record(1000));
+    EXPECT_FALSE(Streams::output->started);
+    EXPECT_FALSE(std::filesystem::exists(directory.path() / "take.wav"));
+    EXPECT_EQ(engine->playheadFrames(), 1234);
+    EXPECT_FALSE(engine->startTransport());
+    EXPECT_EQ(engine->playheadFrames(), 1234);
+}
+
+TEST_F(AudioEngineRecording, OutputTimestampAloneIsNeverAutomaticCalibration) {
+    ASSERT_TRUE(record(1000));
+    Streams::output->timestamp = oboe::AudioStream::Timestamp{0, 1};
+    engine->setManualLatencyOffsetMs(1.0F);
+    EXPECT_DOUBLE_EQ(engine->estimatedLatencyMs(), 1.0);
+    EXPECT_FALSE(engine->autoLatencyAvailable());
+    EXPECT_EQ(engine->totalLatencyOffsetFrames(), 48);
+}
+
+TEST_F(AudioEngineRecording, PlacesFirstCapturedFrameAndFreezesPlacementAtStop) {
+    engine->setPlayheadFrames(2000);
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 256 * 2> block{};
+    Streams::output->process(block.data(), 256);
+    ASSERT_TRUE(record(416));
+    Streams::output->process(block.data(), 128);
+    Streams::input->process(block.data(), 64);
+    timespec now{};
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &now), 0);
+    const auto t = static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec - 20'000'000;
+    Streams::input->timestamp = oboe::AudioStream::Timestamp{0, t + 2'000'000};
+    Streams::output->timestamp = oboe::AudioStream::Timestamp{0, t};
+    engine->setManualLatencyOffsetMs(1);
+    EXPECT_GT(engine->estimatedLatencyMs(), 0);
+    EXPECT_TRUE(engine->autoLatencyAvailable());
+    EXPECT_EQ(engine->autoLatencyOffsetFrames(), 288);
+    EXPECT_EQ(engine->recordingClipStartFrame(), 2048);
+    engine->stopRecording();
+    EXPECT_FALSE(engine->autoLatencyAvailable());
+    EXPECT_EQ(engine->recordingClipStartFrame(), 2048);
+    EXPECT_EQ(engine->recordedFrames(), 64);
+
+    ASSERT_TRUE(recordAt(directory.path() / "second.wav"));
+    Streams::output->process(block.data(), 128);
+    Streams::input->process(block.data(), 64);
+    EXPECT_DOUBLE_EQ(engine->estimatedLatencyMs(), 1.0);
+    EXPECT_FALSE(engine->autoLatencyAvailable());
+    EXPECT_EQ(engine->recordingClipStartFrame(), 2464);
+}
+
+TEST_F(AudioEngineRecording, StoppedRecordAndRewindUseSeparateClockGenerations) {
+    ASSERT_TRUE(record(100));
+    EXPECT_EQ(engine->playheadFrames(), 100);
+    std::array<float, 256 * 2> block{};
+    Streams::output->process(block.data(), 256);
+    Streams::input->process(block.data(), 64);
+    timespec now{};
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &now), 0);
+    const auto t = static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec - 20'000'000;
+    Streams::input->timestamp = oboe::AudioStream::Timestamp{0, t + 5'000'000};
+    Streams::output->timestamp = oboe::AudioStream::Timestamp{0, t};
+    engine->setManualLatencyOffsetMs(-1);
+    EXPECT_LT(engine->estimatedLatencyMs(), 0);
+    EXPECT_EQ(engine->recordingClipStartFrame(), 388);
+    engine->rewindTransport();
+    EXPECT_FALSE(engine->autoLatencyAvailable());
+    Streams::output->process(block.data(), 128);
+    EXPECT_EQ(engine->playheadFrames(), 128);
+    EXPECT_DOUBLE_EQ(engine->estimatedLatencyMs(), -1.0);
+    EXPECT_EQ(engine->recordingClipStartFrame(), 148);
+}
+
+TEST_F(AudioEngineRecording, RouteChangeAndDisconnectClearLiveCalibration) {
+    ASSERT_TRUE(record(1000));
+    std::array<float, 192 * 2> block{};
+    Streams::output->process(block.data(), 192);
+    Streams::input->process(block.data(), 192);
+    timespec now{};
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &now), 0);
+    const auto t = static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec - 20'000'000;
+    Streams::input->timestamp = oboe::AudioStream::Timestamp{0, t + 2'000'000};
+    Streams::output->timestamp = oboe::AudioStream::Timestamp{0, t};
+    EXPECT_DOUBLE_EQ(engine->estimatedLatencyMs(), -2.0);
+    EXPECT_TRUE(engine->autoLatencyAvailable());
+    EXPECT_EQ(engine->recordingClipStartFrame(), 1096);
+    Streams::output->device = 2;
+    EXPECT_DOUBLE_EQ(engine->estimatedLatencyMs(), 0.0);
+    EXPECT_FALSE(engine->autoLatencyAvailable());
+    EXPECT_EQ(engine->recordingClipStartFrame(), 1000);
+    engine->onErrorAfterClose(Streams::input.get(), oboe::Result::OK);
+    EXPECT_FALSE(engine->autoLatencyAvailable());
+}
+} // namespace

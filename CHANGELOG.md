@@ -1,17 +1,55 @@
 # Changelog
-- Spec 013: Vocal Pitch Tracker (MPM/YIN) + Piano Roll UI.
 
 Все значимые изменения проекта фиксируются в этом файле.
 
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), проект следует [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0-m4-rc1]
 
-### Added
+Кандидат M4 (Specs 010–014). Релизная приёмка на устройстве открыта.
 
-- **core-dsp:** `FftAnalyzer` (итеративный Radix-2 Cooley-Tukey FFT, окна Hann/Blackman-Harris, когерентная нормализация, LTAS в dB с полом -120, zero-padding, `detectProblemZones`) и `DynamicBiquadEQ` (per-band band-pass envelope detector + peaking EQ, RT-safe) — [Spec 011](docs/specs/011-fft-analyzer-dynamic-eq.md).
-- **core-dsp:** `BiquadType::BandPass` (RBJ) в `BiquadFilter`.
-- **tests:** `FftAnalyzerTest`, `DynamicBiquadEQTest`; всего 132 юнит-теста core-dsp (Release `-Werror`, ASan+UBSan, TSan).
+### Добавлено
+
+- **Запись и overdubbing:** запись при воспроизведении проекта, метроном только на выходе, автоматическая и ручная компенсация задержки.
+- **Анализ вокала и интонации:** спектр FFT и LTAS, подсказки по проблемным частотам, PitchTracker с кривой интонации на Piano Roll.
+- **Smart Mixing:** Dynamic EQ, Static Carve, `SidechainDynamic` и SmartReverb с wet EQ, pre-delay и ducking.
+- **Factory presets:** четыре пресета стиля (JSON v4), управление intensity в диапазоне 0–200%.
+
+### Изменено
+
+- **Live/Export:** общий `SignalPath` применяет эффекты и стиль при воспроизведении и экспорте WAV.
+- **Проекты и Undo/Redo:** восстановление ролей, EQ и стиля; жесты и сбросы объединены в операции редактирования с автосохранением. Старые проекты открываются; ранее сохранённые WAV не на 48 кГц нужно импортировать повторно.
+
+### Исправлено
+
+- **Concurrency и RT ownership:** согласованные публикации клипов, спектра и телеметрии; аудиопоток владеет состоянием транспорта, которое использует callback. Неудачные дубли отклоняются, успешные завершаются один раз.
+- **JNI lifecycle и WAV import/export:** проверяемые токены владения, валидация на JNI-границе, длительные I/O операции вне блокировки engine и публикация результата после завершения записи.
+
+### Проверки
+
+- **Автоматизированное тестирование:** Linux Release, ASan/UBSan и TSan, production AudioEngine host harness, Android debug APK для arm64-v8a/x86_64 и Kotlin-тесты с JUnit XML в CI. Статус сквозных Android и HIL-проверок — в [отчёте кандидата](docs/reports/M4-FINAL-FIX-7.md).
+
+## [0.4.1-m4] - 2026-12-09
+
+Рабочий релиз M4 после программной приёмки и короткого Go/No-Go 5/5 PASS.
+Все 35 замечаний итогового аудита закрыты; владелец разрешил переход к M5.
+Полная аппаратная приёмка не заявляется: расширенные E2E/HIL-сессии
+продолжаются параллельно. Полный 55-сценарный чек-лист сохранён.
+
+### Добавлено
+
+- Full-duplex overdubbing; метроном только в output; автоматическая и ручная компенсация задержки.
+- FFT/LTAS-анализ, Dynamic EQ, Static Carve, SidechainDynamic и SmartReverb.
+- PitchTracker и Piano Roll; четыре factory style presets, intensity 0–200% и A/B.
+- Общий Live/Export SignalPath, WAV Import/Export, сохранение проектов и Undo/Redo.
+
+### Исправлено и улучшено
+
+- Стабильность Android/JNI и обработка ошибок; исправлены RT races и безопасное владение состоянием.
+
+### Известное ограничение
+
+- Проектная частота — 48 кГц; WAV иной частоты в старых проектах может потребовать повторного импорта.
 
 ## [0.3.0-m3] - 2026-12-03
 

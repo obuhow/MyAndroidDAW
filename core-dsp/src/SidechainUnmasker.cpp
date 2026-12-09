@@ -22,9 +22,8 @@ inline float clampf(float v, float lo, float hi) noexcept {
     return std::clamp(v, lo, hi);
 }
 
-inline bool sameStaticConfig(const StaticCarveBand &a, const StaticCarveBand &b) noexcept {
-    return a.frequencyHz == b.frequencyHz && a.gainDb == b.gainDb && a.q == b.q &&
-           a.isActive == b.isActive;
+inline bool sameStaticShape(const StaticCarveBand &a, const StaticCarveBand &b) noexcept {
+    return a.frequencyHz == b.frequencyHz && a.q == b.q && a.isActive == b.isActive;
 }
 
 inline bool sameSidechainConfig(const SidechainBandConfig &a,
@@ -34,8 +33,8 @@ inline bool sameSidechainConfig(const SidechainBandConfig &a,
            a.maxReductionDb == b.maxReductionDb && a.reductionScale == b.reductionScale &&
            a.isActive == b.isActive;
 }
-inline bool sameSidechainConfigExceptMaxReduction(const SidechainBandConfig &a,
-                                                  const SidechainBandConfig &b) noexcept {
+inline bool sameSidechainConfigExceptReduction(const SidechainBandConfig &a,
+                                               const SidechainBandConfig &b) noexcept {
     return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
            a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
            a.isActive == b.isActive;
@@ -65,7 +64,16 @@ void SidechainUnmasker::prepare(double sampleRate) noexcept {
     if (!std::isfinite(sampleRate) || sampleRate <= 0.0) {
         sampleRate = 48000.0;
     }
-    sampleRate_ = sampleRate;
+    if (sampleRate_ != sampleRate) {
+        sampleRate_ = sampleRate;
+        // Band updates can skip unchanged presets, so rebuild cached coefficients here.
+        for (std::size_t i = 0; i < staticCount_; ++i) {
+            configureStaticBand(i);
+        }
+        for (std::size_t i = 0; i < sideCount_; ++i) {
+            configureSidechainBand(i);
+        }
+    }
     reset();
 }
 
@@ -80,8 +88,10 @@ void SidechainUnmasker::reset() noexcept {
         sideRuntime_[i].carveFilter.reset();
         sideRuntime_[i].sideFilter.reset();
         sideRuntime_[i].envelope = 0.0f;
+        sideRuntime_[i].lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
         sideRuntime_[i].lastReductionDb = 0.0f;
         sideRuntime_[i].updateCounter = 0;
+        sideRuntime_[i].wasZeroScale = false;
     }
 }
 
@@ -126,23 +136,24 @@ void SidechainUnmasker::updateStaticBands(const std::vector<StaticCarveBand> &ba
 void SidechainUnmasker::updateStaticBands(const StaticCarveBand *bands,
                                           std::size_t count) noexcept {
     const std::size_t n = std::min(count, kMaxBands);
-    for (std::size_t i = 0; i < kMaxBands; ++i) {
-        StaticCarveBand cfg = (i < n && bands != nullptr) ? bands[i] : StaticCarveBand{};
+    for (std::size_t i = 0; i < n; ++i) {
+        StaticCarveBand cfg = bands != nullptr ? bands[i] : StaticCarveBand{};
         clampStatic(cfg);
-        if (i >= n) {
-            if (!sameStaticConfig(staticBands_[i], cfg)) {
-                staticBands_[i] = cfg;
-                staticRuntime_[i].carveFilter.reset();
-                staticRuntime_[i].lastAppliedDb = 0.0f;
-            }
+        const bool sameShape = i < staticCount_ && sameStaticShape(staticBands_[i], cfg);
+        if (sameShape && staticBands_[i].gainDb == cfg.gainDb) {
             continue;
         }
-        if (sameStaticConfig(staticBands_[i], cfg)) {
-            continue;
+        if (!sameShape || n != staticCount_) {
+            staticRuntime_[i].carveFilter.reset();
         }
         staticBands_[i] = cfg;
-        staticRuntime_[i].carveFilter.reset();
+        // configure replaces coefficients without touching the delay state.
         configureStaticBand(i);
+    }
+    for (std::size_t i = n; i < staticCount_; ++i) {
+        staticBands_[i] = StaticCarveBand{};
+        staticRuntime_[i].carveFilter.reset();
+        staticRuntime_[i].lastAppliedDb = 0.0f;
     }
     staticCount_ = n;
 }
@@ -196,10 +207,7 @@ void SidechainUnmasker::updateSidechainBands(const SidechainBandConfig *bands,
             }
             continue;
         }
-        if (sameSidechainConfig(sideBands_[i], cfg)) {
-            continue; // keep detector / envelope state
-        }
-        if (sameSidechainConfigExceptMaxReduction(sideBands_[i], cfg)) {
+        if (i < sideCount_ && sameSidechainConfigExceptReduction(sideBands_[i], cfg)) {
             // Reduction controls changed: keep detector/envelope/filter state.
             sideBands_[i].maxReductionDb = cfg.maxReductionDb;
             sideBands_[i].reductionScale = cfg.reductionScale;
@@ -245,9 +253,11 @@ void SidechainUnmasker::configureSidechainBand(std::size_t index) noexcept {
     rt.attackCoeff = std::clamp(rt.attackCoeff, 0.0f, 1.0f);
     rt.releaseCoeff = std::clamp(rt.releaseCoeff, 0.0f, 1.0f);
     rt.envelope = 0.0f;
+    rt.lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
     rt.lastReductionDb = 0.0f;
     rt.lastAppliedDb = 0.0f;
     rt.updateCounter = 0;
+    rt.wasZeroScale = false;
 }
 
 float SidechainUnmasker::envelopeStep(float env, float level, float attackCoeff,
@@ -266,18 +276,9 @@ float SidechainUnmasker::sidechainReductionDb(const SidechainBandConfig &cfg,
     if (levelDb <= cfg.thresholdDb) {
         return 0.0f;
     }
-    float reductionDb = -(levelDb - cfg.thresholdDb) * (1.0f - 1.0f / cfg.ratio);
-    reductionDb *= cfg.reductionScale;
-    if (reductionDb < cfg.maxReductionDb) {
-        reductionDb = cfg.maxReductionDb;
-    }
-    if (reductionDb > 0.0f) {
-        reductionDb = 0.0f;
-    }
-    if (!std::isfinite(reductionDb)) {
-        reductionDb = 0.0f;
-    }
-    return reductionDb;
+    const float rawDb = -(levelDb - cfg.thresholdDb) * (1.0f - 1.0f / cfg.ratio);
+    const float nominalDb = std::clamp(rawDb, cfg.maxReductionDb, 0.0f);
+    return std::clamp(nominalDb * cfg.reductionScale, cfg.maxReductionDb, 0.0f);
 }
 
 void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float *synthStereoInOut,
@@ -298,7 +299,7 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
 
     if (mode_ == UnmaskingMode::StaticCarve) {
         for (std::size_t b = 0; b < staticCount_; ++b) {
-            if (!staticBands_[b].isActive) {
+            if (!staticBands_[b].isActive || staticBands_[b].gainDb == 0.0f) {
                 continue;
             }
             staticRuntime_[b].carveFilter.processStereoInPlace(synthStereoInOut, numFrames);
@@ -309,14 +310,21 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
         return;
     }
 
-    // SidechainDynamic
-    const float *vocal = vocalKeyStereo;
+    processDynamic<true>(vocalKeyStereo, synthStereoInOut, numFrames);
+}
+
+template <bool Stereo>
+void SidechainUnmasker::processDynamic(const float *vocalKey, float *target,
+                                       std::size_t numFrames) noexcept {
+    constexpr std::size_t channels = Stereo ? 2 : 1;
     for (std::size_t frame = 0; frame < numFrames; ++frame) {
+        const std::size_t offset = channels * frame;
         float vocalLevel = 0.0f;
-        if (vocal != nullptr) {
-            const float l = vocal[2 * frame];
-            const float r = vocal[2 * frame + 1];
-            vocalLevel = std::max(std::fabs(l), std::fabs(r));
+        if (vocalKey != nullptr) {
+            vocalLevel = std::fabs(vocalKey[offset]);
+            if constexpr (Stereo) {
+                vocalLevel = std::max(vocalLevel, std::fabs(vocalKey[offset + 1]));
+            }
             flushDenormal(vocalLevel);
         }
 
@@ -325,7 +333,7 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
                 continue;
             }
             BandRuntime &rt = sideRuntime_[b];
-            SidechainBandConfig &cfg = sideBands_[b];
+            const SidechainBandConfig &cfg = sideBands_[b];
 
             // envelope follower
             rt.envelope = envelopeStep(rt.envelope, vocalLevel, rt.attackCoeff, rt.releaseCoeff);
@@ -337,38 +345,39 @@ void SidechainUnmasker::processStereoInPlace(const float *vocalKeyStereo, float 
                     levelDb = -120.0f;
                 }
             }
+            rt.lastDetectorDb = levelDb;
             float reductionDb = sidechainReductionDb(cfg, levelDb);
 
             rt.lastReductionDb = reductionDb;
 
-            // update coefficients periodically
-            bool update = false;
-            if (rt.updateCounter == 0) {
-                update = true;
-            } else if (std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
-                update = true;
-            }
-            if (update) {
+            const bool zeroScale = cfg.reductionScale == 0.0f;
+            // Early gain changes do not reset the 16-frame phase.
+            if (zeroScale != rt.wasZeroScale || rt.updateCounter == 0 ||
+                std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
                 rt.sideFilter.configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q,
                                         reductionDb);
                 rt.lastAppliedDb = reductionDb;
             }
+            rt.wasZeroScale = zeroScale;
             rt.updateCounter++;
             if (rt.updateCounter >= 16) {
                 rt.updateCounter = 0;
             }
-        }
 
-        // apply filters per band - but we process whole buffer at once below; instead
-        // track. We'll apply after envelope? Need per-sample filtering.
-    }
-
-    // Apply sidechain filters to synth buffer in place, per band.
-    for (std::size_t b = 0; b < sideCount_; ++b) {
-        if (!sideBands_[b].isActive) {
-            continue;
+            // Apply this frame's coefficients before reading the next key frame.
+            float *samples = target + offset;
+            float filtered[channels];
+            if (zeroScale) {
+                // Keep the delay state advancing, but do not mix its tail into the dry target.
+                std::copy_n(samples, channels, filtered);
+                samples = filtered;
+            }
+            if constexpr (Stereo) {
+                rt.sideFilter.processStereoInPlace(samples, 1);
+            } else {
+                rt.sideFilter.processMonoInPlace(samples, 1);
+            }
         }
-        sideRuntime_[b].sideFilter.processStereoInPlace(synthStereoInOut, numFrames);
     }
 }
 
@@ -387,7 +396,7 @@ void SidechainUnmasker::processMonoInPlace(const float *vocalKeyMono, float *syn
 
     if (mode_ == UnmaskingMode::StaticCarve) {
         for (std::size_t b = 0; b < staticCount_; ++b) {
-            if (!staticBands_[b].isActive) {
+            if (!staticBands_[b].isActive || staticBands_[b].gainDb == 0.0f) {
                 continue;
             }
             staticRuntime_[b].carveFilter.processMonoInPlace(synthMonoInOut, numFrames);
@@ -398,57 +407,15 @@ void SidechainUnmasker::processMonoInPlace(const float *vocalKeyMono, float *syn
         return;
     }
 
-    const float *vocal = vocalKeyMono;
-    for (std::size_t frame = 0; frame < numFrames; ++frame) {
-        float vocalLevel = 0.0f;
-        if (vocal != nullptr) {
-            vocalLevel = std::fabs(vocal[frame]);
-            flushDenormal(vocalLevel);
-        }
+    processDynamic<false>(vocalKeyMono, synthMonoInOut, numFrames);
+}
 
-        for (std::size_t b = 0; b < sideCount_; ++b) {
-            if (!sideBands_[b].isActive) {
-                continue;
-            }
-            BandRuntime &rt = sideRuntime_[b];
-            SidechainBandConfig &cfg = sideBands_[b];
-
-            rt.envelope = envelopeStep(rt.envelope, vocalLevel, rt.attackCoeff, rt.releaseCoeff);
-
-            float levelDb = -120.0f;
-            if (rt.envelope > 1e-12f) {
-                levelDb = 20.0f * std::log10(rt.envelope);
-                if (!std::isfinite(levelDb)) {
-                    levelDb = -120.0f;
-                }
-            }
-            float reductionDb = sidechainReductionDb(cfg, levelDb);
-            rt.lastReductionDb = reductionDb;
-
-            bool update = false;
-            if (rt.updateCounter == 0) {
-                update = true;
-            } else if (std::fabs(reductionDb - rt.lastAppliedDb) >= 0.05f) {
-                update = true;
-            }
-            if (update) {
-                rt.sideFilter.configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q,
-                                        reductionDb);
-                rt.lastAppliedDb = reductionDb;
-            }
-            rt.updateCounter++;
-            if (rt.updateCounter >= 16) {
-                rt.updateCounter = 0;
-            }
-        }
+float SidechainUnmasker::lastBandDetectorDb(std::size_t bandIndex) const noexcept {
+    if (mode_ != UnmaskingMode::SidechainDynamic || bandIndex >= sideCount_ ||
+        !sideBands_[bandIndex].isActive) {
+        return std::numeric_limits<float>::quiet_NaN();
     }
-
-    for (std::size_t b = 0; b < sideCount_; ++b) {
-        if (!sideBands_[b].isActive) {
-            continue;
-        }
-        sideRuntime_[b].sideFilter.processMonoInPlace(synthMonoInOut, numFrames);
-    }
+    return sideRuntime_[bandIndex].lastDetectorDb;
 }
 
 float SidechainUnmasker::lastBandReductionDb(std::size_t bandIndex) const noexcept {

@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace dsp {
@@ -27,8 +28,8 @@ struct SidechainBandConfig {
     float attackMs = 5.0f;
     float releaseMs = 50.0f;
     float maxReductionDb = -6.0f;
-    float reductionScale = 1.0f;
     bool isActive = true;
+    float reductionScale = 1.0f;
 };
 
 std::vector<StaticCarveBand> buildStaticCarveFromFormants(const FftAnalyzer::ProblemZones &zones,
@@ -63,8 +64,11 @@ class SidechainUnmasker {
     // configurations keep their filter/envelope runtime state. The audio callback
     // re-publishes the same preset bands every block, so calling the plain setters
     // there would reset the detector before it can reach a reduction.
+    // Static gain-only updates also retain the biquad delay state.
     void updateStaticBands(const StaticCarveBand *bands, std::size_t count) noexcept;
     void updateStaticBands(const std::vector<StaticCarveBand> &bands) noexcept;
+    // Newly active sidechain bands start fresh; reduction limit and scale updates
+    // preserve the runtime state of existing bands.
     void updateSidechainBands(const SidechainBandConfig *bands, std::size_t count) noexcept;
     void updateSidechainBands(const std::vector<SidechainBandConfig> &bands) noexcept;
 
@@ -74,6 +78,7 @@ class SidechainUnmasker {
                             std::size_t numFrames) noexcept;
 
     float lastBandReductionDb(std::size_t bandIndex) const noexcept;
+    float lastBandDetectorDb(std::size_t bandIndex) const noexcept;
     float lastBandAppliedGainDb(std::size_t bandIndex) const noexcept;
 
   private:
@@ -84,14 +89,18 @@ class SidechainUnmasker {
         float attackCoeff = 0.0f;
         float releaseCoeff = 0.0f;
         float lastReductionDb = 0.0f;
+        float lastDetectorDb = std::numeric_limits<float>::quiet_NaN();
         float lastAppliedDb = 0.0f;
         std::size_t updateCounter = 0;
+        bool wasZeroScale = false;
     };
 
     void clampStatic(StaticCarveBand &band) const noexcept;
     void clampSidechain(SidechainBandConfig &cfg) const noexcept;
     void configureStaticBand(std::size_t index) noexcept;
     void configureSidechainBand(std::size_t index) noexcept;
+    template <bool Stereo>
+    void processDynamic(const float *vocalKey, float *target, std::size_t numFrames) noexcept;
     float envelopeStep(float env, float level, float attackCoeff,
                        float releaseCoeff) const noexcept;
     float sidechainReductionDb(const SidechainBandConfig &cfg, float levelDb) const noexcept;

@@ -48,6 +48,9 @@ data class PitchClipRequest(
     val wavPath: String,
     val trimStartFrames: Long,
     val lengthFrames: Long,
+    val projectId: String = "",
+    val projectGeneration: Long = 0L,
+    val sourceVersion: String = wavPath,
 )
 
 /**
@@ -87,6 +90,7 @@ class PitchAnalysisLoader(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val stateLock = Any()
     private val cache = mutableMapOf<String, FloatArray>()
 
     private val _state = MutableStateFlow<PitchAnalysisState>(PitchAnalysisState.Empty)
@@ -96,6 +100,7 @@ class PitchAnalysisLoader(
     private var runningKey: String? = null
     private var lastRequest: PitchClipRequest? = null
     private var lastAlgo: Int = 1
+    private var requestId: Long = 0L
 
     /**
      * Loads the analysis for [request] with the given algorithm (1 = MPM, 0 = YIN).
@@ -104,15 +109,16 @@ class PitchAnalysisLoader(
      * the same key is not restarted (one run per open); any other in-flight run is
      * cancelled first. Cancelled, empty and error results are never cached.
      */
-    fun load(request: PitchClipRequest?, algo: Int) {
+    fun load(request: PitchClipRequest?, algo: Int) = synchronized(stateLock) {
         lastRequest = request
+        val id = ++requestId
         lastAlgo = algo
         if (request == null || request.wavPath.isBlank() || request.lengthFrames <= 0L) {
             job?.cancel()
             job = null
             runningKey = null
             _state.value = PitchAnalysisState.Empty
-            return
+            return@synchronized
         }
         val key = cacheKey(request, algo)
         cache[key]?.let { cached ->
@@ -120,9 +126,12 @@ class PitchAnalysisLoader(
             job = null
             runningKey = null
             _state.value = PitchAnalysisState.Ready(cached, unpackPitch(cached).third)
-            return
+            return@synchronized
         }
-        if (runningKey == key) return
+        if (runningKey == key) {
+            requestId--
+            return@synchronized
+        }
         job?.cancel()
         _state.value = PitchAnalysisState.Loading
         runningKey = key
@@ -132,39 +141,49 @@ class PitchAnalysisLoader(
                 ensureActive()
                 val frames = unpackPitch(packed).third
                 val playable = frames.filter { it.voiced && it.midiNote in 0..127 }
-                if (playable.isEmpty()) {
-                    // A silent clip is a real (empty) state, not a cacheable success.
-                    _state.value = PitchAnalysisState.Empty
-                } else {
-                    cache[key] = packed
-                    _state.value = PitchAnalysisState.Ready(packed, frames)
+                synchronized(stateLock) {
+                    if (requestId != id || runningKey != key) return@synchronized
+                    if (playable.isEmpty()) {
+                        _state.value = PitchAnalysisState.Empty
+                    } else {
+                        cache[key] = packed
+                        _state.value = PitchAnalysisState.Ready(packed, frames)
+                    }
                 }
             } catch (e: CancellationException) {
                 // Closed sheet / clip change: leave the previous state and cache alone.
                 throw e
             } catch (e: Exception) {
-                _state.value = PitchAnalysisState.Error(
-                    e.message ?: "Could not analyze the clip",
-                )
+                synchronized(stateLock) {
+                    if (requestId == id && runningKey == key) {
+                        _state.value = PitchAnalysisState.Error(
+                            e.message ?: "Could not analyze the clip",
+                        )
+                    }
+                }
             } finally {
-                if (runningKey == key) runningKey = null
+                synchronized(stateLock) {
+                    if (runningKey == key && requestId == id) runningKey = null
+                }
             }
         }
     }
 
     /** Cancels an in-flight analysis without touching the current state or cache. */
-    fun cancel() {
+    fun cancel() = synchronized(stateLock) {
+        requestId++
         job?.cancel()
         job = null
         runningKey = null
     }
 
     /** Re-runs the last request after an [PitchAnalysisState.Error]. */
-    fun retry() {
+    fun retry() = synchronized(stateLock) {
         val request = lastRequest ?: return
         if (_state.value is PitchAnalysisState.Error) load(request, lastAlgo)
     }
 
     private fun cacheKey(request: PitchClipRequest, algo: Int): String =
-        "${request.wavPath}|${request.trimStartFrames}|${request.lengthFrames}|$algo"
+        "${request.projectId}|${request.projectGeneration}|${request.wavPath}|" +
+            "${request.sourceVersion}|${request.trimStartFrames}|${request.lengthFrames}|$algo"
 }

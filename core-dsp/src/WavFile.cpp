@@ -13,7 +13,24 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef CORE_DSP_TEST_WAV_READ_HOOK
+#include <functional>
+#include <utility>
+#endif
+
 namespace dsp {
+#ifdef CORE_DSP_TEST_WAV_WRITE_HOOK
+namespace test {
+void (*beforeWavWrite)(std::ostream &) = nullptr;
+void (*beforeWavFlush)(std::ostream &) = nullptr;
+} // namespace test
+#endif
+#ifdef CORE_DSP_TEST_WAV_READ_HOOK
+namespace test {
+thread_local std::function<void()> beforeNextPcmRead;
+} // namespace test
+#endif
+
 namespace {
 
 constexpr std::uint64_t kRiffHeaderBytes = 44;
@@ -230,6 +247,10 @@ bool WavWriter::writePlaceholderHeader() {
 }
 
 bool WavWriter::writeFrames(const float *interleavedData, std::size_t numFrames) {
+#ifdef CORE_DSP_TEST_WAV_WRITE_HOOK
+    if (test::beforeWavWrite)
+        test::beforeWavWrite(file_);
+#endif
     if (!file_.is_open() || failed_) {
         return false;
     }
@@ -319,6 +340,10 @@ bool WavWriter::close() {
         const bool wroteRiffSize = WriteU32Le(file_, static_cast<std::uint32_t>(riffSize));
         file_.seekp(40, std::ios::beg);
         const bool wroteDataSize = WriteU32Le(file_, static_cast<std::uint32_t>(dataBytesWritten_));
+#ifdef CORE_DSP_TEST_WAV_WRITE_HOOK
+        if (test::beforeWavFlush)
+            test::beforeWavFlush(file_);
+#endif
         file_.flush();
         if (!wroteRiffSize || !wroteDataSize || !file_) {
             success = false;
@@ -541,6 +566,11 @@ std::size_t WavReader::readFrames(float *interleavedDest, std::size_t maxFrames)
         return 0;
     }
 
+#ifdef CORE_DSP_TEST_WAV_READ_HOOK
+    if (auto hook = std::exchange(test::beforeNextPcmRead, {})) {
+        hook();
+    }
+#endif
     file_.read(reinterpret_cast<char *>(encoded.data()), static_cast<std::streamsize>(byteCount));
     const std::streamsize bytesRead = file_.gcount();
     if (bytesRead < 0) {

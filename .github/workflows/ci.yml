@@ -101,6 +101,31 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
+      - name: Run Kotlin unit tests
+        id: kotlin-tests
+        continue-on-error: true
+        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Upload Kotlin JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotlin-junit-xml
+          path: app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload Kotlin test diagnostics on failure
+        if: always() && steps.kotlin-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotlin-test-diagnostics
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Fail if Kotlin tests failed
+        if: steps.kotlin-tests.outcome == 'failure'
+        run: exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk

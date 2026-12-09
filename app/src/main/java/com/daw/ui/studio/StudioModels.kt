@@ -138,14 +138,6 @@ data class ClipUi(
     val totalFrames: Long = 0,
 )
 
-/** Recording take produced by the native capture worker and placed on a timeline track. */
-data class RecordingTake(
-    val trackId: Int,
-    val wavPath: String,
-    val startFrame: Long,
-    val lengthFrames: Long,
-)
-
 /**
  * Result of a clip track move validation (Spec 013.1, D1–D3). The move itself only
  * rewrites `trackId`; the geometry (start/trim/length), the WAV path and the pitch
@@ -332,7 +324,7 @@ data class EngineSnapshot(
     val autoLatencyOffsetFrames: Long = 0L,
     val totalLatencyOffsetFrames: Long = 0L,
     val captureOverruns: Long = 0,
-    val playbackUnderruns: Long = 0,
+    val outputXRuns: Int = -1,
     val recordingActive: Boolean = false,
     val playbackActive: Boolean = false,
     val transportActive: Boolean = false,

@@ -2,10 +2,55 @@
 #include "dsp/BiquadFilter.h"
 
 #include <cmath>
+#include <cstring>
 #include <gtest/gtest.h>
 #include <vector>
 
 using namespace dsp;
+
+TEST(SmartReverbTest, SmartReverbSkipsUnchangedParameterUpdates) {
+    SmartReverb repeated, sparse;
+    SmartReverbParams params;
+    params.enabled = true;
+    params.reverb.enabled = true;
+    params.preDelayMs = 13;
+    repeated.prepare(48000);
+    sparse.prepare(48000);
+    constexpr std::size_t frames = 256;
+    std::vector<float> dry(2 * frames), wet(2 * frames), reference(2 * frames);
+    int position = 0;
+    const auto compare = [&] {
+        for (int block = 0; block < 12; ++block) {
+            for (std::size_t i = 0; i < dry.size(); ++i) {
+                dry[i] = static_cast<float>(0.5 * std::sin(0.09 * position++));
+            }
+            wet = reference = dry;
+            repeated.setParams(params);
+            repeated.processWetStereoInPlace(dry.data(), wet.data(), frames);
+            sparse.processWetStereoInPlace(dry.data(), reference.data(), frames);
+            ASSERT_EQ(std::memcmp(wet.data(), reference.data(), wet.size() * sizeof(float)), 0);
+            EXPECT_EQ(repeated.lastDuckReductionDb(), sparse.lastDuckReductionDb());
+        }
+    };
+    sparse.setParams(params);
+    compare();
+    for (auto field : {&SmartReverbParams::wetHpfFreqHz, &SmartReverbParams::wetLpfFreqHz,
+                       &SmartReverbParams::duckAttackMs, &SmartReverbParams::duckReleaseMs,
+                       &SmartReverbParams::preDelayMs}) {
+        params.*field *= 1.2f;
+        sparse.setParams(params);
+        compare();
+    }
+    for (auto field : {&ReverbParams::roomSize, &ReverbParams::damping, &ReverbParams::width,
+                       &ReverbParams::returnGain}) {
+        params.reverb.*field *= 0.7f;
+        sparse.setParams(params);
+        compare();
+    }
+    repeated.prepare(44100);
+    sparse.prepare(44100);
+    compare(); // sparse retains the parameters without another setter call.
+}
 
 TEST(SmartReverbTest, BypassZerosOutput) {
     SmartReverb r;

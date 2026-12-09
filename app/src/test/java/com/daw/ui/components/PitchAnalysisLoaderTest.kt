@@ -1,7 +1,12 @@
 package com.daw.ui.components
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -212,5 +217,39 @@ class PitchAnalysisLoaderTest {
         assertEquals(0, fake.calls)
         assertTrue(loader.state.value is PitchAnalysisState.Loading)
         assertNull((loader.state.value as? PitchAnalysisState.Error)?.message)
+    }
+
+    @Test
+    fun nonCooperativeOldAnalysisCannotReplaceNewerResultAcrossProjectGeneration() = runBlocking {
+        val oldGate = kotlinx.coroutines.CompletableDeferred<FloatArray>()
+        val oldRequest = request.copy(projectId = "same-id", projectGeneration = 1L)
+        val newRequest = request.copy(
+            projectId = "same-id",
+            projectGeneration = 2L,
+            wavPath = "/takes/new.wav",
+        )
+        val loader = PitchAnalysisLoader(
+            analyzer = { req, _ ->
+                if (req == oldRequest) withContext(NonCancellable) { oldGate.await() }
+                else packed(voice(0, midi = 72))
+            },
+            dispatcher = Dispatchers.Default,
+        )
+
+        loader.load(oldRequest, 1)
+        loader.load(newRequest, 1)
+        withTimeout(5_000) {
+            while ((loader.state.value as? PitchAnalysisState.Ready)?.frames?.firstOrNull()?.midiNote != 72) {
+                delay(5)
+            }
+        }
+        oldGate.complete(packed(voice(0, midi = 48)))
+        delay(50)
+
+        assertEquals(
+            72,
+            (loader.state.value as PitchAnalysisState.Ready).frames.first().midiNote,
+        )
+        loader.cancel()
     }
 }

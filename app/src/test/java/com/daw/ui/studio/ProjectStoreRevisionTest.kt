@@ -1,0 +1,729 @@
+package com.daw.ui.studio
+
+import android.content.SharedPreferences
+import java.io.File
+import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class ProjectStoreRevisionTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    private fun store(root: File = folder.root): ProjectStore {
+        val values = mutableMapOf<String, String>()
+        val editor = Proxy.newProxyInstance(
+            SharedPreferences.Editor::class.java.classLoader,
+            arrayOf(SharedPreferences.Editor::class.java),
+        ) { proxy, method, args ->
+            when (method.name) {
+                "putString" -> proxy.also { values[args[0] as String] = args[1] as String }
+                "apply" -> null
+                else -> error("Unexpected edit: ${method.name}")
+            }
+        }
+        val preferences = Proxy.newProxyInstance(
+            SharedPreferences::class.java.classLoader,
+            arrayOf(SharedPreferences::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getString" -> values[args[0]] ?: args[1]
+                "edit" -> editor
+                else -> error("Unexpected preference access: ${method.name}")
+            }
+        }
+        return ProjectStore(root, preferences as SharedPreferences)
+    }
+
+    private fun snapshot(name: String) = ProjectSnapshot(
+        tracks = listOf(TrackUi(id = 1, name = name)),
+        clips = emptyList(),
+        bpm = 120.0,
+        timeSignature = TimeSignatureUi(4, 4),
+        masterGainDb = 0f,
+    )
+
+    private inner class Editor(initial: ProjectFile) : ProjectOperationCoordinator.Editor {
+        var current = initial
+        var native = initial.snapshot
+        var failPreparation = false
+        var failTrackName: String? = null
+        var failParameters = false
+        var afterTracks: suspend (String) -> Unit = {}
+        val commands = mutableListOf<String>()
+        val messages = mutableListOf<String>()
+
+        override fun snapshot() = current.snapshot
+        override suspend fun prepare(file: ProjectFile) = file.takeUnless { failPreparation }
+        override suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean {
+            val name = snapshot.tracks.single().name
+            commands += "tracks:$name"
+            native = native.copy(tracks = snapshot.tracks, clips = snapshot.clips)
+            afterTracks(name)
+            return name != failTrackName
+        }
+
+        override fun applyParameters(snapshot: ProjectSnapshot): Boolean {
+            commands += "parameters:${snapshot.bpm}"
+            if (failParameters) return false
+            native = snapshot
+            return true
+        }
+
+        override fun publish(file: ProjectFile, replacing: Boolean) { current = file }
+        override fun status(message: String) { messages += message }
+    }
+
+    @Test
+    fun concurrentProjectOpenLatestWins() = runBlocking {
+        val store = store()
+        val x = ProjectFile("X", "X", 0, snapshot("X"))
+        val b = snapshot("B").copy(bpm = 140.0)
+        assertTrue(store.save("A", "A", snapshot("A")))
+        assertTrue(store.save("B", "B", b))
+        store.setLastProjectId("X")
+        val editor = Editor(x)
+        val history = UndoRedoManager<ProjectSnapshot>()
+        history.push(x.snapshot)
+        history.push(x.snapshot)
+        history.undo(x.snapshot)
+        val operations = ProjectOperationCoordinator(store, Mutex(), history, "X")
+        val started = CompletableDeferred<Unit>()
+        val finishA = CompletableDeferred<Unit>()
+        val requestA = operations.begin()
+        val pendingA = async {
+            operations.open(requestA, "A", {
+                started.complete(Unit)
+                finishA.await()
+                store.load(it)
+            }, editor)
+        }
+        started.await()
+        assertTrue(operations.open(operations.begin(), "B", store::load, editor))
+        finishA.complete(Unit)
+        assertFalse(pendingA.await())
+        assertEquals("B", editor.current.projectId)
+        assertEquals(b, editor.current.snapshot)
+        assertEquals(b, editor.native)
+        assertEquals(listOf("tracks:B", "parameters:140.0"), editor.commands)
+        assertEquals(1L, operations.generation)
+        assertFalse(history.canUndo)
+        assertFalse(history.canRedo)
+        assertEquals("B", store.lastProjectId())
+    }
+
+    @Test
+    fun failedProjectOpenPreservesCurrentState() = runBlocking {
+        val store = store()
+        val x = ProjectFile("X", "X", 0, snapshot("X").copy(bpm = 90.0, styleIntensity = 1.6f))
+        assertTrue(store.save("A", "A", snapshot("A")))
+        store.setLastProjectId("X")
+        val editor = Editor(x)
+        val history = UndoRedoManager<ProjectSnapshot>()
+        history.push(x.snapshot)
+        val operations = ProjectOperationCoordinator(store, Mutex(), history, "X")
+        editor.failPreparation = true
+        assertFalse(operations.open(operations.begin(), "A", store::load, editor))
+        assertTrue(editor.commands.isEmpty())
+        editor.failPreparation = false
+        editor.failTrackName = "A"
+        assertFalse(operations.open(operations.begin(), "A", store::load, editor))
+        assertEquals(listOf("tracks:A", "tracks:X"), editor.commands)
+        assertEquals(x.snapshot, editor.native)
+        editor.commands.clear()
+        editor.failTrackName = null
+        editor.failParameters = true
+        assertFalse(operations.open(operations.begin(), "A", store::load, editor))
+        assertEquals(listOf("tracks:A", "parameters:120.0", "tracks:X"), editor.commands)
+        assertEquals(x.snapshot, editor.native)
+        assertEquals(x, editor.current)
+        assertEquals(0L, operations.generation)
+        assertTrue(history.canUndo)
+        assertEquals("X", store.lastProjectId())
+    }
+
+    @Test
+    fun supersededNativeApplyRollsBackBeforeLatestCommit() = runBlocking {
+        val store = store()
+        val editor = Editor(ProjectFile("X", "X", 0, snapshot("X")))
+        assertTrue(store.save("A", "A", snapshot("A")))
+        assertTrue(store.save("B", "B", snapshot("B")))
+        val operations = ProjectOperationCoordinator(store, Mutex(), UndoRedoManager(), "X")
+        val partial = CompletableDeferred<Unit>()
+        val continueA = CompletableDeferred<Unit>()
+        editor.afterTracks = { name ->
+            if (name == "A") {
+                partial.complete(Unit)
+                continueA.await()
+            }
+        }
+        val requestA = operations.begin()
+        val a = async { operations.open(requestA, "A", store::load, editor) }
+        partial.await()
+        assertEquals("X", editor.current.projectId)
+        assertEquals("A", editor.native.tracks.single().name)
+        val requestB = operations.begin()
+        val loadedB = CompletableDeferred<Unit>()
+        val b = async {
+            operations.open(requestB, "B", { store.load(it).also { loadedB.complete(Unit) } }, editor)
+        }
+        loadedB.await()
+        assertEquals(listOf("tracks:A"), editor.commands)
+        continueA.complete(Unit)
+        assertFalse(a.await())
+        assertTrue(b.await())
+        assertEquals(listOf("tracks:A", "tracks:X", "tracks:B", "parameters:120.0"), editor.commands)
+        assertEquals("B", editor.current.projectId)
+        assertEquals(editor.current.snapshot, editor.native)
+        assertEquals(1L, operations.generation)
+        assertEquals("B", store.lastProjectId())
+    }
+
+    private inner class Lifecycle(root: File = folder.root) {
+        val store = store(root)
+        val wav = File.createTempFile("user-", ".wav", folder.root).apply { writeText("user audio") }
+        val clip = ClipUi(id = 1, trackId = 1, name = "Voice", startFrame = 0, lengthFrames = 480,
+            wavPath = wav.path)
+        val styled = snapshot("Vocal").copy(
+            clips = listOf(clip),
+            bpm = 91.0,
+            timeSignature = TimeSignatureUi(3, 4),
+            masterGainDb = -8f,
+            masterLimiter = MasterLimiterUi(enabled = true),
+            masterReverb = MasterReverbUi(enabled = true),
+            stylePresetName = "Warm",
+            styleIntensity = 1.7f,
+            voiceAnalysis = VoiceAnalysisUi("1", 48000, listOf(700f, 1200f), true, true, false),
+            tracks = listOf(TrackUi(1, "Vocal", eq = ChannelEqUi(enabled = true), role = TrackRole.VOCAL)),
+        )
+        val editor = Editor(ProjectFile("A", "A", 0, styled))
+        val history = UndoRedoManager<ProjectSnapshot>()
+        val operations = ProjectOperationCoordinator(store, Mutex(), history, "A")
+        val pending = mutableListOf<ProjectOperationCoordinator.SaveRequest>()
+        val enqueue: (ProjectOperationCoordinator.SaveRequest) -> Unit = { pending.add(it) }
+
+        fun save(request: ProjectOperationCoordinator.SaveRequest): Boolean {
+            val saved = operations.writeSave(request)
+            operations.finishSave(request, saved, editor::status)
+            return saved
+        }
+
+        fun activeSave() = operations.reserveSave(editor.current.name, editor.snapshot())
+
+        suspend fun open(id: String) = operations.open(operations.begin(), id, store::load, editor)
+    }
+
+    @Test
+    fun gatedImportLetsControlAndProjectOpenFinishFirst() = runBlocking {
+        withTimeout(5_000) {
+            val flow = Lifecycle()
+            assertTrue(flow.store.save("B", "B", snapshot("B")))
+            val engine = EngineLifecycle(create = { 9 }, destroy = {})
+            engine.initialize()
+            val generation = flow.operations.generation
+            val ready = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            val output = File(folder.root, "pending.wav")
+            val import = async {
+                commitPreparedWavImport(
+                    isCurrent = { flow.operations.isCurrent("A", generation) && engine.readyToken() != 0L },
+                    prepare = {
+                        flow.wav.copyTo(output)
+                        ready.complete(Unit)
+                        resume.await()
+                        output
+                    },
+                    commit = { _, _ -> error("Stale import must not commit") },
+                    finish = { accepted -> if (!accepted) output.delete() },
+                )
+            }
+            ready.await()
+            assertEquals(9L, engine.runReady { it })
+            assertTrue(flow.open("B"))
+            assertFalse(import.isCompleted)
+            resume.complete(Unit)
+            assertFalse(import.await())
+            assertFalse(output.exists())
+            assertTrue(flow.editor.snapshot().clips.isEmpty())
+            assertEquals("user audio", flow.wav.readText())
+            engine.release()
+        }
+    }
+
+    @Test
+    fun cancelledOrReleasedImportCleansOnlyItsUnacceptedWav() = runBlocking {
+        withTimeout(5_000) {
+            val source = folder.newFile("original.wav").apply { writeText("source") }
+            val accepted = folder.newFile("accepted.wav").apply { writeText("earlier import") }
+            for (cancel in listOf(true, false)) {
+                val engine = EngineLifecycle(create = { 4 }, destroy = {})
+                engine.initialize()
+                val ready = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val output = File(folder.root, "pending.wav")
+                val import = launch {
+                    commitPreparedWavImport(
+                        isCurrent = { engine.readyToken() != 0L },
+                        prepare = {
+                            withContext(NonCancellable) {
+                                source.copyTo(output)
+                                ready.complete(Unit)
+                                resume.await()
+                            }
+                            output
+                        },
+                        commit = { _, _ -> error("Cancelled or released import must not commit") },
+                        finish = { committed -> if (!committed) output.delete() },
+                    )
+                }
+                ready.await()
+                if (cancel) import.cancel() else engine.release()
+                resume.complete(Unit)
+                import.join()
+                engine.release()
+                assertFalse(output.exists())
+                assertEquals("source", source.readText())
+                assertEquals("earlier import", accepted.readText())
+            }
+        }
+    }
+
+    @Test
+    fun concurrentGatedImportsKeepDistinctReservationsAndFiles() = runBlocking {
+        withTimeout(5_000) {
+            val flow = Lifecycle()
+            val identity = ClipOperations()
+            var clips = emptyList<ClipUi>()
+            val generation = flow.operations.generation
+            val entered = List(2) { CompletableDeferred<Unit>() }
+            val resume = List(2) { CompletableDeferred<Unit>() }
+            val paths = List(2) { File(folder.root, "import-$it.wav") }
+            val imports = paths.mapIndexed { index, path ->
+                val reservation = checkNotNull(identity.reserve())
+                async {
+                    commitPreparedWavImport(
+                        isCurrent = { flow.operations.isCurrent("A", generation) && identity.isCurrent(reservation) },
+                        prepare = {
+                            flow.wav.copyTo(path)
+                            entered[index].complete(Unit)
+                            resume[index].await()
+                            path
+                        },
+                        commit = { file, accept ->
+                            val clip = flow.clip.copy(id = reservation.id, wavPath = file.path)
+                            clips = checkNotNull(identity.commit(reservation, clip, clips) {
+                                flow.history.push(flow.styled.copy(clips = clips))
+                            })
+                            accept()
+                            flow.enqueue(flow.operations.reserveSave("A", flow.styled.copy(clips = clips)))
+                        },
+                        finish = { accepted -> if (!accepted) path.delete() },
+                    )
+                }
+            }
+            entered.forEach { it.await() }
+            resume[1].complete(Unit)
+            assertTrue(imports[1].await())
+            resume[0].complete(Unit)
+            assertTrue(imports[0].await())
+            assertEquals(listOf(2, 1), clips.map { it.id })
+            assertEquals(listOf(paths[1].path, paths[0].path), clips.map { it.wavPath })
+            assertTrue(paths.all { it.readText() == "user audio" })
+            assertTrue(flow.history.canUndo)
+            assertTrue(flow.save(flow.pending.last()))
+            assertEquals(clips.map { it.id }, flow.store.load("A")?.snapshot?.clips?.map { it.id })
+        }
+    }
+
+    @Test
+    fun gatedExportAllowsControlAndSuppressesPublicationAfterOpenReleaseOrCancel() = runBlocking {
+        withTimeout(15_000) {
+            for (invalidate in listOf("open", "release", "cancel")) {
+                val flow = Lifecycle(folder.newFolder(invalidate))
+                assertTrue(flow.store.save("B", "B", snapshot("B")))
+                val engine = EngineLifecycle(create = { 12 }, destroy = {})
+                engine.initialize()
+                val generation = flow.operations.generation
+                val entered = CompletableDeferred<Unit>()
+                val resume = CountDownLatch(1)
+                val temp = File(folder.root, "render-$invalidate.wav")
+                val published = File(folder.root, "previous-$invalidate.wav").apply { writeText("previous") }
+                val export = async {
+                    runProjectExport(
+                        unavailable = "obsolete",
+                        isCurrent = { flow.operations.isCurrent("A", generation) && engine.readyToken() != 0L },
+                        render = {
+                            temp.writeText("rendered PCM")
+                            entered.complete(Unit)
+                            check(resume.await(5, TimeUnit.SECONDS))
+                            temp
+                        },
+                        publish = { complete, validate ->
+                            validate()
+                            complete.copyTo(published, overwrite = true)
+                            "published"
+                        },
+                        cleanup = { temp.delete() },
+                    )
+                }
+                entered.await()
+                try {
+                    assertEquals(12L, engine.runReady { it })
+                    when (invalidate) {
+                        "open" -> assertTrue(flow.open("B"))
+                        "release" -> engine.release()
+                        "cancel" -> export.cancel()
+                    }
+                    assertFalse(export.isCompleted)
+                } finally {
+                    resume.countDown()
+                }
+                if (invalidate == "cancel") {
+                    export.join()
+                    assertTrue(export.isCancelled)
+                } else {
+                    assertEquals("obsolete", export.await())
+                }
+                assertFalse(temp.exists())
+                assertEquals("previous", published.readText())
+                engine.release()
+            }
+        }
+    }
+
+    @Test
+    fun styledOpenThenNewSaveAndReopenUsesFreshDefaults() = runBlocking {
+        val flow = Lifecycle()
+        val prefs = mutableMapOf<String, String>()
+        val calibrationStore = LatencyCalibrationStore(prefs::get) { key, value -> prefs[key] = value }
+        val route = CalibrationKey(4, 8, 1, 48000, "USB in", "USB out")
+        val calibration = LatencyCalibration(15f, false, 75)
+        calibrationStore.save(route, calibration)
+
+        assertTrue(flow.save(flow.activeSave()))
+        assertTrue(flow.open("A"))
+        assertTrue(flow.operations.newProject(flow.operations.begin(), flow.editor, flow.enqueue))
+        val b = flow.editor.current.projectId
+        assertTrue(b != "A")
+        val defaults = snapshot("Track 1").copy(tracks = listOf(TrackUi(1, "Track 1", armed = true)))
+        assertEquals(defaults, flow.editor.snapshot())
+        assertEquals(defaults, flow.editor.native)
+        assertTrue(flow.save(flow.pending.single()))
+        assertTrue(flow.open("A"))
+        assertTrue(flow.open(b))
+        assertEquals(defaults, flow.editor.snapshot())
+        assertEquals(defaults, flow.editor.native)
+        assertEquals(calibration, calibrationStore.load(route))
+        assertEquals("user audio", flow.wav.readText())
+        assertEquals(b, flow.store.lastProjectId())
+    }
+
+    @Test
+    fun deleteActiveReplacesEditorAndInvalidatesPendingSaveWithoutDeletingAudio() = runBlocking {
+        val flow = Lifecycle()
+        val wav = File(folder.root, "A/local.wav")
+        assertTrue(flow.save(flow.activeSave()))
+        wav.writeText("audio beside manifest")
+        val old = flow.activeSave()
+        assertTrue(flow.operations.delete(flow.operations.begin(), "A", flow.editor, flow.store::delete,
+            flow.enqueue))
+        assertFalse(flow.save(old))
+        assertNull(flow.store.load("A"))
+        assertEquals("audio beside manifest", wav.readText())
+        assertEquals("user audio", flow.wav.readText())
+        assertEquals(emptyList<ClipUi>(), flow.editor.native.clips)
+        assertNull(flow.editor.snapshot().stylePresetName)
+        assertTrue(flow.save(flow.pending.single()))
+        assertEquals(flow.editor.current.projectId, flow.store.lastProjectId())
+    }
+
+    @Test
+    fun saveAsKeepsPendingAutosaveBoundToOriginalIdentity() = runBlocking {
+        val flow = Lifecycle()
+        assertTrue(flow.save(flow.activeSave()))
+        val pendingA = flow.activeSave()
+        flow.history.push(flow.styled)
+        assertTrue(flow.operations.saveAs(flow.operations.begin(), "Copy", flow.editor, flow.enqueue))
+        val copy = flow.pending.single()
+        assertEquals("A", pendingA.projectId)
+        assertTrue(copy.projectId != "A")
+        assertTrue(flow.history.canUndo)
+        assertTrue(flow.editor.commands.isEmpty())
+        assertTrue(flow.save(copy))
+        assertTrue(flow.save(pendingA))
+        assertEquals("A", flow.store.load("A")!!.name)
+        assertEquals("Copy", flow.store.load(copy.projectId)!!.name)
+        assertEquals(flow.store.load("A")!!.snapshot, flow.store.load(copy.projectId)!!.snapshot)
+        assertEquals(copy.projectId, flow.store.lastProjectId())
+        assertTrue(flow.wav.isFile)
+    }
+
+    @Test
+    fun oldSaveCompletionAfterOpenCannotChangeLastProjectId() = runBlocking {
+        val flow = Lifecycle()
+        assertTrue(flow.store.save("B", "B", snapshot("B")))
+        val written = CompletableDeferred<Unit>()
+        val complete = CompletableDeferred<Unit>()
+        val old = flow.activeSave()
+        val writer = async {
+            val saved = flow.operations.writeSave(old)
+            written.complete(Unit)
+            complete.await()
+            flow.operations.finishSave(old, saved, flow.editor::status)
+            saved
+        }
+        written.await()
+        assertTrue(flow.open("B"))
+        complete.complete(Unit)
+        assertTrue(writer.await())
+        assertEquals("B", flow.store.lastProjectId())
+        assertEquals("B", flow.editor.current.projectId)
+        assertEquals("A", flow.store.load("A")!!.name)
+    }
+
+    @Test
+    fun failedCurrentSaveReportsFailureWithoutChangingLastProjectId() {
+        val blocked = folder.newFile("blocked").apply { writeText("sentinel") }
+        val flow = Lifecycle(blocked)
+        flow.store.setLastProjectId("last-good")
+        assertFalse(flow.save(flow.activeSave()))
+        assertEquals("last-good", flow.store.lastProjectId())
+        assertEquals("A", flow.editor.current.projectId)
+        assertEquals("sentinel", blocked.readText())
+        assertEquals(listOf("Project could not be saved; retry to save your changes"), flow.editor.messages)
+    }
+
+    private suspend fun Lifecycle.gatedAnalysis(
+        scope: CoroutineScope,
+        expected: Boolean = false,
+        whileWorking: suspend (ProjectVoiceAnalysis) -> Unit,
+    ) {
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val result = styled.voiceAnalysis!!.copy(clipId = "must be replaced")
+        val analysis = ProjectVoiceAnalysis(operations) { request ->
+            assertEquals(clip.id.toString(), request.clipId)
+            assertEquals(clip.wavPath, request.wavPath)
+            started.complete(Unit)
+            finish.await()
+            result
+        }
+        val run = analysis.start(clip)!!
+        var publications = 0
+        val worker = scope.launch {
+            analysis.analyze(run, { editor.snapshot().clips }, { accepted ->
+                publications++
+                editor.current = editor.current.copy(snapshot = editor.snapshot().copy(voiceAnalysis = accepted))
+            }, { enqueue(activeSave()) })
+        }
+        started.await()
+        assertTrue(analysis.isRunning(editor.snapshot().clips))
+        whileWorking(analysis)
+        val current = editor.current
+        val before = store.load(current.projectId)
+        finish.complete(Unit)
+        worker.join()
+        assertFalse(analysis.isRunning(editor.snapshot().clips))
+        if (expected) {
+            assertEquals(1, publications)
+            val accepted = result.copy(clipId = clip.id.toString())
+            assertEquals(accepted, editor.snapshot().voiceAnalysis)
+            assertTrue(save(pending.single()))
+            assertEquals(accepted, store.load(current.projectId)?.snapshot?.voiceAnalysis)
+        } else {
+            assertEquals(0, publications)
+            assertEquals(current, editor.current)
+            assertTrue(pending.isEmpty())
+            assertEquals(before, store.load(current.projectId))
+            assertNull(store.load(current.projectId)?.snapshot?.voiceAnalysis)
+        }
+    }
+
+    private fun Lifecycle.clearAnalysisAndSave() {
+        editor.current = editor.current.copy(snapshot = styled.copy(voiceAnalysis = null))
+        assertTrue(save(activeSave()))
+    }
+
+    @Test
+    fun voiceResultCannotCrossProjectSwitch() = runBlocking {
+        val flow = Lifecycle()
+        flow.clearAnalysisAndSave()
+        assertTrue(flow.store.save("B", "B", snapshot("B")))
+        flow.gatedAnalysis(this) { assertTrue(flow.open("B")) }
+        assertNull(flow.store.load("A")?.snapshot?.voiceAnalysis)
+    }
+
+    @Test
+    fun voiceResultCannotCrossProjectSwitchEvenWithIdenticalClipIdentity() = runBlocking {
+        val flow = Lifecycle()
+        flow.clearAnalysisAndSave()
+        assertTrue(flow.store.save("B", "B", flow.editor.snapshot()))
+        flow.gatedAnalysis(this) {
+            assertTrue(flow.open("B"))
+            assertEquals(flow.clip, flow.editor.snapshot().clips.single())
+        }
+    }
+
+    @Test
+    fun voiceResultCannotCrossReopenOfSameProjectAndClip() = runBlocking {
+        val flow = Lifecycle()
+        flow.clearAnalysisAndSave()
+        flow.gatedAnalysis(this) { assertTrue(flow.open("A")) }
+    }
+
+    @Test
+    fun voiceResultCannotSurviveSourceReplacementOrDeletion() = runBlocking {
+        val flow = Lifecycle()
+        flow.clearAnalysisAndSave()
+        val replacement = flow.clip.copy(wavPath = folder.newFile("replacement.wav").path)
+        for (clips in listOf(listOf(replacement), emptyList())) {
+            assertTrue(flow.open("A"))
+            flow.gatedAnalysis(this) {
+                flow.editor.current = flow.editor.current.copy(snapshot = flow.editor.snapshot().copy(clips = clips))
+            }
+        }
+    }
+
+    @Test
+    fun voiceResultCannotPublishAfterRelease() = runBlocking {
+        val flow = Lifecycle()
+        flow.clearAnalysisAndSave()
+        flow.gatedAnalysis(this) {
+            it.release()
+            assertNull(it.start(flow.clip))
+        }
+    }
+
+    @Test
+    fun currentVoiceResultPublishesAndAutosavesExactlyOnce() = runBlocking {
+        val flow = Lifecycle()
+        flow.clearAnalysisAndSave()
+        flow.gatedAnalysis(this, expected = true) {}
+    }
+
+    @Test
+    fun queuedSaveCannotRecreateProjectAfterDelete() {
+        val store = store()
+        val id = "deleted"
+        val revision = store.reserveSave(id)
+
+        store.delete(id)
+        assertFalse(store.commitReservedSave(id, "Old", snapshot("old"), revision))
+        assertFalse(File(folder.root, "$id/project.json").exists())
+    }
+
+    @Test
+    fun olderAutosaveCannotOverwriteNewerReservedSnapshot() {
+        val store = store()
+        val old = store.reserveSave("ordered")
+        val newest = store.reserveSave("ordered")
+
+        assertFalse(store.commitReservedSave("ordered", "Old", snapshot("old"), old))
+        assertTrue(store.commitReservedSave("ordered", "Newest", snapshot("new"), newest))
+        assertNotNull(store.load("ordered"))
+        assertTrue(File(folder.root, "ordered/project.json").readText().contains("Newest"))
+    }
+
+    @Test
+    fun failedFilesystemSaveLeavesExistingProjectFileUntouched() {
+        val parentIsFile = File(folder.root, "not-a-directory").apply { writeText("sentinel") }
+        val store = store(parentIsFile)
+        val revision = store.reserveSave("project")
+
+        assertFalse(store.commitReservedSave("project", "New", snapshot("new"), revision))
+        assertTrue(parentIsFile.readText() == "sentinel")
+    }
+
+    @Test
+    fun delayedSaveIsInvalidatedByRenameAndRenamePreservesSnapshot() {
+        val store = store()
+        assertTrue(store.save("rename", "Before", snapshot("track")))
+        val delayed = store.reserveSave("rename")
+
+        assertTrue(store.rename("rename", "After"))
+        assertFalse(store.commitReservedSave("rename", "Stale", snapshot("stale"), delayed))
+        assertTrue(File(folder.root, "rename/project.json").readText().contains("After"))
+        assertTrue(File(folder.root, "rename/project.json").readText().contains("track"))
+    }
+
+    @Test
+    fun styledProjectThenFreshProjectRoundTripsWithoutProjectOwnedState() {
+        val store = store()
+        val styled = snapshot("styled").copy(
+            stylePresetName = "Warm",
+            styleIntensity = 1.7f,
+            masterReverb = MasterReverbUi(enabled = true, returnGain = 0.6f),
+            voiceAnalysis = VoiceAnalysisUi(
+                clipId = "1",
+                sampleRate = 48000,
+                formants = listOf(700f, 1200f),
+                boom = true,
+                resonance = true,
+                sibilance = false,
+            ),
+            tracks = listOf(
+                TrackUi(
+                    id = 1,
+                    name = "styled",
+                    eq = ChannelEqUi(enabled = true, lowGainDb = 5f),
+                    role = TrackRole.VOCAL,
+                ),
+            ),
+        )
+        assertTrue(store.save("project-a", "A", styled))
+        assertEquals("Warm", store.load("project-a")?.snapshot?.stylePresetName)
+
+        val fresh = snapshot("Track 1")
+        assertTrue(store.save("project-b", "B", fresh))
+        val reopened = store.load("project-b")!!.snapshot
+
+        assertNull(reopened.stylePresetName)
+        assertEquals(1f, reopened.styleIntensity)
+        assertEquals(MasterReverbUi(), reopened.masterReverb)
+        assertNull(reopened.voiceAnalysis)
+        assertEquals(ChannelEqUi(), reopened.tracks.single().eq)
+        assertEquals(TrackRole.OTHER, reopened.tracks.single().role)
+    }
+
+    @Test
+    fun saveAsUsesSeparateProjectAndActiveDeleteRemovesOnlyItsFile() {
+        val store = store()
+        assertTrue(store.save("original", "Original", snapshot("original")))
+        assertTrue(store.save("save-as", "Copy", snapshot("copy")))
+
+        store.delete("original")
+
+        assertNull(store.load("original"))
+        assertEquals("copy", store.load("save-as")?.snapshot?.tracks?.single()?.name)
+    }
+
+    @Test
+    fun delayedSaveForOldProjectCannotReplaceNewProjectFile() {
+        val store = store()
+        assertTrue(store.save("project-a", "A", snapshot("A")))
+        val delayedA = store.reserveSave("project-a")
+        assertTrue(store.save("project-b", "B", snapshot("B")))
+
+        assertTrue(store.commitReservedSave("project-a", "A stale", snapshot("stale"), delayedA))
+
+        assertEquals("B", store.load("project-b")?.snapshot?.tracks?.single()?.name)
+        assertEquals("stale", store.load("project-a")?.snapshot?.tracks?.single()?.name)
+    }
+
+}

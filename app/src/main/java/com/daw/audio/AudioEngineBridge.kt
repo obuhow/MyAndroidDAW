@@ -105,7 +105,9 @@ object AudioEngineBridge {
     external fun nativeClearTrackClips(handle: Long, trackIndex: Int)
     external fun nativeRetireTrack(handle: Long, trackIndex: Int)
 
-    /** Returns false when the WAV file is missing (the clip slot stays silent). */
+    external fun nativeReadWavSampleRate(path: String): Int
+
+    /** Returns false when the WAV cannot be loaded at the project rate. */
     external fun nativeAddTrackClip(
         handle: Long,
         trackIndex: Int,
@@ -137,7 +139,7 @@ object AudioEngineBridge {
         solo: Boolean,
     )
 
-    external fun nativeGetTrackPeaks(handle: Long, count: Int): FloatArray
+    external fun nativeGetTrackPeaks(handle: Long, count: Int): FloatArray?
 
     // Spec 008: real-time channel EQ and master limiter (lock-free atomics in the engine).
     external fun nativeSetTrackEqParams(
@@ -173,60 +175,14 @@ object AudioEngineBridge {
     /** Spec 014: role of a track in the mix (0=Vocal..6=Other). */
     external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int)
 
-    /** Spec 014: apply an author style preset (JSON string) outside the audio callback. */
-    external fun nativeApplyStylePreset(handle: Long, presetJson: String)
+    /** Spec 014: validate and publish one complete author-style snapshot. */
+    external fun nativeApplyStylePreset(
+        handle: Long, dynamicBands: FloatArray, unmaskBands: FloatArray, reverb: FloatArray,
+        dynamicEnabled: Boolean, unmaskEnabled: Boolean, unmaskMode: Int, reverbEnabled: Boolean,
+    ): Boolean
 
     /** Spec 014: published unmasking attenuation for the UI (dB, <= 0). */
     external fun nativeGetUnmaskReductionDb(handle: Long): Float
-
-    /** Spec 014: style dynamic EQ bands for the realtime engine. */
-    external fun nativeSetStyleDynamicEq(
-        handle: Long,
-        enabled: Boolean,
-        freqs: FloatArray?,
-        qs: FloatArray?,
-        thresholds: FloatArray?,
-        ratios: FloatArray?,
-        attacks: FloatArray?,
-        releases: FloatArray?,
-        depths: FloatArray?,
-        count: Int,
-    )
-
-    /** Spec 014: style unmasking bands for the realtime engine. */
-    external fun nativeSetStyleUnmasking(
-        handle: Long,
-        mode: Int,
-        staticFreqs: FloatArray?,
-        staticGains: FloatArray?,
-        staticQs: FloatArray?,
-        staticCount: Int,
-        sideFreqs: FloatArray?,
-        sideQs: FloatArray?,
-        sideThresholds: FloatArray?,
-        sideRatios: FloatArray?,
-        sideAttacks: FloatArray?,
-        sideReleases: FloatArray?,
-        sideMaxReductions: FloatArray?,
-        sideCount: Int,
-    )
-
-    /** Spec 014: style smart reverb parameters for the realtime engine. */
-    external fun nativeSetStyleSmartReverb(
-        handle: Long,
-        enabled: Boolean,
-        wetHpfFreqHz: Float,
-        wetLpfFreqHz: Float,
-        preDelayMs: Float,
-        duckThresholdDb: Float,
-        duckRatio: Float,
-        duckAttackMs: Float,
-        duckReleaseMs: Float,
-        decayTime: Float,
-        damping: Float,
-        wetGainDb: Float,
-        dryGainDb: Float,
-    )
 
     /** Spec 014: style intensity 0..2 (1 = preset, 0 = bypass). */
     external fun nativeSetStyleIntensity(handle: Long, intensity: Float)
@@ -264,6 +220,25 @@ object AudioEngineBridge {
         sampleRate: Int,
     ): FloatArray?
 
+    /**
+     * One frame for this slot and generation: fixed-capacity L bands then
+     * fixed-capacity R bands, each as a [detector dBFS, applied gain dB] pair.
+     * NaN detector means no measurement.
+     * Returns null when no current frame exists (including after Stop or owner change).
+     */
+    external fun nativeGetTrackStyleDynamicTelemetry(
+        handle: Long,
+        trackIndex: Int,
+        trackId: Long,
+    ): FloatArray?
+
+    /**
+     * One frame for the shared Keys bus: [Vocal key detector dBFS, applied gain dB]
+     * per band. NaN detector means no measurement (including StaticCarve).
+     * Returns null when no current frame exists.
+     */
+    external fun nativeGetKeysStyleUnmaskTelemetry(handle: Long): FloatArray?
+
     /** Spec 014 diagnostics: published blocks, computed spectra, reduction updates. */
     external fun nativeGetAnalysisCounters(handle: Long): LongArray?
 
@@ -297,16 +272,24 @@ object AudioEngineBridge {
         midFreqHz: Float,
         highGainDb: Float,
         freqsHz: DoubleArray,
-    ): FloatArray
+    ): FloatArray?
 
     external fun nativeImportWav(
         srcPath: String,
         dstPath: String,
         targetSampleRate: Int,
-    ): IntArray
+    ): IntArray?
 
+    external fun nativePrepareClip(path: String): Long
+    external fun nativeReleasePreparedClip(token: Long)
+    external fun nativeAddPreparedClip(
+        handle: Long, token: Long, trackIndex: Int, clipId: Long, startFrame: Long, lengthFrames: Long,
+    ): Boolean
+
+    external fun nativeCaptureExportStyle(handle: Long): Long
+    external fun nativeReleaseExportStyle(token: Long)
     external fun nativeExportMixToWav(
-        handle: Long,
+        styleToken: Long,
         wavPaths: Array<String>,
         startFrames: LongArray,
         trimStartFrames: LongArray,
@@ -331,15 +314,10 @@ object AudioEngineBridge {
         reverbSends: FloatArray?,
         trackRoles: IntArray,
         trackIndices: IntArray,
-        reverbEnabled: Boolean,
-        reverbRoomSize: Float,
-        reverbDamping: Float,
-        reverbWidth: Float,
-        reverbReturnGain: Float,
         exportStartFrame: Long,
         exportEndFrame: Long,
         autoRange: Boolean,
-    ): String
+    ): String?
 
     external fun nativeGetRawInputPeakLeft(handle: Long): Float
     external fun nativeGetRawInputPeakRight(handle: Long): Float
@@ -351,7 +329,7 @@ object AudioEngineBridge {
     external fun nativeGetRecordingError(handle: Long): String
     external fun nativeGetEstimatedLatencyMs(handle: Long): Double
     external fun nativeGetCaptureOverrunCount(handle: Long): Long
-    external fun nativeGetPlaybackUnderrunCount(handle: Long): Long
+    external fun nativeGetOutputXRunCount(handle: Long): Int
     external fun nativeIsRecordingActive(handle: Long): Boolean
     external fun nativeIsPlaybackActive(handle: Long): Boolean
     external fun nativeSetManualLatencyOffsetMs(handle: Long, offsetMs: Float)
@@ -360,7 +338,9 @@ object AudioEngineBridge {
     external fun nativeGetAutoLatencyOffsetFrames(handle: Long): Long
     external fun nativeIsAutoLatencyAvailable(handle: Long): Boolean
     external fun nativeGetTotalLatencyOffsetFrames(handle: Long): Long
-    external fun nativeComputeClipStartFrame(handle: Long, engineFrameAtRecordStart: Long): Long
+    external fun nativeGetRecordingClipStartFrame(handle: Long): Long
+    external fun nativeInvalidateAlignment(handle: Long)
+    external fun nativeGetCalibrationRoute(handle: Long): IntArray?
 
     external fun nativePlayReferenceTone(handle: Long, freqHz: Float, durationMs: Int)
 

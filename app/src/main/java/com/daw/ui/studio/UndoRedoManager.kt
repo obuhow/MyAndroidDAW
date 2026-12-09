@@ -46,8 +46,10 @@ class UndoRedoManager<T>(val maxSteps: Int = DEFAULT_MAX_STEPS) {
      *
      * [current] is the state that is being replaced; it is pushed onto the redo stack.
      */
-    fun undo(current: T): T? {
-        val previous = past.removeLastOrNull() ?: return null
+    fun undo(current: T, restore: (T) -> Boolean = { true }): T? {
+        val previous = past.lastOrNull() ?: return null
+        if (!restore(previous)) return null
+        past.removeLast()
         future.addLast(current)
         while (future.size > maxSteps) {
             future.removeFirst()
@@ -60,8 +62,10 @@ class UndoRedoManager<T>(val maxSteps: Int = DEFAULT_MAX_STEPS) {
      *
      * [current] is the state that is being replaced; it is pushed onto the undo stack.
      */
-    fun redo(current: T): T? {
-        val next = future.removeLastOrNull() ?: return null
+    fun redo(current: T, restore: (T) -> Boolean = { true }): T? {
+        val next = future.lastOrNull() ?: return null
+        if (!restore(next)) return null
+        future.removeLast()
         past.addLast(current)
         while (past.size > maxSteps) {
             past.removeFirst()

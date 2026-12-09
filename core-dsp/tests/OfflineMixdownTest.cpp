@@ -9,10 +9,16 @@
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+namespace dsp::test {
+extern thread_local std::function<void()> beforeNextPcmRead;
+}
 
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -75,7 +81,97 @@ float peakOfVector(const std::vector<float> &data) {
     return peak;
 }
 
+std::string readFileBytes(const std::filesystem::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
 } // namespace
+
+TEST(OfflineMixdownTest, ExportFailsOnUnexpectedShortRead) {
+    TemporaryWavFile input;
+    TemporaryWavFile output;
+    constexpr std::size_t blockSize = 4096;
+    constexpr std::size_t inputFrames = 2 * blockSize;
+    constexpr std::size_t availableFrames = blockSize + 1;
+    const std::vector<float> samples(inputFrames * 2, 0.25f);
+    ASSERT_NO_FATAL_FAILURE(writeStereoWav(input.path(), 48000, samples, dsp::WavFormat::Float32));
+
+    dsp::MixdownTrackSpec track{input.pathString(), {}};
+    // Truncate after open has validated the header, without a scheduling race.
+    dsp::test::beforeNextPcmRead = [&] {
+        std::filesystem::resize_file(input.path(), 44 + availableFrames * 2 * sizeof(float));
+    };
+    const auto result = dsp::exportMixToWav(std::span(&track, 1), output.pathString(),
+                                            dsp::WavFormat::Float32, 1.0f, blockSize);
+    EXPECT_FALSE(result.ok);
+    EXPECT_NE(result.error.find("read 1 of 4096 requested frames after writing 4096"),
+              std::string::npos);
+    EXPECT_EQ(result.framesWritten, 0u);
+    EXPECT_FALSE(std::filesystem::exists(output.path()));
+    if (result.ok) {
+        const auto rendered = readWavAllFrames(output.path());
+        ASSERT_EQ(rendered.size(), samples.size());
+        ADD_FAILURE() << "Published " << result.framesWritten << " frames after reading only "
+                      << availableFrames
+                      << "; last available sample = " << rendered[(availableFrames - 1) * 2]
+                      << ", first missing sample = " << rendered[availableFrames * 2];
+    }
+}
+
+TEST(OfflineMixdownTest, FailedExportPreservesExistingDestination) {
+    TemporaryWavFile input;
+    TemporaryWavFile output;
+    constexpr std::size_t blockSize = 4096;
+    constexpr std::size_t inputFrames = 2 * blockSize;
+    constexpr auto inputFormat = dsp::WavFormat::Float32;
+    const auto outputDirectory = output.path().parent_path();
+    const std::array<dsp::MixdownTrackSpec, 1> tracks{{{input.pathString(), {}}}};
+
+    std::vector<float> samples(inputFrames * 2, 0.25f);
+    std::fill(samples.begin() + blockSize * 2, samples.end(), -0.5f);
+    for (const auto format : {dsp::WavFormat::Float32, dsp::WavFormat::Pcm24}) {
+        SCOPED_TRACE(static_cast<int>(format));
+        ASSERT_NO_FATAL_FAILURE(writeStereoWav(output.path(), 44100, {0.75f, -0.75f}, format));
+        const auto oldBytes = readFileBytes(output.path());
+        ASSERT_FALSE(oldBytes.empty());
+        ASSERT_NO_FATAL_FAILURE(writeStereoWav(input.path(), 48000, samples, inputFormat));
+
+        dsp::test::beforeNextPcmRead = [&] {
+            std::filesystem::resize_file(input.path(), 44 + (blockSize + 1) * 2 * sizeof(float));
+        };
+        const auto failed =
+            dsp::exportMixToWav(tracks, output.pathString(), format, 1.0f, blockSize);
+        EXPECT_FALSE(failed.ok);
+        EXPECT_NE(failed.error.find("read 1 of 4096 requested frames after writing 4096"),
+                  std::string::npos);
+        EXPECT_EQ(failed.framesWritten, 0u);
+        EXPECT_EQ(readFileBytes(output.path()), oldBytes);
+        EXPECT_EQ(std::distance(std::filesystem::directory_iterator(outputDirectory),
+                                std::filesystem::directory_iterator{}),
+                  1);
+
+        ASSERT_NO_FATAL_FAILURE(writeStereoWav(input.path(), 48000, samples, inputFormat));
+        const auto replaced =
+            dsp::exportMixToWav(tracks, output.pathString(), format, 1.0f, blockSize);
+        ASSERT_TRUE(replaced.ok) << replaced.error;
+        EXPECT_EQ(replaced.framesWritten, inputFrames);
+        dsp::WavReader reader;
+        ASSERT_TRUE(reader.open(output.path()));
+        EXPECT_EQ(reader.sampleRate(), 48000u);
+        EXPECT_EQ(reader.channels(), 2u);
+        EXPECT_EQ(reader.format(), format);
+        EXPECT_EQ(reader.totalFrames(), inputFrames);
+        std::vector<float> rendered(samples.size());
+        ASSERT_EQ(reader.readFrames(rendered.data(), inputFrames), inputFrames);
+        std::vector<float> expected(samples.size(), 0.176776695f);
+        std::fill(expected.begin() + blockSize * 2, expected.end(), -0.353553391f);
+        assertFramesNear(expected, rendered, 2e-7f);
+        EXPECT_EQ(std::distance(std::filesystem::directory_iterator(outputDirectory),
+                                std::filesystem::directory_iterator{}),
+                  1);
+    }
+}
 
 TEST(OfflineMixdownTest, EmptyTrackListReturnsError) {
     TemporaryWavFile output;

@@ -76,7 +76,7 @@ void SignalPath::prepare(double sampleRate) {
     const double safeRate = sampleRate > 0.0 ? sampleRate : 48000.0;
     gateRampStep_ = static_cast<float>(1.0 / (0.010 * safeRate));
 
-    // One-pole coefficient for the per-sample SmartReverb wet ramp (10 ms).
+    // One-pole coefficient for the per-frame SmartReverb wet ramp (10 ms).
     reverbRampCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.010 * safeRate)));
     reverbStyleGain_ = 1.0f;
     styleAmount_ = 1.0f;
@@ -100,6 +100,7 @@ void SignalPath::TrackState::reset(std::size_t newOwner) noexcept {
     owner = newOwner;
     gateGain = 1.0f;
     wasPresent = false;
+    detectorChannels = 0;
     for (auto &band : dynamicReductionDb) {
         band.fill(0.0f);
     }
@@ -113,6 +114,7 @@ void SignalPath::reset() noexcept {
         band.fill(0.0f);
     }
     lastUnmaskReductionDbPerBand_.fill(0.0f);
+    keysStyleProcessed_ = false;
     limiter_.reset();
     smartReverb_.reset();
     stereoReverb_.reset();
@@ -177,6 +179,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         band.fill(0.0f);
     }
     lastUnmaskReductionDbPerBand_.fill(0.0f);
+    keysStyleProcessed_ = false;
     const SignalPathTrack *keysStyle = nullptr;
 
     // The active reverb still receives zero blocks between clips or when sends are off.
@@ -195,6 +198,16 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
     }
 
+    const auto updateVocalBands = [intensity](DynamicBiquadEQ &eq, const DynamicBandConfig *bands,
+                                              std::size_t count) {
+        std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
+        for (std::size_t b = 0; b < count; ++b) {
+            scaledBands[b] = bands[b];
+            scaledBands[b].reductionScale = intensity;
+        }
+        eq.updateBands(scaledBands.data(), count);
+    };
+
     // Copy raw track data into scratch, apply DynamicBiquadEQ (vocals) and ChannelEq.
     std::array<bool, kMaxTracks> presentNow{};
     for (std::size_t i = 0; i < n; ++i) {
@@ -211,6 +224,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         for (auto &band : state.dynamicReductionDb) {
             band.fill(0.0f);
         }
+        state.detectorChannels = 0;
         std::uint32_t ch = t.channels;
         if (ch == 0)
             ch = 2;
@@ -250,30 +264,29 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
         }
 
-        // Spec 014: the silence gate is decided once per block from the track level,
-        // and the same decision drives both processing and the published reductions.
+        // The silence gate controls audible processing and applied reduction telemetry.
         const float trackLevelDb = blockPeakDb(scratch.data(), numFrames, ch);
         const bool aboveSilence = trackLevelDb >= silenceThresholdDb_;
 
         // DynamicBiquadEQ (insert, only vocals).
-        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0 && intensity > 0.0f &&
-            aboveSilence) {
+        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0) {
             const std::size_t bandCount =
                 std::min(t.dynamicEqBandCount, DynamicBiquadEQ::kMaxBands);
-            std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> scaledBands{};
-            for (std::size_t b = 0; b < bandCount; ++b) {
-                scaledBands[b] = t.dynamicEqBands[b];
-                scaledBands[b].reductionScale = intensity;
+            updateVocalBands(state.vocalEq, t.dynamicEqBands, bandCount);
+            state.detectorChannels = ch;
+            if (!aboveSilence) {
+                // Keep the insert dry while its detector and filter histories advance.
+                state.vocalEq.advance(scratch.data(), ch, numFrames);
             }
-            state.vocalEq.updateBands(scaledBands.data(), bandCount);
+        }
+        if (state.detectorChannels != 0 && aboveSilence) {
             if (ch == 1) {
                 state.vocalEq.processMonoInPlace(scratch.data(), numFrames);
             } else {
                 state.vocalEq.processStereoInPlace(scratch.data(), numFrames);
             }
-            for (std::size_t b = 0; b < bandCount; ++b) {
-                const std::size_t channels = ch == 1 ? 1 : 2;
-                for (std::size_t channel = 0; channel < channels; ++channel) {
+            for (std::size_t b = 0; b < state.vocalEq.numBands(); ++b) {
+                for (std::size_t channel = 0; channel < ch; ++channel) {
                     const float r = state.vocalEq.lastBandReductionDb(b, channel);
                     state.dynamicReductionDb[b][channel] = r;
                     if (r < lastDynamicReductionDb_[b][channel]) {
@@ -376,7 +389,15 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
     }
     for (std::size_t slot = 0; slot < trackStates_.size(); ++slot) {
-        trackStates_[slot].wasPresent = presentNow[slot];
+        auto &state = trackStates_[slot];
+        state.wasPresent = presentNow[slot];
+        if (!state.wasPresent && state.detectorChannels != 0) {
+            // Live omits tracks between clips. Advance the last known insert on
+            // silence; ownership is still checked when a track claims this slot.
+            auto &eq = state.vocalEq;
+            updateVocalBands(eq, eq.bands().data(), eq.numBands());
+            eq.advance(nullptr, state.detectorChannels, numFrames);
+        }
     }
 
     if (keysStyle != nullptr) {
@@ -387,35 +408,31 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         const std::size_t sideCount = std::min(t.unmaskBandCount, SidechainUnmasker::kMaxBands);
         std::array<StaticCarveBand, SidechainUnmasker::kMaxBands> scaledStatic{};
         std::array<SidechainBandConfig, SidechainUnmasker::kMaxBands> scaledSide{};
-        if (intensity > 0.0f) {
-            for (std::size_t b = 0; b < staticCount; ++b) {
-                scaledStatic[b] = t.staticCarveBands[b];
-                scaledStatic[b].gainDb *= intensity;
-            }
-            for (std::size_t b = 0; b < sideCount; ++b) {
-                scaledSide[b] = t.unmaskBands[b];
-                scaledSide[b].reductionScale = intensity;
-            }
+        for (std::size_t b = 0; b < staticCount; ++b) {
+            scaledStatic[b] = t.staticCarveBands[b];
+            scaledStatic[b].gainDb *= intensity;
         }
-        if (intensity > 0.0f) {
-            if (t.unmaskMode == UnmaskingMode::StaticCarve && staticCount > 0) {
-                unmasker_.setMode(UnmaskingMode::StaticCarve);
-                unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
-            } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && sideCount > 0) {
-                unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-                unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
-            } else if (sideCount > 0) {
-                unmasker_.setMode(UnmaskingMode::SidechainDynamic);
-                unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
-            } else if (staticCount > 0) {
-                unmasker_.setMode(UnmaskingMode::StaticCarve);
-                unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
-            } else {
-                unmasker_.setMode(UnmaskingMode::Off);
-            }
+        for (std::size_t b = 0; b < sideCount; ++b) {
+            scaledSide[b] = t.unmaskBands[b];
+            scaledSide[b].reductionScale = intensity;
+        }
+        if (t.unmaskMode == UnmaskingMode::StaticCarve && staticCount > 0) {
+            unmasker_.setMode(UnmaskingMode::StaticCarve);
+            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
+        } else if (t.unmaskMode == UnmaskingMode::SidechainDynamic && sideCount > 0) {
+            unmasker_.setMode(UnmaskingMode::SidechainDynamic);
+            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+        } else if (sideCount > 0) {
+            unmasker_.setMode(UnmaskingMode::SidechainDynamic);
+            unmasker_.updateSidechainBands(scaledSide.data(), sideCount);
+        } else if (staticCount > 0) {
+            unmasker_.setMode(UnmaskingMode::StaticCarve);
+            unmasker_.updateStaticBands(scaledStatic.data(), staticCount);
+        } else {
+            unmasker_.setMode(UnmaskingMode::Off);
         }
 
-        if (intensity > 0.0f && unmasker_.mode() != UnmaskingMode::Off) {
+        if (unmasker_.mode() != UnmaskingMode::Off) {
             const bool aboveSilence =
                 blockPeakDb(keysBus_.data(), numFrames, 2) >= silenceThresholdDb_;
             float *target = keysBus_.data();
@@ -427,6 +444,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             }
             // With no audible Vocal the same key is zero, allowing normal release.
             unmasker_.processStereoInPlace(vocalKey_.data(), target, numFrames);
+            keysStyleProcessed_ = true;
             if (aboveSilence && unmasker_.mode() == UnmaskingMode::SidechainDynamic) {
                 for (std::size_t b = 0; b < sideCount; ++b) {
                     const float reduction = unmasker_.lastBandAppliedGainDb(b);
@@ -446,8 +464,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         outStereo[i] = (vocalBus_[i] + keysBus_[i] + otherBus_[i]) * dryMasterGain;
     }
 
-    // Only the SmartReverb return follows the smoothed style amount.
-    const float styleWetTarget = std::clamp(intensity, 0.0f, 1.0f);
+    // SmartReverb smooths its wet gain per frame; avoid cascading it with the
+    // block-rate style smoothing used by the other modules.
+    const float styleWetTarget = std::clamp(styleTarget, 0.0f, 1.0f);
 
     if (reverbActive) {
         if (smartMode) {
@@ -462,9 +481,10 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             // Smooth changes in style wet gain while SmartReverb owns the bus.
             float gain = reverbStyleGain_;
             const float coeff = reverbRampCoeff_;
-            for (std::size_t i = 0; i < sampleCount; ++i) {
+            for (std::size_t i = 0; i < sampleCount; i += 2) {
                 gain += (styleWetTarget - gain) * coeff;
                 outStereo[i] += sendBuffer_[i] * masterGain * gain;
+                outStereo[i + 1] += sendBuffer_[i + 1] * masterGain * gain;
             }
             reverbStyleGain_ = gain;
         } else {
@@ -475,14 +495,11 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     }
     if (reverbParams.enabled && !smartMode) {
         // Keep the SmartReverb ramp current even while its return is disconnected.
-        const double frames = static_cast<double>(2 * numFrames);
+        const double frames = static_cast<double>(numFrames);
         const double decay =
             std::exp(-frames / (0.010 * (sampleRate_ > 0.0 ? sampleRate_ : 48000.0)));
         reverbStyleGain_ =
             styleWetTarget + (reverbStyleGain_ - styleWetTarget) * static_cast<float>(decay);
-        if (std::abs(styleWetTarget - reverbStyleGain_) < 1.0e-4f) {
-            reverbStyleGain_ = styleWetTarget;
-        }
     }
 
     // Limiter.
@@ -524,4 +541,44 @@ float dsp::SignalPath::lastUnmaskBandReductionDb(std::size_t band) const noexcep
         return 0.0f;
     }
     return lastUnmaskReductionDbPerBand_[band];
+}
+
+dsp::ReductionFrame dsp::SignalPath::trackReductionFrame(std::size_t trackIndex,
+                                                         std::uint64_t trackId) const noexcept {
+    ReductionFrame frame{};
+    frame.trackIndex = trackIndex;
+    frame.trackId = trackId;
+    frame.valid = false;
+    if (trackIndex >= trackStates_.size()) {
+        return frame;
+    }
+    const auto &state = trackStates_[trackIndex];
+    if (!state.wasPresent || state.owner != trackId) {
+        return frame;
+    }
+    frame.valid = true;
+    for (std::size_t channel = 0; channel < state.detectorChannels; ++channel) {
+        for (std::size_t band = 0; band < DynamicBiquadEQ::kMaxBands; ++band) {
+            const auto index = channel * DynamicBiquadEQ::kMaxBands + band;
+            const float level = state.vocalEq.lastBandDetectorDb(band, channel);
+            frame.dynamicDetector[index] = level;
+            if (std::isfinite(level)) {
+                frame.dynamic[index] = state.dynamicReductionDb[band][channel];
+            }
+        }
+    }
+    return frame;
+}
+
+dsp::ReductionFrame dsp::SignalPath::keysReductionFrame() const noexcept {
+    ReductionFrame frame{};
+    frame.trackIndex = ReductionPublication::kKeysBusSlot;
+    frame.valid = keysStyleProcessed_;
+    if (frame.valid) {
+        frame.unmask = lastUnmaskReductionDbPerBand_;
+        for (std::size_t band = 0; band < SidechainUnmasker::kMaxBands; ++band) {
+            frame.unmaskDetector[band] = unmasker_.lastBandDetectorDb(band);
+        }
+    }
+    return frame;
 }

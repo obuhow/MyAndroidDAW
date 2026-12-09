@@ -1,6 +1,7 @@
 package com.daw.ui.studio
 
 import android.content.Context
+import android.content.SharedPreferences
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -32,12 +33,15 @@ data class ProjectSummary(
  * A project file is written atomically: the JSON goes to a temporary file that is
  * renamed afterwards, so a crash in the middle of a save cannot destroy the project.
  */
-class ProjectStore(context: Context) {
+class ProjectStore internal constructor(
+    private val rootDir: File,
+    private val preferences: SharedPreferences,
+) {
 
-    private val appContext = context.applicationContext
-    private val rootDir = File(appContext.filesDir, "projects")
-    private val preferences =
-        appContext.getSharedPreferences("daw_projects", Context.MODE_PRIVATE)
+    constructor(context: Context) : this(
+        File(context.applicationContext.filesDir, "projects"),
+        context.applicationContext.getSharedPreferences("daw_projects", Context.MODE_PRIVATE),
+    )
 
     /**
      * Serialises the writes.
@@ -47,6 +51,22 @@ class ProjectStore(context: Context) {
      * project would destroy each other's file.
      */
     private val writeLock = Any()
+    private val lastProjectLock = Any()
+    private val saveRevisions = mutableMapOf<String, Long>()
+
+    /**
+     * Reserves the newest write for a project. A delayed request is accepted only if
+     * its revision is still current when it reaches the serialized file commit.
+     */
+    fun reserveSave(projectId: String): Long = synchronized(writeLock) {
+        val revision = (saveRevisions[projectId] ?: 0L) + 1L
+        saveRevisions[projectId] = revision
+        revision
+    }
+
+    fun isCurrentSave(projectId: String, revision: Long): Boolean = synchronized(writeLock) {
+        saveRevisions[projectId] == revision
+    }
 
     /** New unique id of a project. */
     fun newProjectId(): String = UUID.randomUUID().toString()
@@ -55,7 +75,7 @@ class ProjectStore(context: Context) {
     fun lastProjectId(): String? = preferences.getString(KEY_LAST_PROJECT, null)
 
     /** Remembers the project that has to be restored on the next start. */
-    fun setLastProjectId(projectId: String) {
+    fun setLastProjectId(projectId: String) = synchronized(lastProjectLock) {
         preferences.edit().putString(KEY_LAST_PROJECT, projectId).apply()
     }
 
@@ -84,7 +104,17 @@ class ProjectStore(context: Context) {
         name: String,
         snapshot: ProjectSnapshot,
         updatedAt: Long = System.currentTimeMillis(),
+    ): Boolean = commitReservedSave(projectId, name, snapshot, reserveSave(projectId), updatedAt)
+
+    /** Writes only if [revision] is still current; delete/rename/save serialize here. */
+    fun commitReservedSave(
+        projectId: String,
+        name: String,
+        snapshot: ProjectSnapshot,
+        revision: Long,
+        updatedAt: Long = System.currentTimeMillis(),
     ): Boolean = synchronized(writeLock) {
+        if (saveRevisions[projectId] != revision) return@synchronized false
         val directory = File(rootDir, projectId)
         if (!directory.isDirectory && !directory.mkdirs()) {
             return@synchronized false
@@ -122,13 +152,34 @@ class ProjectStore(context: Context) {
         }
     }
 
-    /** Removes a project and its directory. */
-    fun delete(projectId: String) {
+    /** Removes the manifest, retaining any user audio stored alongside it. */
+    fun delete(projectId: String): Boolean = synchronized(writeLock) {
+        saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
         val directory = File(rootDir, projectId)
-        directory.listFiles()?.forEach { it.delete() }
+        val manifest = File(directory, PROJECT_FILE_NAME)
+        if (manifest.exists() && !manifest.delete()) return@synchronized false
         directory.delete()
-        if (lastProjectId() == projectId) {
-            setLastProjectId("")
+        synchronized(lastProjectLock) {
+            if (lastProjectId() == projectId) setLastProjectId("")
+        }
+        true
+    }
+
+    /** Renames an existing project under the same commit lock used by autosaves. */
+    fun rename(projectId: String, name: String): Boolean = synchronized(writeLock) {
+        val target = File(File(rootDir, projectId), PROJECT_FILE_NAME)
+        if (!target.isFile) return@synchronized false
+        val file = runCatching { parseProject(target) }.getOrNull()
+            ?: return@synchronized false
+        saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
+        val temporary = File(target.parentFile, "$PROJECT_FILE_NAME.${System.nanoTime()}.tmp")
+        try {
+            temporary.writeText(serialize(projectId, name, file.updatedAt, file.snapshot).toString())
+            moveReplacing(temporary, target)
+            true
+        } catch (error: Exception) {
+            temporary.delete()
+            false
         }
     }
 
@@ -211,8 +262,7 @@ class ProjectStore(context: Context) {
                 stylePresetName = json.optString("stylePreset", "")
                     .takeIf { it.isNotBlank() },
                 // Spec 014: legacy projects have no intensity and load at the authored 100%.
-                styleIntensity = json.optDouble("styleIntensity", 1.0).toFloat()
-                    .coerceIn(0f, 2f),
+                styleIntensity = json.readStyleIntensity(),
                 // Spec 014: the measured vocal analysis is optional; projects without it
                 // simply have no measured formants.
                 voiceAnalysis = VoiceAnalysisParser.fromJson(json.optJSONObject("voiceAnalysis")),
@@ -261,7 +311,7 @@ class ProjectStore(context: Context) {
         )
         // Spec 014: the applied style preset is re-applied when the project is opened.
         snapshot.stylePresetName?.let { json.put("stylePreset", it) }
-        json.put("styleIntensity", snapshot.styleIntensity.toDouble())
+        json.writeStyleIntensity(snapshot.styleIntensity)
         // Spec 014: the measured vocal analysis travels with the project.
         snapshot.voiceAnalysis?.let { analysis ->
             val analysisJson = VoiceAnalysisParser.toJson(analysis)

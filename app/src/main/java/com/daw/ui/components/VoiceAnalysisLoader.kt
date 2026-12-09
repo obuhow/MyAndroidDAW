@@ -18,6 +18,9 @@ data class VoiceClipRequest(
     val wavPath: String,
     val trimStartFrames: Long,
     val lengthFrames: Long,
+    val projectId: String = "",
+    val projectGeneration: Long = 0L,
+    val sourceVersion: String = wavPath,
 )
 
 /**
@@ -53,6 +56,7 @@ class VoiceAnalysisLoader(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val stateLock = Any()
     private val cache = mutableMapOf<String, VoiceAnalysisUi>()
 
     private val _state = MutableStateFlow<VoiceAnalysisState>(VoiceAnalysisState.Empty)
@@ -61,6 +65,7 @@ class VoiceAnalysisLoader(
     private var job: Job? = null
     private var runningKey: String? = null
     private var lastRequest: VoiceClipRequest? = null
+    private var requestId: Long = 0L
 
     /**
      * Loads the analysis for [request].
@@ -69,14 +74,15 @@ class VoiceAnalysisLoader(
      * same key is not restarted; any other in-flight run is cancelled first. Cancelled,
      * empty and error results are never cached.
      */
-    fun load(request: VoiceClipRequest?) {
+    fun load(request: VoiceClipRequest?) = synchronized(stateLock) {
         lastRequest = request
+        val id = ++requestId
         if (request == null || request.wavPath.isBlank() || request.lengthFrames <= 0L) {
             job?.cancel()
             job = null
             runningKey = null
             _state.value = VoiceAnalysisState.Empty
-            return
+            return@synchronized
         }
         val key = cacheKey(request)
         cache[key]?.let { cached ->
@@ -84,9 +90,12 @@ class VoiceAnalysisLoader(
             job = null
             runningKey = null
             _state.value = VoiceAnalysisState.Ready(cached)
-            return
+            return@synchronized
         }
-        if (runningKey == key) return
+        if (runningKey == key) {
+            requestId--
+            return@synchronized
+        }
         job?.cancel()
         _state.value = VoiceAnalysisState.Loading
         runningKey = key
@@ -94,39 +103,49 @@ class VoiceAnalysisLoader(
             try {
                 val analysis = analyzer(request)
                 ensureActive()
-                if (analysis == null || analysis.formants.isEmpty()) {
-                    // A silent clip is a real (empty) state, not a cacheable success.
-                    _state.value = VoiceAnalysisState.Empty
-                } else {
-                    cache[key] = analysis
-                    _state.value = VoiceAnalysisState.Ready(analysis)
+                synchronized(stateLock) {
+                    if (requestId != id || runningKey != key) return@synchronized
+                    if (analysis == null || analysis.formants.isEmpty()) {
+                        _state.value = VoiceAnalysisState.Empty
+                    } else {
+                        cache[key] = analysis
+                        _state.value = VoiceAnalysisState.Ready(analysis)
+                    }
                 }
             } catch (e: CancellationException) {
                 // Clip change: leave the previous state and cache alone.
                 throw e
             } catch (e: Exception) {
-                _state.value = VoiceAnalysisState.Error(
-                    e.message ?: "Could not analyze the voice",
-                )
+                synchronized(stateLock) {
+                    if (requestId == id && runningKey == key) {
+                        _state.value = VoiceAnalysisState.Error(
+                            e.message ?: "Could not analyze the voice",
+                        )
+                    }
+                }
             } finally {
-                if (runningKey == key) runningKey = null
+                synchronized(stateLock) {
+                    if (runningKey == key && requestId == id) runningKey = null
+                }
             }
         }
     }
 
     /** Cancels an in-flight analysis without touching the current state or cache. */
-    fun cancel() {
+    fun cancel() = synchronized(stateLock) {
+        requestId++
         job?.cancel()
         job = null
         runningKey = null
     }
 
     /** Re-runs the last request after a [VoiceAnalysisState.Error]. */
-    fun retry() {
+    fun retry() = synchronized(stateLock) {
         val request = lastRequest ?: return
         if (_state.value is VoiceAnalysisState.Error) load(request)
     }
 
     private fun cacheKey(request: VoiceClipRequest): String =
-        "${request.wavPath}|${request.trimStartFrames}|${request.lengthFrames}"
+        "${request.projectId}|${request.projectGeneration}|${request.clipId}|" +
+            "${request.wavPath}|${request.sourceVersion}|${request.trimStartFrames}|${request.lengthFrames}"
 }

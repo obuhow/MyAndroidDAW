@@ -2,6 +2,7 @@ package com.daw.ui.studio
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
 /**
  * Author style preset (Spec 014, schema v4).
@@ -99,6 +100,31 @@ data class StylePreset(
     }
 }
 
+/** Fixed-layout JNI payload: one record per band, with isActive as the final 0/1 field. */
+internal data class StylePresetNativePayload(
+    val dynamicBands: FloatArray,
+    val unmaskBands: FloatArray,
+    val reverb: FloatArray,
+    val dynamicEnabled: Boolean,
+    val unmaskEnabled: Boolean,
+    val unmaskMode: Int,
+    val reverbEnabled: Boolean,
+)
+
+internal fun StylePreset.toNativePayload(): StylePresetNativePayload = StylePresetNativePayload(
+    dynamicBands = vocalDynamicEqBands.flatMap { listOf(it.frequencyHz, it.q, it.thresholdDb, it.ratio,
+        it.attackMs, it.releaseMs, it.depthDb, if (it.isActive) 1f else 0f) }.toFloatArray(),
+    unmaskBands = unmaskingBands.flatMap { listOf(it.frequencyHz, it.q, it.thresholdDb, it.ratio,
+        it.attackMs, it.releaseMs, it.maxReductionDb, if (it.isActive) 1f else 0f) }.toFloatArray(),
+    reverb = smartReverb.let { floatArrayOf(it.wetHpfFreqHz, it.wetLpfFreqHz, it.preDelayMs,
+        it.duckThresholdDb, it.duckRatio, it.duckAttackMs, it.duckReleaseMs, it.decayTime,
+        it.damping, it.wetGainDb, it.dryGainDb) },
+    dynamicEnabled = vocalDynamicEqEnabled,
+    unmaskEnabled = unmaskingEnabled,
+    unmaskMode = if (unmaskingMode == "static_carve") 1 else 2,
+    reverbEnabled = smartReverb.enabled,
+)
+
 /**
  * Control-path commands used when a project has no author style.
  *
@@ -178,6 +204,16 @@ object StylePresetParser {
     }
 
     private val UNMASK_MODES = listOf("static_carve", "sidechain_dynamic")
+    private val unmaskFrequency = 200f..8000f
+    private val unmaskQ = 0.5f..10f
+    private val unmaskThreshold = -60f..0f
+    private val unmaskRatio = 1f..20f
+    private val unmaskAttack = 0.5f..200f
+    private val unmaskRelease = 5f..1000f
+
+    // The v4 record carries the dynamic fields in both modes. For Static Carve
+    // maxReductionDb maps to StaticCarveBand.gainDb rather than a detector limit.
+    private fun unmaskCutRange(mode: String) = if (mode == "static_carve") -12f..0f else -18f..0f
 
     private fun typeName(v: Any?): String = when (v) {
         null -> "null"
@@ -204,8 +240,11 @@ object StylePresetParser {
                 errors.add("schemaVersion: expected number, got ${typeName(v)}")
                 null
             } else {
-                val n = v.toInt()
-                if (n != 4) errors.add("schemaVersion: expected 4, got $n")
+                val number = v.toDouble()
+                val n = number.toInt()
+                if (!number.isFinite() || number != 4.0) {
+                    errors.add("schemaVersion: expected integer 4, got $number")
+                }
                 n
             }
         } else {
@@ -258,7 +297,7 @@ object StylePresetParser {
         val formantsArr: JSONArray? = readArray(suObj, "vocalFormants", errors, "style.synthUnmasking.vocalFormants")
         val formants = parseFormants(formantsArr, errors, "style.synthUnmasking.vocalFormants")
         val suBandsArr: JSONArray? = readArray(suObj, "bands", errors, "style.synthUnmasking.bands")
-        val suBands = parseUnmaskBands(suBandsArr, errors, "style.synthUnmasking.bands")
+        val suBands = parseUnmaskBands(suBandsArr, errors, "style.synthUnmasking.bands", mode)
 
         // smartReverb
         val srObj: JSONObject? = if (styleObj != null && styleObj.has("smartReverb")) {
@@ -288,12 +327,17 @@ object StylePresetParser {
             unmaskingBands = suBands,
             smartReverb = reverb,
         )
-        return StylePresetParseResult(preset, emptyList())
+        return if (validate(preset)) StylePresetParseResult(preset, emptyList())
+        else StylePresetParseResult(null, listOf("style: preset values failed validation"))
     }
 
     fun parse(jsonText: String): StylePresetParseResult {
         return try {
-            parse(JSONObject(jsonText))
+            val tokens = JSONTokener(jsonText)
+            val json = JSONObject(tokens)
+            if (tokens.nextClean() != '\u0000') {
+                StylePresetParseResult(null, listOf("JSON parse error: unexpected trailing content"))
+            } else parse(json)
         } catch (e: Exception) {
             StylePresetParseResult(null, listOf("JSON parse error: ${e.message ?: e::class.simpleName}"))
         }
@@ -303,9 +347,14 @@ object StylePresetParser {
     fun parseOrNull(jsonText: String): StylePreset? = parse(jsonText).preset
 
     fun validate(preset: StylePreset): Boolean {
+        if (preset.schemaVersion != 4) return false
         if (preset.presetName.isBlank()) return false
         if (preset.unmaskingMode !in UNMASK_MODES) return false
+        if (preset.vocalDynamicEqBands.size > 8 || preset.unmaskingBands.size > 6) return false
+        if (preset.vocalFormants.size > 6 || preset.vocalFormants.any { it !in 20..20000 }) return false
+        fun finite(vararg values: Float): Boolean = values.all { it.isFinite() }
         for (b in preset.vocalDynamicEqBands) {
+            if (!finite(b.frequencyHz, b.q, b.thresholdDb, b.ratio, b.attackMs, b.releaseMs, b.depthDb)) return false
             if (b.frequencyHz !in 20f..20000f) return false
             if (b.q !in 0.1f..20f) return false
             if (b.thresholdDb !in -60f..0f) return false
@@ -315,15 +364,16 @@ object StylePresetParser {
             if (b.depthDb !in -24f..12f) return false
         }
         for (b in preset.unmaskingBands) {
-            if (b.frequencyHz !in 20f..20000f) return false
-            if (b.q !in 0.1f..20f) return false
-            if (b.thresholdDb !in -60f..0f) return false
-            if (b.ratio !in 0.1f..20f) return false
-            if (b.attackMs !in 0.1f..200f) return false
-            if (b.releaseMs !in 1f..2000f) return false
-            if (b.maxReductionDb !in -24f..0f) return false
+            if (b.frequencyHz !in unmaskFrequency || b.q !in unmaskQ ||
+                b.thresholdDb !in unmaskThreshold || b.ratio !in unmaskRatio ||
+                b.attackMs !in unmaskAttack || b.releaseMs !in unmaskRelease ||
+                b.maxReductionDb !in unmaskCutRange(preset.unmaskingMode)
+            ) return false
         }
         val r = preset.smartReverb
+        if (!finite(r.wetHpfFreqHz, r.wetLpfFreqHz, r.preDelayMs, r.duckThresholdDb,
+                r.duckRatio, r.duckAttackMs, r.duckReleaseMs, r.decayTime, r.damping,
+                r.wetGainDb, r.dryGainDb)) return false
         if (r.wetHpfFreqHz !in 20f..2000f) return false
         if (r.wetLpfFreqHz !in 1000f..20000f) return false
         if (r.preDelayMs !in 0f..200f) return false
@@ -407,7 +457,12 @@ object StylePresetParser {
             errors.add("$path: expected number, got ${typeName(v)}")
             return default
         }
-        val f = v.toDouble().toFloat()
+        val number = v.toDouble()
+        val f = number.toFloat()
+        if (!number.isFinite() || !f.isFinite()) {
+            errors.add("$path: expected finite number, got $number")
+            return default
+        }
         if (range != null && f !in range) {
             errors.add("$path: out of range ${range.start}..${range.endInclusive}, got $f")
         }
@@ -429,6 +484,9 @@ object StylePresetParser {
 
     private fun parseFormants(arr: JSONArray?, errors: MutableList<String>, path: String): List<Int> {
         if (arr == null) return emptyList()
+        if (arr.length() > 6) {
+            errors.add("$path: expected array of at most 6 frequencies (SidechainUnmasker capacity), got ${arr.length()}")
+        }
         val out = mutableListOf<Int>()
         for (i in 0 until arr.length()) {
             val v = arr.get(i)
@@ -436,7 +494,12 @@ object StylePresetParser {
                 errors.add("$path[$i]: expected number, got ${typeName(v)}")
                 continue
             }
-            val n = v.toInt()
+            val number = v.toDouble()
+            if (!number.isFinite() || number != number.toInt().toDouble()) {
+                errors.add("$path[$i]: expected finite integer frequency in 20..20000 Hz")
+                continue
+            }
+            val n = number.toInt()
             if (n !in 20..20000) {
                 errors.add("$path[$i]: out of range 20..20000, got $n")
             }
@@ -447,6 +510,9 @@ object StylePresetParser {
 
     private fun parseBands(arr: JSONArray?, errors: MutableList<String>, path: String): List<StyleBand> {
         if (arr == null) return emptyList()
+        if (arr.length() > 8) {
+            errors.add("$path: expected array of at most 8 bands (DynamicBiquadEQ capacity), got ${arr.length()}")
+        }
         val out = mutableListOf<StyleBand>()
         for (i in 0 until arr.length()) {
             val el = arr.opt(i)
@@ -472,8 +538,13 @@ object StylePresetParser {
         return out
     }
 
-    private fun parseUnmaskBands(arr: JSONArray?, errors: MutableList<String>, path: String): List<StyleUnmaskBand> {
+    private fun parseUnmaskBands(
+        arr: JSONArray?, errors: MutableList<String>, path: String, mode: String,
+    ): List<StyleUnmaskBand> {
         if (arr == null) return emptyList()
+        if (arr.length() > 6) {
+            errors.add("$path: expected array of at most 6 bands (SidechainUnmasker capacity), got ${arr.length()}")
+        }
         val out = mutableListOf<StyleUnmaskBand>()
         for (i in 0 until arr.length()) {
             val el = arr.opt(i)
@@ -485,13 +556,13 @@ object StylePresetParser {
             val p = "$path[$i]"
             out.add(
                 StyleUnmaskBand(
-                    frequencyHz = readFloat(o, "frequencyHz", 1000f, errors, "$p.frequencyHz", 20f..20000f),
-                    q = readFloat(o, "q", 3f, errors, "$p.q", 0.1f..20f),
-                    thresholdDb = readFloat(o, "thresholdDb", -18f, errors, "$p.thresholdDb", -60f..0f),
-                    ratio = readFloat(o, "ratio", 3f, errors, "$p.ratio", 0.1f..20f),
-                    attackMs = readFloat(o, "attackMs", 5f, errors, "$p.attackMs", 0.1f..200f),
-                    releaseMs = readFloat(o, "releaseMs", 50f, errors, "$p.releaseMs", 1f..2000f),
-                    maxReductionDb = readFloat(o, "maxReductionDb", -6f, errors, "$p.maxReductionDb", -24f..0f),
+                    frequencyHz = readFloat(o, "frequencyHz", 1000f, errors, "$p.frequencyHz", unmaskFrequency),
+                    q = readFloat(o, "q", 3f, errors, "$p.q", unmaskQ),
+                    thresholdDb = readFloat(o, "thresholdDb", -18f, errors, "$p.thresholdDb", unmaskThreshold),
+                    ratio = readFloat(o, "ratio", 3f, errors, "$p.ratio", unmaskRatio),
+                    attackMs = readFloat(o, "attackMs", 5f, errors, "$p.attackMs", unmaskAttack),
+                    releaseMs = readFloat(o, "releaseMs", 50f, errors, "$p.releaseMs", unmaskRelease),
+                    maxReductionDb = readFloat(o, "maxReductionDb", -6f, errors, "$p.maxReductionDb", unmaskCutRange(mode)),
                     isActive = readBoolean(o, "isActive", errors, "$p.isActive", default = true),
                 ),
             )
@@ -555,6 +626,14 @@ object StylePresetParser {
         applier: (String) -> Unit,
         onSuccess: ((StylePreset) -> Unit)? = null,
     ): String? = applyIfValid(json, applier, onSuccess)
+
+    // Minimal production serializer aliases.
+    fun serialize(preset: StylePreset): JSONObject = StylePresetSerializer.serialize(preset)
+    fun serializeOrNull(preset: StylePreset): JSONObject? = StylePresetSerializer.serializeOrNull(preset)
+    fun toJson(preset: StylePreset): JSONObject = StylePresetSerializer.serialize(preset)
+    fun toJsonOrNull(preset: StylePreset): JSONObject? = StylePresetSerializer.serializeOrNull(preset)
+    fun serializeToString(preset: StylePreset): String = StylePresetSerializer.serializeToString(preset)
+    fun toJsonString(preset: StylePreset): String = StylePresetSerializer.toJsonString(preset)
 }
 
 
@@ -564,3 +643,113 @@ fun applyStylePresetIfValid(
     applier: (String) -> Unit,
     onSuccess: ((com.daw.ui.studio.StylePreset) -> Unit)? = null,
 ): String? = com.daw.ui.studio.StylePresetParser.applyIfValid(json, applier, onSuccess)
+
+/**
+ * Minimal production serializer for the StylePreset v4 document.
+ *
+ * It is the inverse of [StylePresetParser]: it emits the same schema, performs
+ * validation before producing any output, and never writes a model that
+ * [StylePresetParser.validate] rejects. Unknown fields are intentionally not
+ * preserved (they are ignored by the parser by contract).
+ */
+object StylePresetSerializer {
+    fun validate(preset: StylePreset): Boolean = StylePresetParser.validate(preset)
+
+    fun serialize(preset: StylePreset): JSONObject {
+        if (!StylePresetParser.validate(preset)) {
+            throw IllegalArgumentException("Invalid StylePreset: cannot serialize")
+        }
+        return toJsonUnchecked(preset)
+    }
+
+    fun serializeOrNull(preset: StylePreset): JSONObject? =
+        if (StylePresetParser.validate(preset)) toJsonUnchecked(preset) else null
+
+    fun toJson(preset: StylePreset): JSONObject = serialize(preset)
+
+    fun toJsonOrNull(preset: StylePreset): JSONObject? = serializeOrNull(preset)
+
+    fun serializeToString(preset: StylePreset): String = serialize(preset).toString()
+
+    fun toJsonString(preset: StylePreset): String = serialize(preset).toString()
+
+    fun toString(preset: StylePreset): String = serialize(preset).toString()
+
+    private fun toJsonUnchecked(preset: StylePreset): JSONObject {
+        val vdeBands = JSONArray()
+        preset.vocalDynamicEqBands.forEach { b ->
+            vdeBands.put(
+                JSONObject()
+                    .put("frequencyHz", b.frequencyHz.toDouble())
+                    .put("q", b.q.toDouble())
+                    .put("thresholdDb", b.thresholdDb.toDouble())
+                    .put("ratio", b.ratio.toDouble())
+                    .put("attackMs", b.attackMs.toDouble())
+                    .put("releaseMs", b.releaseMs.toDouble())
+                    .put("depthDb", b.depthDb.toDouble())
+                    .put("isActive", b.isActive),
+            )
+        }
+        val vde = JSONObject()
+            .put("enabled", preset.vocalDynamicEqEnabled)
+            .put("bands", vdeBands)
+
+        val formants = JSONArray()
+        preset.vocalFormants.forEach { formants.put(it) }
+
+        val unmaskBands = JSONArray()
+        preset.unmaskingBands.forEach { b ->
+            unmaskBands.put(
+                JSONObject()
+                    .put("frequencyHz", b.frequencyHz.toDouble())
+                    .put("q", b.q.toDouble())
+                    .put("thresholdDb", b.thresholdDb.toDouble())
+                    .put("ratio", b.ratio.toDouble())
+                    .put("attackMs", b.attackMs.toDouble())
+                    .put("releaseMs", b.releaseMs.toDouble())
+                    .put("maxReductionDb", b.maxReductionDb.toDouble())
+                    .put("isActive", b.isActive),
+            )
+        }
+        val unmasking = JSONObject()
+            .put("enabled", preset.unmaskingEnabled)
+            .put("mode", preset.unmaskingMode)
+            .put("vocalFormants", formants)
+            .put("bands", unmaskBands)
+
+        val sr = preset.smartReverb
+        val reverb = JSONObject()
+            .put("enabled", sr.enabled)
+            .put("wetHpfFreqHz", sr.wetHpfFreqHz.toDouble())
+            .put("wetLpfFreqHz", sr.wetLpfFreqHz.toDouble())
+            .put("preDelayMs", sr.preDelayMs.toDouble())
+            .put("duckThresholdDb", sr.duckThresholdDb.toDouble())
+            .put("duckRatio", sr.duckRatio.toDouble())
+            .put("duckAttackMs", sr.duckAttackMs.toDouble())
+            .put("duckReleaseMs", sr.duckReleaseMs.toDouble())
+            .put("decayTime", sr.decayTime.toDouble())
+            .put("damping", sr.damping.toDouble())
+            .put("wetGainDb", sr.wetGainDb.toDouble())
+            .put("dryGainDb", sr.dryGainDb.toDouble())
+
+        val style = JSONObject()
+            .put("vocalDynamicEq", vde)
+            .put("synthUnmasking", unmasking)
+            .put("smartReverb", reverb)
+
+        return JSONObject()
+            .put("schemaVersion", preset.schemaVersion)
+            .put("presetName", preset.presetName)
+            .put("author", preset.author)
+            .put("description", preset.description)
+            .put("createdAt", preset.createdAt)
+            .put("style", style)
+    }
+}
+
+// Compatibility shims: keep serializer reachable through the model.
+fun StylePreset.toJson(): JSONObject = StylePresetSerializer.serialize(this)
+fun StylePreset.serialize(): JSONObject = StylePresetSerializer.serialize(this)
+fun StylePreset.toJSONObject(): JSONObject = StylePresetSerializer.serialize(this)
+fun StylePreset.toJsonString(): String = StylePresetSerializer.toJsonString(this)
+fun StylePreset.serializeOrNull(): JSONObject? = StylePresetSerializer.serializeOrNull(this)

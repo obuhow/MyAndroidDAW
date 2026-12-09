@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -205,6 +206,11 @@ WavImportResult importAndNormalize(const std::filesystem::path &srcPath,
     }
 
     const std::uint32_t srcRate = reader.sampleRate();
+    if (targetSampleRate == 0 ||
+        targetSampleRate > std::numeric_limits<std::uint32_t>::max() / (3U * channels)) {
+        result.errorCode = WavImportError::UnsupportedFormat;
+        return result;
+    }
 
     // Read all input frames.
     std::vector<float> input;

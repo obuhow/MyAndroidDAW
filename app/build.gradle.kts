@@ -27,8 +27,8 @@ android {
         applicationId = "com.daw"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.4.1-m4"
         buildConfigField("String", "BUILD_TIME_UTC", "\"$buildTimeUtc\"")
         buildConfigField("String", "BUILD_GIT_SHA", "\"$buildGitSha\"")
 

@@ -25,6 +25,7 @@ class Resampler {
     static constexpr std::size_t kPhases = 512;
     static constexpr std::size_t kTaps = 96;
     static constexpr std::size_t kHalfWindow = 48;
+    static constexpr std::size_t kPhaseStride = kTaps + 1;
 
     static double besselI0(double x) noexcept;
     void buildTable() noexcept;
@@ -32,7 +33,7 @@ class Resampler {
     std::uint32_t sourceRate_ = 0;
     std::uint32_t targetRate_ = 0;
     std::uint16_t channels_ = 0;
-    std::vector<float> phaseTable_; // kPhases * kTaps
+    std::vector<float> phaseTable_; // (kPhases + 1) * kPhaseStride
 };
 
 } // namespace dsp

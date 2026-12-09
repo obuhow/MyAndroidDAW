@@ -3,14 +3,52 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dsp {
 
 namespace {
+
+class TemporaryExport {
+  public:
+    TemporaryExport() = default;
+    TemporaryExport(const TemporaryExport &) = delete;
+    TemporaryExport &operator=(const TemporaryExport &) = delete;
+
+    bool create(const std::filesystem::path &destination) {
+        auto pattern = (destination.parent_path() / ".mixdown-XXXXXX").string();
+        // Reserve a private directory atomically so WavWriter can open its file
+        // by name without colliding with another export.
+        if (::mkdtemp(pattern.data()) == nullptr) {
+            return false;
+        }
+        directory_ = std::move(pattern);
+        path_ = std::filesystem::path(directory_) / "render.wav";
+        return true;
+    }
+
+    ~TemporaryExport() {
+        if (!directory_.empty()) {
+            std::error_code error;
+            if (!path_.empty()) {
+                std::filesystem::remove(path_, error);
+            }
+            std::filesystem::remove(directory_, error);
+        }
+    }
+
+    const std::filesystem::path &path() const noexcept { return path_; }
+
+  private:
+    std::string directory_;
+    std::filesystem::path path_;
+};
 
 // Spec 009: the send bus applies the same equal-power pan law as the dry mix
 // (see Mixer.cpp computePanGains), minus the master gain: the send is tapped
@@ -20,9 +58,7 @@ namespace {
 struct TrackReader {
     WavReader reader;
     TrackMixParams params;
-    // Per-track channel EQ (Spec 007). Owned here so its filter state persists
-    // across blocks. Allocated before the block loop, never inside it.
-    ChannelEq eq;
+    // Settings for the clip-summed insert owned by SignalPath.
     ChannelEqParams eqParams{};
     bool eqActive = false;
     std::size_t startFrame = 0;
@@ -52,7 +88,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              float masterGain, std::size_t blockSize,
                              const MasterLimiterParams &masterLimiter, const ReverbParams &reverb,
                              const ExportRange &range, const SmartReverbParams &smartReverb,
-                             float styleIntensity, bool styleBypass) {
+                             float styleIntensity, bool styleBypass,
+                             std::uint32_t expectedSampleRate) {
     MixdownResult result;
 
     if (tracks.empty()) {
@@ -62,6 +99,12 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     if (blockSize == 0) {
         result.error = "Block size must be greater than zero";
+        return result;
+    }
+
+    if (blockSize > SignalPath::kMaxFrames) {
+        result.error = "Block size exceeds SignalPath capacity of " +
+                       std::to_string(SignalPath::kMaxFrames) + " frames";
         return result;
     }
 
@@ -110,6 +153,10 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             result.error = "Failed to open input file: " + spec.wavPath;
             return result;
         }
+        if (expectedSampleRate != 0 && tr->reader.sampleRate() != expectedSampleRate) {
+            result.error = "Input WAV is not at the project sample rate: " + spec.wavPath;
+            return result;
+        }
 
         if (commonSampleRate == 0) {
             commonSampleRate = tr->reader.sampleRate();
@@ -125,10 +172,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         // loop performs no allocation.
         tr->eqActive = spec.eq.enabled;
         tr->eqParams = spec.eq;
-        if (tr->eqActive) {
-            tr->eq.prepare(tr->reader.sampleRate());
-            tr->eq.setParams(spec.eq);
-        }
 
         // Non-destructive trim: skip the frames before the clip and stop after the
         // requested length. The source file itself is never modified.
@@ -212,7 +255,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         // skipped, clips crossing a boundary are cut.
         std::size_t projectEnd = 0;
         for (const auto &tr : readers) {
-            if (tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
+            constexpr auto maxFrame = static_cast<std::uint64_t>(INT64_MAX);
+            if (tr->startFrame > maxFrame || tr->remainingFrames > maxFrame - tr->startFrame ||
+                tr->remainingFrames > std::numeric_limits<std::size_t>::max() - tr->startFrame) {
                 result.error = "Track start frame is out of range";
                 return result;
             }
@@ -256,6 +301,12 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         result.error = "All input tracks are empty";
         return result;
     }
+    // A stereo RIFF WAV has at least four bytes per frame. Reject an impossible
+    // timeline before allocating DSP state or writing billions of silent frames.
+    if (maxFrames > (std::numeric_limits<std::uint32_t>::max() - 36U) / 4U) {
+        result.error = "Export timeline exceeds RIFF capacity";
+        return result;
+    }
 
     // Spec 009: extend the file beyond the clip window only if an audible track
     // can feed the reverb. SignalPath advances the selected reverb on every block.
@@ -279,23 +330,16 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     signalPath.prepare(static_cast<double>(commonSampleRate));
     signalPath.reset();
 
+    TemporaryExport temporary;
     WavWriter writer;
-    if (!writer.open(outputWavPath, commonSampleRate, 2, outputFormat)) {
+    if (!temporary.create(outputWavPath) ||
+        !writer.open(temporary.path(), commonSampleRate, 2, outputFormat)) {
         result.error = "Failed to create output file: " + outputWavPath;
         return result;
     }
 
-    const bool limiterActive = masterLimiter.enabled;
-    (void)limiterActive;
-
-    std::vector<TrackBufferView> trackViews;
-    trackViews.resize(trackGroups.size());
-
     std::vector<std::vector<float>> trackBuffers;
     trackBuffers.resize(trackGroups.size());
-
-    std::vector<TrackMixParams> mixParams;
-    mixParams.reserve(readers.size());
 
     std::vector<float> outputBuffer(2 * blockSize);
 
@@ -316,8 +360,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     while (framesProcessed < hardRenderLimit && (framesProcessed < maxFrames || !tailFinished)) {
         const std::size_t framesThisBlock = std::min(blockSize, hardRenderLimit - framesProcessed);
 
-        mixParams.clear();
-        mixParams.reserve(trackGroups.size());
         std::vector<SignalPathTrack> spTracks(trackGroups.size());
 
         // Preallocate clip read buffer.
@@ -370,10 +412,15 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                     clipBuffer.resize(needed);
                 const std::size_t framesRead =
                     tr->reader.readFrames(clipBuffer.data(), framesWanted);
-                tr->remainingFrames -= framesRead;
                 if (framesRead < framesWanted) {
-                    tr->exhausted = true;
+                    result.error = "Short read from input file: " + tracks[idx].wavPath +
+                                   " (read " + std::to_string(framesRead) + " of " +
+                                   std::to_string(framesWanted) +
+                                   " requested frames after writing " +
+                                   std::to_string(totalFramesWritten) + ")";
+                    return result;
                 }
+                tr->remainingFrames -= framesRead;
 
                 // Sum clip into track buffer (convert mono<->track channels).
                 for (std::size_t f = 0; f < framesRead; ++f) {
@@ -391,13 +438,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                     }
                 }
             }
-
-            auto &view = trackViews[g];
-            view.data = buffer.data();
-            view.channels = static_cast<std::uint32_t>(channels);
-            view.numFrames = framesThisBlock;
-
-            mixParams.push_back(firstReader->params);
 
             auto &spt = spTracks[g];
             spt.trackIndex = g;
@@ -452,7 +492,6 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         if (!writer.writeFrames(outputBuffer.data(), framesThisBlock)) {
             result.error = "Failed to write to output file";
-            writer.close();
             return result;
         }
 
@@ -462,6 +501,14 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
     if (!writer.close()) {
         result.error = "Failed to finalize output file";
+        return result;
+    }
+
+    std::error_code publishError;
+    std::filesystem::rename(temporary.path(), outputWavPath, publishError);
+    if (publishError) {
+        result.error =
+            "Failed to publish output file: " + outputWavPath + ": " + publishError.message();
         return result;
     }
 

@@ -53,6 +53,7 @@ struct MixdownTrackSpec {
 
 struct MixdownResult {
     bool ok = false;
+    // Frames published to the destination (0 on failure).
     std::size_t framesWritten = 0;
     // Sample rate of the rendered file (all inputs share it; 0 on failure).
     std::uint32_t sampleRate = 0;
@@ -75,12 +76,14 @@ struct ExportRange {
 // (Spec 009) and the style intensity (Spec 014, 0..2) default to disabled,
 // so every existing call site stays source-compatible. The export range
 // (Spec 013.1) defaults to auto.
+// blockSize is in frames, defaults to 1024, and must be in [1, SignalPath::kMaxFrames].
+// The destination is replaced only after the entire WAV has been written and closed.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
                              const MasterLimiterParams &masterLimiter = {},
                              const ReverbParams &reverb = {}, const ExportRange &range = {},
                              const SmartReverbParams &smartReverb = {}, float styleIntensity = 1.0f,
-                             bool styleBypass = false);
+                             bool styleBypass = false, std::uint32_t expectedSampleRate = 0);
 
 } // namespace dsp

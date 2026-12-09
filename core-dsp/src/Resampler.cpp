@@ -37,7 +37,7 @@ double Resampler::besselI0(double x) noexcept {
 }
 
 void Resampler::buildTable() noexcept {
-    phaseTable_.assign(kPhases * kTaps, 0.0F);
+    phaseTable_.assign((kPhases + 1) * kPhaseStride, 0.0F);
 
     const double beta = 8.6;
     const double i0Beta = besselI0(beta);
@@ -46,6 +46,7 @@ void Resampler::buildTable() noexcept {
     const double K = static_cast<double>(kHalfWindow);
 
     for (std::size_t p = 0; p < kPhases; ++p) {
+        float *const phase = phaseTable_.data() + p * kPhaseStride;
         const double phi = static_cast<double>(p) / static_cast<double>(kPhases);
         for (std::size_t k = 0; k < kTaps; ++k) {
             const double d = static_cast<double>(k) - static_cast<double>(kHalfWindow); // -48..47
@@ -56,20 +57,24 @@ void Resampler::buildTable() noexcept {
                 const double window = besselI0(beta * std::sqrt(1.0 - t * t)) / i0Beta;
                 raw = sinc(2.0 * fc * delta) * window;
             }
-            phaseTable_[p * kTaps + k] = static_cast<float>(raw);
+            phase[k] = static_cast<float>(raw);
         }
         // normalize sum to 1
         double sum = 0.0;
         for (std::size_t k = 0; k < kTaps; ++k) {
-            sum += phaseTable_[p * kTaps + k];
+            sum += phase[k];
         }
         if (sum != 0.0) {
             const float inv = static_cast<float>(1.0 / sum);
             for (std::size_t k = 0; k < kTaps; ++k) {
-                phaseTable_[p * kTaps + k] *= inv;
+                phase[k] *= inv;
             }
         }
     }
+
+    // Phase 1.0 is phase 0.0 centered one source frame later. Shift the
+    // normalized row right by one tap, retaining its rightmost tap.
+    std::copy_n(phaseTable_.data(), kTaps, phaseTable_.data() + kPhases * kPhaseStride + 1);
 }
 
 void Resampler::prepare(std::uint32_t sourceRate, std::uint32_t targetRate,
@@ -142,22 +147,22 @@ std::int64_t Resampler::process(const float *in, std::int64_t inFrames, float *o
         if (p0 >= kPhases) {
             p0 = kPhases - 1;
         }
-        std::size_t p1 = p0 + 1;
-        if (p1 >= kPhases) {
-            p1 = 0;
-        }
+        const std::size_t p1 = p0 + 1;
+        const std::size_t taps = p1 == kPhases ? kPhaseStride : kTaps;
+        const float *const phase0 = phaseTable_.data() + p0 * kPhaseStride;
+        const float *const phase1 = phaseTable_.data() + p1 * kPhaseStride;
         const double alpha = phasePos - static_cast<double>(p0);
 
         for (std::uint16_t c = 0; c < ch; ++c) {
             double acc = 0.0;
-            for (std::size_t k = 0; k < kTaps; ++k) {
+            for (std::size_t k = 0; k < taps; ++k) {
                 const std::int64_t idx =
                     i + static_cast<std::int64_t>(k) - static_cast<std::int64_t>(kHalfWindow);
                 if (idx < 0 || idx >= inFrames) {
                     continue;
                 }
-                const float c0 = phaseTable_[p0 * kTaps + k];
-                const float c1 = phaseTable_[p1 * kTaps + k];
+                const float c0 = phase0[k];
+                const float c1 = phase1[k];
                 const double coeff = static_cast<double>(c0) +
                                      alpha * (static_cast<double>(c1) - static_cast<double>(c0));
                 acc += coeff * static_cast<double>(in[idx * ch + c]);

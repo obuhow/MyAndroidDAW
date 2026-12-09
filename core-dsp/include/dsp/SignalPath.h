@@ -4,6 +4,7 @@
 #include "dsp/DynamicBiquadEQ.h"
 #include "dsp/MasterLimiter.h"
 #include "dsp/Mixer.h"
+#include "dsp/ReductionPublication.h"
 #include "dsp/SidechainUnmasker.h"
 #include "dsp/SmartReverb.h"
 #include "dsp/StereoReverb.h"
@@ -86,6 +87,9 @@ struct SignalPathTrack {
 // AudioEngine и OfflineMixdown вызывают только этот класс.
 class SignalPath {
   public:
+    // Maximum number of frames processed in a single call to process().
+    static constexpr std::size_t kMaxFrames = 4096;
+
     SignalPath() = default;
     ~SignalPath() = default;
 
@@ -135,6 +139,9 @@ class SignalPath {
                                                    std::size_t band,
                                                    std::size_t channel) const noexcept;
     [[nodiscard]] float lastUnmaskBandReductionDb(std::size_t band) const noexcept;
+    [[nodiscard]] ReductionFrame trackReductionFrame(std::size_t trackIndex,
+                                                     std::uint64_t trackId) const noexcept;
+    [[nodiscard]] ReductionFrame keysReductionFrame() const noexcept;
 
     // Last processed dry Vocal key, stereo interleaved. Read on the processing thread
     // before the next process(), reset() or prepare().
@@ -159,12 +166,12 @@ class SignalPath {
         bool hasEqParams = false;
         bool wasPresent = false;
         std::array<std::array<float, 2>, DynamicBiquadEQ::kMaxBands> dynamicReductionDb{};
+        std::size_t detectorChannels = 0;
 
         void reset(std::size_t newOwner) noexcept;
     };
     std::array<TrackState, kMaxTracks> trackStates_{};
 
-    static constexpr std::size_t kMaxFrames = 4096;
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
     std::vector<float> vocalBus_;
     std::vector<float> keysBus_;
@@ -184,7 +191,7 @@ class SignalPath {
     // with a one-pole 10 ms so an A/B switch or an intensity jump cannot step the cuts.
     float styleAmount_ = 1.0f;
     bool styleAmountPrimed_ = false;
-    // SmartReverb wet is additionally ramped per sample; a block-rate step on the wet
+    // SmartReverb wet is ramped per stereo frame; a block-rate step on the wet
     // return is audible even when the EQ cuts are already smooth.
     float reverbStyleGain_ = 1.0f;
     float reverbRampCoeff_ = 1.0f;
@@ -195,6 +202,7 @@ class SignalPath {
     float lastUnmaskReductionDb_ = 0.0f;
     std::array<std::array<float, 2>, DynamicBiquadEQ::kMaxBands> lastDynamicReductionDb_{};
     std::array<float, SidechainUnmasker::kMaxBands> lastUnmaskReductionDbPerBand_{};
+    bool keysStyleProcessed_ = false;
 };
 
 } // namespace dsp

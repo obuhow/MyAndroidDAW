@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace dsp {
@@ -17,8 +18,8 @@ struct DynamicBandConfig {
     float attackMs = 10.0f;
     float releaseMs = 100.0f;
     float depthDb = -6.0f;
-    float reductionScale = 1.0f;
     bool isActive = true;
+    float reductionScale = 1.0f;
 };
 
 class DynamicBiquadEQ final {
@@ -75,10 +76,8 @@ class DynamicBiquadEQ final {
         }
         setBands(bands, static_cast<std::size_t>(count));
     }
-    // Non-destructive counterpart of setBands: bands whose (clamped) configuration
-    // is unchanged keep their detector/envelope runtime state. Audio callbacks feed
-    // the same configuration on every block, so this is what keeps the detector
-    // from being reset before it can build up a reduction.
+    // Newly active bands start with fresh state. Existing bands keep their runtime
+    // state across unchanged configurations and updates to depth or reduction scale.
     void updateBands(const std::vector<DynamicBandConfig> &bands) noexcept;
     void updateBands(const DynamicBandConfig *bands, std::size_t count) noexcept;
     template <typename N> void updateBands(const DynamicBandConfig *bands, N count) noexcept {
@@ -108,6 +107,7 @@ class DynamicBiquadEQ final {
     // Last applied per-band gain reduction in dB (<= 0 for compression, 0 otherwise).
     float lastBandReductionDb(std::size_t bandIndex) const noexcept;
     float lastBandReductionDb(std::size_t bandIndex, std::size_t channel) const noexcept;
+    float lastBandDetectorDb(std::size_t bandIndex, std::size_t channel) const noexcept;
 
     void process(float **channelBuffers, std::size_t numChannels, std::size_t frames) noexcept;
     template <typename N, typename F>
@@ -133,6 +133,9 @@ class DynamicBiquadEQ final {
         processMonoInPlace(mono, static_cast<std::size_t>(frames));
     }
 
+    // Advance detectors and filters without writing audio. A null input means silence.
+    void advance(const float *interleaved, std::size_t channels, std::size_t frames) noexcept;
+
     std::vector<float> getFrequencyResponse(std::size_t numPoints = 512) const noexcept;
     template <typename N> std::vector<float> getFrequencyResponse(N numPoints) const noexcept {
         if (numPoints <= 0) {
@@ -147,6 +150,12 @@ class DynamicBiquadEQ final {
         std::array<BiquadFilter, kMaxChannels> eqs{};
         std::array<float, kMaxChannels> envelope{};
         std::array<float, kMaxChannels> lastGainDb{};
+        std::array<float, kMaxChannels> coefficientGainDb{};
+        std::array<float, kMaxChannels> lastDetectorDb = [] {
+            std::array<float, kMaxChannels> levels;
+            levels.fill(std::numeric_limits<float>::quiet_NaN());
+            return levels;
+        }();
         float attackCoeff = 0.0f;
         float releaseCoeff = 0.0f;
     };

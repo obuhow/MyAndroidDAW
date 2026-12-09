@@ -152,6 +152,12 @@
 - **Spectral Analysis (FFT/LTAS) & Dynamic EQ:** Radix-2 FFT в `core-dsp`, детекция проблемных зон вокала, `DynamicBiquadEQ`.
 - **Vocal–Synth Unmasking:** Static Carve (зеркальные вырезы) + Sidechain Dynamic EQ (управление эквалайзером синтезатора огибающей вокала).
 - **Vocal Pitch Tracker:** YIN/MPM алгоритм → MIDI нота + cents deviation + confidence; Piano Roll визуализация в Compose.
+
+**Статус выпуска:** рабочий релиз M4 публикуется как `0.4.1-m4` на основании
+программной приёмки и подтверждённого владельцем Go/No-Go 5/5 PASS. Полная
+аппаратная/E2E-приёмка остаётся открытой; количественные DoD ниже не считаются
+выполненными без измерений. M5 разрешён к разработке, E2E-сессии продолжаются
+параллельно.
 - **Smart Reverb:** Abbey Road Trick (HPF/LPF на wet), Pre-delay, Ducking Reverb (сайдчейн).
 - **Author Style Presets:** составной JSON-пресет (Dynamic EQ + Unmasking + Smart Reverb) с factory пресетами.
 

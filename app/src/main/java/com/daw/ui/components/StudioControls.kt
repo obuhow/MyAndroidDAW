@@ -236,27 +236,28 @@ fun StudioVerticalFader(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     var dragging = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            break
-                        }
-                        if (!dragging) {
-                            val moved = change.position - down.position
-                            if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
-                                dragging = true
-                                currentOnDragStart()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                break
+                            }
+                            if (!dragging) {
+                                val moved = change.position - down.position
+                                if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
+                                    dragging = true
+                                    currentOnDragStart()
+                                }
+                            }
+                            if (dragging) {
+                                val extent = extentPx.coerceAtLeast(1)
+                                currentOnChange((1f - (change.position.y / extent)).coerceIn(0f, 1f))
+                                change.consume()
                             }
                         }
-                        if (dragging) {
-                            val extent = extentPx.coerceAtLeast(1)
-                            currentOnChange((1f - (change.position.y / extent)).coerceIn(0f, 1f))
-                            change.consume()
-                        }
-                    }
-                    if (dragging) {
-                        currentOnDragEnd()
+                    } finally {
+                        if (dragging) currentOnDragEnd()
                     }
                 }
             }
@@ -317,27 +318,28 @@ fun StudioHorizontalFader(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     var dragging = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            break
-                        }
-                        if (!dragging) {
-                            val moved = change.position - down.position
-                            if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
-                                dragging = true
-                                currentOnDragStart()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                break
+                            }
+                            if (!dragging) {
+                                val moved = change.position - down.position
+                                if (hypot(moved.x, moved.y) > viewConfiguration.touchSlop) {
+                                    dragging = true
+                                    currentOnDragStart()
+                                }
+                            }
+                            if (dragging) {
+                                val extent = extentPx.coerceAtLeast(1)
+                                currentOnChange((change.position.x / extent).coerceIn(0f, 1f))
+                                change.consume()
                             }
                         }
-                        if (dragging) {
-                            val extent = extentPx.coerceAtLeast(1)
-                            currentOnChange((change.position.x / extent).coerceIn(0f, 1f))
-                            change.consume()
-                        }
-                    }
-                    if (dragging) {
-                        currentOnDragEnd()
+                    } finally {
+                        if (dragging) currentOnDragEnd()
                     }
                 }
             }

@@ -235,7 +235,11 @@ private fun ChannelStrip(
             StudioHorizontalFader(
                 position = ((track.pan + 1f) / 2f).coerceIn(0f, 1f),
                 onPositionChange = { onPanChange(it * 2f - 1f) },
-                onReset = { onPanChange(0f) },
+                onReset = {
+                    onMixEditStart()
+                    onPanChange(0f)
+                    onMixEditEnd()
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(24.dp),
@@ -280,7 +284,11 @@ private fun ChannelStrip(
             StudioHorizontalFader(
                 position = track.reverbSend.coerceIn(0f, 1f),
                 onPositionChange = onReverbSendChange,
-                onReset = { onReverbSendChange(0f) },
+                onReset = {
+                    onMixEditStart()
+                    onReverbSendChange(0f)
+                    onMixEditEnd()
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(24.dp),
@@ -323,7 +331,11 @@ private fun ChannelStrip(
                 StudioVerticalFader(
                     position = dbToFaderPosition(track.gainDb),
                     onPositionChange = { onGainChange(faderPositionToDb(it)) },
-                    onReset = { onGainChange(0f) },
+                    onReset = {
+                        onMixEditStart()
+                        onGainChange(0f)
+                        onMixEditEnd()
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
@@ -546,7 +558,11 @@ private fun MasterSection(
                 StudioVerticalFader(
                     position = dbToFaderPosition(gainDb),
                     onPositionChange = { onGainChange(faderPositionToDb(it)) },
-                    onReset = { onGainChange(0f) },
+                    onReset = {
+                        onMixEditStart()
+                        onGainChange(0f)
+                        onMixEditEnd()
+                    },
                     modifier = Modifier
                         .width(28.dp)
                         .fillMaxHeight(),

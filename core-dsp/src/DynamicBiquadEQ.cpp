@@ -21,8 +21,8 @@ inline bool sameBandConfig(const DynamicBandConfig &a, const DynamicBandConfig &
            a.depthDb == b.depthDb && a.reductionScale == b.reductionScale &&
            a.isActive == b.isActive;
 }
-inline bool sameBandConfigExceptDepth(const DynamicBandConfig &a,
-                                      const DynamicBandConfig &b) noexcept {
+inline bool sameBandConfigExceptReduction(const DynamicBandConfig &a,
+                                          const DynamicBandConfig &b) noexcept {
     return a.frequencyHz == b.frequencyHz && a.q == b.q && a.thresholdDb == b.thresholdDb &&
            a.ratio == b.ratio && a.attackMs == b.attackMs && a.releaseMs == b.releaseMs &&
            a.isActive == b.isActive;
@@ -79,6 +79,7 @@ void DynamicBiquadEQ::reset() noexcept {
             runtime_[b].eqs[static_cast<std::size_t>(ch)].reset();
         }
         runtime_[b].envelope.fill(0.0f);
+        runtime_[b].lastDetectorDb.fill(std::numeric_limits<float>::quiet_NaN());
     }
 }
 
@@ -119,6 +120,7 @@ void DynamicBiquadEQ::configureBand(std::size_t index) noexcept {
     DynamicBandConfig &cfg = bands_[index];
     clampConfig(cfg);
     BandRuntime &rt = runtime_[index];
+    rt.lastDetectorDb.fill(std::numeric_limits<float>::quiet_NaN());
 
     const float attackMs = cfg.attackMs;
     const float releaseMs = cfg.releaseMs;
@@ -138,6 +140,7 @@ void DynamicBiquadEQ::configureBand(std::size_t index) noexcept {
         const std::size_t ci = static_cast<std::size_t>(ch);
         rt.detectors[ci].configure(BiquadType::BandPass, sr, cfg.frequencyHz, cfg.q, 0.0);
         rt.eqs[ci].configure(BiquadType::Peaking, sr, cfg.frequencyHz, cfg.q, 0.0);
+        rt.coefficientGainDb[ci] = 0.0f;
         rt.envelope[ci] = 0.0f;
     }
 }
@@ -182,14 +185,20 @@ void DynamicBiquadEQ::updateBands(const DynamicBandConfig *bands, std::size_t co
             }
             continue;
         }
-        if (sameBandConfig(bands_[i], cfg)) {
-            continue; // keep detector / envelope state
-        }
-        if (sameBandConfigExceptDepth(bands_[i], cfg)) {
-            // Only the depth limit changed: keep filter/detector/envelope state.
+        const bool wasPresent = i < numBands_;
+        if (wasPresent && sameBandConfigExceptReduction(bands_[i], cfg)) {
+            // Keep filter/detector/envelope state when only reduction controls change.
             bands_[i].depthDb = cfg.depthDb;
             bands_[i].reductionScale = cfg.reductionScale;
             continue;
+        }
+        if (cfg.isActive && (!wasPresent || !bands_[i].isActive)) {
+            BandRuntime &rt = runtime_[i];
+            for (std::size_t ch = 0; ch < static_cast<std::size_t>(maxChannels_); ++ch) {
+                rt.detectors[ch].reset();
+                rt.eqs[ch].reset();
+            }
+            rt.lastGainDb.fill(0.0f);
         }
         bands_[i] = cfg;
         configureBand(i); // resets only this band's runtime state
@@ -200,6 +209,9 @@ void DynamicBiquadEQ::updateBands(const DynamicBandConfig *bands, std::size_t co
 void DynamicBiquadEQ::setBand(std::size_t index, const DynamicBandConfig &band) noexcept {
     if (index >= kMaxBands) {
         return;
+    }
+    for (std::size_t i = numBands_; i < index; ++i) {
+        configureBand(i);
     }
     bands_[index] = band;
     configureBand(index);
@@ -242,10 +254,14 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
                 envDb = -120.0f;
             }
         }
+        rt.lastDetectorDb[ci] = envDb;
         const float overDb = envDb - cfg.thresholdDb;
         float gainDb = 0.0f;
         if (overDb > 0.0f) {
             gainDb = overDb * (1.0f / cfg.ratio - 1.0f);
+            if (cfg.depthDb < 0.0f) {
+                gainDb = std::max(gainDb, cfg.depthDb);
+            }
             gainDb *= cfg.reductionScale;
             if (cfg.depthDb < 0.0f) {
                 gainDb = std::max(gainDb, cfg.depthDb);
@@ -261,15 +277,34 @@ float DynamicBiquadEQ::processSample(std::int32_t ch, float sample) noexcept {
             gainDb = 0.0f;
         }
 
-        rt.eqs[ci].configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q, gainDb);
+        // Signed zeros produce identical peaking coefficients (pow(10, ±0) == 1).
+        if (gainDb != rt.coefficientGainDb[ci]) {
+            rt.eqs[ci].configure(BiquadType::Peaking, sampleRate_, cfg.frequencyHz, cfg.q, gainDb);
+            rt.coefficientGainDb[ci] = gainDb;
+        }
         rt.lastGainDb[ci] = gainDb;
-        rt.eqs[ci].processMonoInPlace(&sample, 1);
+        // Unity coefficients still ring with retained delay state. Advance that state
+        // without sending its tail to the next band when this band is at zero scale.
+        float filtered = sample;
+        rt.eqs[ci].processMonoInPlace(&filtered, 1);
+        if (cfg.reductionScale != 0.0f) {
+            sample = filtered;
+        }
     }
     return sample;
 }
 
 float DynamicBiquadEQ::lastBandReductionDb(std::size_t bandIndex) const noexcept {
     return lastBandReductionDb(bandIndex, 0);
+}
+
+float DynamicBiquadEQ::lastBandDetectorDb(std::size_t bandIndex,
+                                          std::size_t channel) const noexcept {
+    if (bandIndex >= numBands_ || channel >= static_cast<std::size_t>(maxChannels_) ||
+        !bands_[bandIndex].isActive) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    return runtime_[bandIndex].lastDetectorDb[channel];
 }
 
 float DynamicBiquadEQ::lastBandReductionDb(std::size_t bandIndex,
@@ -322,6 +357,17 @@ void DynamicBiquadEQ::processMonoInPlace(float *mono, std::size_t frames) noexce
     }
     for (std::size_t i = 0; i < frames; ++i) {
         mono[i] = processSample(0, mono[i]);
+    }
+}
+
+void DynamicBiquadEQ::advance(const float *interleaved, std::size_t channels,
+                              std::size_t frames) noexcept {
+    const auto activeChannels = std::min(channels, static_cast<std::size_t>(maxChannels_));
+    for (std::size_t f = 0; f < frames; ++f) {
+        for (std::size_t ch = 0; ch < activeChannels; ++ch) {
+            const float sample = interleaved != nullptr ? interleaved[f * channels + ch] : 0.0f;
+            processSample(static_cast<std::int32_t>(ch), sample);
+        }
     }
 }
 

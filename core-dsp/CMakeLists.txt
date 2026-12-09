@@ -34,6 +34,10 @@ add_library(core_dsp STATIC
     src/m5/PhaseVocoder.cpp
     src/m5/BandlimitedResampler.cpp
     src/m5/DelayCompensation.cpp
+    src/m5/VoiceProfile.cpp
+    src/m5/RegisterEstimator.cpp
+    src/m5/TimbralMirrorControl.cpp
+    src/m5/TimbralMirror.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -93,6 +97,11 @@ if(CORE_DSP_BUILD_TESTS)
         tests/VoiceMasterMicroTunerTest.cpp
         tests/DelayCompensationTest.cpp
         tests/M5MicroTunerRtSafetyTest.cpp
+        tests/VoiceProfileTest.cpp
+        tests/RegisterEstimatorTest.cpp
+        tests/TimbralMirrorControlTest.cpp
+        tests/TimbralMirrorTest.cpp
+        tests/M5TimbralMirrorRtSafetyTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

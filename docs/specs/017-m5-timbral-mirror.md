@@ -100,3 +100,23 @@ Document only: affects Keys/Riff; vocal PCM unchanged; M4 EQ remains; no product
 ## 13. Allowed files
 
 As specified.
+
+## 14. Feature normalization
+
+Features are computed as x0=log2(F0/220), x1=log2(centroid/1000), x2=log10(max(flatness,1e-8)), x3=HNR/10. Each calibrated profile stores mu and sigma (robust). At estimation, z=(x-mu)/sigma clamped to [-8,+8].
+
+## 15. Confidence semantics
+
+confidence = clamp(pitchConfidence * fit * separation, 0, 1), fit=exp(-0.5*min(Dc,Df)), separation=|2*bRaw-1|. Engineering score, not probability. Neutral when confidence<0.5.
+
+## 16. Determinism
+
+Processing is deterministic for identical inputs, control events and partitions. Bitwise equality when arithmetic order identical; otherwise maxAbsError<=2e-6.
+
+## 17. Numerical acceptance criteria
+
+Static FR deviation <=0.5 dB; coefficient interpolation error <=0.05 dB; all poles strictly inside unit circle; T95 15-30 ms; transition clicks <=-60 dBFS in documented fixtures; zero algorithmic latency; deterministic partitions.
+
+## 18. Known limitations
+
+Real-world vocal-register classification quality and subjective musical usefulness are HIL items. No production integration in T3.

@@ -39,7 +39,8 @@ RegisterEstimator::RegisterEstimator(const VoiceProfile &chest, const VoiceProfi
     : RegisterEstimator(chest, falsetto, Config{}) {}
 RegisterEstimator::RegisterEstimator(const VoiceProfile &chest, const VoiceProfile &falsetto,
                                      const Config &cfg)
-    : cfg_(cfg), chest_(chest), falsetto_(falsetto), hasChest_(true), hasFalsetto_(true) {}
+    : cfg_(cfg), chest_(chest), falsetto_(falsetto), hasChest_(VoiceProfile::validate(chest)),
+      hasFalsetto_(VoiceProfile::validate(falsetto)) {}
 
 void RegisterEstimator::reset() noexcept {
     currentLabel_ = Label::Unknown;
@@ -54,20 +55,36 @@ void RegisterEstimator::setSampleRate(double sr) noexcept { cfg_.sampleRate = sr
 
 void RegisterEstimator::setProfiles(const VoiceProfile &chest,
                                     const VoiceProfile &falsetto) noexcept {
+    if (!VoiceProfile::validate(chest) || !VoiceProfile::validate(falsetto))
+        return;
     chest_ = chest;
     falsetto_ = falsetto;
     hasChest_ = true;
     hasFalsetto_ = true;
+    currentLabel_ = Label::Unknown;
+    pendingLabel_ = Label::Unknown;
+    hasPending_ = false;
+    pendingStartSample_ = 0;
 }
 void RegisterEstimator::setChestProfile(const VoiceProfile &p) noexcept {
+    if (!VoiceProfile::validate(p))
+        return;
     chest_ = p;
     hasChest_ = true;
+    currentLabel_ = Label::Unknown;
+    hasPending_ = false;
 }
 void RegisterEstimator::setFalsettoProfile(const VoiceProfile &p) noexcept {
+    if (!VoiceProfile::validate(p))
+        return;
     falsetto_ = p;
     hasFalsetto_ = true;
+    currentLabel_ = Label::Unknown;
+    hasPending_ = false;
 }
 bool RegisterEstimator::setProfile(VoiceProfileIdentity identity, const VoiceProfile &p) noexcept {
+    if (!VoiceProfile::validate(p))
+        return false;
     if (identity == VoiceProfileIdentity::Chest) {
         chest_ = p;
         hasChest_ = true;
@@ -105,15 +122,6 @@ RegisterEstimator::Result RegisterEstimator::estimate(const ModulationFrame &fra
         si = frame.frameIndex;
     Result r = estimate(frame.freqHz, frame.spectralCentroidHz, frame.spectralFlatness, frame.hnrDb,
                         frame.pitchConfidence, frame.voiced, flags, mode, si);
-    // if frame.revision == 0 (invalid) treat neutral
-    if (frame.revision == 0) {
-        r.balance = 0.5;
-        r.activity = 0.0;
-        r.confidence = 0.0;
-        r.neutral = true;
-        r.valid = false;
-        r.label = Result::Label::Unknown;
-    }
     return r;
 }
 

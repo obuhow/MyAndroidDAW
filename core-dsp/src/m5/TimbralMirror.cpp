@@ -53,7 +53,7 @@ TimbralMirror::TimbralMirror(const TimbralMirrorConfig &cfg) : cfg_(cfg), intern
     double t20 = cfg_.bypassCrossfadeMs / 1000.0;
     if (t20 <= 0)
         t20 = 0.020;
-    bypassCoeff_ = std::exp(-1.0 / (fs * t20));
+    bypassCoeff_ = std::exp(std::log(0.05) / (fs * t20));
     bypassBlend_ = enabled_ ? 1.0 : 0.0;
     bypassTarget_ = enabled_ ? 1.0 : 0.0;
     rebuildTables();
@@ -219,6 +219,10 @@ void TimbralMirror::setConfig(const TimbralMirrorConfig &cfg) {
     if (t95 > 0.030)
         t95 = 0.030;
     smoothCoeff_ = std::exp(std::log(0.05) / (cfg_.sampleRate * t95));
+    double t20 = cfg_.bypassCrossfadeMs / 1000.0;
+    if (t20 <= 0)
+        t20 = 0.020;
+    bypassCoeff_ = std::exp(std::log(0.05) / (cfg_.sampleRate * t20));
     rebuildTables();
     TimbralMirrorControlConfig icfg;
     icfg.enabled = cfg_.enabled;
@@ -294,36 +298,28 @@ void TimbralMirror::process(float *left, float *right, std::size_t frames,
         bool allZero = (std::fabs(gain_[0]) < 1e-9 && std::fabs(gain_[1]) < 1e-9 &&
                         std::fabs(gain_[2]) < 1e-9 && std::fabs(gain_[3]) < 1e-9);
 
+        // cascade always (identity when gains ~0) to keep state consistent
+        Coeffs c[4];
+        for (int b = 0; b < 4; ++b)
+            c[b] = coeffsAt(b, gain_[b]);
+        for (int b = 0; b < 4; ++b) {
+            const Coeffs &cc = c[b];
+            BandState &st = bands_[b];
+            double yL = cc.b0 * xl + st.z1L;
+            double nz1L = cc.b1 * xl + st.z2L - cc.a1 * yL;
+            double nz2L = cc.b2 * xl - cc.a2 * yL;
+            st.z1L = nz1L;
+            st.z2L = nz2L;
+            double yR = cc.b0 * xr + st.z1R;
+            double nz1R = cc.b1 * xr + st.z2R - cc.a1 * yR;
+            double nz2R = cc.b2 * xr - cc.a2 * yR;
+            st.z1R = nz1R;
+            st.z2R = nz2R;
+            xl = yL;
+            xr = yR;
+        }
         double filtL = xl, filtR = xr;
-        if (!allZero) {
-            // cascade
-            Coeffs c[4];
-            for (int b = 0; b < 4; ++b)
-                c[b] = coeffsAt(b, gain_[b]);
-            for (int b = 0; b < 4; ++b) {
-                const Coeffs &cc = c[b];
-                BandState &st = bands_[b];
-                // L
-                double yL = cc.b0 * xl + st.z1L;
-                double nz1L = cc.b1 * xl + st.z2L - cc.a1 * yL;
-                double nz2L = cc.b2 * xl - cc.a2 * yL;
-                st.z1L = nz1L;
-                st.z2L = nz2L;
-                // R
-                double yR = cc.b0 * xr + st.z1R;
-                double nz1R = cc.b1 * xr + st.z2R - cc.a1 * yR;
-                double nz2R = cc.b2 * xr - cc.a2 * yR;
-                st.z1R = nz1R;
-                st.z2R = nz2R;
-                xl = yL;
-                xr = yR;
-            }
-            filtL = xl;
-            filtR = xr;
-        } else {
-            // shadow state update with identity? Keep state unchanged (freeze) to avoid drift.
-            // But to maintain state for future, maybe run identity coeffs:
-            // identity: y=x, state persists. We'll leave state as is (no change).
+        if (allZero) {
             filtL = dryL;
             filtR = dryR;
         }

@@ -26,6 +26,8 @@ add_library(core_dsp STATIC
     src/SignalPath.cpp
     src/PitchTracker.cpp
     src/VoiceAnalyzer.cpp
+    src/m5/M5FeatureExtractor.cpp
+    src/m5/ModulationTimeline.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -78,6 +80,9 @@ if(CORE_DSP_BUILD_TESTS)
         tests/PitchTrackerTest.cpp
         tests/VoiceAnalyzerTest.cpp
         tests/HandleRegistryTest.cpp
+        tests/M5FeatureExtractorTest.cpp
+        tests/ModulationTimelineTest.cpp
+        tests/M5ControlRtSafetyTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

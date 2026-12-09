@@ -1,8 +1,8 @@
 # M4 Analysis Acceptance
 
-**Candidate:** `0.4.0-m4-rc1` (versionCode 2)  
-**Branch:** `feat/m4-spec014-smart-mixing`  
-**Baseline:** `f588779a180738f07626237067366f236bfbd31d`  
+**Candidate:** `0.4.0-m4-rc1` (versionCode 2)
+**Branch:** `feat/m4-spec014-smart-mixing`
+**Baseline:** `f588779a180738f07626237067366f236bfbd31d`
 **Scope:** additional FFT/LTAS tests and acceptance evidence only; no production DSP, Android, signing, preset, or project-schema changes.
 
 ## FFT / LTAS

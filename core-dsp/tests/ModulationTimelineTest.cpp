@@ -322,12 +322,14 @@ TEST(ModulationTimelineTest, DeterministicRepeatedAnalysis) {
 TEST(ModulationTimelineTest, BlockPartitionInvariance) {
     const int N = 2048, H = 512;
     ModulationTimeline::Config cfg;
-    cfg.revision = 1; cfg.sourceLength = 3585;
+    cfg.revision = 1;
+    cfg.sourceLength = 3585;
     std::vector<ModulationFrame> frames;
     for (int i = 0; i < 4; ++i) {
         ModulationFrame f = makeFrame(N + i * H, 1);
         f.validFlags = ModulationFrame::ValidEnvelope;
-        if (i % 2 == 0) f.validFlags |= ModulationFrame::ValidPitch;
+        if (i % 2 == 0)
+            f.validFlags |= ModulationFrame::ValidPitch;
         frames.push_back(f);
     }
     auto tl = ModulationTimeline::fromFrames(cfg, frames);
@@ -352,7 +354,8 @@ TEST(ModulationTimelineTest, BlockPartitionInvariance) {
         while (s < L) {
             int next = std::min(s + bs, L);
             int b = r.nextBoundary(s);
-            if (b > s && b < next) next = (int)b;
+            if (b > s && b < next)
+                next = (int)b;
             for (int x = s; x < next; ++x) {
                 auto f = r.read(x);
                 gotIdx[x] = f.frameIndex;
@@ -376,7 +379,8 @@ TEST(ModulationTimelineTest, BlockPartitionInvariance) {
             ri++;
             int next = std::min(s + bs, L);
             int b = r.nextBoundary(s);
-            if (b > s && b < next) next = (int)b;
+            if (b > s && b < next)
+                next = (int)b;
             for (int x = s; x < next; ++x) {
                 auto f = r.read(x);
                 gotIdx[x] = f.frameIndex;

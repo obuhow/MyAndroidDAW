@@ -38,6 +38,12 @@ struct TimbralMirrorConfig {
     double strength01 = 1.0;
 };
 
+struct TimbralFeatures {
+    double balance = 0.5;
+    double activity = 0.0;
+    bool enabled = true;
+};
+
 class TimbralMirror {
   public:
     TimbralMirror();
@@ -60,6 +66,8 @@ class TimbralMirror {
     void process(float *left, float *right, std::size_t frames) noexcept;
     void process(float *left, float *right, std::size_t frames,
                  const TimbralMirrorControl &control) noexcept;
+    void process(float *left, float *right, std::size_t frames,
+                 const TimbralFeatures &features) noexcept;
     void processStereoInPlace(float *interleaved, std::size_t frames) noexcept;
     void processStereoInPlace(float *interleaved, std::size_t frames,
                               const TimbralMirrorControl &control) noexcept;

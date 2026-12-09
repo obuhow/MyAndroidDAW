@@ -358,6 +358,16 @@ void TimbralMirror::process(float *left, float *right, std::size_t frames,
     }
 }
 
+void TimbralMirror::process(float *left, float *right, std::size_t frames,
+                            const TimbralFeatures &features) noexcept {
+    TimbralMirrorControl ctrl;
+    ctrl.prepare(cfg_.sampleRate, frames > 0 ? frames : 1);
+    ctrl.setEnabled(features.enabled);
+    ctrl.updateTargets(features.balance, features.activity);
+    // advance smoothing roughly
+    process(left, right, frames, ctrl);
+}
+
 void TimbralMirror::processStereoInPlace(float *interleaved, std::size_t frames) noexcept {
     processStereoInPlace(interleaved, frames, internalControl_);
 }

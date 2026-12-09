@@ -5,18 +5,18 @@
 
 ## 1. Цель
 
-Реализовать изолированные C++20 основы MicroTuner (стабильный вокальный pitch-residual control + stereo fractional-delay pitch shifter) и PDC (fixed-capacity latency planner + prepared integer delay line) для M5.
+Реализовать изолированные C++20 основы MicroTuner (стабильный вокальный pitch-residual control + общий микро-сдвиг полифонического стереосигнала по интонации вокала) и PDC (fixed-capacity latency planner + prepared integer delay line) для M5. Сдвиг применяется к синтезатору; вокальный PCM не изменяется.
 
 ## 2. Область применения
 
 ### Входит
 - `MicroTunerControl`: потребление T1 `ModulationFrame`, confidence gating, causal robust filtering, follow, output smoothing, invalid handling, reset.
-- `VoiceMasterMicroTuner`: stereo pitch shifter с shared delay trajectories, zero-shift fixed delay, exact bypass, latency reporting.
+- `VoiceMasterMicroTuner`: изолированный non-RT stereo renderer, управляющая траектория T1/T2, точные bypass/нейтральный рендер и выровненная длина.
 - `DelayCompensation`: fixed-capacity planner и prepared stereo integer delay line.
-- Независимые численные, временные и RT-тесты.
+- Независимые численные и временные тесты, проверка контракта renderer и сохранение RT-контрактов управления/PDC.
 
 ### Не входит
-Vocal pitch correction, automatic key/chord detection, Just Intonation, polyphonic tuning, production PDC integration, Live/Export integration, overdub latency modifications, Android UI, M6/M7. Just Intonation deferred.
+Vocal pitch correction, automatic key/chord detection, независимая подстройка отдельных нот аккорда, Just Intonation, production PDC/SignalPath integration, Live/Export integration, overdub latency modifications, Android UI, M6/M7.
 
 ## 3. MicroTunerControl
 
@@ -46,23 +46,71 @@ Causal median до 15 валидных residual в текущем непреры
 
 Follow in [0,1]. `targetCents = clamp(filteredResidual,-50,+50)*follow`. `r = exp2(targetCents/1200)`. Sample-rate smoothing tau=20 мс: `a=exp(-1/(Fs*tau))`, `c[n]=a*c[n-1]+(1-a)*targetCents`. Итог clamp ±50. Follow=0 — точная disabled конфигурация. Нет live latency switching.
 
-## 4. Stereo pitch shifter
+## 4. Stereo pitch renderer (T2-R4)
 
-Prepared time-domain dual fractional-delay pitch shifter, small shifts ±50 cents, Fs=48000, max block 4096. Stereo channels share delay trajectories, read phases, crossfade weights, tuning command.
+### API и границы
 
-Delay: `q[n]=n-d[n]`, `q[n+1]-q[n]=r[n]`, `d[n+1]-d[n]=1-r[n]`. Two taps half cycle: `dA=dMin+W*phi`, `dB=dMin+W*frac(phi+0.5)`, `phi=frac(phi+(1-r)/W)`. Nominal center delay 960, sweep width 960 => dMin=480, dMax=1440, center=960.
+`VoiceMasterMicroTuner::render()` принимает два входных и два непересекающихся выходных
+PCM spans, неизменяемый `ModulationTimeline`, ожидаемую ревизию и начальный project sample.
+Успешный результат занимает ровно запрошенный диапазон, сохраняя входной PCM. Состояние
+спектрального ядра начинается заново на границе запроса; независимые рендеры соседних
+фрагментов не эквивалентны рендеру единого диапазона. История **управления** при seek
+воспроизводится от project sample 0. `reset()` очищает диагностические значения;
+они публикуются только после успешного синхронного рендера.
 
-Crossfade: `wA=sin(pi*phi)^2`, `wB=1-wA`. Four-point cubic Lagrange interpolation. Prevent read-before-write/OOB. Prepare all storage before processing. No alloc/locks/I/O/JNI/logging/syscalls/unbounded loops in processing.
+Адаптер применяет T1 кадр до `tick()` на его точном effective timestamp. По окончании
+timeline подаёт neutral event на границе и затем раз в 512 samples. При отсутствии timeline
+или несовпадении ревизии результат нейтрален. Из прежнего `MicroTunerConfig` применяются
+`sampleRate` (48 kHz для enabled), `confidenceThreshold` и `followAmount01`; остальные
+поля не меняют этот алгоритм. Размер/конец запроса ограничен `INT32_MAX` samples.
 
-Zero-shift enabled: single fixed integer delay equal to declared nominal latency (960), no dual stationary copies. Deterministic bounded transition between fixed-delay zero-shift and dual-tap with prepared crossfade >=20 мс. Measure artifacts.
+`PitchShiftKernel` — заменяемая граница: PCM и команды cents на локальной оси samples.
+Он не зависит от проекта, `ModulationTimeline`, follow, PDC или SignalPath.
+Прежний `process()` удалён: renderer предназначен для worker/offline и может выделять
+память. Scratch ограничен размером FFT, таблицей фильтра и кольцевыми буферами; длина
+PCM не увеличивает scratch. Рендер не выполняет файловый I/O. Отмена проверяется между
+STFT кадрами и блоками копирования/анализа control; частичный результат отбрасывается.
 
-Exact disabled: copy input unchanged, zero latency, no tail.
+### Математика
 
-In-place and out-of-place supported.
+- `r[u] = exp2(clamp(c[u],-50,+50)/1200)`; нечисловая команда означает `r=1`.
+  `F[0]=0`, `F[u+1]=F[u]+r[u]`. Компенсированная сумма `r[u]-1` прибавляется
+  к целому `u`; внутри интервала отображение линейное. Для padding используется
+  первый/последний ratio, PCM за границами равен нулю.
+- FFT 4096, analysis hop 512. Кадр с центром `u=m*512` имеет окно
+  `[u-2048,u+2048)`; synthesis center равен `round(F[u])`. Используется фактическая
+  разность целочисленных synthesis centers; округление не меняет накопленное `F`.
+  Periodic Hann для analysis/synthesis, прямой FFT без масштабирования, inverse с
+  `1/N`. WOLA делит на сумму квадратов Hann при фактических placement.
+- Межкадровая фаза измеряется по `arg(XL*conj(prevXL)+XR*conj(prevXR))`, с вычитанием
+  ожидаемого advance и wrap в `[-π,π]`. Собственная частота `ωinst` уточняется
+  остатком. В correction coordinates `q=θ−φ` шаг равен
+  `q←wrap(q+ωinst*(actualHs−Ha))`. Correction общая для L/R, identity-lock к
+  ближайшему пику по `|XL|²+|XR|²`; его предыдущее значение переносится через
+  область пика при перемещении. Порог мощности пика —
+  `max(1e-24, 1e-10*maxBinPower)`. При модуле межкадрового cross-product
+  ниже этого порога исходная correction равна нулю. DC/Nyquist сохраняют
+  signed real значения; отрицательные бины сопряжены.
+  Сдвига бинов, коррекции gain, limiter и dry mix нет.
+- Для компактных событий (≥90% энергии окна в радиусе 16 samples от максимума)
+  общая линейная поправка фазы ставит максимум в `F[peak]`. Это не гарантирует
+  сохранение атаки, смешанной с сильным тональным сигналом.
+- Resampler: 64-tap Blackman sinc, cutoff 21 kHz при Fs=48 kHz,
+  1024 phase intervals, DC normalization и линейная интерполяция между строками.
+  Чтение `floor(F[u])-31 ... floor(F[u])+32`; выход имеет ту же ось `u` и исходную
+  длину. Верхние частоты ослаблены для подавления aliasing.
 
-Latency contract: distinguish declared nominal alignment latency, min/max read delay, measured impulse support, exact zero-shift delay. Nonzero shifts report variation; no sample-exact PDC claim for nonzero. If 20 ms design fails quality, stop with measurements.
+### Нейтральное состояние и задержка
 
-Safety: finite normalized input + valid control => finite output; no clipping/limiter; nonfinite controls neutral fallback; preserve stereo relationships; reset clears all state without alloc.
+Disabled и полностью нейтральный enabled запрос — побитовая копия без смещения.
+Запросы, содержащие ненулевой сдвиг, используют одно состояние спектра, включая
+переходы через ноль; подмена dry PCM или сброс фазы на переходах не производится.
+Начальные/конечные окна дополняются нулями; выводятся только samples запрошенного
+диапазона. `latencySamples() == 0` описывает выровненную ось renderer; одному
+центрированному окну нужно 2047 будущих входных samples. Для расписания с WOLA и
+правым sinc support необходима причинная задержка до 4188 samples (87.25 мс при
+48 kHz; максимум на −50 cents). Цель 960 samples не достигнута для streaming;
+режим интеграции требует отдельного решения архитектора.
 
 ## 5. Delay compensation foundation
 
@@ -74,7 +122,11 @@ Production rules documented for T7.
 
 ## 6. Tests
 
-As specified in task (numerical, temporal, RT, determinism). Independent references; no production algorithm-generated expecteds.
+Независимые спектральные и временные оценки. Матрица синусов и дополнительные
+басовые тоны: ошибка ≤0.5 cents, отклонение RMS ≤1 dB, finite выход без клиппера.
+Для разрешимых полифонических компонент: ≤0.5 cents и амплитудное отклонение ≤1 dB.
+Контроль проверяется по sample-indexed событиям с разбиением управляющей траектории,
+renderer — повторным рендером и отменой.
 
 ## 7. Verification
 
@@ -82,4 +134,8 @@ Release/ASan+UBSan/TSan sequential, clang-format, git diff --check, JUnit XML in
 
 ## 8. Acceptance criteria
 
-Spec exists and matches implementation; M4 unchanged; T1 contracts preserved; all control accuracy; vibrato suppression; pitch accuracy/RMS; exact disabled passthrough; exact enabled zero-shift latency; PDC arithmetic/alignment; no RT allocs; determinism/block partition; all tests; sanitizers clean; resource compliance; JUnit XMLs; CI.
+Spec соответствует реализации; M4 и T1-контракты сохранены; проходят строгие gates
+pitch/RMS и компонент, точный bypass и enabled zero-shift alignment, PDC
+arithmetic/alignment, детерминизм и non-RT contract. RT-требования T1 и PDC
+сохраняются. Полная приёмка требует успешных Release/sanitizers, JUnit и CI;
+результат рендера не разрешает включать его в production SignalPath.

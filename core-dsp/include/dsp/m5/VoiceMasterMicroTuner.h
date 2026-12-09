@@ -1,11 +1,9 @@
 #pragma once
 
-#include "dsp/m5/M5Control.h"
-#include "dsp/m5/MicroTunerControl.h"
+#include "dsp/m5/ModulationTimeline.h"
+#include "dsp/m5/PitchShiftKernel.h"
 
-#include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace dsp::m5 {
 
@@ -33,52 +31,25 @@ class VoiceMasterMicroTuner {
     explicit VoiceMasterMicroTuner(const MicroTunerConfig &cfg = {});
     ~VoiceMasterMicroTuner() = default;
 
-    void prepare(std::int32_t maxBlockFrames);
     void setConfig(const MicroTunerConfig &cfg);
     void reset() noexcept;
 
-    void process(float *left, float *right, std::int32_t frames,
-                 const ModulationFrame &control) noexcept;
+    // Non-RT only. The PCM begins at projectStart and is zero-extended at
+    // both ends. Control history is replayed from the project origin on every
+    // render; a seek starts fresh spectral state at the requested PCM boundary.
+    PitchRenderStatus render(const PitchRenderBuffers &pcm, const ModulationTimeline &timeline,
+                             std::uint64_t expectedRevision, std::int64_t projectStart = 0,
+                             PitchRenderCancellation cancellation = {});
 
+    // Aligned renderer output, not a causal streaming delay or PDC value.
     std::int32_t latencySamples() const noexcept;
     float currentShiftCents() const noexcept;
     float estimatedCenterCents() const noexcept;
 
   private:
-    void updateControl(const ModulationFrame &control) noexcept;
-
     MicroTunerConfig cfg_{};
-    MicroTunerControl control_;
-    std::int32_t maxBlockFrames_ = 0;
-
-    // Delay storage (stereo).
-    std::size_t capacity_ = 0;
-    std::vector<float> bufL_;
-    std::vector<float> bufR_;
-    std::size_t writePos_ = 0;
-
-    // Design params.
-    double dMin_ = 480.0;
-    double sweepW_ = 960.0;
-    double centerDelay_ = 960.0;
-    std::int32_t nominalLatency_ = 960;
-
-    // State.
-    double phi_ = 0.0;
-    double crossfadeAlpha_ = 0.0; // 0 fixed, 1 dual
-    bool inDual_ = false;
-    bool hasPrevControl_ = false;
-    std::uint64_t lastRevision_ = 0;
-    std::int64_t lastFrameIndex_ = 0;
-
-    // Temp.
-    std::vector<float> tmpL_;
-    std::vector<float> tmpR_;
-
-    // Crossfade coeff.
-    double crossfadeCoeff_ = 0.0;
-
-    bool prepared_ = false;
+    float currentShiftCents_ = 0.0f;
+    float estimatedCenterCents_ = 0.0f;
 };
 
 } // namespace dsp::m5

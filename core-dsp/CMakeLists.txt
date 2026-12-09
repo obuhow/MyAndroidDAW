@@ -30,6 +30,9 @@ add_library(core_dsp STATIC
     src/m5/ModulationTimeline.cpp
     src/m5/MicroTunerControl.cpp
     src/m5/VoiceMasterMicroTuner.cpp
+    src/m5/PitchShiftKernel.cpp
+    src/m5/PhaseVocoder.cpp
+    src/m5/BandlimitedResampler.cpp
     src/m5/DelayCompensation.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)

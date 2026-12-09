@@ -1,6 +1,6 @@
 # M4 — Smart Mixing, Vocal Assistant & Overdubbing
 
-> **Статус:** реализация M4 завершена; кандидат `0.4.0-m4-rc1`. Go/No-Go из пяти комплексных проверок разрешает начать разработку M5, но не означает полного принятия релиза. Расширенная Android JNI/SAF/MediaStore E2E и физическая HIL-приёмка остаются открытыми и выполняются параллельно M5. См. [Go/No-Go](qa/runs/test-run-m4-go-no-go.md), [расширенный план](qa/runs/test-run-m4-rc1.md) и [E2E-сессии](E2E_SESSIONS.md). Результаты host/JVM и сборки Android APK — в [FIX-7](reports/M4-FINAL-FIX-7.md).
+> **Статус:** реализация M4 завершена; рабочий релиз `0.4.1-m4`. Все 35 замечаний итогового аудита закрыты. Короткий Go/No-Go — 5/5 PASS, переход к M5 разрешён. Это не означает полной аппаратной приёмки: расширенная Android JNI/SAF/MediaStore E2E и физическая HIL-приёмка продолжаются параллельно M5. Полный план из 55 сценариев сохранён. См. [Go/No-Go](qa/runs/test-run-m4-go-no-go.md), [расширенный план](qa/runs/test-run-m4-rc1.md) и [E2E-сессии](E2E_SESSIONS.md).
 >
 > **Зависимости:** M1 (Audio Core), M2 (Timeline & Rhythm), M3 (Mixing & Presets)  
 > **Связанные документы:** [PRD](PRD.md), [Архитектура](ARCHITECTURE.md), [Стратегия тестирования](TEST_STRATEGY.md)

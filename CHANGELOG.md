@@ -29,6 +29,28 @@
 
 - **Автоматизированное тестирование:** Linux Release, ASan/UBSan и TSan, production AudioEngine host harness, Android debug APK для arm64-v8a/x86_64 и Kotlin-тесты с JUnit XML в CI. Статус сквозных Android и HIL-проверок — в [отчёте кандидата](docs/reports/M4-FINAL-FIX-7.md).
 
+## [0.4.1-m4] - 2026-12-09
+
+Рабочий релиз M4 после программной приёмки и короткого Go/No-Go 5/5 PASS.
+Все 35 замечаний итогового аудита закрыты; владелец разрешил переход к M5.
+Полная аппаратная приёмка не заявляется: расширенные E2E/HIL-сессии
+продолжаются параллельно. Полный 55-сценарный чек-лист сохранён.
+
+### Добавлено
+
+- Full-duplex overdubbing; метроном только в output; автоматическая и ручная компенсация задержки.
+- FFT/LTAS-анализ, Dynamic EQ, Static Carve, SidechainDynamic и SmartReverb.
+- PitchTracker и Piano Roll; четыре factory style presets, intensity 0–200% и A/B.
+- Общий Live/Export SignalPath, WAV Import/Export, сохранение проектов и Undo/Redo.
+
+### Исправлено и улучшено
+
+- Стабильность Android/JNI и обработка ошибок; исправлены RT races и безопасное владение состоянием.
+
+### Известное ограничение
+
+- Проектная частота — 48 кГц; WAV иной частоты в старых проектах может потребовать повторного импорта.
+
 ## [0.3.0-m3] - 2026-12-03
 
 Итоги этапа **M3 (DSP Effects)** — Specs 007–009. Финальная приёмка: [Test Run #004](docs/qa/runs/test-run-m3-004.md) — 7/7 PASS, регрессий M1/M2 нет.

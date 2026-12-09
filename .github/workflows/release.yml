@@ -40,12 +40,18 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk"
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk"
+          sha256sum "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk" > "MyAndroidDAW-${GITHUB_REF_NAME}-SHA256SUMS.txt"
+          apksigner verify --print-certs "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk" > "MyAndroidDAW-${GITHUB_REF_NAME}-certificate.txt"
+          cat "MyAndroidDAW-${GITHUB_REF_NAME}-certificate.txt" >> "MyAndroidDAW-${GITHUB_REF_NAME}-SHA256SUMS.txt"
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           gh release create "${GITHUB_REF_NAME}"
           "MyAndroidDAW-${GITHUB_REF_NAME}-debug.apk"
+          "MyAndroidDAW-${GITHUB_REF_NAME}-SHA256SUMS.txt"
+          "MyAndroidDAW-${GITHUB_REF_NAME}-certificate.txt"
           --title "MyAndroidDAW ${GITHUB_REF_NAME}"
-          --generate-notes
+          --notes-file "docs/releases/${GITHUB_REF_NAME}.md"

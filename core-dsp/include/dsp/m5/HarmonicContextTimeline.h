@@ -29,6 +29,7 @@ class HarmonicContextTimeline {
     // The caller keeps this immutable object alive for the entire read.
     const HarmonicContextFrame &read(std::int64_t sample,
                                      std::uint64_t expectedRevision) const noexcept;
+    const Config &config() const noexcept { return config_; }
     std::size_t frameCount() const noexcept { return frames_.size(); }
     std::size_t storageBytes() const noexcept {
         return frames_.capacity() * sizeof(HarmonicContextFrame);

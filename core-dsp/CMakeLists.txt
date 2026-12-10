@@ -48,6 +48,11 @@ add_library(core_dsp STATIC
     src/m5/MicroDetune.cpp
     src/m5/Glue.cpp
     src/m5/PolyphaseOversampler.cpp
+    src/m5/KeysRoleRouting.cpp
+    src/m5/KeysWetRouting.cpp
+    src/m5/KeysTailControl.cpp
+    src/m5/KeysTailRenderer.cpp
+    src/m5/RenderedWetTimeline.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -122,6 +127,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/MicroDetuneTest.cpp
         tests/GlueTest.cpp
         tests/PolyphaseOversamplerTest.cpp
+        tests/KeysRoutingTailTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE
@@ -169,4 +175,11 @@ if(CORE_DSP_BUILD_TESTS)
         "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=aligned_alloc,--wrap=posix_memalign"
     )
     gtest_discover_tests(m5_breath_glue_rt_tests)
+    add_executable(m5_keys_routing_tail_rt_tests tests/M5KeysRoutingTailRtSafetyTest.cpp)
+    target_link_libraries(m5_keys_routing_tail_rt_tests PRIVATE android_daw::core_dsp GTest::gtest_main)
+    set_target_properties(m5_keys_routing_tail_rt_tests PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_options(m5_keys_routing_tail_rt_tests PRIVATE
+        "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=aligned_alloc,--wrap=posix_memalign"
+    )
+    gtest_discover_tests(m5_keys_routing_tail_rt_tests)
 endif()

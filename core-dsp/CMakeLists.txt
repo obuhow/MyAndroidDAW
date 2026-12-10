@@ -43,6 +43,11 @@ add_library(core_dsp STATIC
     src/m5/SympatheticResonator.cpp
     src/m5/GhostHarmonySelector.cpp
     src/m5/GhostHarmony.cpp
+    src/m5/BreathGroove.cpp
+    src/m5/Tremolo.cpp
+    src/m5/MicroDetune.cpp
+    src/m5/Glue.cpp
+    src/m5/PolyphaseOversampler.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -112,6 +117,11 @@ if(CORE_DSP_BUILD_TESTS)
         tests/SympatheticResonatorTest.cpp
         tests/GhostHarmonySelectorTest.cpp
         tests/GhostHarmonyTest.cpp
+        tests/BreathGrooveTest.cpp
+        tests/TremoloTest.cpp
+        tests/MicroDetuneTest.cpp
+        tests/GlueTest.cpp
+        tests/PolyphaseOversamplerTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE
@@ -152,4 +162,11 @@ if(CORE_DSP_BUILD_TESTS)
         "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=aligned_alloc,--wrap=posix_memalign"
     )
     gtest_discover_tests(m5_harmonic_returns_rt_tests)
+    add_executable(m5_breath_glue_rt_tests tests/M5BreathGlueRtSafetyTest.cpp)
+    target_link_libraries(m5_breath_glue_rt_tests PRIVATE android_daw::core_dsp GTest::gtest_main)
+    set_target_properties(m5_breath_glue_rt_tests PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_options(m5_breath_glue_rt_tests PRIVATE
+        "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=aligned_alloc,--wrap=posix_memalign"
+    )
+    gtest_discover_tests(m5_breath_glue_rt_tests)
 endif()

@@ -133,7 +133,8 @@ void Glue::process(const float *inL, const float *inR, float *outL, float *outR,
             const float aligned = dry_[ch][cursor_];
             dry_[ch][cursor_] = input[ch];
             *outputs[ch] =
-                mix == 0 ? aligned : static_cast<float>(std::lerp<double>(aligned, wet, mix));
+                mix == 0 ? aligned
+                         : static_cast<float>(std::lerp(static_cast<double>(aligned), wet, mix));
         }
         cursor_ = cursor_ + 1 == latency_ ? 0 : cursor_ + 1;
     }

@@ -38,6 +38,11 @@ add_library(core_dsp STATIC
     src/m5/RegisterEstimator.cpp
     src/m5/TimbralMirrorControl.cpp
     src/m5/TimbralMirror.cpp
+    src/m5/HarmonicContextAnalyzer.cpp
+    src/m5/HarmonicContextTimeline.cpp
+    src/m5/SympatheticResonator.cpp
+    src/m5/GhostHarmonySelector.cpp
+    src/m5/GhostHarmony.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -102,6 +107,11 @@ if(CORE_DSP_BUILD_TESTS)
         tests/TimbralMirrorControlTest.cpp
         tests/TimbralMirrorTest.cpp
         tests/M5TimbralMirrorRtSafetyTest.cpp
+        tests/HarmonicContextAnalyzerTest.cpp
+        tests/HarmonicContextTimelineTest.cpp
+        tests/SympatheticResonatorTest.cpp
+        tests/GhostHarmonySelectorTest.cpp
+        tests/GhostHarmonyTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE
@@ -133,4 +143,13 @@ if(CORE_DSP_BUILD_TESTS)
 
     include(GoogleTest)
     gtest_discover_tests(core_dsp_tests)
+
+    # Separate from the existing C++ allocation interposition in core_dsp_tests.
+    add_executable(m5_harmonic_returns_rt_tests tests/M5HarmonicReturnsRtSafetyTest.cpp)
+    target_link_libraries(m5_harmonic_returns_rt_tests PRIVATE android_daw::core_dsp GTest::gtest_main)
+    set_target_properties(m5_harmonic_returns_rt_tests PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_options(m5_harmonic_returns_rt_tests PRIVATE
+        "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=aligned_alloc,--wrap=posix_memalign"
+    )
+    gtest_discover_tests(m5_harmonic_returns_rt_tests)
 endif()

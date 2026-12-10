@@ -2,406 +2,287 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
+#include <numbers>
 
 namespace dsp::m5 {
-
 namespace {
-double clampd(double x, double lo, double hi) {
-    if (x < lo)
-        return lo;
-    if (x > hi)
-        return hi;
-    return x;
+
+constexpr std::size_t index(BandId band) noexcept { return static_cast<std::size_t>(band); }
+
+double inRangeOr(double value, double lo, double hi, double fallback) noexcept {
+    return value >= lo && value <= hi ? value : fallback;
 }
+
+double withAlias(double canonical, double legacy, double fallback) noexcept {
+    return canonical == fallback ? legacy : canonical;
+}
+
+double flush(double value) noexcept { return std::fabs(value) < 1e-30 ? 0.0 : value; }
+
 } // namespace
 
 TimbralMirror::TimbralMirror() : TimbralMirror(TimbralMirrorConfig{}) {}
-TimbralMirror::TimbralMirror(double sampleRate) {
-    TimbralMirrorConfig cfg;
-    cfg.sampleRate = sampleRate;
-    *this = TimbralMirror(cfg);
-}
-TimbralMirror::TimbralMirror(const TimbralMirrorConfig &cfg) : cfg_(cfg), internalControl_() {
-    // sync config fields
-    cfg_.lowShelfFreqHz = cfg_.deepLowHz;
-    cfg_.airFreqHz = cfg_.airHz;
-    cfg_.lowerMidFreqHz = cfg_.lowerMidHz;
-    cfg_.articulationFreqHz = cfg_.articulationHz;
-    enabled_ = cfg_.enabled;
-    maxBlock_ = cfg_.maxBlockFrames > 0 ? cfg_.maxBlockFrames : 4096;
-    if (maxBlock_ < 1)
-        maxBlock_ = 4096;
-    freq_[0] = cfg_.lowShelfFreqHz;
-    freq_[1] = cfg_.lowerMidFreqHz;
-    freq_[2] = cfg_.articulationFreqHz;
-    freq_[3] = cfg_.airFreqHz;
-    q_[1] = cfg_.lowerMidQ;
-    q_[2] = cfg_.articulationQ;
-    smoothCoeff_ = 0.0; // will set
-    // smoothing coeff
-    double t95 = cfg_.smoothingMs / 1000.0;
-    if (t95 < 0.015)
-        t95 = 0.015;
-    if (t95 > 0.030)
-        t95 = 0.030;
-    double fs = cfg_.sampleRate;
-    if (fs <= 0)
-        fs = 48000.0;
-    smoothCoeff_ = std::exp(std::log(0.05) / (fs * t95));
-    // bypass coeff 20ms
-    double t20 = cfg_.bypassCrossfadeMs / 1000.0;
-    if (t20 <= 0)
-        t20 = 0.020;
-    bypassCoeff_ = std::exp(std::log(0.05) / (fs * t20));
-    bypassBlend_ = enabled_ ? 1.0 : 0.0;
-    bypassTarget_ = enabled_ ? 1.0 : 0.0;
-    rebuildTables();
-    internalControl_.prepare(fs, maxBlock_);
-    TimbralMirrorControlConfig icfg;
-    icfg.enabled = cfg_.enabled;
-    icfg.strength01 = cfg_.strength01;
-    icfg.lowShelfMaxDb = cfg_.lowShelfMaxDb;
-    icfg.airMaxDb = cfg_.airMaxDb;
-    icfg.lowerMidMaxCutDb = cfg_.lowerMidMaxCutDb;
-    icfg.articulationMaxDb = cfg_.articulationMaxDb;
-    icfg.smoothingMs = cfg_.smoothingMs;
-    icfg.sampleRate = fs;
-    internalControl_.setConfig(icfg);
+TimbralMirror::TimbralMirror(double sampleRate)
+    : TimbralMirror(TimbralMirrorConfig{.sampleRate = sampleRate}) {}
+TimbralMirror::TimbralMirror(const TimbralMirrorConfig &cfg) {
+    setConfig(cfg);
+    reset();
 }
 
-void TimbralMirror::rebuildCoeffsForBand(int band, double freq, double q, bool shelf,
-                                         bool high) noexcept {
-    double fs = cfg_.sampleRate;
-    if (fs <= 0)
-        fs = 48000.0;
+void TimbralMirror::rebuildCoeffsForBand(BandId band, double freq, double q) noexcept {
+    const bool high = band == BandId::Air;
+    const bool shelf = band == BandId::LowShelf || high;
+    const double w0 = 2.0 * std::numbers::pi * freq / cfg_.sampleRate;
+    const double cw = std::cos(w0);
+    const double sw = std::sin(w0);
+    const double alpha = shelf ? sw / std::sqrt(2.0) : sw / (2.0 * q);
     for (int e = 0; e < kTableSize; ++e) {
-        double gainDb = -4.0 + 0.05 * e;
-        Coeffs c;
-        if (std::fabs(gainDb) < 1e-12) {
-            c.b0 = 1.0;
-            c.b1 = 0.0;
-            c.b2 = 0.0;
-            c.a1 = 0.0;
-            c.a2 = 0.0;
-            tables_[band][e] = c;
-            continue;
-        }
-        double A = std::pow(10.0, gainDb / 40.0);
-        double w0 = 2.0 * 3.14159265358979323846 * freq / fs;
-        double cosw = std::cos(w0);
-        double sinw = std::sin(w0);
-        double alpha = 0.0;
-        if (shelf) {
-            double S = 1.0;
-            alpha = (sinw / 2.0) * std::sqrt((A + 1.0 / A) * (1.0 / S - 1.0) + 2.0);
-        } else {
-            alpha = sinw / (2.0 * q);
-        }
+        const double gainDb = -4.0 + 0.05 * e;
+        const double A = std::pow(10.0, gainDb / 40.0);
         double b0, b1, b2, a0, a1, a2;
-        if (shelf) {
-            if (!high) {
-                // low shelf
-                b0 = A * ((A + 1.0) - (A - 1.0) * cosw + 2.0 * std::sqrt(A) * alpha);
-                b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosw);
-                b2 = A * ((A + 1.0) - (A - 1.0) * cosw - 2.0 * std::sqrt(A) * alpha);
-                a0 = (A + 1.0) + (A - 1.0) * cosw + 2.0 * std::sqrt(A) * alpha;
-                a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw);
-                a2 = (A + 1.0) + (A - 1.0) * cosw - 2.0 * std::sqrt(A) * alpha;
-            } else {
-                // high shelf
-                b0 = A * ((A + 1.0) + (A - 1.0) * cosw + 2.0 * std::sqrt(A) * alpha);
-                b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw);
-                b2 = A * ((A + 1.0) + (A - 1.0) * cosw - 2.0 * std::sqrt(A) * alpha);
-                a0 = (A + 1.0) - (A - 1.0) * cosw + 2.0 * std::sqrt(A) * alpha;
-                a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw);
-                a2 = (A + 1.0) - (A - 1.0) * cosw - 2.0 * std::sqrt(A) * alpha;
-            }
+        if (high) {
+            const double beta = 2.0 * std::sqrt(A) * alpha;
+            b0 = A * ((A + 1.0) + (A - 1.0) * cw + beta);
+            b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw);
+            b2 = A * ((A + 1.0) + (A - 1.0) * cw - beta);
+            a0 = (A + 1.0) - (A - 1.0) * cw + beta;
+            a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw);
+            a2 = (A + 1.0) - (A - 1.0) * cw - beta;
+        } else if (shelf) {
+            const double beta = 2.0 * std::sqrt(A) * alpha;
+            b0 = A * ((A + 1.0) - (A - 1.0) * cw + beta);
+            b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw);
+            b2 = A * ((A + 1.0) - (A - 1.0) * cw - beta);
+            a0 = (A + 1.0) + (A - 1.0) * cw + beta;
+            a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw);
+            a2 = (A + 1.0) + (A - 1.0) * cw - beta;
         } else {
-            // peaking
             b0 = 1.0 + alpha * A;
-            b1 = -2.0 * cosw;
+            b1 = -2.0 * cw;
             b2 = 1.0 - alpha * A;
             a0 = 1.0 + alpha / A;
-            a1 = -2.0 * cosw;
+            a1 = -2.0 * cw;
             a2 = 1.0 - alpha / A;
         }
-        c.b0 = b0 / a0;
-        c.b1 = b1 / a0;
-        c.b2 = b2 / a0;
-        c.a1 = a1 / a0;
-        c.a2 = a2 / a0;
-        tables_[band][e] = c;
+        // Keep RBJ's cancelling poles and zeros at 0 dB for a continuous table.
+        tables_[index(band)][e] = {b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0};
     }
 }
 
-void TimbralMirror::rebuildTables() noexcept {
-    rebuildCoeffsForBand(0, freq_[0], 0.0, true, false);
-    rebuildCoeffsForBand(1, freq_[1], q_[1], false, false);
-    rebuildCoeffsForBand(2, freq_[2], q_[2], false, false);
-    rebuildCoeffsForBand(3, freq_[3], 0.0, true, true);
-    tablesReady_ = true;
+void TimbralMirror::rebuildTables(const TimbralMirrorConfig &cfg) noexcept {
+    const double upper = cfg_.sampleRate * 0.49;
+    const auto frequency = [upper](double canonical, double legacy, double fallback) {
+        return inRangeOr(withAlias(canonical, legacy, fallback), 1.0, upper,
+                         std::min(fallback, upper));
+    };
+    rebuildCoeffsForBand(BandId::LowShelf, frequency(cfg.lowShelfFreqHz, cfg.deepLowHz, 100.0), 0);
+    rebuildCoeffsForBand(BandId::LowerMid, frequency(cfg.lowerMidFreqHz, cfg.lowerMidHz, 320.0),
+                         inRangeOr(cfg.lowerMidQ, 0.01, 100.0, 0.9));
+    rebuildCoeffsForBand(BandId::Articulation,
+                         frequency(cfg.articulationFreqHz, cfg.articulationHz, 2200.0),
+                         inRangeOr(cfg.articulationQ, 0.01, 100.0, 0.9));
+    rebuildCoeffsForBand(BandId::Air, frequency(cfg.airFreqHz, cfg.airHz, 7500.0), 0);
 }
 
-TimbralMirror::Coeffs TimbralMirror::coeffsAt(int band, double gainDb) const noexcept {
-    if (std::fabs(gainDb) < 1e-9) {
-        Coeffs c;
-        c.b0 = 1;
-        c.b1 = 0;
-        c.b2 = 0;
-        c.a1 = 0;
-        c.a2 = 0;
-        return c;
-    }
-    gainDb = clampd(gainDb, -4.0, 4.0);
-    double pos = (gainDb + 4.0) / 0.05;
-    int i0 = static_cast<int>(std::floor(pos));
-    if (i0 < 0)
-        i0 = 0;
-    if (i0 > kTableSize - 2)
-        i0 = kTableSize - 2;
-    int i1 = i0 + 1;
-    double frac = pos - i0;
-    const Coeffs &a = tables_[band][i0];
-    const Coeffs &b = tables_[band][i1];
-    Coeffs c;
-    c.b0 = a.b0 + (b.b0 - a.b0) * frac;
-    c.b1 = a.b1 + (b.b1 - a.b1) * frac;
-    c.b2 = a.b2 + (b.b2 - a.b2) * frac;
-    c.a1 = a.a1 + (b.a1 - a.a1) * frac;
-    c.a2 = a.a2 + (b.a2 - a.a2) * frac;
-    return c;
+TimbralMirror::Coeffs TimbralMirror::coeffsAt(BandId band, double gainDb) const noexcept {
+    const double bounded = std::isfinite(gainDb) ? std::clamp(gainDb, -4.0, 4.0) : 0.0;
+    const double position = bounded * 20.0 + 80.0;
+    const int lower = std::min(static_cast<int>(position), kTableSize - 2);
+    const double fraction = position - lower;
+    const auto &a = tables_[index(band)][lower];
+    const auto &b = tables_[index(band)][lower + 1];
+    return {a.b0 + (b.b0 - a.b0) * fraction, a.b1 + (b.b1 - a.b1) * fraction,
+            a.b2 + (b.b2 - a.b2) * fraction, a.a1 + (b.a1 - a.a1) * fraction,
+            a.a2 + (b.a2 - a.a2) * fraction};
 }
 
 void TimbralMirror::prepare(std::size_t maxBlockFrames) {
     prepare(cfg_.sampleRate, maxBlockFrames);
 }
+
 void TimbralMirror::prepare(double sampleRate, std::size_t maxBlockFrames) {
-    cfg_.sampleRate = sampleRate;
-    if (cfg_.sampleRate <= 0)
-        cfg_.sampleRate = 48000.0;
-    maxBlock_ = maxBlockFrames > 0 ? maxBlockFrames : 4096;
-    internalControl_.prepare(cfg_.sampleRate, maxBlock_);
-    rebuildTables();
+    auto cfg = cfg_;
+    cfg.sampleRate = sampleRate;
+    cfg.maxBlockFrames = maxBlockFrames;
+    setConfig(cfg);
     reset();
 }
 
-void TimbralMirror::reset() noexcept {
-    for (int b = 0; b < 4; ++b) {
-        bands_[b].z1L = bands_[b].z2L = bands_[b].z1R = bands_[b].z2R = 0.0;
-    }
-    for (int i = 0; i < 4; ++i) {
-        gain_[i] = 0.0;
-        target_[i] = 0.0;
-    }
-    bypassBlend_ = enabled_ ? 1.0 : 0.0;
-    bypassTarget_ = enabled_ ? 1.0 : 0.0;
-    internalControl_.reset();
-}
-
 void TimbralMirror::setConfig(const TimbralMirrorConfig &cfg) {
+    const double phase = static_cast<double>(wetPosition_) / crossfadeSamples_;
     cfg_ = cfg;
-    cfg_.lowShelfFreqHz = cfg_.deepLowHz;
-    cfg_.airFreqHz = cfg_.airHz;
-    cfg_.lowerMidFreqHz = cfg_.lowerMidHz;
-    cfg_.articulationFreqHz = cfg_.articulationHz;
-    enabled_ = cfg_.enabled;
-    freq_[0] = cfg_.lowShelfFreqHz;
-    freq_[1] = cfg_.lowerMidFreqHz;
-    freq_[2] = cfg_.articulationFreqHz;
-    freq_[3] = cfg_.airFreqHz;
-    q_[1] = cfg_.lowerMidQ;
-    q_[2] = cfg_.articulationQ;
-    maxBlock_ = cfg_.maxBlockFrames > 0 ? cfg_.maxBlockFrames : maxBlock_;
-    double t95 = cfg_.smoothingMs / 1000.0;
-    if (t95 < 0.015)
-        t95 = 0.015;
-    if (t95 > 0.030)
-        t95 = 0.030;
-    smoothCoeff_ = std::exp(std::log(0.05) / (cfg_.sampleRate * t95));
-    double t20 = cfg_.bypassCrossfadeMs / 1000.0;
-    if (t20 <= 0)
-        t20 = 0.020;
-    bypassCoeff_ = std::exp(std::log(0.05) / (cfg_.sampleRate * t20));
-    rebuildTables();
-    TimbralMirrorControlConfig icfg;
-    icfg.enabled = cfg_.enabled;
-    icfg.strength01 = cfg_.strength01;
-    icfg.lowShelfMaxDb = cfg_.lowShelfMaxDb;
-    icfg.airMaxDb = cfg_.airMaxDb;
-    icfg.lowerMidMaxCutDb = cfg_.lowerMidMaxCutDb;
-    icfg.articulationMaxDb = cfg_.articulationMaxDb;
-    icfg.smoothingMs = cfg_.smoothingMs;
-    icfg.sampleRate = cfg_.sampleRate;
-    internalControl_.setConfig(icfg);
+    cfg_.sampleRate = inRangeOr(cfg.sampleRate, 8000.0, 384000.0, 48000.0);
+    cfg_.maxBlockFrames =
+        cfg.maxBlockFrames == 0 ? 4096 : std::min<std::size_t>(cfg.maxBlockFrames, 4096);
+    cfg_.bypassCrossfadeMs = inRangeOr(cfg.bypassCrossfadeMs, 0.001, 1000.0, 20.0);
+    crossfadeSamples_ = std::max<std::size_t>(
+        1, static_cast<std::size_t>(std::round(cfg_.sampleRate * cfg_.bypassCrossfadeMs / 1000.0)));
+    wetPosition_ = static_cast<std::size_t>(std::round(phase * crossfadeSamples_));
+    control_.setConfig({
+        .strength01 = cfg.strength01,
+        .lowShelfMaxDb = withAlias(cfg.lowShelfMaxDb, cfg.deepLowMaxDb, 3.0),
+        .airMaxDb = cfg.airMaxDb,
+        .lowerMidMaxCutDb = cfg.lowerMidMaxCutDb,
+        .articulationMaxDb = cfg.articulationMaxDb,
+        .smoothingMs = cfg.smoothingMs,
+        .sampleRate = cfg_.sampleRate,
+    });
+    rebuildTables(cfg_);
 }
 
-void TimbralMirror::setEnabled(bool enabled) noexcept {
-    enabled_ = enabled;
-    bypassTarget_ = enabled ? 1.0 : 0.0;
-    internalControl_.setEnabled(enabled);
+void TimbralMirror::reset() noexcept {
+    for (auto &band : bands_)
+        band = {};
+    control_.reset();
+    withdrawn_ = false;
+    wetPosition_ = cfg_.enabled ? crossfadeSamples_ : 0;
+}
+
+void TimbralMirror::setEnabled(bool enabled) noexcept { cfg_.enabled = enabled; }
+
+void TimbralMirror::withdrawTargets() noexcept {
+    control_.clearTargets();
+    withdrawn_ = true;
+}
+
+void TimbralMirror::setRevision(std::uint64_t revision) noexcept {
+    if (revision != control_.revision()) {
+        control_.setRevision(revision);
+        withdrawn_ = true;
+    }
+}
+
+void TimbralMirror::setGains(BandGains gains) noexcept {
+    control_.setTargets(gains);
+    withdrawn_ = false;
 }
 
 void TimbralMirror::setGains(double lowShelfDb, double airDb, double lowerMidDb,
                              double articulationDb) noexcept {
-    target_[0] = clampd(lowShelfDb, -4.0, 4.0);
-    target_[1] = clampd(airDb, -4.0, 4.0);
-    target_[2] = clampd(lowerMidDb, -4.0, 4.0);
-    target_[3] = clampd(articulationDb, -4.0, 4.0);
-    internalControl_.setTargets(target_[0], target_[1], target_[2], target_[3]);
+    setGains({.lowShelfDb = lowShelfDb,
+              .lowerMidDb = lowerMidDb,
+              .articulationDb = articulationDb,
+              .airDb = airDb});
 }
 
-double TimbralMirror::currentLowShelfDb() const noexcept { return gain_[0]; }
-double TimbralMirror::currentAirDb() const noexcept { return gain_[1]; }
-double TimbralMirror::currentLowerMidDb() const noexcept { return gain_[2]; }
-double TimbralMirror::currentArticulationDb() const noexcept { return gain_[3]; }
+void TimbralMirror::importControl(const TimbralMirrorControl &control) noexcept {
+    if (control.hasRequest() && control.revision() == control_.revision())
+        setGains(control.effectiveTargets());
+    else
+        withdrawTargets();
+}
+
+double TimbralMirror::currentLowShelfDb() const noexcept { return control_.currentLowShelfDb(); }
+double TimbralMirror::currentAirDb() const noexcept { return control_.currentAirDb(); }
+double TimbralMirror::currentLowerMidDb() const noexcept { return control_.currentLowerMidDb(); }
+double TimbralMirror::currentArticulationDb() const noexcept {
+    return control_.currentArticulationDb();
+}
+
+double TimbralMirror::wetMix() const noexcept {
+    const double phase = static_cast<double>(wetPosition_) / crossfadeSamples_;
+    return phase * phase * (3.0 - 2.0 * phase);
+}
+
+double TimbralMirror::History::filter(double x, const Coeffs &c) noexcept {
+    // DF-I written with y-x history so cancellation is exact at neutral once
+    // the homogeneous tail naturally decays. Coefficient changes keep history.
+    const double delta =
+        (c.b0 - 1.0) * x + (c.b1 - c.a1) * x1 + (c.b2 - c.a2) * x2 - c.a1 * delta1 - c.a2 * delta2;
+    x2 = x1;
+    x1 = flush(x);
+    delta2 = delta1;
+    delta1 = flush(delta);
+    return delta1 == 0.0 ? x : x + delta1;
+}
+
+void TimbralMirror::processSample(float &left, float &right) noexcept {
+    control_.tick();
+    if (cfg_.enabled && !withdrawn_)
+        wetPosition_ += wetPosition_ < crossfadeSamples_;
+    else
+        wetPosition_ -= wetPosition_ > 0;
+
+    double wetL = left;
+    double wetR = right;
+    const auto gains = control_.currentGains();
+    for (auto band : kTimbralBands) {
+        const auto coeffs = coeffsAt(band, gains[band]);
+        auto &history = bands_[index(band)];
+        wetL = history.left.filter(wetL, coeffs);
+        wetR = history.right.filter(wetR, coeffs);
+    }
+
+    if (wetPosition_ == 0)
+        return;
+    if (wetPosition_ == crossfadeSamples_) {
+        left = static_cast<float>(wetL);
+        right = static_cast<float>(wetR);
+        return;
+    }
+    const double mix = wetMix();
+    if (wetL != left)
+        left = static_cast<float>(left + mix * (wetL - left));
+    if (wetR != right)
+        right = static_cast<float>(right + mix * (wetR - right));
+}
+
+void TimbralMirror::render(float *left, float *right, std::size_t frames,
+                           std::size_t stride) noexcept {
+    if (!left || !right)
+        return;
+    for (std::size_t done = 0; done < frames;) {
+        const auto chunk = std::min(cfg_.maxBlockFrames, frames - done);
+        for (std::size_t i = 0; i < chunk; ++i) {
+            const auto offset = stride * (done + i);
+            processSample(left[offset], right[offset]);
+        }
+        done += chunk;
+    }
+}
 
 void TimbralMirror::process(float *left, float *right, std::size_t frames) noexcept {
-    // use internal control: advance smoothing and get gains
-    process(left, right, frames, internalControl_);
+    render(left, right, frames, 1);
 }
 
 void TimbralMirror::process(float *left, float *right, std::size_t frames,
                             const TimbralMirrorControl &control) noexcept {
     if (!left || !right || frames == 0)
         return;
-    // We need control's gains. We'll tick control per sample.
-    // But control is const ref; cannot tick. Instead use its current gains without ticking.
-    // To advance, caller must tick control separately. We'll read current gains per sample (static
-    // if no tick). However for smoothing test, TimbralMirror's own smoothing should advance. We'll
-    // advance internal gain_ toward target_ using smoothCoeff_, and if external control provided,
-    // override targets from control's current targets? Strategy: if external control, set target_
-    // from control target gains, then smooth internally. This keeps EQ smoothing. Control smoothing
-    // is separate; okay.
-    for (std::size_t i = 0; i < frames; ++i) {
-        // update targets from control (current target)
-        target_[0] = control.targetLowShelfDb();
-        target_[1] = control.targetAirDb();
-        target_[2] = control.targetLowerMidDb();
-        target_[3] = control.targetArticulationDb();
-        // smooth
-        for (int b = 0; b < 4; ++b) {
-            gain_[b] = smoothCoeff_ * gain_[b] + (1.0 - smoothCoeff_) * target_[b];
-            if (std::fabs(gain_[b] - target_[b]) < 1e-9)
-                gain_[b] = target_[b];
-        }
-        // bypass blend
-        bypassBlend_ = bypassCoeff_ * bypassBlend_ + (1.0 - bypassCoeff_) * bypassTarget_;
-        if (std::fabs(bypassBlend_ - bypassTarget_) < 1e-9)
-            bypassBlend_ = bypassTarget_;
-
-        double xl = left[i];
-        double xr = right[i];
-        double dryL = xl, dryR = xr;
-
-        // all gains zero?
-        bool allZero = (std::fabs(gain_[0]) < 1e-9 && std::fabs(gain_[1]) < 1e-9 &&
-                        std::fabs(gain_[2]) < 1e-9 && std::fabs(gain_[3]) < 1e-9);
-
-        // cascade always (identity when gains ~0) to keep state consistent
-        Coeffs c[4];
-        for (int b = 0; b < 4; ++b)
-            c[b] = coeffsAt(b, gain_[b]);
-        for (int b = 0; b < 4; ++b) {
-            const Coeffs &cc = c[b];
-            BandState &st = bands_[b];
-            double yL = cc.b0 * xl + st.z1L;
-            double nz1L = cc.b1 * xl + st.z2L - cc.a1 * yL;
-            double nz2L = cc.b2 * xl - cc.a2 * yL;
-            st.z1L = nz1L;
-            st.z2L = nz2L;
-            double yR = cc.b0 * xr + st.z1R;
-            double nz1R = cc.b1 * xr + st.z2R - cc.a1 * yR;
-            double nz2R = cc.b2 * xr - cc.a2 * yR;
-            st.z1R = nz1R;
-            st.z2R = nz2R;
-            xl = yL;
-            xr = yR;
-        }
-        double filtL = xl, filtR = xr;
-        if (allZero) {
-            filtL = dryL;
-            filtR = dryR;
-        }
-
-        // denormal flush
-        for (int b = 0; b < 4; ++b) {
-            if (std::fabs(bands_[b].z1L) < 1e-30)
-                bands_[b].z1L = 0.0;
-            if (std::fabs(bands_[b].z2L) < 1e-30)
-                bands_[b].z2L = 0.0;
-            if (std::fabs(bands_[b].z1R) < 1e-30)
-                bands_[b].z1R = 0.0;
-            if (std::fabs(bands_[b].z2R) < 1e-30)
-                bands_[b].z2R = 0.0;
-        }
-
-        double outL = dryL * (1.0 - bypassBlend_) + filtL * bypassBlend_;
-        double outR = dryR * (1.0 - bypassBlend_) + filtR * bypassBlend_;
-        // if fully bypassed, exact dry
-        if (bypassBlend_ <= 0.0) {
-            outL = dryL;
-            outR = dryR;
-        }
-        // if all zero and enabled, exact dry
-        if (allZero && bypassBlend_ >= 1.0) {
-            outL = dryL;
-            outR = dryR;
-        }
-
-        left[i] = static_cast<float>(outL);
-        right[i] = static_cast<float>(outR);
-    }
+    importControl(control);
+    render(left, right, frames, 1);
 }
 
 void TimbralMirror::process(float *left, float *right, std::size_t frames,
                             const TimbralFeatures &features) noexcept {
-    TimbralMirrorControl ctrl;
-    ctrl.prepare(cfg_.sampleRate, frames > 0 ? frames : 1);
-    ctrl.setEnabled(features.enabled);
-    ctrl.updateTargets(features.balance, features.activity);
-    // advance smoothing roughly
-    process(left, right, frames, ctrl);
+    if (!left || !right || frames == 0)
+        return;
+    if (features.revision == control_.revision()) {
+        control_.updateTargets(features.balance, features.enabled ? features.activity : 0.0);
+        withdrawn_ = false;
+    } else {
+        withdrawTargets();
+    }
+    render(left, right, frames, 1);
 }
 
 void TimbralMirror::processStereoInPlace(float *interleaved, std::size_t frames) noexcept {
-    processStereoInPlace(interleaved, frames, internalControl_);
+    if (interleaved && frames != 0)
+        render(interleaved, interleaved + 1, frames, 2);
 }
+
 void TimbralMirror::processStereoInPlace(float *interleaved, std::size_t frames,
                                          const TimbralMirrorControl &control) noexcept {
     if (!interleaved || frames == 0)
         return;
-    // deinterleave to temp? Need avoid alloc. We can process in place by extracting? We'll use two
-    // pointers into same buffer with stride 2 manually. Simpler: create stack? frames up to 4096,
-    // can't stack large maybe okay but 4096*2 floats=32KB, stack okay. But RT safety? VLA not. Use
-    // static thread_local? We'll process sample pairs using a scalar approach with separate state?
-    // Our process requires separate arrays. We'll allocate? Not allowed in process. Use a fixed
-    // small chunk loop. Approach: maintain left/right in two heap? no. Instead implement inline
-    // biquad per sample on interleaved buffer reading/writing with temp variables, duplicating
-    // logic. To avoid duplication, call process on temporary stack arrays of chunk size.
-    constexpr std::size_t CHUNK = 256;
-    float lbuf[CHUNK], rbuf[CHUNK];
-    std::size_t done = 0;
-    while (done < frames) {
-        std::size_t n = std::min(CHUNK, frames - done);
-        for (std::size_t i = 0; i < n; ++i) {
-            lbuf[i] = interleaved[(done + i) * 2];
-            rbuf[i] = interleaved[(done + i) * 2 + 1];
-        }
-        process(lbuf, rbuf, n, control);
-        for (std::size_t i = 0; i < n; ++i) {
-            interleaved[(done + i) * 2] = lbuf[i];
-            interleaved[(done + i) * 2 + 1] = rbuf[i];
-        }
-        done += n;
-    }
+    importControl(control);
+    render(interleaved, interleaved + 1, frames, 2);
 }
 
 void TimbralMirror::process(float **channels, std::size_t numChannels,
                             std::size_t frames) noexcept {
-    if (!channels || numChannels < 2 || frames == 0)
-        return;
-    process(channels[0], channels[1], frames);
+    if (channels && numChannels >= 2)
+        render(channels[0], channels[1], frames, 1);
 }
 
 } // namespace dsp::m5

@@ -1,70 +1,47 @@
 #include "dsp/m5/TimbralMirrorControl.h"
 
+#include <algorithm>
 #include <cmath>
-#include <cstddef>
 
 namespace dsp::m5 {
-
 namespace {
-double clampd(double x, double lo, double hi) {
-    if (x < lo)
-        return lo;
-    if (x > hi)
-        return hi;
-    return x;
+
+double finiteOr(double value, double fallback) noexcept {
+    return std::isfinite(value) ? value : fallback;
 }
-double smoothstep(double a, double b, double x) {
-    double t = clampd((x - a) / (b - a), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
+
+double boundedGain(double db) noexcept { return std::clamp(finiteOr(db, 0.0), -4.0, 4.0); }
+
+void writeLegacyOrder(double *out, BandGains gains) noexcept {
+    if (!out)
+        return;
+    out[0] = gains.lowShelfDb;
+    out[1] = gains.airDb;
+    out[2] = gains.lowerMidDb;
+    out[3] = gains.articulationDb;
 }
+
 } // namespace
 
 TimbralMirrorControl::TimbralMirrorControl() : TimbralMirrorControl(TimbralMirrorControlConfig{}) {}
-TimbralMirrorControl::TimbralMirrorControl(double sampleRate) {
-    TimbralMirrorControlConfig cfg;
-    cfg.sampleRate = sampleRate;
-    *this = TimbralMirrorControl(cfg);
-}
-TimbralMirrorControl::TimbralMirrorControl(const TimbralMirrorControlConfig &cfg) : cfg_(cfg) {
-    enabled_ = cfg_.enabled;
-    strength_ = clampd(cfg_.strength01, 0.0, 1.0);
-    clampConfig();
-    recomputeCoeff();
-    for (int i = 0; i < 4; ++i) {
-        target_[i] = 0.0;
-        gain_[i] = 0.0;
-    }
+TimbralMirrorControl::TimbralMirrorControl(double sampleRate)
+    : TimbralMirrorControl(TimbralMirrorControlConfig{.sampleRate = sampleRate}) {}
+TimbralMirrorControl::TimbralMirrorControl(const TimbralMirrorControlConfig &cfg) {
+    setConfig(cfg);
 }
 
 void TimbralMirrorControl::clampConfig() noexcept {
-    if (!std::isfinite(cfg_.strength01))
-        cfg_.strength01 = 1.0;
-    if (!std::isfinite(cfg_.lowShelfMaxDb))
-        cfg_.lowShelfMaxDb = 3.0;
-    if (!std::isfinite(cfg_.airMaxDb))
-        cfg_.airMaxDb = 2.5;
-    if (!std::isfinite(cfg_.lowerMidMaxCutDb))
-        cfg_.lowerMidMaxCutDb = 3.5;
-    if (!std::isfinite(cfg_.articulationMaxDb))
-        cfg_.articulationMaxDb = 2.0;
-    if (!std::isfinite(cfg_.smoothingMs))
-        cfg_.smoothingMs = 15.0;
-    if (cfg_.smoothingMs < 15.0)
-        cfg_.smoothingMs = 15.0;
-    if (cfg_.smoothingMs > 30.0)
-        cfg_.smoothingMs = 30.0;
-    if (cfg_.sampleRate <= 0 || !std::isfinite(cfg_.sampleRate))
-        cfg_.sampleRate = 48000.0;
-    strength_ = clampd(cfg_.strength01, 0.0, 1.0);
-    // max magnitudes nonnegative
-    if (cfg_.lowShelfMaxDb < 0)
-        cfg_.lowShelfMaxDb = 0;
-    if (cfg_.airMaxDb < 0)
-        cfg_.airMaxDb = 0;
-    if (cfg_.lowerMidMaxCutDb < 0)
-        cfg_.lowerMidMaxCutDb = 0;
-    if (cfg_.articulationMaxDb < 0)
-        cfg_.articulationMaxDb = 0;
+    const TimbralMirrorControlConfig defaults;
+    cfg_.strength01 = std::clamp(finiteOr(cfg_.strength01, defaults.strength01), 0.0, 1.0);
+    cfg_.lowShelfMaxDb = std::max(0.0, finiteOr(cfg_.lowShelfMaxDb, defaults.lowShelfMaxDb));
+    cfg_.airMaxDb = std::max(0.0, finiteOr(cfg_.airMaxDb, defaults.airMaxDb));
+    cfg_.lowerMidMaxCutDb =
+        std::max(0.0, finiteOr(cfg_.lowerMidMaxCutDb, defaults.lowerMidMaxCutDb));
+    cfg_.articulationMaxDb =
+        std::max(0.0, finiteOr(cfg_.articulationMaxDb, defaults.articulationMaxDb));
+    cfg_.smoothingMs = std::clamp(finiteOr(cfg_.smoothingMs, defaults.smoothingMs), 15.0, 30.0);
+    if (!std::isfinite(cfg_.sampleRate) || cfg_.sampleRate <= 0.0)
+        cfg_.sampleRate = defaults.sampleRate;
 }
 
 void TimbralMirrorControl::prepare(double sampleRate, std::size_t /*maxBlockFrames*/) noexcept {
@@ -73,31 +50,35 @@ void TimbralMirrorControl::prepare(double sampleRate, std::size_t /*maxBlockFram
     recomputeCoeff();
 }
 
+void TimbralMirrorControl::clearTargets() noexcept {
+    source_ = Source::None;
+    requested_ = {};
+}
+
 void TimbralMirrorControl::reset() noexcept {
-    for (int i = 0; i < 4; ++i) {
-        target_[i] = 0.0;
-        gain_[i] = 0.0;
-    }
+    clearTargets();
+    gain_ = {};
 }
 
 void TimbralMirrorControl::setConfig(const TimbralMirrorControlConfig &cfg) noexcept {
     cfg_ = cfg;
-    enabled_ = cfg_.enabled;
     clampConfig();
     recomputeCoeff();
+    refreshTargets();
 }
 
-void TimbralMirrorControl::setEnabled(bool enabled) noexcept {
-    enabled_ = enabled;
-    if (!enabled_) {
-        for (int i = 0; i < 4; ++i)
-            target_[i] = 0.0;
-    }
-}
+void TimbralMirrorControl::setEnabled(bool enabled) noexcept { cfg_.enabled = enabled; }
 
 void TimbralMirrorControl::setStrength(double strength) noexcept {
-    cfg_.strength01 = clampd(strength, 0.0, 1.0);
-    strength_ = cfg_.strength01;
+    cfg_.strength01 = std::clamp(finiteOr(strength, 1.0), 0.0, 1.0);
+    refreshTargets();
+}
+
+void TimbralMirrorControl::setRevision(std::uint64_t revision) noexcept {
+    if (revision_ != revision) {
+        revision_ = revision;
+        clearTargets();
+    }
 }
 
 void TimbralMirrorControl::setControl(double balance, double activity) noexcept {
@@ -105,70 +86,54 @@ void TimbralMirrorControl::setControl(double balance, double activity) noexcept 
 }
 
 void TimbralMirrorControl::updateTargets(double balance, double activity) noexcept {
-    balance = clampd(balance, 0.0, 1.0);
-    activity = clampd(activity, 0.0, 1.0);
-    double falsettoWeight = smoothstep(0.0, 1.0, balance);
-    double chestWeight = 1.0 - falsettoWeight;
-    double s = strength_ * activity;
-    if (!enabled_ || strength_ <= 0.0 || activity <= 0.0)
-        s = 0.0;
-
-    double low = s * falsettoWeight * cfg_.lowShelfMaxDb;
-    double air = s * falsettoWeight * cfg_.airMaxDb;
-    double lowerMid = -s * chestWeight * cfg_.lowerMidMaxCutDb;
-    double artic = s * chestWeight * cfg_.articulationMaxDb;
-
-    // clamp to +-4
-    low = clampd(low, -4.0, 4.0);
-    air = clampd(air, -4.0, 4.0);
-    lowerMid = clampd(lowerMid, -4.0, 4.0);
-    artic = clampd(artic, -4.0, 4.0);
-
-    if (!enabled_ || strength_ <= 0.0 || activity <= 0.0) {
-        low = 0.0;
-        air = 0.0;
-        lowerMid = 0.0;
-        artic = 0.0;
-    }
-
-    target_[0] = low;
-    target_[1] = air;
-    target_[2] = lowerMid;
-    target_[3] = artic;
+    source_ = Source::Features;
+    balance_ = std::clamp(finiteOr(balance, 0.5), 0.0, 1.0);
+    activity_ = std::isfinite(balance) ? std::clamp(finiteOr(activity, 0.0), 0.0, 1.0) : 0.0;
+    refreshTargets();
 }
 
-void TimbralMirrorControl::setTargets(double lowShelfDb, double airDb, double lowerMidDb,
-                                      double articulationDb) noexcept {
-    target_[0] = clampd(lowShelfDb, -4.0, 4.0);
-    target_[1] = clampd(airDb, -4.0, 4.0);
-    target_[2] = clampd(lowerMidDb, -4.0, 4.0);
-    target_[3] = clampd(articulationDb, -4.0, 4.0);
-    if (!enabled_)
-        for (int i = 0; i < 4; ++i)
-            target_[i] = 0.0;
+void TimbralMirrorControl::setTargets(BandGains gains) noexcept {
+    source_ = Source::Explicit;
+    for (auto band : kTimbralBands)
+        explicitGains_[band] = boundedGain(gains[band]);
+    refreshTargets();
+}
+
+void TimbralMirrorControl::refreshTargets() noexcept {
+    switch (source_) {
+    case Source::None:
+        return;
+    case Source::Explicit:
+        for (auto band : kTimbralBands)
+            requested_[band] = cfg_.strength01 * explicitGains_[band];
+        return;
+    case Source::Features: {
+        const double falsetto = balance_ * balance_ * (3.0 - 2.0 * balance_);
+        const double strength = cfg_.strength01 * activity_;
+        const double chestMix = strength * (1.0 - falsetto);
+        const double falsettoMix = strength * falsetto;
+        requested_ = {.lowShelfDb = boundedGain(falsettoMix * cfg_.lowShelfMaxDb),
+                      .lowerMidDb = boundedGain(-chestMix * cfg_.lowerMidMaxCutDb),
+                      .articulationDb = boundedGain(chestMix * cfg_.articulationMaxDb),
+                      .airDb = boundedGain(falsettoMix * cfg_.airMaxDb)};
+    }
+    }
 }
 
 void TimbralMirrorControl::recomputeCoeff() noexcept {
-    double t95 = cfg_.smoothingMs / 1000.0;
-    double fs = cfg_.sampleRate;
-    coeff_ = std::exp(std::log(0.05) / (fs * t95));
-    if (!std::isfinite(coeff_))
-        coeff_ = 0.0;
-}
-
-void TimbralMirrorControl::snap() noexcept {
-    for (int i = 0; i < 4; ++i) {
-        if (std::fabs(gain_[i] - target_[i]) < 1e-9)
-            gain_[i] = target_[i];
-    }
+    coeff_ = std::exp(std::log(0.05) / (cfg_.sampleRate * (cfg_.smoothingMs / 1000.0)));
 }
 
 double TimbralMirrorControl::tick() noexcept {
-    for (int i = 0; i < 4; ++i) {
-        gain_[i] = coeff_ * gain_[i] + (1.0 - coeff_) * target_[i];
+    const auto target = effectiveTargets();
+    for (auto band : kTimbralBands) {
+        auto &gain = gain_[band];
+        const double requested = target[band];
+        gain = coeff_ * gain + (1.0 - coeff_) * requested;
+        if (std::fabs(gain - requested) < 1e-9)
+            gain = requested;
     }
-    snap();
-    return gain_[0];
+    return gain_.lowShelfDb;
 }
 
 void TimbralMirrorControl::process(std::size_t frames) noexcept {
@@ -177,16 +142,11 @@ void TimbralMirrorControl::process(std::size_t frames) noexcept {
 }
 
 void TimbralMirrorControl::getCurrentGains(double *out4) const noexcept {
-    if (!out4)
-        return;
-    for (int i = 0; i < 4; ++i)
-        out4[i] = gain_[i];
+    writeLegacyOrder(out4, gain_);
 }
+
 void TimbralMirrorControl::getTargetGains(double *out4) const noexcept {
-    if (!out4)
-        return;
-    for (int i = 0; i < 4; ++i)
-        out4[i] = target_[i];
+    writeLegacyOrder(out4, effectiveTargets());
 }
 
 } // namespace dsp::m5

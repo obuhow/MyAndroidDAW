@@ -12,7 +12,7 @@ struct TimbralMirrorConfig {
     double sampleRate = 48000.0;
     bool enabled = true;
 
-    // Preliminary names.
+    // Legacy names. A non-default canonical name below takes precedence.
     double deepLowHz = 100.0;
     double deepLowMaxDb = 3.0;
     double airHz = 7500.0;
@@ -24,9 +24,7 @@ struct TimbralMirrorConfig {
     double articulationMaxDb = 2.0;
     double articulationQ = 0.9;
     double smoothingMs = 15.0;
-    int coefficientUpdateInterval = 32;
-
-    // T3 names.
+    // Canonical names.
     double lowShelfFreqHz = 100.0;
     double lowShelfMaxDb = 3.0;
     double airFreqHz = 7500.0;
@@ -39,9 +37,11 @@ struct TimbralMirrorConfig {
 };
 
 struct TimbralFeatures {
+    // Prepared upstream (e.g. by RegisterEstimator); no feature extraction here.
     double balance = 0.5;
     double activity = 0.0;
     bool enabled = true;
+    std::uint64_t revision = 0;
 };
 
 class TimbralMirror {
@@ -52,10 +52,15 @@ class TimbralMirror {
 
     void prepare(std::size_t maxBlockFrames);
     void prepare(double sampleRate, std::size_t maxBlockFrames);
+    // Clears histories and requested targets. Use at a safe transport boundary.
     void reset() noexcept;
+    // Non-RT: validates parameters and rebuilds the tables.
     void setConfig(const TimbralMirrorConfig &cfg);
 
     void setEnabled(bool enabled) noexcept;
+    // Withdraw cached targets when the source changes. Versioned input must match.
+    void setRevision(std::uint64_t revision) noexcept;
+    void setGains(BandGains gains) noexcept;
     void setGains(double lowShelfDb, double airDb, double lowerMidDb,
                   double articulationDb) noexcept;
     void setTargets(double lowShelfDb, double airDb, double lowerMidDb,
@@ -64,6 +69,7 @@ class TimbralMirror {
     }
 
     void process(float *left, float *right, std::size_t frames) noexcept;
+    // Consumes unsmoothed effective targets; the caller's tick() is irrelevant.
     void process(float *left, float *right, std::size_t frames,
                  const TimbralMirrorControl &control) noexcept;
     void process(float *left, float *right, std::size_t frames,
@@ -77,48 +83,46 @@ class TimbralMirror {
     double currentAirDb() const noexcept;
     double currentLowerMidDb() const noexcept;
     double currentArticulationDb() const noexcept;
+    BandGains currentGains() const noexcept { return control_.currentGains(); }
+    BandGains requestedTargets() const noexcept { return control_.requestedTargets(); }
+    bool hasRequest() const noexcept { return control_.hasRequest(); }
+    double wetMix() const noexcept;
 
     std::size_t latencySamples() const noexcept { return 0; }
 
-  private:
     struct Coeffs {
         double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
     };
+    Coeffs coeffsAt(BandId band, double gainDb) const noexcept;
+
+  private:
+    friend struct TimbralMirrorTestAccess;
+    struct History {
+        double x1 = 0.0, x2 = 0.0, delta1 = 0.0, delta2 = 0.0;
+        double filter(double x, const Coeffs &coeffs) noexcept;
+    };
     struct BandState {
-        double z1L = 0.0, z2L = 0.0, z1R = 0.0, z2R = 0.0;
+        History left;
+        History right;
     };
 
-    void rebuildTables() noexcept;
-    void rebuildCoeffsForBand(int band, double freq, double q, bool shelf, bool high) noexcept;
-    Coeffs coeffsAt(int band, double gainDb) const noexcept;
-    void processSample(double &xL, double &xR, const Coeffs &c0, const Coeffs &c1, const Coeffs &c2,
-                       const Coeffs &c3) noexcept;
+    void rebuildTables(const TimbralMirrorConfig &cfg) noexcept;
+    void rebuildCoeffsForBand(BandId band, double freq, double q) noexcept;
+    void importControl(const TimbralMirrorControl &control) noexcept;
+    void withdrawTargets() noexcept;
+    void render(float *left, float *right, std::size_t frames, std::size_t stride) noexcept;
+    void processSample(float &left, float &right) noexcept;
 
     TimbralMirrorConfig cfg_{};
-    TimbralMirrorControl internalControl_;
-    bool enabled_ = true;
-    double bypassBlend_ = 1.0; // 1 = enabled/wet
-    double bypassTarget_ = 1.0;
-    double bypassCoeff_ = 0.0;
-
-    // smoothed gains (dB) used for coeff selection
-    double gain_[4] = {0, 0, 0, 0};
-    double target_[4] = {0, 0, 0, 0};
-    double smoothCoeff_ = 0.0;
+    TimbralMirrorControl control_;
+    bool withdrawn_ = false;
+    std::size_t wetPosition_ = 0;
+    std::size_t crossfadeSamples_ = 1;
 
     // tables: [band][entry]
     static constexpr int kTableSize = 161;
-    std::array<std::array<Coeffs, kTableSize>, 4> tables_{};
-    BandState bands_[4]{};
-    bool tablesReady_ = false;
-
-    // band frequencies
-    double freq_[4] = {100.0, 320.0, 2200.0, 7500.0};
-    double q_[4] = {0.0, 0.9, 0.9, 0.0}; // shelf uses S=1
-    bool isShelf_[4] = {true, false, false, true};
-    bool isHighShelf_[4] = {false, false, false, true};
-
-    std::size_t maxBlock_ = 4096;
+    std::array<std::array<Coeffs, kTableSize>, kTimbralBands.size()> tables_{};
+    std::array<BandState, kTimbralBands.size()> bands_{};
 };
 
 } // namespace dsp::m5

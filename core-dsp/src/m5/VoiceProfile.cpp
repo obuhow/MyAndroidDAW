@@ -93,7 +93,7 @@ bool eligibleFrame(const ModulationFrame &f) {
         return false;
     if (!f.voiced)
         return false;
-    if (!std::isfinite(f.pitchConfidence) || f.pitchConfidence < 0.7)
+    if (!std::isfinite(f.pitchConfidence) || f.pitchConfidence < 0.7f)
         return false;
     if (!std::isfinite(f.freqHz) || !std::isfinite(f.spectralCentroidHz) ||
         !std::isfinite(f.spectralFlatness) || !std::isfinite(f.hnrDb))

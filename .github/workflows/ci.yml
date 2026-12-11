@@ -31,6 +31,7 @@ jobs:
           find "${paths[@]}" -type f \( -name '*.h' -o -name '*.cpp' \) -print0 | xargs -0 -r clang-format --dry-run --Werror
 
   core-dsp-release:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: core-dsp Release
     runs-on: ubuntu-24.04
     steps:
@@ -47,6 +48,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   core-dsp-asan-ubsan:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: core-dsp ASan + UBSan
     runs-on: ubuntu-24.04
     steps:
@@ -63,6 +65,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   core-dsp-tsan:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: core-dsp TSan
     runs-on: ubuntu-24.04
     steps:
@@ -79,6 +82,7 @@ jobs:
         run: setarch "$(uname -m)" -R ctest --test-dir build --output-on-failure
 
   android-build:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: Android debug APK
     runs-on: ubuntu-latest
     env:

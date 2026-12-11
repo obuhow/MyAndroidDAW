@@ -66,6 +66,7 @@ jobs:
           echo "sanitizer_profile=$sanitizer" >> $GITHUB_OUTPUT
 
   release:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: Strict Release + manifest
     needs: resolve
     runs-on: ubuntu-24.04
@@ -92,6 +93,7 @@ jobs:
           retention-days: 14
 
   asan:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: ASan + UBSan
     needs: resolve
     if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
@@ -116,6 +118,7 @@ jobs:
           retention-days: 14
 
   tsan:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: TSan
     needs: resolve
     if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
@@ -137,6 +140,7 @@ jobs:
           retention-days: 14
 
   storage-witness:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: Storage Witness
     needs: resolve
     runs-on: ubuntu-24.04
@@ -171,11 +175,11 @@ jobs:
       - name: Run 5-minute witness
         if: ${{ env.PROFILE == 'storage-5min' || env.PROFILE == 'full' }}
         run: |
-          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/out-5min" /tmp/scratchpad/fixture.wav 300 1073741824
+          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/run-5min" /tmp/scratchpad/fixture.wav 300 1073741824
       - name: Run 30-minute witness
         if: ${{ env.PROFILE == 'storage-30min' || env.PROFILE == 'full' }}
         run: |
-          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/out-30min" /tmp/scratchpad/fixture.wav 1800 34359738368
+          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/run-30min" /tmp/scratchpad/fixture.wav 1800 34359738368
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -186,6 +190,7 @@ jobs:
           retention-days: 14
 
   report:
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
     name: Aggregate report
     needs: [resolve, release, asan, tsan, storage-witness]
     if: always()

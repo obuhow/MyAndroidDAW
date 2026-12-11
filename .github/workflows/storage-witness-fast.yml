@@ -1,0 +1,108 @@
+name: Storage Witness Fast Feedback
+
+on:
+  push:
+    branches: ['feat/m5-spec021-signal-path-integration']
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Verification profile
+        required: true
+        default: smoke
+        type: choice
+        options: [smoke, storage-5min, storage-30min]
+
+concurrency:
+  group: storage-witness-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve profile
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+      profile: ${{ steps.profile.outputs.profile }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+      - id: profile
+        run: |
+          profile="${{ inputs.profile }}"
+          if [ -z "$profile" ]; then profile="smoke"; fi
+          case "$profile" in
+            smoke|storage-5min|storage-30min) ;;
+            *) echo "::error::unsupported profile: $profile"; exit 1 ;;
+          esac
+          echo "profile=$profile" >> $GITHUB_OUTPUT
+
+  witness:
+    name: Run witness
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      PROFILE: ${{ needs.resolve.outputs.profile }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - name: Build witness target
+        run: |
+          sudo apt-get update && sudo apt-get install -y ccache
+          cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCORE_DSP_BUILD_TESTS=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror"
+          cmake --build build --target m5_storage_witness --parallel 2
+      - name: Generate PCM fixture
+        run: python3 scripts/qa/generate_pcm_fixture.py --out /tmp/scratchpad/fixture.wav --seconds 15 --seed 20261211
+      - name: Prepare witness root
+        run: |
+          ROOT="/tmp/scratchpad/witness-${{ github.run_id }}"
+          mkdir -p "$ROOT"
+          echo "WITNESS_ROOT=$ROOT" >> $GITHUB_ENV
+      - name: Run witness
+        run: |
+          SECONDS_VAL=10
+          if [ "$PROFILE" = "storage-5min" ]; then SECONDS_VAL=300; fi
+          if [ "$PROFILE" = "storage-30min" ]; then SECONDS_VAL=1800; fi
+          QUOTA=1073741824
+          if [ "$PROFILE" = "storage-30min" ]; then QUOTA=34359738368; fi
+          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/run" /tmp/scratchpad/fixture.wav "$SECONDS_VAL" "$QUOTA"
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-witness-fast-metrics
+          path: |
+            /tmp/scratchpad/witness-${{ github.run_id }}/run/logs/**
+            /tmp/scratchpad/witness-${{ github.run_id }}/run/metrics/**
+          retention-days: 14
+
+  regression:
+    name: Lightweight regression tests
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - name: Shell and Python syntax
+        run: |
+          bash -n scripts/qa/run_storage_witness.sh
+          python3 -m py_compile scripts/qa/generate_report.py scripts/qa/test_generate_report.py
+      - name: Workflow syntax
+        run: python3 -c "import yaml; yaml.safe_load(open('.github/workflows/storage-witness-fast.yml')); yaml.safe_load(open('.github/workflows/dsp-extended.yml'))"
+      - name: Fresh-directory regression
+        run: bash scripts/qa/test_run_storage_witness.sh
+      - name: Report parser regression
+        run: python3 scripts/qa/test_generate_report.py
+      - name: git diff check
+        run: git diff --check

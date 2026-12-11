@@ -8,10 +8,12 @@
 #include "dsp/SidechainUnmasker.h"
 #include "dsp/SmartReverb.h"
 #include "dsp/StereoReverb.h"
+#include "dsp/m5/M5SignalPath.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -45,6 +47,8 @@ enum class TrackRole : std::uint8_t {
     Other = 6,
 };
 
+enum class M5KeysRole : std::uint8_t { Riff, Bass };
+
 // Снимок параметров одной дорожки для одного блока обработки. Указатели на
 // PCM-данные принадлежат вызывающему и должны жить на время вызова process().
 struct SignalPathTrack {
@@ -67,6 +71,7 @@ struct SignalPathTrack {
     bool eqActive = false;
 
     TrackRole role = TrackRole::Other;
+    M5KeysRole m5KeysRole = M5KeysRole::Riff;
     std::int32_t sourceTrackIndex = -1;
     float reverbSend = 0.0f;
 
@@ -98,6 +103,20 @@ class SignalPath {
 
     void prepare(double sampleRate);
     void reset() noexcept;
+
+    // M5 topology is selected at a stopped boundary. Sources in config are
+    // borrowed immutable objects and must outlive detachment at another boundary.
+    bool configureM5(const m5::M5SignalPathConfig &config);
+    void setM5ProjectSample(std::int64_t sample) noexcept {
+        if (m5Path_ != nullptr)
+            m5Path_->setProjectSample(sample);
+    }
+    [[nodiscard]] m5::M5PathStatus m5Status() const noexcept {
+        return m5Path_ != nullptr ? m5Path_->status() : m5::M5PathStatus::Disabled;
+    }
+    [[nodiscard]] std::int64_t m5LatencySamples() const noexcept {
+        return m5Path_ != nullptr ? m5Path_->latencySamples() : 0;
+    }
 
     void setTapBuffer(float *buffer, std::size_t trackIndex) noexcept {
         tapBuffer_ = buffer;
@@ -175,13 +194,19 @@ class SignalPath {
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
     std::vector<float> vocalBus_;
     std::vector<float> keysBus_;
+    std::vector<float> keysBassBus_;
+    std::vector<float> keysRiffBus_;
     std::vector<float> otherBus_;
     std::vector<float> sendBuffer_;
+    std::vector<float> keysSendBuffer_;
+    std::vector<float> m5WetBuffer_;
     float *tapBuffer_ = nullptr;
     std::size_t tapTrackIndex_ = static_cast<std::size_t>(-1);
     std::size_t tapFrames_ = 0;
     std::vector<float> vocalKey_;
     std::size_t vocalKeyFrames_ = 0;
+    std::unique_ptr<m5::M5SignalPath> m5Path_{};
+    bool m5Configured_ = false;
 
     // Spec 014: mute/solo gate. The target is computed once per block and approached
     // sample by sample, so switching solo or mute never steps the waveform.

@@ -14,7 +14,7 @@ Evidence: CI artifacts, not local runs.
 
 ## T7.1 Acceptance Record
 
-Status: `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
+Status: `T7_2_SUBMITTED_FOR_CI`.
 
 Accepted SHA: `bb647ea1ec0820b6859197cea93287a7af047697`.
 
@@ -24,7 +24,7 @@ Evidence (historical vs current-SHA):
 - Storage 30 min R8: CI #48738155079 (historical, SHA dfaa33d0bbaefc82685c39b87c84847d69176b5b), PASS, 86400000 PCM frames.
 - Final Linux CI: #48744234856 (current SHA), PASS.
 - Final Fast Feedback CI: #48744234975 (current SHA), PASS.
-- Final Extended CI: #48744234765 (current SHA), PENDING (storage witness in progress).
+- Final Extended CI: #48744234765 (current SHA), storage witness PASS; aggregate report FAIL.
 
 Verified metrics:
 - Dry/wet bitwise equality: verified.
@@ -37,7 +37,7 @@ Verified metrics:
 Changes after accepted long witnesses limited to CI configuration and formatting (dsp-extended.yml; M5StorageWitness.cpp clang-format).
 
 Unverified / not marked PASS:
-- Final 30-minute verification on current SHA: PENDING (do not restart).
+- Aggregate report correction remains a T7.4 obligation; do not mark aggregate memory compliance PASS.
 - Aggregate memory accounting (T7.2/T7.3).
 - Production quota admission recording.
 - verification-report.json artifact (pending Extended CI completion).
@@ -48,4 +48,26 @@ Open obligations:
 - T7.4: aggregate 224 MiB verification and final complete CI.
 - T9: Android hardware performance and HIL.
 
-Final Extended CI status: PENDING (storage witness in progress; other Extended jobs PASS).
+## T7.2 checkpoint
+
+Status: `IMPLEMENTED_VERIFICATION_PENDING`.
+
+Base SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`.
+
+Local evidence (not a substitute for CI acceptance):
+- Release CTest: 611/611 passed, including all three RT executables after discovery.
+- `M5SignalPathTest`: five tests passed, covering disabled zero latency, all-or-nothing
+  missing input, unsupported rate, 44.1/48 kHz serial PDC, and explicit stale/invalid/range
+  statuses.
+- RT witnesses: 9/9 passed with zero processing allocations/frees where instrumented.
+- ASan/UBSan local build was stopped after the harness timeout while compiling the final test
+  object; no compiler diagnostic was emitted. CI evidence is required.
+- TSan was not run locally; CI evidence is required.
+- Integrated production M5 Live/Export numerical parity, physical impulse offsets, and
+  independent M4 maxAbs parity are `UNVERIFIED` because no production `configureM5()` call
+  site exists yet; T7.3 owns publication/wiring.
+- Memory measurements are partial prepared-capacity accounting only; aggregate memory
+  compliance remains unresolved and belongs to T7.4.
+
+Final Extended CI status: storage witness PASS; aggregate report FAIL. Aggregate report
+correction remains a T7.4 obligation.

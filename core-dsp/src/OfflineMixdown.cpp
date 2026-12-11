@@ -461,6 +461,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                 spt.unmaskBands[b] = firstReader->unmaskBands[b];
         }
 
+        signalPath.setM5ProjectSample(static_cast<std::int64_t>(framesProcessed));
         signalPath.process(spTracks, outputBuffer.data(), framesThisBlock, masterGain,
                            masterLimiter, smartReverbParams, styleIntensity, styleBypass);
 

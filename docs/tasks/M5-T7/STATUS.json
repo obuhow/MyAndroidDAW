@@ -1,11 +1,12 @@
 {
   "task_id": "CI-01",
-  "current_stage": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
+  "current_stage": "T7_2_SUBMITTED_FOR_CI",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
   "checkpoint_sha": "d88766d1d42e4be0a6089dab36d4f1895f917c7f",
   "candidate_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
   "accepted_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
+  "t7_2_base_sha": "73bf4c1a9f4d067974eee29b74714bf7fdae1a54",
   "t7_1_status": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
   "integration_branch": "feat/m5-adaptive-acoustics",
   "integration_before_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
@@ -27,10 +28,12 @@
     "five_min_storage_witness_pass_historical",
     "thirty_min_storage_witness_pass_historical",
     "acceptance_documented",
-    "integration_fast_forward"
+    "integration_fast_forward",
+    "t7_2_implementation_checkpoint"
   ],
   "pending_criteria": [
-    "final_extended_ci (storage witness in progress)",
+    "T7.2 CI verification",
+    "final_extended_ci aggregate report correction",
     "aggregate_memory_accounting",
     "production_quota_admission",
     "T7.2",
@@ -39,5 +42,5 @@
     "T9"
   ],
   "blockers": [],
-  "next_action": "T7.2 on source branch at accepted SHA bb647ea1ec0820b6859197cea93287a7af047697"
+  "next_action": "Review CI results for T7.2 candidate; do not merge without architect acceptance"
 }

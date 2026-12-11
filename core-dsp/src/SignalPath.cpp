@@ -49,6 +49,9 @@ inline float blockPeakDb(const float *data, std::size_t frames, std::uint32_t ch
 } // namespace
 
 void SignalPath::prepare(double sampleRate) {
+    m5Configured_ = false;
+    m5Path_ = std::make_unique<m5::M5SignalPath>();
+    m5Path_->prepare(m5::M5SignalPathConfig{});
     sampleRate_ = sampleRate;
     limiter_.prepare(sampleRate);
     smartReverb_.prepare(sampleRate);
@@ -66,8 +69,12 @@ void SignalPath::prepare(double sampleRate) {
     }
     vocalBus_.assign(2 * kMaxFrames, 0.0f);
     keysBus_.assign(2 * kMaxFrames, 0.0f);
+    keysBassBus_.assign(2 * kMaxFrames, 0.0f);
+    keysRiffBus_.assign(2 * kMaxFrames, 0.0f);
     otherBus_.assign(2 * kMaxFrames, 0.0f);
     sendBuffer_.assign(2 * kMaxFrames, 0.0f);
+    keysSendBuffer_.assign(2 * kMaxFrames, 0.0f);
+    m5WetBuffer_.assign(2 * kMaxFrames, 0.0f);
     vocalKey_.assign(2 * kMaxFrames, 0.0f);
     vocalKeyFrames_ = 0;
 
@@ -83,6 +90,19 @@ void SignalPath::prepare(double sampleRate) {
     styleAmountPrimed_ = false;
 
     prepared_ = true;
+}
+
+bool SignalPath::configureM5(const m5::M5SignalPathConfig &config) {
+    if (!prepared_)
+        return false;
+    if (m5Path_ == nullptr)
+        return false;
+    if (!m5Path_->prepare(config)) {
+        m5Configured_ = false;
+        return false;
+    }
+    m5Configured_ = config.enabled;
+    return true;
 }
 
 void SignalPath::setSilenceThresholdDb(float db) noexcept {
@@ -122,6 +142,8 @@ void SignalPath::reset() noexcept {
     for (auto &state : trackStates_) {
         state.reset(kUnspecifiedTrack);
     }
+    if (m5Path_ != nullptr)
+        m5Path_->reset();
     reverbStyleGain_ = 1.0f;
     styleAmountPrimed_ = false;
 }
@@ -173,7 +195,11 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     vocalKeyFrames_ = numFrames;
     std::fill_n(vocalBus_.data(), sampleCount, 0.0f);
     std::fill_n(keysBus_.data(), sampleCount, 0.0f);
+    std::fill_n(keysBassBus_.data(), sampleCount, 0.0f);
+    std::fill_n(keysRiffBus_.data(), sampleCount, 0.0f);
     std::fill_n(otherBus_.data(), sampleCount, 0.0f);
+    std::fill_n(sendBuffer_.data(), sampleCount, 0.0f);
+    std::fill_n(keysSendBuffer_.data(), sampleCount, 0.0f);
     lastUnmaskReductionDb_ = 0.0f;
     for (auto &band : lastDynamicReductionDb_) {
         band.fill(0.0f);
@@ -375,6 +401,11 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             const float right = scratch[f * ch + rightOffset];
             bus[2 * f] += (std::isfinite(left) ? left : 0.0f) * leftGain;
             bus[2 * f + 1] += (std::isfinite(right) ? right : 0.0f) * rightGain;
+            if (t.role == TrackRole::Keys && m5Configured_) {
+                auto &roleBus = t.m5KeysRole == M5KeysRole::Bass ? keysBassBus_ : keysRiffBus_;
+                roleBus[2 * f] += (std::isfinite(left) ? left : 0.0f) * leftGain;
+                roleBus[2 * f + 1] += (std::isfinite(right) ? right : 0.0f) * rightGain;
+            }
         }
 
         // Rev is a per-track post-fader tap, before processing the dry Keys bus.
@@ -385,6 +416,10 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             for (std::size_t f = 0; f < numFrames; ++f) {
                 sendBuffer_[2 * f] += scratch[f * ch] * sendLeft;
                 sendBuffer_[2 * f + 1] += scratch[f * ch + rightOffset] * sendRight;
+                if (t.role == TrackRole::Keys) {
+                    keysSendBuffer_[2 * f] += scratch[f * ch] * sendLeft;
+                    keysSendBuffer_[2 * f + 1] += scratch[f * ch + rightOffset] * sendRight;
+                }
             }
         }
     }
@@ -460,14 +495,64 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     }
 
     const float dryMasterGain = masterGain >= 0.0f && std::isfinite(masterGain) ? masterGain : 1.0f;
+    const float styleWetTarget = std::clamp(styleTarget, 0.0f, 1.0f);
+
+    // M5 is a coherent opt-in replacement for the adaptive dry graph. If any
+    // prepared dependency is unavailable, the original M4 buses below remain
+    // authoritative and no partial adaptive contribution is mixed.
+    if (m5Configured_ && m5Path_ != nullptr) {
+        const auto m5Status = m5Path_->processInterleaved(
+            keysBassBus_.data(), keysRiffBus_.data(), vocalBus_.data(), vocalKey_.data(),
+            otherBus_.data(), m5WetBuffer_.data(), outStereo, numFrames);
+        if (m5Status == m5::M5PathStatus::Ready) {
+            // M5 has produced the aligned musical sum and its harmonic/tail return.
+            // Keep the ordinary Vocal/Other reverb send here; Keys sends were
+            // excluded above when the prepared KeysTail stream owns that return.
+            for (std::size_t i = 0; i < sampleCount; ++i)
+                outStereo[i] *= dryMasterGain;
+            if (reverbActive) {
+                if (m5Path_->keysTailEnabled()) {
+                    for (std::size_t i = 0; i < sampleCount; ++i)
+                        sendBuffer_[i] -= keysSendBuffer_[i];
+                }
+                if (smartMode) {
+                    smartReverb_.setParams(reverbParams);
+                    smartReverb_.processWetStereoInPlace(vocalKey_.data(), sendBuffer_.data(),
+                                                         numFrames);
+                } else {
+                    stereoReverb_.setParams(stereoReverbParams(reverbParams));
+                    stereoReverb_.processWetStereoInPlace(sendBuffer_.data(), numFrames);
+                }
+                if (smartMode) {
+                    float gain = reverbStyleGain_;
+                    const float coeff = reverbRampCoeff_;
+                    for (std::size_t i = 0; i < sampleCount; i += 2) {
+                        gain += (styleWetTarget - gain) * coeff;
+                        outStereo[i] += sendBuffer_[i] * masterGain * gain;
+                        outStereo[i + 1] += sendBuffer_[i + 1] * masterGain * gain;
+                    }
+                    reverbStyleGain_ = gain;
+                } else {
+                    for (std::size_t i = 0; i < sampleCount; ++i)
+                        outStereo[i] += sendBuffer_[i] * masterGain;
+                }
+            }
+            m5Path_->processGlueInterleaved(outStereo, numFrames);
+            limiter_.setParams(limiterParams);
+            if (limiterParams.enabled)
+                limiter_.processStereoInPlace(outStereo, numFrames);
+            lastMasterGainReductionDb_ = limiter_.lastGainReductionDb();
+            return;
+        }
+        // The M4 fallback still owns the unified Keys bus. The split buses are
+        // only an adaptive input and must not make a failed bundle partial.
+    }
     for (std::size_t i = 0; i < sampleCount; ++i) {
         outStereo[i] = (vocalBus_[i] + keysBus_[i] + otherBus_[i]) * dryMasterGain;
     }
 
     // SmartReverb smooths its wet gain per frame; avoid cascading it with the
     // block-rate style smoothing used by the other modules.
-    const float styleWetTarget = std::clamp(styleTarget, 0.0f, 1.0f);
-
     if (reverbActive) {
         if (smartMode) {
             smartReverb_.setParams(reverbParams);

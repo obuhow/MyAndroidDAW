@@ -1742,6 +1742,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
             // Spec 014: one shared signal path.
             const auto smartReverbParams = dsp::reverbParamsFromSnapshot(styleSnapshot);
+            signalPath_.setM5ProjectSample(currentPlayhead);
             signalPath_.process(
                 std::span<const dsp::SignalPathTrack>(spTracks.data(), activeTracks), chunkOutput,
                 chunkFrames, masterGain, limiterParams, smartReverbParams,

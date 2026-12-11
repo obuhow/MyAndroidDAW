@@ -1,0 +1,401 @@
+#include "dsp/m5/M5SignalPath.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace dsp::m5 {
+namespace {
+
+bool supportedRate(std::int32_t rate) noexcept { return rate == 44100 || rate == 48000; }
+
+M5PathStatus streamStatus(const M5PreparedPcm &stream, std::int32_t rate) noexcept {
+    if (stream.read == nullptr || stream.context == nullptr || stream.identity == 0)
+        return M5PathStatus::Missing;
+    if (stream.expectedIdentity != 0 && stream.identity != stream.expectedIdentity)
+        return M5PathStatus::Stale;
+    if (stream.sampleRate != rate || stream.startSample < 0 ||
+        stream.endSample < stream.startSample)
+        return M5PathStatus::Invalid;
+    return M5PathStatus::Ready;
+}
+
+bool acceptable(M5ControlStatus status) noexcept {
+    return status == M5ControlStatus::Valid || status == M5ControlStatus::Neutral;
+}
+
+M5PathStatus controlStatus(M5ControlStatus status) noexcept {
+    switch (status) {
+    case M5ControlStatus::Stale:
+        return M5PathStatus::Stale;
+    case M5ControlStatus::Corrupt:
+        return M5PathStatus::Invalid;
+    case M5ControlStatus::Cancelled:
+        return M5PathStatus::Unavailable;
+    case M5ControlStatus::Missing:
+    case M5ControlStatus::Valid:
+    case M5ControlStatus::Neutral:
+        return M5PathStatus::Missing;
+    }
+    return M5PathStatus::Invalid;
+}
+
+M5PathStatus pcmStatus(M5PcmStatus status) noexcept {
+    switch (status) {
+    case M5PcmStatus::Ready:
+        return M5PathStatus::Ready;
+    case M5PcmStatus::Stale:
+        return M5PathStatus::Stale;
+    case M5PcmStatus::Invalid:
+        return M5PathStatus::Invalid;
+    case M5PcmStatus::Unavailable:
+        return M5PathStatus::Unavailable;
+    case M5PcmStatus::Missing:
+        return M5PathStatus::Missing;
+    }
+    return M5PathStatus::Invalid;
+}
+
+float finite(float value) noexcept { return std::isfinite(value) ? value : 0.0F; }
+
+} // namespace
+
+bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
+    prepared_ = false;
+    enabled_ = config.enabled;
+    status_ = config.enabled ? M5PathStatus::Invalid : M5PathStatus::Disabled;
+    if (!config.enabled) {
+        totalLatency_ = 0;
+        return true;
+    }
+    if (!supportedRate(config.sampleRate))
+        return false;
+
+    sampleRate_ = config.sampleRate;
+    projectSample_ = config.projectSample;
+    initialSample_ = config.projectSample;
+    modulationRevision_ = config.modulationRevision;
+    harmonicRevision_ = config.harmonicRevision;
+    modulation_ = config.modulation;
+    harmonic_ = config.harmonic;
+    tunedRiff_ = config.tunedRiff;
+    keysTail_ = config.keysTail;
+    requireModulation_ = config.requireModulation;
+    requireHarmonic_ = config.requireHarmonic;
+    requireTunedRiff_ = config.requireTunedRiff;
+    keysTailEnabled_ = config.keysTailEnabled;
+    featuresContext_ = config.featuresContext;
+    readFeatures_ = config.readFeatures;
+
+    auto mirrorConfig = config.mirror;
+    mirrorConfig.sampleRate = config.sampleRate;
+    mirrorConfig.maxBlockFrames = kMaxFrames;
+    mirror_.prepare(mirrorConfig.sampleRate, kMaxFrames);
+    mirror_.setConfig(mirrorConfig);
+
+    auto breathConfig = config.breath;
+    breathConfig.sampleRate = config.sampleRate;
+    auto tremoloConfig = config.tremolo;
+    tremoloConfig.sampleRate = config.sampleRate;
+    auto detuneConfig = config.microDetune;
+    detuneConfig.sampleRate = config.sampleRate;
+    auto glueConfig = config.glue;
+    glueConfig.sampleRate = config.sampleRate;
+    auto resonatorConfig = config.resonator;
+    resonatorConfig.sampleRate = config.sampleRate;
+    auto selectorConfig = config.ghostSelector;
+    selectorConfig.sampleRate = config.sampleRate;
+    auto ghostConfig = config.ghost;
+    ghostConfig.sampleRate = config.sampleRate;
+
+    if (!breath_.prepare(breathConfig) || !tremolo_.prepare(tremoloConfig) ||
+        !microDetune_.prepare(detuneConfig) || !glue_.prepare(glueConfig) ||
+        !resonator_.prepare(resonatorConfig) || !selector_.prepare(selectorConfig) ||
+        !ghost_.prepare(ghostConfig)) {
+        status_ = M5PathStatus::Invalid;
+        return false;
+    }
+
+    const auto microLatency = static_cast<std::int64_t>(microDetune_.latencySamples());
+    if (!bassDelay_.prepare(microLatency) || !riffDelay_.prepare(0) ||
+        !otherDelay_.prepare(microLatency) || !vocalDelay_.prepare(microLatency) ||
+        !wetDelay_.prepare(microLatency)) {
+        status_ = M5PathStatus::Unavailable;
+        return false;
+    }
+    totalLatency_ = microLatency + glue_.latencySamples();
+    selector_.setRevision(modulationRevision_);
+    resonator_.setRevision(harmonicRevision_);
+    breath_.setRevision(modulationRevision_);
+    tremolo_.setRevision(modulationRevision_);
+    mirror_.setRevision(modulationRevision_);
+    reset();
+    prepared_ = true;
+
+    const bool controlsReady =
+        (!requireModulation_ || (modulation_ != nullptr && modulationRevision_ != 0 &&
+                                 modulation_->identity() == modulationRevision_ &&
+                                 modulation_->sampleRate() == sampleRate_)) &&
+        (!requireHarmonic_ ||
+         (harmonic_ != nullptr && harmonicRevision_ != 0 &&
+          harmonic_->identity() == harmonicRevision_ && harmonic_->sampleRate() == sampleRate_));
+    const auto riffStatus =
+        requireTunedRiff_ ? streamStatus(tunedRiff_, sampleRate_) : M5PathStatus::Ready;
+    const auto tailStatus =
+        keysTailEnabled_ ? streamStatus(keysTail_, sampleRate_) : M5PathStatus::Ready;
+    status_ =
+        controlsReady && riffStatus == M5PathStatus::Ready && tailStatus == M5PathStatus::Ready
+            ? M5PathStatus::Ready
+            : (!controlsReady                      ? M5PathStatus::Missing
+               : riffStatus != M5PathStatus::Ready ? riffStatus
+                                                   : tailStatus);
+    return true;
+}
+
+void M5SignalPath::reset() noexcept {
+    mirror_.reset();
+    breath_.reset();
+    tremolo_.reset();
+    microDetune_.reset();
+    glue_.reset();
+    resonator_.reset();
+    selector_.reset();
+    ghost_.reset();
+    bassDelay_.reset();
+    riffDelay_.reset();
+    otherDelay_.reset();
+    vocalDelay_.reset();
+    wetDelay_.reset();
+    modulationFrames_.fill(ModulationFrame::neutral());
+    harmonicFrames_.fill(HarmonicContextFrame{});
+    projectSample_ = initialSample_;
+}
+
+std::size_t M5SignalPath::preparedBytes() const noexcept { return sizeof(*this); }
+
+M5PathStatus M5SignalPath::preflight(std::int64_t sample, std::size_t frames) const noexcept {
+    if (!prepared_ || !enabled_)
+        return M5PathStatus::Disabled;
+    if (frames == 0 || frames > kMaxFrames || sample < 0 ||
+        sample > std::numeric_limits<std::int64_t>::max() - static_cast<std::int64_t>(frames))
+        return M5PathStatus::Invalid;
+    const auto end = sample + static_cast<std::int64_t>(frames);
+    if (requireTunedRiff_ && (sample < tunedRiff_.startSample || end > tunedRiff_.endSample))
+        return M5PathStatus::Missing;
+    if (keysTailEnabled_ && (sample < keysTail_.startSample || end > keysTail_.endSample))
+        return M5PathStatus::Missing;
+    if (requireModulation_ &&
+        (modulation_ == nullptr || modulation_->identity() != modulationRevision_ ||
+         modulation_->sampleRate() != sampleRate_))
+        return M5PathStatus::Stale;
+    if (requireModulation_ && (modulation_->sourceRange() < 0 || end > modulation_->sourceRange()))
+        return M5PathStatus::Missing;
+    if (requireHarmonic_ && (harmonic_ == nullptr || harmonic_->identity() != harmonicRevision_ ||
+                             harmonic_->sampleRate() != sampleRate_))
+        return M5PathStatus::Stale;
+    if (requireHarmonic_ && (harmonic_->sourceRange() < 0 || end > harmonic_->sourceRange()))
+        return M5PathStatus::Missing;
+    return M5PathStatus::Ready;
+}
+
+M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, float *riffR,
+                                   const float *vocalL, const float *vocalR, const float *vocalKeyL,
+                                   const float *vocalKeyR, float *otherL, float *otherR,
+                                   float *wetL, float *wetR, float *masterL, float *masterR,
+                                   std::size_t frames) noexcept {
+    const auto initial = preflight(projectSample_, frames);
+    if (initial != M5PathStatus::Ready)
+        return initial;
+    if (bassL == nullptr || bassR == nullptr || riffL == nullptr || riffR == nullptr ||
+        vocalL == nullptr || vocalR == nullptr || vocalKeyL == nullptr || vocalKeyR == nullptr ||
+        otherL == nullptr || otherR == nullptr || wetL == nullptr || wetR == nullptr ||
+        masterL == nullptr || masterR == nullptr)
+        return M5PathStatus::Invalid;
+
+    for (std::size_t i = 0; i < frames; ++i) {
+        const auto sample = projectSample_ + static_cast<std::int64_t>(i);
+        if (requireModulation_) {
+            auto &frame = modulationFrames_[i];
+            const auto state = modulation_->lookupAtSample(sample, frame);
+            if (!acceptable(state) ||
+                (state == M5ControlStatus::Valid && frame.revision != modulationRevision_)) {
+                return controlStatus(state);
+            }
+        } else {
+            modulationFrames_[i] = ModulationFrame::neutral();
+        }
+        if (requireHarmonic_) {
+            auto &frame = harmonicFrames_[i];
+            const auto state = harmonic_->lookupAtSample(sample, frame);
+            if (!acceptable(state) ||
+                (state == M5ControlStatus::Valid && frame.revision != harmonicRevision_)) {
+                return controlStatus(state);
+            }
+        } else {
+            harmonicFrames_[i] = {};
+        }
+    }
+
+    if (requireTunedRiff_) {
+        const auto state =
+            tunedRiff_.read(tunedRiff_.context, projectSample_, {pcm_.data(), 2 * frames});
+        if (state != M5PcmStatus::Ready)
+            return pcmStatus(state);
+    }
+    if (keysTailEnabled_) {
+        const auto state =
+            keysTail_.read(keysTail_.context, projectSample_, {tailPcm_.data(), 2 * frames});
+        if (state != M5PcmStatus::Ready)
+            return pcmStatus(state);
+    } else {
+        std::fill_n(scratchC_.data(), 2 * frames, 0.0F);
+    }
+
+    std::copy_n(vocalL, frames, vocalLeft_.data());
+    std::copy_n(vocalR, frames, vocalRight_.data());
+    std::copy_n(vocalKeyL, frames, vocalKeyL_.data());
+    std::copy_n(vocalKeyR, frames, vocalKeyR_.data());
+    for (std::size_t i = 0; i < frames; ++i) {
+        scratchA_[i] = requireTunedRiff_ ? pcm_[2 * i] : riffL[i];
+        scratchA_[kMaxFrames + i] = requireTunedRiff_ ? pcm_[2 * i + 1] : riffR[i];
+        if (requireTunedRiff_) {
+            // A prepared stream is already aligned. Preserve finite PCM at the boundary.
+            scratchA_[i] = finite(scratchA_[i]);
+            scratchA_[kMaxFrames + i] = finite(scratchA_[kMaxFrames + i]);
+        }
+    }
+
+    mirror_.setRevision(modulationRevision_);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const auto &modulation = modulationFrames_[i];
+        if (i == 0 || modulation.frameIndex != modulationFrames_[i - 1].frameIndex) {
+            breath_.updateContext(modulation);
+            tremolo_.updateContext(modulation);
+        }
+        TimbralFeatures features{};
+        features.revision = modulation.revision;
+        features.balance = 0.5;
+        features.activity = (modulation.validFlags & ModulationFrame::ValidEnvelope) &&
+                                    std::isfinite(modulation.vocalEnvelope)
+                                ? std::clamp<double>(modulation.vocalEnvelope, 0.0, 1.0)
+                                : 0.0;
+        if (readFeatures_ != nullptr && featuresContext_ != nullptr)
+            (void)readFeatures_(featuresContext_, modulation, features);
+        mirror_.process(&scratchA_[i], &scratchA_[kMaxFrames + i], 1, features);
+        // The processor overload accepts planar pointers and advances its state one sample.
+        breath_.process(&scratchA_[i], &scratchA_[kMaxFrames + i], &scratchB_[i],
+                        &scratchB_[kMaxFrames + i], 1);
+        tremolo_.process(&scratchB_[i], &scratchB_[kMaxFrames + i], &scratchC_[i],
+                         &scratchC_[kMaxFrames + i], 1);
+    }
+    microDetune_.process(scratchC_.data(), scratchC_.data() + kMaxFrames, scratchA_.data(),
+                         scratchA_.data() + kMaxFrames, frames);
+
+    resonator_.setRevision(harmonicRevision_);
+    selector_.setRevision(modulationRevision_);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const auto sample = projectSample_ + static_cast<std::int64_t>(i);
+        const auto &modulation = modulationFrames_[i];
+        const auto &harmonic = harmonicFrames_[i];
+        if (i == 0 || harmonic.frameIndex != harmonicFrames_[i - 1].frameIndex) {
+            resonator_.updateContext(harmonic, sample);
+        }
+        if (modulation.frameIndex == sample) {
+            GhostHarmonySelector::TuningCenter center{};
+            center.revision = modulation.revision;
+            center.midi = modulation.midiNote;
+            center.residualCents = modulation.centsDeviation;
+            center.reliable = (modulation.validFlags & ModulationFrame::ValidPitch) != 0;
+            selector_.updateVocal(modulation, sample, 512, center);
+        }
+        if (harmonic.frameIndex == sample)
+            selector_.updateContext(harmonic, sample, sample + 512);
+        wetLeft_[i] = 0.0F;
+        wetRight_[i] = 0.0F;
+        resonator_.process(vocalKeyL_.data() + i, vocalKeyR_.data() + i, wetLeft_.data() + i,
+                           wetRight_.data() + i, 1);
+        const auto command = selector_.tick(sample);
+        ghostCommands_[i] = command;
+        const float harmony = ghost_.tick(command);
+        wetLeft_[i] += harmony;
+        wetRight_[i] += harmony;
+        if (keysTailEnabled_) {
+            wetLeft_[i] += tailPcm_[2 * i];
+            wetRight_[i] += tailPcm_[2 * i + 1];
+        }
+        wetL[i] = wetLeft_[i];
+        wetR[i] = wetRight_[i];
+    }
+
+    bassDelay_.process(bassL, bassR, delayedBassL_.data(), delayedBassR_.data(),
+                       static_cast<std::int32_t>(frames));
+    otherDelay_.process(otherL, otherR, delayedOtherL_.data(), delayedOtherR_.data(),
+                        static_cast<std::int32_t>(frames));
+    vocalDelay_.process(vocalLeft_.data(), vocalRight_.data(), vocalLeft_.data(),
+                        vocalRight_.data(), static_cast<std::int32_t>(frames));
+    wetDelay_.process(wetL, wetR, delayedWetL_.data(), delayedWetR_.data(),
+                      static_cast<std::int32_t>(frames));
+    // The riff stream already contains MicroDetune's declared delay.
+    for (std::size_t i = 0; i < frames; ++i) {
+        masterL[i] =
+            delayedBassL_[i] + scratchA_[i] + delayedOtherL_[i] + vocalLeft_[i] + delayedWetL_[i];
+        masterR[i] = delayedBassR_[i] + scratchA_[kMaxFrames + i] + delayedOtherR_[i] +
+                     vocalRight_[i] + delayedWetR_[i];
+    }
+    projectSample_ += static_cast<std::int64_t>(frames);
+    return M5PathStatus::Ready;
+}
+
+void M5SignalPath::processGlue(float *left, float *right, std::size_t frames) noexcept {
+    if (left != nullptr && right != nullptr && frames <= kMaxFrames)
+        glue_.process(left, right, left, right, frames);
+}
+
+void M5SignalPath::processGlueInterleaved(float *stereo, std::size_t frames) noexcept {
+    if (stereo == nullptr || frames > kMaxFrames)
+        return;
+    for (std::size_t i = 0; i < frames; ++i) {
+        masterOutL_[i] = stereo[2 * i];
+        masterOutR_[i] = stereo[2 * i + 1];
+    }
+    processGlue(masterOutL_.data(), masterOutR_.data(), frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        stereo[2 * i] = masterOutL_[i];
+        stereo[2 * i + 1] = masterOutR_[i];
+    }
+}
+
+M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const float *vocal,
+                                              const float *vocalKey, float *other, float *wet,
+                                              float *master, std::size_t frames) noexcept {
+    if (frames > kMaxFrames || bass == nullptr || riff == nullptr || vocal == nullptr ||
+        vocalKey == nullptr || other == nullptr || wet == nullptr || master == nullptr)
+        return M5PathStatus::Invalid;
+    for (std::size_t i = 0; i < frames; ++i) {
+        bassL_[i] = bass[2 * i];
+        bassR_[i] = bass[2 * i + 1];
+        riffL_[i] = riff[2 * i];
+        riffR_[i] = riff[2 * i + 1];
+        vocalInL_[i] = vocal[2 * i];
+        vocalInR_[i] = vocal[2 * i + 1];
+        vocalKeyL_[i] = vocalKey[2 * i];
+        vocalKeyR_[i] = vocalKey[2 * i + 1];
+        otherL_[i] = other[2 * i];
+        otherR_[i] = other[2 * i + 1];
+    }
+    const auto state = process(bassL_.data(), bassR_.data(), riffL_.data(), riffR_.data(),
+                               vocalInL_.data(), vocalInR_.data(), vocalKeyL_.data(),
+                               vocalKeyR_.data(), otherL_.data(), otherR_.data(), wetOutL_.data(),
+                               wetOutR_.data(), masterOutL_.data(), masterOutR_.data(), frames);
+    if (state != M5PathStatus::Ready)
+        return state;
+    for (std::size_t i = 0; i < frames; ++i) {
+        wet[2 * i] = wetOutL_[i];
+        wet[2 * i + 1] = wetOutR_[i];
+        master[2 * i] = masterOutL_[i];
+        master[2 * i + 1] = masterOutR_[i];
+    }
+    return state;
+}
+
+} // namespace dsp::m5

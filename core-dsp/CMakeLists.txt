@@ -24,6 +24,7 @@ add_library(core_dsp STATIC
     src/SmartReverb.cpp
     src/StylePresetTransaction.cpp
     src/SignalPath.cpp
+    src/m5/M5SignalPath.cpp
     src/PitchTracker.cpp
     src/VoiceAnalyzer.cpp
     src/m5/M5FeatureExtractor.cpp
@@ -137,6 +138,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/KeysRoutingTailTest.cpp
         tests/M5T7InfrastructureTest.cpp
         tests/M5T7BoundedAnalysisTest.cpp
+        tests/M5SignalPathTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

@@ -1,0 +1,130 @@
+#pragma once
+
+#include "dsp/m5/BreathGroove.h"
+#include "dsp/m5/DelayCompensation.h"
+#include "dsp/m5/GhostHarmony.h"
+#include "dsp/m5/GhostHarmonySelector.h"
+#include "dsp/m5/Glue.h"
+#include "dsp/m5/M5ControlProvider.h"
+#include "dsp/m5/MicroDetune.h"
+#include "dsp/m5/SympatheticResonator.h"
+#include "dsp/m5/TimbralMirror.h"
+#include "dsp/m5/Tremolo.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace dsp::m5 {
+
+enum class M5PathStatus : std::uint8_t { Disabled, Ready, Missing, Stale, Invalid, Unavailable };
+enum class M5PcmStatus : std::uint8_t { Ready, Missing, Stale, Invalid, Unavailable };
+using M5PcmRead = M5PcmStatus (*)(void *, std::int64_t, std::span<float>) noexcept;
+using M5FeaturesRead = bool (*)(void *, const ModulationFrame &, TimbralFeatures &) noexcept;
+
+// Borrowed immutable source. The owner must keep context and its backing data alive
+// until the stopped boundary that detaches this configuration.
+struct M5PreparedPcm {
+    void *context = nullptr;
+    M5PcmRead read = nullptr;
+    std::uint64_t identity = 0;
+    std::uint64_t expectedIdentity = 0;
+    std::int32_t sampleRate = 48000;
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    bool required = false;
+};
+
+struct M5SignalPathConfig {
+    bool enabled = false;
+    bool requireModulation = true;
+    bool requireHarmonic = true;
+    bool requireTunedRiff = true;
+    bool keysTailEnabled = false;
+    std::int32_t sampleRate = 48000;
+    std::uint64_t modulationRevision = 0;
+    std::uint64_t harmonicRevision = 0;
+    std::int64_t projectSample = 0;
+    const ModulationControlProvider *modulation = nullptr;
+    const HarmonicControlProvider *harmonic = nullptr;
+    void *featuresContext = nullptr;
+    M5FeaturesRead readFeatures = nullptr;
+    M5PreparedPcm tunedRiff{};
+    M5PreparedPcm keysTail{};
+    TimbralMirrorConfig mirror{};
+    BreathGrooveConfig breath{};
+    TremoloConfig tremolo{};
+    MicroDetuneConfig microDetune{};
+    SympatheticResonator::Config resonator{};
+    GhostHarmonySelector::Config ghostSelector{};
+    GhostHarmony::Config ghost{};
+    GlueConfig glue{};
+};
+
+// Fixed-capacity callback layer. Configure/prepare/reset only at a stopped
+// transport boundary. All PCM/control sources are borrowed and non-owning.
+class M5SignalPath {
+  public:
+    static constexpr std::size_t kMaxFrames = 4096;
+    bool prepare(const M5SignalPathConfig &config) noexcept;
+    void reset() noexcept;
+    void setEnabled(bool enabled) noexcept { enabled_ = enabled; }
+    void setProjectSample(std::int64_t sample) noexcept { projectSample_ = sample; }
+    M5PathStatus status() const noexcept { return status_; }
+    std::int64_t latencySamples() const noexcept { return totalLatency_; }
+    bool keysTailEnabled() const noexcept { return keysTailEnabled_; }
+    std::size_t preparedBytes() const noexcept;
+
+    // Inputs and outputs are planar stereo. Inputs may alias output for in-place
+    // processing. A failed preflight leaves all inputs and output unchanged.
+    M5PathStatus process(float *bassL, float *bassR, float *riffL, float *riffR,
+                         const float *vocalL, const float *vocalR, const float *vocalKeyL,
+                         const float *vocalKeyR, float *otherL, float *otherR, float *wetL,
+                         float *wetR, float *masterL, float *masterR, std::size_t frames) noexcept;
+    M5PathStatus processInterleaved(float *bass, float *riff, const float *vocal,
+                                    const float *vocalKey, float *other, float *wet, float *master,
+                                    std::size_t frames) noexcept;
+    void processGlue(float *left, float *right, std::size_t frames) noexcept;
+    void processGlueInterleaved(float *stereo, std::size_t frames) noexcept;
+
+  private:
+    M5PathStatus preflight(std::int64_t sample, std::size_t frames) const noexcept;
+    bool prepared_ = false;
+    bool enabled_ = false;
+    M5PathStatus status_ = M5PathStatus::Disabled;
+    std::int32_t sampleRate_ = 48000;
+    std::int64_t projectSample_ = 0;
+    std::int64_t initialSample_ = 0;
+    std::uint64_t modulationRevision_ = 0, harmonicRevision_ = 0;
+    const ModulationControlProvider *modulation_ = nullptr;
+    const HarmonicControlProvider *harmonic_ = nullptr;
+    M5PreparedPcm tunedRiff_{}, keysTail_{};
+    TimbralMirror mirror_{};
+    BreathGroove breath_{};
+    Tremolo tremolo_{};
+    MicroDetune microDetune_{};
+    Glue glue_{};
+    SympatheticResonator resonator_{};
+    GhostHarmonySelector selector_{};
+    GhostHarmony ghost_{};
+    DelayLine bassDelay_{}, riffDelay_{}, otherDelay_{}, vocalDelay_{}, wetDelay_{};
+    std::int64_t totalLatency_ = 0;
+    std::array<float, 2 * kMaxFrames> scratchA_{}, scratchB_{}, scratchC_{}, pcm_{}, tailPcm_{};
+    std::array<float, kMaxFrames> vocalLeft_{}, vocalRight_{}, wetLeft_{}, wetRight_{};
+    std::array<GhostCommand, kMaxFrames> ghostCommands_{};
+    std::array<ModulationFrame, kMaxFrames> modulationFrames_{};
+    std::array<HarmonicContextFrame, kMaxFrames> harmonicFrames_{};
+    bool requireModulation_ = true, requireHarmonic_ = true, requireTunedRiff_ = true;
+    bool keysTailEnabled_ = false;
+    void *featuresContext_ = nullptr;
+    M5FeaturesRead readFeatures_ = nullptr;
+    std::array<float, kMaxFrames> delayedBassL_{}, delayedBassR_{}, delayedOtherL_{},
+        delayedOtherR_{}, delayedWetL_{}, delayedWetR_{};
+    std::array<float, kMaxFrames> bassL_{}, bassR_{}, riffL_{}, riffR_{}, otherL_{}, otherR_{};
+    std::array<float, kMaxFrames> vocalInL_{}, vocalInR_{}, wetOutL_{}, wetOutR_{}, masterOutL_{},
+        masterOutR_{};
+    std::array<float, kMaxFrames> vocalKeyL_{}, vocalKeyR_{};
+};
+
+} // namespace dsp::m5

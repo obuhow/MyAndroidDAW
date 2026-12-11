@@ -486,7 +486,6 @@ template <class Inner> struct CountingHarmonicProvider final : HarmonicControlPr
     }
 };
 
-
 void transitionAccountingTests() {
     using Cfg = HarmonicContextTimeline::Config;
     auto makeTimeline = [&](std::int64_t frames, auto bassAt, auto validAt) {
@@ -508,10 +507,13 @@ void transitionAccountingTests() {
     // Chronological A -> B -> A
     {
         constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
-        auto tl = makeTimeline(frames,
+        auto tl = makeTimeline(
+            frames,
             [](std::size_t i, std::size_t n) {
-                if (i < n / 3) return 40;
-                if (i < 2 * n / 3) return 45;
+                if (i < n / 3)
+                    return 40;
+                if (i < 2 * n / 3)
+                    return 45;
                 return 40;
             },
             [](std::size_t, std::size_t) { return true; });
@@ -521,8 +523,9 @@ void transitionAccountingTests() {
         auto count = tl.frameCount();
         for (std::uint64_t i = 0; i < count; ++i) {
             HarmonicContextFrame f{};
-            const std::int64_t sample = HarmonicContextTimeline::kWindow +
-                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            const std::int64_t sample =
+                HarmonicContextTimeline::kWindow +
+                static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
             w.lookupAtSample(sample, f);
         }
         require(w.transitions.size() == 2, "chronological aba transitions");
@@ -531,8 +534,8 @@ void transitionAccountingTests() {
     // Legitimate transition near the beginning
     {
         constexpr std::int64_t frames = 8192 + 4 * HarmonicContextTimeline::kHop + 10;
-        auto tl = makeTimeline(frames,
-            [](std::size_t i, std::size_t) { return i == 0 ? 40 : 45; },
+        auto tl = makeTimeline(
+            frames, [](std::size_t i, std::size_t) { return i == 0 ? 40 : 45; },
             [](std::size_t, std::size_t) { return true; });
         InMemoryHarmonicProvider inner(&tl);
         CountingHarmonicProvider<InMemoryHarmonicProvider> w;
@@ -540,8 +543,9 @@ void transitionAccountingTests() {
         auto count = tl.frameCount();
         for (std::uint64_t i = 0; i < std::min<std::uint64_t>(count, 2); ++i) {
             HarmonicContextFrame f{};
-            const std::int64_t sample = HarmonicContextTimeline::kWindow +
-                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            const std::int64_t sample =
+                HarmonicContextTimeline::kWindow +
+                static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
             w.lookupAtSample(sample, f);
         }
         require(w.transitions.size() == 1, "legitimate transition near beginning");
@@ -550,8 +554,8 @@ void transitionAccountingTests() {
     // Repeated lookup at the same sample
     {
         constexpr std::int64_t frames = 8192 + 4 * HarmonicContextTimeline::kHop + 10;
-        auto tl = makeTimeline(frames,
-            [](std::size_t i, std::size_t) { return i == 0 ? 40 : 45; },
+        auto tl = makeTimeline(
+            frames, [](std::size_t i, std::size_t) { return i == 0 ? 40 : 45; },
             [](std::size_t, std::size_t) { return true; });
         InMemoryHarmonicProvider inner(&tl);
         CountingHarmonicProvider<InMemoryHarmonicProvider> w;
@@ -559,7 +563,8 @@ void transitionAccountingTests() {
         const std::int64_t sample = HarmonicContextTimeline::kWindow;
         HarmonicContextFrame f{};
         w.lookupAtSample(sample, f);
-        const std::int64_t sample2 = HarmonicContextTimeline::kWindow + HarmonicContextTimeline::kHop;
+        const std::int64_t sample2 =
+            HarmonicContextTimeline::kWindow + HarmonicContextTimeline::kHop;
         w.lookupAtSample(sample2, f);
         const std::size_t before = w.transitions.size();
         // repeated lookups at already visited samples
@@ -571,10 +576,13 @@ void transitionAccountingTests() {
     // Backward lookup after reaching the end
     {
         constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
-        auto tl = makeTimeline(frames,
+        auto tl = makeTimeline(
+            frames,
             [](std::size_t i, std::size_t n) {
-                if (i < n / 3) return 40;
-                if (i < 2 * n / 3) return 45;
+                if (i < n / 3)
+                    return 40;
+                if (i < 2 * n / 3)
+                    return 45;
                 return 40;
             },
             [](std::size_t, std::size_t) { return true; });
@@ -584,8 +592,9 @@ void transitionAccountingTests() {
         auto count = tl.frameCount();
         for (std::uint64_t i = 0; i < count; ++i) {
             HarmonicContextFrame f{};
-            const std::int64_t sample = HarmonicContextTimeline::kWindow +
-                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            const std::int64_t sample =
+                HarmonicContextTimeline::kWindow +
+                static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
             w.lookupAtSample(sample, f);
         }
         const std::size_t before = w.transitions.size();
@@ -598,10 +607,13 @@ void transitionAccountingTests() {
     // Multiple traversal passes
     {
         constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
-        auto tl = makeTimeline(frames,
+        auto tl = makeTimeline(
+            frames,
             [](std::size_t i, std::size_t n) {
-                if (i < n / 3) return 40;
-                if (i < 2 * n / 3) return 45;
+                if (i < n / 3)
+                    return 40;
+                if (i < 2 * n / 3)
+                    return 45;
                 return 40;
             },
             [](std::size_t, std::size_t) { return true; });
@@ -612,8 +624,9 @@ void transitionAccountingTests() {
         for (int pass = 0; pass < 3; ++pass) {
             for (std::uint64_t i = 0; i < count; ++i) {
                 HarmonicContextFrame f{};
-                const std::int64_t sample = HarmonicContextTimeline::kWindow +
-                                             static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+                const std::int64_t sample =
+                    HarmonicContextTimeline::kWindow +
+                    static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
                 w.lookupAtSample(sample, f);
             }
         }
@@ -623,9 +636,11 @@ void transitionAccountingTests() {
     // Invalid bass intervals
     {
         constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
-        auto tl = makeTimeline(frames,
+        auto tl = makeTimeline(
+            frames,
             [](std::size_t i, std::size_t n) {
-                if (i >= n / 3 && i < 2 * n / 3) return -1;
+                if (i >= n / 3 && i < 2 * n / 3)
+                    return -1;
                 return 40;
             },
             [](std::size_t i, std::size_t n) { return !(i >= n / 3 && i < 2 * n / 3); });
@@ -635,8 +650,9 @@ void transitionAccountingTests() {
         auto count = tl.frameCount();
         for (std::uint64_t i = 0; i < count; ++i) {
             HarmonicContextFrame f{};
-            const std::int64_t sample = HarmonicContextTimeline::kWindow +
-                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            const std::int64_t sample =
+                HarmonicContextTimeline::kWindow +
+                static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
             w.lookupAtSample(sample, f);
         }
         require(w.transitions.size() == 0, "invalid bass intervals transitions");

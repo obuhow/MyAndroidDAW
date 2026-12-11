@@ -49,7 +49,18 @@ jobs:
       - id: profile
         run: |
           profile="${{ inputs.profile }}"
-          if [ -z "$profile" ]; then profile="full"; fi
+          if [ -z "$profile" ]; then
+            msg="${{ github.event.head_commit.message }}"
+            count=0
+            if echo "$msg" | grep -Fq "[storage-5min]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[storage-30min]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[full-ci]"; then count=$((count+1)); fi
+            if [ "$count" -gt 1 ]; then echo "::error::conflicting profile markers"; exit 1; fi
+            if echo "$msg" | grep -Fq "[storage-5min]"; then profile="storage-5min";
+            elif echo "$msg" | grep -Fq "[storage-30min]"; then profile="storage-30min";
+            elif echo "$msg" | grep -Fq "[full-ci]"; then profile="full";
+            else profile="smoke"; fi
+          fi
           case "$profile" in
             smoke|storage-5min|storage-30min|full) ;;
             *) echo "::error::unsupported profile: $profile"; exit 1 ;;

@@ -35,7 +35,17 @@ jobs:
       - id: profile
         run: |
           profile="${{ inputs.profile }}"
-          if [ -z "$profile" ]; then profile="smoke"; fi
+          if [ -z "$profile" ]; then
+            msg="${{ github.event.head_commit.message }}"
+            count=0
+            if echo "$msg" | grep -Fq "[storage-5min]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[storage-30min]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[full-ci]"; then count=$((count+1)); fi
+            if [ "$count" -gt 1 ]; then echo "::error::conflicting profile markers"; exit 1; fi
+            if echo "$msg" | grep -Fq "[storage-5min]"; then profile="storage-5min";
+            elif echo "$msg" | grep -Fq "[storage-30min]"; then profile="storage-30min";
+            else profile="smoke"; fi
+          fi
           case "$profile" in
             smoke|storage-5min|storage-30min) ;;
             *) echo "::error::unsupported profile: $profile"; exit 1 ;;
@@ -49,18 +59,33 @@ jobs:
     timeout-minutes: 240
     env:
       PROFILE: ${{ needs.resolve.outputs.profile }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.sha }}
-      - name: Build witness target
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-gcc-${{ hashFiles('core-dsp/CMakeLists.txt', 'core-dsp/**/*.cpp', 'core-dsp/**/*.h') }}-Release
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-gcc-
+      - name: Install ccache
         run: |
           sudo apt-get update && sudo apt-get install -y ccache
+      - name: Build witness target
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          ccache -s || true
           cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Release \
             -DCORE_DSP_BUILD_TESTS=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror"
           cmake --build build --target m5_storage_witness --parallel 2
+      - name: Record ccache statistics
+        if: always()
+        run: ccache -s || true
       - name: Generate PCM fixture
         run: python3 scripts/qa/generate_pcm_fixture.py --out /tmp/scratchpad/fixture.wav --seconds 15 --seed 20261211
       - name: Prepare witness root

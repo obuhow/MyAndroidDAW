@@ -451,9 +451,11 @@ int main(int argc, char **argv) {
         }
         std::printf("valid_pitch_frames=%llu\n", static_cast<unsigned long long>(validPitchFrames));
         require(validPitchFrames != 0, "incremental provider has no valid pitch frames");
+        require(validPitchFrames < modulationCount, "fixture lacks invalid/silence intervals");
         std::printf("dry_frames=%lld seconds=%.3f final_shift_cents=%.9g maxRSS_KiB=%ld\n",
                     static_cast<long long>(sink.next), elapsed(begin), tuner.currentShiftCents(),
                     rss());
+        require(std::fabs(tuner.currentShiftCents()) > 0.0, "nonzero pitch shift required");
         require(tx.commitIfCurrent(id, &error), "commit complete bundle: " + error);
         M5CacheManifest manifest{};
         require(M5CacheTransaction::readReady(tx.finalPath(), id, &manifest, &error),
@@ -495,9 +497,12 @@ int main(int argc, char **argv) {
         require(std::fflush(wet.output.get()) == 0, "wet flush");
         const auto wetBytes = std::filesystem::file_size(root / "wet-reference.f32");
         require(wetBytes == static_cast<std::uint64_t>(frames) * 8, "wet exact frame count");
+        const auto bassChanges = frames / (5 * kRate);
         std::printf("wet_frames=%lld seconds=%.3f bass_changes=%lld maxRSS_KiB=%ld\n",
                     static_cast<long long>(frames), elapsed(begin),
-                    static_cast<long long>(frames / (40 * kRate)), rss());
+                    static_cast<long long>(bassChanges), rss());
+        require(bassChanges >= 2, "requires at least two bass transitions");
+        require(wetBytes > 0, "nonzero wet output required");
         // A second complete full-length stream must use the same aggregate quota.
         auto wetTx = M5CacheTransaction::begin(root, "wet-ready", id, M5PcmStream, quota,
                                                wetBytes + 192, &error);

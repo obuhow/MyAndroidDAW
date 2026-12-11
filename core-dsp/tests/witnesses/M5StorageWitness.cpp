@@ -438,6 +438,12 @@ template <class Inner> struct CountingHarmonicProvider final : HarmonicControlPr
     mutable std::int64_t validBassNotes = 0;
     mutable std::vector<std::int64_t> validSamples;
     mutable std::vector<std::tuple<std::int64_t, int, int>> transitions;
+    // Chronological traversal tracking. A lookup whose sample moves backwards
+    // (or restarts a pass) cannot be a continuation of the previous pass, so
+    // the running bass state is reset instead of synthesizing a transition.
+    mutable std::int64_t lastSample = 0;
+    mutable bool hasLastSample = false;
+    mutable std::int64_t lastTransitionSample = -1;
     std::uint64_t identity() const noexcept override { return inner->identity(); }
     std::int64_t sourceRange() const noexcept override { return inner->sourceRange(); }
     std::int32_t sampleRate() const noexcept override { return inner->sampleRate(); }
@@ -446,18 +452,29 @@ template <class Inner> struct CountingHarmonicProvider final : HarmonicControlPr
     std::uint64_t frameCount() const noexcept override { return inner->frameCount(); }
     M5ControlStatus lookupAtSample(std::int64_t sample,
                                    HarmonicContextFrame &out) const noexcept override {
+        // Detect a new chronological pass / backward seek / restart. Repeated
+        // lookups at the same sample are treated as the same position.
+        if (hasLastSample && sample < lastSample) {
+            lastBass = -1;
+            lastTransitionSample = -1;
+        }
+        hasLastSample = true;
+        lastSample = sample;
         auto status = inner->lookupAtSample(sample, out);
         if (status == M5ControlStatus::Valid && out.bassMidiNote >= 0) {
             if (std::find(validSamples.begin(), validSamples.end(), sample) == validSamples.end()) {
                 validSamples.push_back(sample);
                 ++validBassNotes;
             }
-            if (lastBass >= 0 && out.bassMidiNote != lastBass) {
+            // Only a strictly forward move to a new sample can be a transition.
+            // Repeated lookups at the same sample never create a transition.
+            if (lastBass >= 0 && out.bassMidiNote != lastBass && sample != lastTransitionSample) {
                 const bool seen =
                     std::any_of(transitions.begin(), transitions.end(),
                                 [sample](const auto &t) { return std::get<0>(t) == sample; });
                 if (!seen)
                     transitions.emplace_back(sample, lastBass, out.bassMidiNote);
+                lastTransitionSample = sample;
             }
             lastBass = out.bassMidiNote;
         }
@@ -468,6 +485,165 @@ template <class Inner> struct CountingHarmonicProvider final : HarmonicControlPr
         return inner->readFrameByIndex(index, out);
     }
 };
+
+
+void transitionAccountingTests() {
+    using Cfg = HarmonicContextTimeline::Config;
+    auto makeTimeline = [&](std::int64_t frames, auto bassAt, auto validAt) {
+        Cfg cfg{.sourceLength = frames, .revision = 9};
+        auto count = *HarmonicContextTimeline::frameCountFor(cfg);
+        std::vector<HarmonicContextFrame> harmonic(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            harmonic[i].revision = 9;
+            harmonic[i].frameIndex = HarmonicContextTimeline::kWindow +
+                                     static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            harmonic[i].validFlags = validAt(i, count) ? HarmonicContextFrame::ValidBass : 0;
+            harmonic[i].bassMidiNote = bassAt(i, count);
+        }
+        auto tl = HarmonicContextTimeline::create(cfg, std::move(harmonic));
+        require(tl.has_value(), "transition accounting timeline");
+        return *tl;
+    };
+
+    // Chronological A -> B -> A
+    {
+        constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
+        auto tl = makeTimeline(frames,
+            [](std::size_t i, std::size_t n) {
+                if (i < n / 3) return 40;
+                if (i < 2 * n / 3) return 45;
+                return 40;
+            },
+            [](std::size_t, std::size_t) { return true; });
+        InMemoryHarmonicProvider inner(&tl);
+        CountingHarmonicProvider<InMemoryHarmonicProvider> w;
+        w.inner = &inner;
+        auto count = tl.frameCount();
+        for (std::uint64_t i = 0; i < count; ++i) {
+            HarmonicContextFrame f{};
+            const std::int64_t sample = HarmonicContextTimeline::kWindow +
+                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            w.lookupAtSample(sample, f);
+        }
+        require(w.transitions.size() == 2, "chronological aba transitions");
+    }
+
+    // Legitimate transition near the beginning
+    {
+        constexpr std::int64_t frames = 8192 + 4 * HarmonicContextTimeline::kHop + 10;
+        auto tl = makeTimeline(frames,
+            [](std::size_t i, std::size_t) { return i == 0 ? 40 : 45; },
+            [](std::size_t, std::size_t) { return true; });
+        InMemoryHarmonicProvider inner(&tl);
+        CountingHarmonicProvider<InMemoryHarmonicProvider> w;
+        w.inner = &inner;
+        auto count = tl.frameCount();
+        for (std::uint64_t i = 0; i < std::min<std::uint64_t>(count, 2); ++i) {
+            HarmonicContextFrame f{};
+            const std::int64_t sample = HarmonicContextTimeline::kWindow +
+                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            w.lookupAtSample(sample, f);
+        }
+        require(w.transitions.size() == 1, "legitimate transition near beginning");
+    }
+
+    // Repeated lookup at the same sample
+    {
+        constexpr std::int64_t frames = 8192 + 4 * HarmonicContextTimeline::kHop + 10;
+        auto tl = makeTimeline(frames,
+            [](std::size_t i, std::size_t) { return i == 0 ? 40 : 45; },
+            [](std::size_t, std::size_t) { return true; });
+        InMemoryHarmonicProvider inner(&tl);
+        CountingHarmonicProvider<InMemoryHarmonicProvider> w;
+        w.inner = &inner;
+        const std::int64_t sample = HarmonicContextTimeline::kWindow;
+        HarmonicContextFrame f{};
+        w.lookupAtSample(sample, f);
+        const std::int64_t sample2 = HarmonicContextTimeline::kWindow + HarmonicContextTimeline::kHop;
+        w.lookupAtSample(sample2, f);
+        const std::size_t before = w.transitions.size();
+        // repeated lookups at already visited samples
+        w.lookupAtSample(sample, f);
+        w.lookupAtSample(sample2, f);
+        require(w.transitions.size() == before, "repeated lookup does not add transition");
+    }
+
+    // Backward lookup after reaching the end
+    {
+        constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
+        auto tl = makeTimeline(frames,
+            [](std::size_t i, std::size_t n) {
+                if (i < n / 3) return 40;
+                if (i < 2 * n / 3) return 45;
+                return 40;
+            },
+            [](std::size_t, std::size_t) { return true; });
+        InMemoryHarmonicProvider inner(&tl);
+        CountingHarmonicProvider<InMemoryHarmonicProvider> w;
+        w.inner = &inner;
+        auto count = tl.frameCount();
+        for (std::uint64_t i = 0; i < count; ++i) {
+            HarmonicContextFrame f{};
+            const std::int64_t sample = HarmonicContextTimeline::kWindow +
+                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            w.lookupAtSample(sample, f);
+        }
+        const std::size_t before = w.transitions.size();
+        // backward to first frame
+        HarmonicContextFrame f{};
+        w.lookupAtSample(HarmonicContextTimeline::kWindow, f);
+        require(w.transitions.size() == before, "backward lookup no false transition");
+    }
+
+    // Multiple traversal passes
+    {
+        constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
+        auto tl = makeTimeline(frames,
+            [](std::size_t i, std::size_t n) {
+                if (i < n / 3) return 40;
+                if (i < 2 * n / 3) return 45;
+                return 40;
+            },
+            [](std::size_t, std::size_t) { return true; });
+        InMemoryHarmonicProvider inner(&tl);
+        CountingHarmonicProvider<InMemoryHarmonicProvider> w;
+        w.inner = &inner;
+        auto count = tl.frameCount();
+        for (int pass = 0; pass < 3; ++pass) {
+            for (std::uint64_t i = 0; i < count; ++i) {
+                HarmonicContextFrame f{};
+                const std::int64_t sample = HarmonicContextTimeline::kWindow +
+                                             static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+                w.lookupAtSample(sample, f);
+            }
+        }
+        require(w.transitions.size() == 2, "multiple passes no duplicate transitions");
+    }
+
+    // Invalid bass intervals
+    {
+        constexpr std::int64_t frames = 8192 + 3 * HarmonicContextTimeline::kHop + 10;
+        auto tl = makeTimeline(frames,
+            [](std::size_t i, std::size_t n) {
+                if (i >= n / 3 && i < 2 * n / 3) return -1;
+                return 40;
+            },
+            [](std::size_t i, std::size_t n) { return !(i >= n / 3 && i < 2 * n / 3); });
+        InMemoryHarmonicProvider inner(&tl);
+        CountingHarmonicProvider<InMemoryHarmonicProvider> w;
+        w.inner = &inner;
+        auto count = tl.frameCount();
+        for (std::uint64_t i = 0; i < count; ++i) {
+            HarmonicContextFrame f{};
+            const std::int64_t sample = HarmonicContextTimeline::kWindow +
+                                         static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+            w.lookupAtSample(sample, f);
+        }
+        require(w.transitions.size() == 0, "invalid bass intervals transitions");
+    }
+
+    std::printf("transition_accounting_tests=PASS\n");
+}
 
 void negativeControls() {
     constexpr std::int64_t frames = 16000;
@@ -549,6 +725,7 @@ void negativeControls() {
 
 int main(int argc, char **argv) {
     try {
+        transitionAccountingTests();
         negativeControls();
         require(argc == 4 || argc == 5 || argc == 6 || argc == 7,
                 "storage_witness seconds fresh-dir wav [quota] or seconds fresh-dir keys vocal "

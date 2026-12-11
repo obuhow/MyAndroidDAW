@@ -53,6 +53,13 @@ add_library(core_dsp STATIC
     src/m5/KeysTailControl.cpp
     src/m5/KeysTailRenderer.cpp
     src/m5/RenderedWetTimeline.cpp
+    src/m5/M5TimelineStore.cpp
+    src/m5/M5CacheStore.cpp
+    src/m5/M5PagePool.cpp
+    src/m5/M5TimelineBuilder.cpp
+    src/m5/M5Prefetch.cpp
+    src/m5/M5ResidentReader.cpp
+    src/m5/M5ControlProvider.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -128,6 +135,8 @@ if(CORE_DSP_BUILD_TESTS)
         tests/GlueTest.cpp
         tests/PolyphaseOversamplerTest.cpp
         tests/KeysRoutingTailTest.cpp
+        tests/M5T7InfrastructureTest.cpp
+        tests/M5T7BoundedAnalysisTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

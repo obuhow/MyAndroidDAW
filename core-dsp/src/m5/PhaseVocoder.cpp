@@ -45,15 +45,37 @@ void PhaseVocoder::transform(std::vector<Complex> &spectrum, bool inverse) const
 std::optional<std::int64_t> PhaseVocoder::loadFrame(std::span<const float> left,
                                                     std::span<const float> right,
                                                     std::int64_t inputStart) noexcept {
+    // Keep the whole-buffer reference path allocation-free inside its frame loop.
+    for (int i = 0; i < kSize; ++i) {
+        const auto source = inputStart + i;
+        left_[i] = source >= 0 && static_cast<std::uint64_t>(source) < left.size()
+                       ? left[static_cast<std::size_t>(source)] * window_[i]
+                       : 0.0;
+        right_[i] = source >= 0 && static_cast<std::uint64_t>(source) < right.size()
+                        ? right[static_cast<std::size_t>(source)] * window_[i]
+                        : 0.0;
+    }
+    return detectTransient(inputStart);
+}
+
+std::optional<std::int64_t> PhaseVocoder::loadFrameWindow(std::span<const float> left,
+                                                          std::span<const float> right) noexcept {
+    if (left.size() != kSize || right.size() != kSize)
+        return std::nullopt;
+    for (int i = 0; i < kSize; ++i) {
+        left_[i] = left[i] * window_[i];
+        right_[i] = right[i] * window_[i];
+    }
+    return detectTransient(0);
+}
+
+std::optional<std::int64_t> PhaseVocoder::detectTransient(std::int64_t inputStart) const noexcept {
     double energy = 0.0;
     double peakPower = 0.0;
     int peak = 0;
     for (int i = 0; i < kSize; ++i) {
-        const auto source = static_cast<std::size_t>(inputStart + i);
-        const double l = source < left.size() ? left[source] * window_[i] : 0.0;
-        const double r = source < right.size() ? right[source] * window_[i] : 0.0;
-        left_[i] = l;
-        right_[i] = r;
+        const double l = left_[i].real();
+        const double r = right_[i].real();
         const double power = l * l + r * r;
         energy += power;
         if (power > peakPower) {

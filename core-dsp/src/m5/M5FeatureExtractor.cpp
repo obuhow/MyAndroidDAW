@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace dsp::m5 {
@@ -95,6 +97,124 @@ M5FeatureExtractor::M5FeatureExtractor(const Config &cfg) {
     }
     valid_ = true;
     error_.clear();
+}
+
+struct M5FeatureExtractor::IncrementalSession::Impl {
+    const M5FeatureExtractor::Config cfg;
+    std::uint64_t revision = 0;
+    std::int64_t sourceStart = 0;
+    std::int64_t sourceLength = 0;
+    std::int64_t nextInput = 0;
+    std::int64_t windowStart = 0;
+    std::size_t count = 0;
+    std::vector<float> lead;
+    std::vector<float> aggregate;
+    bool leadPresent = false;
+    bool prepared = false;
+    bool failed = false;
+
+    explicit Impl(const Config &configuration) : cfg(configuration) {
+        lead.resize(static_cast<std::size_t>(cfg.windowSize));
+        aggregate.resize(static_cast<std::size_t>(cfg.windowSize));
+    }
+};
+
+M5FeatureExtractor::IncrementalSession::IncrementalSession(const M5FeatureExtractor &owner)
+    : impl_(std::make_unique<Impl>(owner.config())) {}
+
+M5FeatureExtractor::IncrementalSession::~IncrementalSession() = default;
+M5FeatureExtractor::IncrementalSession::IncrementalSession(IncrementalSession &&) noexcept =
+    default;
+M5FeatureExtractor::IncrementalSession &
+M5FeatureExtractor::IncrementalSession::operator=(IncrementalSession &&) noexcept = default;
+
+bool M5FeatureExtractor::IncrementalSession::prepare(std::uint64_t revision,
+                                                     std::int64_t sourceStart,
+                                                     std::int64_t sourceLength) {
+    if (!impl_ || !validConfig(impl_->cfg) || revision == 0 || sourceStart < 0 || sourceLength < 0)
+        return false;
+    impl_->revision = revision;
+    impl_->sourceStart = sourceStart;
+    impl_->sourceLength = sourceLength;
+    impl_->nextInput = sourceStart;
+    impl_->windowStart = sourceStart;
+    impl_->count = 0;
+    impl_->leadPresent = false;
+    impl_->prepared = true;
+    impl_->failed = false;
+    return true;
+}
+
+bool M5FeatureExtractor::IncrementalSession::consume(std::int64_t absoluteStart,
+                                                     std::span<const float> lead,
+                                                     std::span<const float> aggregate,
+                                                     void *context, FrameSink sink) {
+    if (!impl_ || !impl_->prepared || impl_->failed || sink == nullptr ||
+        absoluteStart != impl_->nextInput || absoluteStart < impl_->sourceStart)
+        return false;
+    if (impl_->nextInput != impl_->sourceStart && impl_->leadPresent != !lead.empty())
+        return false;
+    if (!lead.empty() && lead.size() != aggregate.size())
+        return false;
+    if (absoluteStart - impl_->sourceStart + static_cast<std::int64_t>(aggregate.size()) >
+        impl_->sourceLength)
+        return false;
+    if (!lead.empty())
+        impl_->leadPresent = true;
+    const auto window = static_cast<std::size_t>(impl_->cfg.windowSize);
+    const auto hop = static_cast<std::size_t>(impl_->cfg.hopSize);
+    for (std::size_t i = 0; i < aggregate.size(); ++i) {
+        if (impl_->count == window) {
+            std::move(impl_->aggregate.begin() + hop, impl_->aggregate.end(),
+                      impl_->aggregate.begin());
+            if (impl_->leadPresent)
+                std::move(impl_->lead.begin() + hop, impl_->lead.end(), impl_->lead.begin());
+            impl_->count -= hop;
+            impl_->windowStart += static_cast<std::int64_t>(hop);
+        }
+        const auto position = impl_->count++;
+        const float aggregateValue = std::isfinite(aggregate[i]) ? aggregate[i] : 0.0f;
+        impl_->aggregate[position] = aggregateValue;
+        if (impl_->leadPresent) {
+            const float leadValue = lead.empty() || !std::isfinite(lead[i]) ? 0.0f : lead[i];
+            impl_->lead[position] = leadValue;
+        }
+        if (impl_->count != window)
+            continue;
+        M5FeatureExtractor extractor(impl_->cfg);
+        const auto result =
+            extractor.tryExtract(impl_->revision, impl_->leadPresent ? impl_->lead.data() : nullptr,
+                                 window, impl_->aggregate.data(), window, sizeof(ModulationFrame));
+        if (!result.ok || result.timeline.frameCount() != 1)
+            return impl_->failed = true;
+        auto frame = result.timeline.frame(0);
+        frame.frameIndex = impl_->windowStart + static_cast<std::int64_t>(window);
+        frame.revision = impl_->revision;
+        if (!sink(context, frame))
+            return impl_->failed = true;
+    }
+    impl_->nextInput = absoluteStart + static_cast<std::int64_t>(aggregate.size());
+    return true;
+}
+
+bool M5FeatureExtractor::IncrementalSession::finish(void *, FrameSink) {
+    return impl_ != nullptr && impl_->prepared && !impl_->failed;
+}
+
+void M5FeatureExtractor::IncrementalSession::reset() noexcept {
+    if (impl_) {
+        impl_->prepared = false;
+        impl_->failed = false;
+        impl_->count = 0;
+    }
+}
+
+std::uint64_t M5FeatureExtractor::IncrementalSession::revision() const noexcept {
+    return impl_ ? impl_->revision : 0;
+}
+
+std::int64_t M5FeatureExtractor::IncrementalSession::sourceRange() const noexcept {
+    return impl_ ? impl_->sourceLength : 0;
 }
 
 AnalysisResult M5FeatureExtractor::tryExtract(std::uint64_t revision, const float *leadPcm,

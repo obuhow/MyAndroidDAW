@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <new>
+#include <optional>
 #include <utility>
 
 namespace dsp::m5 {
@@ -18,7 +19,7 @@ constexpr std::size_t kFixedWorkingBytes = 4u * 1024u * 1024u;
 constexpr std::size_t kStereoFrameBytes = 2 * sizeof(float);
 constexpr std::size_t kPitchFrameBytes = 4 * sizeof(float);
 
-Status validate(const KeysWetRenderRequest &r) noexcept {
+template <typename Request> Status validateIdentity(const Request &r) noexcept {
     const auto &id = r.identity;
     if (!KeysTailControl::supportedRate(id.sampleRate) || id.keysRevision == 0 ||
         id.settingsRevision == 0 || id.algorithmVersion != RenderedWetIdentity::kAlgorithmVersion ||
@@ -26,39 +27,58 @@ Status validate(const KeysWetRenderRequest &r) noexcept {
         id.endSample > KeysTailControl::kMaxProjectSample ||
         !KeysWetRouting::validateConfig(r.initial, id.sampleRate))
         return Status::Failed;
+    const bool hasModulation = r.modulation != nullptr || r.modulationProvider != nullptr;
+    const bool hasHarmonic = r.harmonic != nullptr || r.harmonicProvider != nullptr;
+    if ((id.modulationRevision && !hasModulation) || (id.harmonicRevision && !hasHarmonic))
+        return Status::Missing;
+    if ((r.modulation &&
+         (!r.modulation->valid() || r.modulation->revision() != id.modulationRevision)) ||
+        (r.modulationProvider && (r.modulationProvider->identity() != id.modulationRevision)) ||
+        (r.harmonic && r.harmonic->config().revision != id.harmonicRevision) ||
+        (r.harmonicProvider && r.harmonicProvider->identity() != id.harmonicRevision))
+        return Status::Stale;
+    return Status::Ready;
+}
+
+Status validate(const KeysWetRenderRequest &r) noexcept {
+    const auto status = validateIdentity(r);
+    if (status == Status::Failed)
+        return status;
+    const auto &id = r.identity;
     const auto frames = static_cast<std::size_t>(id.endSample - id.startSample);
     if (frames > RenderedWetTimeline::kMaxPcmBytes / kStereoFrameBytes || r.keysSend.size() % 2 ||
         r.duckKey.size() % 2 || r.keysSend.size() / 2 > frames || r.duckKey.size() / 2 > frames)
         return Status::Failed;
     if (r.keysSend.empty() || (id.duckKeyRevision && r.duckKey.empty()) ||
-        (id.modulationRevision && !r.modulation) || (id.harmonicRevision && !r.harmonic))
+        status == Status::Missing)
         return Status::Missing;
-    if ((!id.duckKeyRevision && !r.duckKey.empty()) ||
-        (r.modulation &&
-         (!r.modulation->valid() || r.modulation->revision() != id.modulationRevision)) ||
-        (r.harmonic && r.harmonic->config().revision != id.harmonicRevision))
-        return Status::Stale;
-    return Status::Ready;
+    return !id.duckKeyRevision && !r.duckKey.empty() ? Status::Stale : status;
 }
 
-std::int64_t nextHarmonicFrame(const HarmonicContextTimeline *timeline, std::int64_t sample,
+std::int64_t nextHarmonicFrame(const HarmonicContextTimeline *timeline,
+                               const HarmonicControlProvider *provider, std::int64_t sample,
                                int rate, std::int64_t end) noexcept {
-    if (!timeline || !timeline->frameCount())
+    if ((!timeline && !provider) || (timeline && !timeline->frameCount()) ||
+        (provider && !provider->frameCount()))
         return end;
     const auto analysis = KeysTailControl::analysisSample(sample, rate);
-    const auto first = timeline->config().sourceStart + HarmonicContextTimeline::kWindow;
+    const auto first = provider ? provider->windowSize()
+                                : timeline->config().sourceStart + HarmonicContextTimeline::kWindow;
+    const auto count = provider ? provider->frameCount() : timeline->frameCount();
     const auto index =
         analysis < first ? 0 : (analysis - first) / HarmonicContextTimeline::kHop + 1;
-    if (static_cast<std::uint64_t>(index) >= timeline->frameCount())
+    if (static_cast<std::uint64_t>(index) >= count)
         return end;
     return std::min(
         end, KeysTailControl::projectSample(first + index * HarmonicContextTimeline::kHop, rate));
 }
 
-template <typename Visit>
-Status visitGenerations(const KeysWetRenderRequest &r, PitchRenderCancellation stop, Visit visit) {
+template <typename Request, typename Visit>
+Status
+visitGenerations(const Request &r, PitchRenderCancellation stop, Visit visit,
+                 KeysWetRouting::Scheduling scheduling = KeysWetRouting::Scheduling::Concurrent) {
     const auto &id = r.identity;
-    KeysWetRouting routing(id.sampleRate);
+    KeysWetRouting routing(id.sampleRate, scheduling);
     auto sample = id.startSample;
     std::size_t change = 0;
     const auto *config = &r.initial;
@@ -66,10 +86,15 @@ Status visitGenerations(const KeysWetRenderRequest &r, PitchRenderCancellation s
         if (stop.requested())
             return Status::Cancelled;
         int bass = -1;
-        if (r.harmonic) {
+        if (r.harmonic || r.harmonicProvider) {
             const auto analysis = KeysTailControl::analysisSample(sample, id.sampleRate);
-            const auto &frame = r.harmonic->read(analysis, id.harmonicRevision);
-            bass = frame.bassMidiNote; // The accepted timeline enforces -1 for absent bass.
+            HarmonicContextFrame frame{};
+            InMemoryHarmonicProvider memory(r.harmonic);
+            const auto status = r.harmonicProvider
+                                    ? r.harmonicProvider->lookupAtSample(analysis, frame)
+                                    : memory.lookupAtSample(analysis, frame);
+            if (status == M5ControlStatus::Valid)
+                bass = frame.bassMidiNote;
         }
         std::optional<Generation> retired;
         if (!routing.update(sample, config, bass, retired))
@@ -79,7 +104,8 @@ Status visitGenerations(const KeysWetRenderRequest &r, PitchRenderCancellation s
             if (status != Status::Ready)
                 return status;
         }
-        const auto harmonic = nextHarmonicFrame(r.harmonic, sample, id.sampleRate, id.endSample);
+        const auto harmonic =
+            nextHarmonicFrame(r.harmonic, r.harmonicProvider, sample, id.sampleRate, id.endSample);
         config = nullptr;
         if (change == r.changes.size() || r.changes[change].sample > harmonic) {
             sample = harmonic;
@@ -144,8 +170,15 @@ Status renderGeneration(const KeysWetRenderRequest &r, const Generation &g,
 
     Commands commands{{}, g.retireSample - g.startSample};
     bool shift = false;
-    if (shapeTail && r.modulation && tail.followAmount01 != 0 && tail.maxShiftCents != 0) {
-        if (!commands.control.prepare(tail, id.sampleRate, r.modulation, id.modulationRevision))
+    if (shapeTail && (r.modulation || r.modulationProvider) && tail.followAmount01 != 0 &&
+        tail.maxShiftCents != 0) {
+        const bool prepared =
+            r.modulationProvider != nullptr
+                ? commands.control.prepare(tail, id.sampleRate, r.modulationProvider,
+                                           id.modulationRevision)
+                : commands.control.prepare(tail, id.sampleRate, r.modulation,
+                                           id.modulationRevision);
+        if (!prepared)
             return Status::Failed;
         if (!commands.control.advanceTo(g.startSample, stop))
             return stop.requested() ? Status::Cancelled : Status::Failed;
@@ -224,6 +257,128 @@ Status renderGeneration(const KeysWetRenderRequest &r, const Generation &g,
     return Status::Ready;
 }
 
+struct WetSource {
+    const KeysWetStreamRequest &request;
+    const Generation &generation;
+    bool shapeTail;
+    KeysWetRouting::Reverb reverb;
+    BiquadFilter hpf, lpf;
+    std::array<float, 2 * kBlockFrames> wet, key;
+
+    WetSource(const KeysWetStreamRequest &r, const Generation &g, bool shape)
+        : request(r), generation(g), shapeTail(shape) {}
+
+    static bool read(void *context, std::int64_t first, std::span<float> left,
+                     std::span<float> right) {
+        auto &s = *static_cast<WetSource *>(context);
+        const auto sample = s.generation.startSample + first;
+        auto wet = std::span(s.wet).first(2 * left.size());
+        const auto active =
+            std::clamp<std::int64_t>(s.generation.retireSample - sample, 0, left.size());
+        if (active && !s.request.readSend(s.request.context, sample, wet.first(2 * active)))
+            return false;
+        std::fill(wet.begin() + 2 * active, wet.end(), 0.0f);
+        auto key = std::span(s.key).first(s.request.readDuckKey ? wet.size() : 0);
+        if (!key.empty() && !s.request.readDuckKey(s.request.context, sample, key))
+            return false;
+        auto sanitize = [](float &value) {
+            if (!std::isfinite(value))
+                value = 0.0f;
+        };
+        std::for_each(wet.begin(), wet.end(), sanitize);
+        std::for_each(key.begin(), key.end(), sanitize);
+        s.reverb.process(wet, key);
+        if (s.shapeTail) {
+            s.hpf.processStereoInPlace(wet.data(), left.size());
+            s.lpf.processStereoInPlace(wet.data(), left.size());
+        }
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            left[i] = wet[2 * i];
+            right[i] = wet[2 * i + 1];
+        }
+        return true;
+    }
+};
+
+// Replay is deterministic for a tail config, and sequential generations start in
+// nondecreasing order, so one cursor per config avoids replaying from zero.
+struct ControlHistory {
+    std::optional<KeysTailReturnConfig> config;
+    KeysTailControl control;
+    std::int64_t sample = 0;
+};
+
+Status renderStreamGeneration(const KeysWetStreamRequest &r, const Generation &g,
+                              std::size_t partition, ControlHistory &history,
+                              PitchRenderCancellation stop) {
+    const auto frames = generationEnd(g, r.identity.endSample) - g.startSample;
+    const auto &tail = g.config.tail;
+    const bool shapeTail = g.config.tailEnabled && !g.config.styleBypass;
+    Commands commands{{}, g.retireSample - g.startSample};
+    bool shift = false;
+    if (shapeTail && (r.modulation || r.modulationProvider) && tail.followAmount01 != 0 &&
+        tail.maxShiftCents != 0) {
+        if (history.config != tail || history.sample > g.startSample) {
+            history.config.reset();
+            if (r.modulationProvider != nullptr) {
+                if (!history.control.prepare(tail, r.identity.sampleRate, r.modulationProvider,
+                                             r.identity.modulationRevision))
+                    return Status::Failed;
+            } else if (!history.control.prepare(tail, r.identity.sampleRate, r.modulation,
+                                                r.identity.modulationRevision)) {
+                return Status::Failed;
+            }
+            history.config = tail;
+            history.sample = 0;
+        }
+        if (!history.control.advanceTo(g.startSample, stop)) {
+            history.config.reset();
+            return stop.requested() ? Status::Cancelled : Status::Failed;
+        }
+        history.sample = g.startSample;
+        commands.control = history.control;
+        auto probe = commands;
+        for (std::int64_t i = 0; i < frames; ++i) {
+            if (i % kBlockFrames == 0 && stop.requested())
+                return Status::Cancelled;
+            if (Commands::read(&probe, i) != 0) {
+                shift = true;
+                break;
+            }
+        }
+    }
+    WetSource source(r, g, shapeTail);
+    if (!source.reverb.prepare(g.config, r.identity.sampleRate))
+        return Status::Failed;
+    source.hpf.configure(BiquadType::HighPass, r.identity.sampleRate, tail.tailHpfHz,
+                         0.7071067811865476);
+    source.lpf.configure(BiquadType::LowPass, r.identity.sampleRate, tail.tailLpfHz,
+                         0.7071067811865476);
+    const auto level = shapeTail ? dbToLinear(tail.returnLevelDb) : 1.0;
+    const auto trajectory = shift ? PitchShiftKernel::Trajectory{&commands, Commands::read}
+                                  : PitchShiftKernel::Trajectory{};
+    M5RenderSession render(frames, {&source, WetSource::read}, trajectory);
+    std::array<float, kBlockFrames> left, right;
+    std::array<float, 2 * kBlockFrames> contribution;
+    for (std::int64_t first = 0; first < frames;) {
+        const auto count = std::min<std::int64_t>(partition, frames - first);
+        const auto l = std::span(left).first(count);
+        const auto rr = std::span(right).first(count);
+        auto pcm = std::span(contribution).first(2 * count);
+        const auto status = render.read(l, rr, stop);
+        if (status != M5RenderSession::Status::Complete)
+            return status == M5RenderSession::Status::Cancelled ? Status::Cancelled
+                                                                : Status::Failed;
+        std::fill(pcm.begin(), pcm.end(), 0.0f);
+        const auto sample = g.startSample + first;
+        const auto mixed = mixReturn(g, sample, l, rr, level, pcm);
+        if (mixed != Status::Ready || !r.accumulate(r.context, sample, pcm))
+            return Status::Failed;
+        first += count;
+    }
+    return stop.requested() ? Status::Cancelled : Status::Ready;
+}
+
 } // namespace
 
 KeysWetRenderResult KeysTailRenderer::render(const KeysWetRenderRequest &r,
@@ -238,8 +393,9 @@ KeysWetRenderResult KeysTailRenderer::render(const KeysWetRenderRequest &r,
     const auto preflight = visitGenerations(r, stop, [&](const Generation &g) {
         const auto count = static_cast<std::size_t>(generationEnd(g, id.endSample) - g.startSample);
         const auto &tail = g.config.tail;
-        const bool mayShift = g.config.tailEnabled && !g.config.styleBypass && r.modulation &&
-                              tail.followAmount01 != 0 && tail.maxShiftCents != 0;
+        const bool mayShift = g.config.tailEnabled && !g.config.styleBypass &&
+                              (r.modulation || r.modulationProvider) && tail.followAmount01 != 0 &&
+                              tail.maxShiftCents != 0;
         return mayShift && count > scratchBudget / kPitchFrameBytes ? Status::Failed
                                                                     : Status::Ready;
     });
@@ -257,6 +413,39 @@ KeysWetRenderResult KeysTailRenderer::render(const KeysWetRenderRequest &r,
                                    new RenderedWetTimeline(id, std::move(output)))};
     } catch (const std::bad_alloc &) {
         return {Status::Failed, {}};
+    }
+}
+
+RenderedWetStatus KeysTailRenderer::renderContinuous(const KeysWetStreamRequest &r,
+                                                     std::size_t partition,
+                                                     PitchRenderCancellation stop) {
+    if (stop.requested())
+        return Status::Cancelled;
+    const auto identityStatus = validateIdentity(r);
+    if (identityStatus != Status::Ready)
+        return identityStatus;
+    if (!r.readSend || (r.identity.duckKeyRevision && !r.readDuckKey))
+        return Status::Missing;
+    if (!r.identity.duckKeyRevision && r.readDuckKey)
+        return Status::Stale;
+    if (!r.accumulate || partition == 0 || partition > kBlockFrames)
+        return Status::Failed;
+    constexpr auto scheduling = KeysWetRouting::Scheduling::Sequential;
+    const auto status =
+        visitGenerations(r, stop, [](const Generation &) { return Status::Ready; }, scheduling);
+    if (status != Status::Ready)
+        return status;
+    try {
+        ControlHistory history;
+        const auto rendered = visitGenerations(
+            r, stop,
+            [&](const Generation &g) {
+                return renderStreamGeneration(r, g, partition, history, stop);
+            },
+            scheduling);
+        return rendered == Status::Ready && stop.requested() ? Status::Cancelled : rendered;
+    } catch (const std::bad_alloc &) {
+        return Status::Failed;
     }
 }
 

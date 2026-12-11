@@ -38,7 +38,11 @@ class KeysWetRouting {
     // Offline scheduler. Start with the first snapshot, then supply only changes.
     // A missing bass (-1) retains the last valid bass. A rejection leaves state and
     // retired unchanged. Call finish at the exclusive render end.
-    explicit KeysWetRouting(int sampleRate) noexcept : sampleRate_(sampleRate) {}
+    // Sequential rendering visits each retired generation separately, so no
+    // live-generation capacity is consumed by overlapping release intervals.
+    enum class Scheduling { Concurrent, Sequential };
+    explicit KeysWetRouting(int sampleRate, Scheduling scheduling = Scheduling::Concurrent) noexcept
+        : sampleRate_(sampleRate), scheduling_(scheduling) {}
     bool update(std::int64_t sample, const KeysWetConfig *config, int bassMidiNote,
                 std::optional<Generation> &retired) noexcept;
     std::optional<Generation> finish(std::int64_t endSample) const noexcept;
@@ -58,6 +62,7 @@ class KeysWetRouting {
 
   private:
     int sampleRate_;
+    Scheduling scheduling_;
     int bassMidiNote_ = -1;
     std::int64_t lastUpdate_ = -1;
     KeysWetConfig config_{};

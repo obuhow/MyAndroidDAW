@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dsp/m5/M5ControlProvider.h"
+#include "dsp/m5/M5RenderSession.h"
 #include "dsp/m5/ModulationTimeline.h"
 #include "dsp/m5/PitchShiftKernel.h"
 
@@ -41,12 +43,43 @@ class VoiceMasterMicroTuner {
                              std::uint64_t expectedRevision, std::int64_t projectStart = 0,
                              PitchRenderCancellation cancellation = {});
 
+    // Non-RT. Reads and writes bounded PCM partitions, using the same control
+    // and zero-command bypass as render(). Discard sink data unless Complete.
+    PitchRenderStatus renderContinuous(RenderStereoSource source, RenderStereoSink sink,
+                                       std::int64_t frames, const ModulationTimeline &timeline,
+                                       std::uint64_t expectedRevision,
+                                       std::int64_t projectStart = 0,
+                                       std::size_t partition = M5RenderSession::kMaxPartition,
+                                       PitchRenderCancellation cancellation = {});
+
+    PitchRenderStatus render(const PitchRenderBuffers &pcm,
+                             const ModulationControlProvider &provider,
+                             std::uint64_t expectedRevision, std::int64_t projectStart = 0,
+                             PitchRenderCancellation cancellation = {});
+    PitchRenderStatus renderContinuous(RenderStereoSource source, RenderStereoSink sink,
+                                       std::int64_t frames,
+                                       const ModulationControlProvider &provider,
+                                       std::uint64_t expectedRevision,
+                                       std::int64_t projectStart = 0,
+                                       std::size_t partition = M5RenderSession::kMaxPartition,
+                                       PitchRenderCancellation cancellation = {});
+
     // Aligned renderer output, not a causal streaming delay or PDC value.
     std::int32_t latencySamples() const noexcept;
     float currentShiftCents() const noexcept;
     float estimatedCenterCents() const noexcept;
 
   private:
+    template <typename Render>
+    PitchRenderStatus renderWithControl(std::int64_t frames, const ModulationTimeline &timeline,
+                                        std::uint64_t expectedRevision, std::int64_t projectStart,
+                                        PitchRenderCancellation cancellation, Render render);
+    template <typename Render>
+    PitchRenderStatus renderWithProvider(std::int64_t frames,
+                                         const ModulationControlProvider &provider,
+                                         std::uint64_t expectedRevision, std::int64_t projectStart,
+                                         PitchRenderCancellation cancellation, Render render);
+
     MicroTunerConfig cfg_{};
     float currentShiftCents_ = 0.0f;
     float estimatedCenterCents_ = 0.0f;

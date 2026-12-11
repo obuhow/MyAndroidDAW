@@ -10,6 +10,7 @@
 #include <numbers>
 #include <numeric>
 #include <utility>
+#include <vector>
 
 namespace dsp::m5 {
 namespace {
@@ -411,6 +412,139 @@ class BassAnalysis {
 };
 
 } // namespace
+
+struct HarmonicContextAnalyzer::IncrementalSession::Impl {
+    Config config;
+    std::int64_t sourceLength = 0;
+    std::int64_t nextInput = 0;
+    std::int64_t windowStart = 0;
+    std::size_t count = 0;
+    std::vector<float> keys;
+    std::vector<float> bass;
+    std::array<float, kHop> bassBlock{};
+    std::size_t bassBlockCount = 0;
+    bool bassPresent = false;
+    HarmonicContextFrame bassScratch{};
+    std::unique_ptr<KeysAnalysis> analyzer;
+    std::optional<BassAnalysis> bassAnalyzer;
+    bool prepared = false;
+    bool failed = false;
+
+    explicit Impl(const Config &cfg) : config(cfg) {
+        keys.resize(kWindow);
+        bass.resize(kWindow);
+    }
+};
+
+HarmonicContextAnalyzer::IncrementalSession::IncrementalSession(const Config &config)
+    : impl_(std::make_unique<Impl>(config)) {}
+
+HarmonicContextAnalyzer::IncrementalSession::~IncrementalSession() = default;
+HarmonicContextAnalyzer::IncrementalSession::IncrementalSession(IncrementalSession &&) noexcept =
+    default;
+HarmonicContextAnalyzer::IncrementalSession &
+HarmonicContextAnalyzer::IncrementalSession::operator=(IncrementalSession &&) noexcept = default;
+
+bool HarmonicContextAnalyzer::IncrementalSession::prepare(std::int64_t sourceLength) {
+    if (!impl_ || impl_->config.revision == 0 || impl_->config.sourceStart < 0 ||
+        sourceLength < 0 || impl_->config.sampleRate != kRate)
+        return false;
+    impl_->sourceLength = sourceLength;
+    impl_->nextInput = impl_->config.sourceStart;
+    impl_->windowStart = impl_->config.sourceStart;
+    impl_->count = 0;
+    impl_->bassBlockCount = 0;
+    impl_->bassPresent = false;
+    impl_->analyzer = std::make_unique<KeysAnalysis>();
+    if (impl_->config.scale != Scale::Unknown &&
+        (impl_->config.keyRoot < 0 || impl_->config.keyRoot > 11))
+        return false;
+    impl_->bassAnalyzer.reset();
+    impl_->prepared = true;
+    impl_->failed = false;
+    return true;
+}
+
+bool HarmonicContextAnalyzer::IncrementalSession::consume(std::int64_t absoluteStart,
+                                                          std::span<const float> keys,
+                                                          std::span<const float> bass,
+                                                          void *context, FrameSink sink) {
+    if (!impl_ || !impl_->prepared || impl_->failed || sink == nullptr ||
+        absoluteStart != impl_->nextInput || (keys.size() != bass.size() && !bass.empty()))
+        return false;
+    if (absoluteStart - impl_->config.sourceStart + static_cast<std::int64_t>(keys.size()) >
+        impl_->sourceLength)
+        return false;
+    if (!bass.empty() && !impl_->bassAnalyzer)
+        impl_->bassAnalyzer.emplace();
+    if (impl_->nextInput != impl_->config.sourceStart && impl_->bassPresent != !bass.empty())
+        return false;
+    if (!bass.empty())
+        impl_->bassPresent = true;
+    const auto window = static_cast<std::size_t>(kWindow);
+    const auto hop = static_cast<std::size_t>(kHop);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (impl_->count == window) {
+            std::move(impl_->keys.begin() + hop, impl_->keys.end(), impl_->keys.begin());
+            if (!bass.empty())
+                std::move(impl_->bass.begin() + hop, impl_->bass.end(), impl_->bass.begin());
+            impl_->count -= hop;
+            impl_->windowStart += kHop;
+        }
+        impl_->keys[impl_->count] = sanitized(keys[i]);
+        if (!bass.empty())
+            impl_->bass[impl_->count] = sanitized(bass[i]);
+        if (impl_->bassAnalyzer) {
+            impl_->bassBlock[impl_->bassBlockCount++] = impl_->bass[impl_->count];
+            if (impl_->bassBlockCount == static_cast<std::size_t>(kHop)) {
+                impl_->bassAnalyzer->process(impl_->bassBlock, impl_->bassScratch);
+                impl_->bassBlockCount = 0;
+            }
+        }
+        ++impl_->count;
+        if (impl_->count != window)
+            continue;
+        if (impl_->windowStart + static_cast<std::int64_t>(kWindow) >=
+            impl_->config.sourceStart + impl_->sourceLength)
+            continue;
+        HarmonicContextFrame frame{};
+        frame.revision = impl_->config.revision;
+        frame.frameIndex = impl_->windowStart + kWindow;
+        const auto end = impl_->config.sourceStart +
+                         std::min<std::int64_t>(impl_->sourceLength,
+                                                (impl_->windowStart - impl_->config.sourceStart) +
+                                                    static_cast<std::int64_t>(kWindow + hop));
+        impl_->analyzer->process(impl_->keys, frame, end);
+        // BassAnalysis has already consumed the complete hop ending at this
+        // frame. Its state is intentionally not reset at input boundaries.
+        if (impl_->bassAnalyzer &&
+            (impl_->bassScratch.validFlags & HarmonicContextFrame::ValidBass) != 0) {
+            frame.bassMidiNote = impl_->bassScratch.bassMidiNote;
+            frame.validFlags |= HarmonicContextFrame::ValidBass;
+        }
+        if (impl_->config.scale != Scale::Unknown) {
+            frame.keyRoot = static_cast<std::uint8_t>(impl_->config.keyRoot);
+            frame.scale = impl_->config.scale;
+            frame.validFlags |= HarmonicContextFrame::ValidKey;
+        }
+        if (!sink(context, frame))
+            return impl_->failed = true;
+    }
+    impl_->nextInput = absoluteStart + static_cast<std::int64_t>(keys.size());
+    return true;
+}
+
+bool HarmonicContextAnalyzer::IncrementalSession::finish(void *, FrameSink) {
+    return impl_ != nullptr && impl_->prepared && !impl_->failed;
+}
+
+void HarmonicContextAnalyzer::IncrementalSession::reset() noexcept {
+    if (impl_) {
+        impl_->prepared = false;
+        impl_->failed = false;
+        impl_->count = 0;
+    }
+}
 
 std::optional<HarmonicContextTimeline>
 HarmonicContextAnalyzer::analyze(const Config &config, std::span<const float> keys,

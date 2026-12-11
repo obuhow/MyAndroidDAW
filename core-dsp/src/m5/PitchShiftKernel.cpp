@@ -1,6 +1,7 @@
 #include "dsp/m5/PitchShiftKernel.h"
 
 #include "dsp/m5/BandlimitedResampler.h"
+#include "dsp/m5/M5RenderSession.h"
 #include "dsp/m5/PhaseVocoder.h"
 
 #include <algorithm>
@@ -27,7 +28,7 @@ double ratio(double cents) noexcept {
 class TimeMap {
   public:
     TimeMap(PitchShiftKernel::Trajectory trajectory, std::int64_t length)
-        : trajectory_(trajectory), length_(length), positions_(kRingSize),
+        : trajectory_(trajectory), length_(length),
           firstRatio_(ratio(trajectory.centsAt(trajectory.context, 0))), lastRatio_(firstRatio_) {}
 
     // Entries are retained until all covering WOLA frames and their sinc
@@ -52,7 +53,7 @@ class TimeMap {
   private:
     PitchShiftKernel::Trajectory trajectory_;
     std::int64_t length_;
-    std::vector<double> positions_;
+    std::array<double, kRingSize> positions_{};
     double firstRatio_, lastRatio_;
     double deviation_ = 0.0, carry_ = 0.0;
     std::int64_t generated_ = 0;
@@ -162,6 +163,125 @@ PitchRenderStatus PitchShiftKernel::render(const PitchRenderBuffers &pcm, Trajec
         }
     }
     return PitchRenderStatus::Complete;
+}
+
+struct M5RenderSession::SpectralState {
+    explicit SpectralState(PitchShiftKernel::Trajectory trajectory, std::int64_t frames)
+        : map(trajectory, frames), end(std::llround(map.at(-kHalf)) - kHalf) {}
+
+    OverlapCell &cell(std::int64_t position) noexcept { return overlap[indexOf(position)]; }
+
+    bool synthesize(RenderStereoSource source, std::int64_t length, std::int64_t start) {
+        // This window starts entirely before source sample zero. Every subsequent
+        // frame brings in just one hop. Keep padding and transient coordinates
+        // identical to the whole-render loadFrame call.
+        constexpr auto retained = PhaseVocoder::kSize - PhaseVocoder::kHop;
+        if (center == -kHalf) {
+            left.fill(0.0f);
+            right.fill(0.0f);
+        } else {
+            std::memmove(left.data(), left.data() + PhaseVocoder::kHop, retained * sizeof(float));
+            std::memmove(right.data(), right.data() + PhaseVocoder::kHop, retained * sizeof(float));
+            const auto first = center + kHalf - PhaseVocoder::kHop;
+            const auto count = std::clamp<std::int64_t>(length - first, 0, PhaseVocoder::kHop);
+            auto nextLeft = std::span(left).subspan(retained);
+            auto nextRight = std::span(right).subspan(retained);
+            if (count &&
+                !source.read(source.context, first, nextLeft.first(count), nextRight.first(count)))
+                return false;
+            std::fill(nextLeft.begin() + count, nextLeft.end(), 0.0f);
+            std::fill(nextRight.begin() + count, nextRight.end(), 0.0f);
+        }
+        const auto transient = vocoder.loadFrameWindow(left, right);
+        std::optional<double> displacement;
+        if (transient) {
+            const auto absoluteTransient = center - kHalf + *transient;
+            displacement = map.at(absoluteTransient) - static_cast<double>(start + *transient);
+        }
+        const int hop = center == -kHalf ? PhaseVocoder::kHop
+                                         : static_cast<int>(start + PhaseVocoder::kSize - end);
+        vocoder.synthesize(hop, displacement);
+        for (; end < start + PhaseVocoder::kSize; ++end)
+            cell(end) = {};
+        for (int i = 0; i < PhaseVocoder::kSize; ++i) {
+            auto &value = cell(start + i);
+            const auto sample = vocoder.sample(i);
+            value.sample[0] += sample[0];
+            value.sample[1] += sample[1];
+            value.weight += vocoder.weight(i);
+        }
+        center += PhaseVocoder::kHop;
+        return true;
+    }
+
+    TimeMap map;
+    PhaseVocoder vocoder;
+    BandlimitedResampler resampler;
+    std::array<OverlapCell, kRingSize> overlap{};
+    std::array<float, PhaseVocoder::kSize> left{}, right{};
+    std::int64_t end;
+    std::int64_t center = -kHalf;
+    std::int64_t finalized = -BandlimitedResampler::kLeft;
+};
+
+M5RenderSession::M5RenderSession(std::int64_t frames, RenderStereoSource source,
+                                 PitchShiftKernel::Trajectory trajectory)
+    : source_(source), length_(frames) {
+    if (frames < 0 || frames > PitchShiftKernel::kMaxFrames || (frames && !source.read)) {
+        failure_ = Status::InvalidRange;
+    } else if (frames && trajectory.centsAt) {
+        spectral_ = std::make_unique<SpectralState>(trajectory, frames);
+    }
+}
+
+M5RenderSession::~M5RenderSession() = default;
+
+M5RenderSession::Status M5RenderSession::read(std::span<float> left, std::span<float> right,
+                                              PitchRenderCancellation cancellation) {
+    if (failure_ != Status::Complete)
+        return failure_;
+    if (left.size() != right.size() || left.size() > kMaxPartition || overlaps(left, right) ||
+        static_cast<std::int64_t>(left.size()) > length_ - output_)
+        return Status::InvalidRange;
+    if (cancellation.requested())
+        return failure_ = Status::Cancelled;
+    if (left.empty())
+        return Status::Complete;
+    if (!spectral_) {
+        if (!source_.read(source_.context, output_, left, right))
+            return failure_ = Status::SourceFailed;
+        output_ += static_cast<std::int64_t>(left.size());
+        return Status::Complete;
+    }
+
+    auto &s = *spectral_;
+    std::size_t written = 0;
+    while (written < left.size()) {
+        if (cancellation.requested())
+            return failure_ = Status::Cancelled;
+        const auto start = std::llround(s.map.at(s.center)) - kHalf;
+        for (; s.finalized < start; ++s.finalized) {
+            auto &value = s.cell(s.finalized);
+            value.sample[0] /= value.weight;
+            value.sample[1] /= value.weight;
+        }
+        while (written < left.size()) {
+            const auto position = s.map.at(output_);
+            const auto rightmost =
+                static_cast<std::int64_t>(position) + BandlimitedResampler::kRight;
+            if (rightmost >= s.finalized)
+                break;
+            const auto sample =
+                s.resampler.read(position, [&](auto i) { return s.cell(i).sample; });
+            left[written] = static_cast<float>(sample[0]);
+            right[written] = static_cast<float>(sample[1]);
+            ++written;
+            ++output_;
+        }
+        if (written < left.size() && !s.synthesize(source_, length_, start))
+            return failure_ = Status::SourceFailed;
+    }
+    return Status::Complete;
 }
 
 } // namespace dsp::m5

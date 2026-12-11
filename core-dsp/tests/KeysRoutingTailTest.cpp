@@ -458,4 +458,194 @@ TEST(RenderedWetTimelineTest, IdentityRangeAndConcurrentReaders) {
     read();
 }
 
+struct StreamStore {
+    std::int64_t start = 0;
+    std::span<const float> send, duck;
+    std::vector<float> pcm;
+    std::int64_t failAccumulateAt = -1;
+
+    static void copy(std::span<const float> src, std::int64_t offset, std::span<float> out) {
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const auto at = static_cast<std::size_t>(2 * offset) + i;
+            out[i] = at < src.size() ? src[at] : 0.0f;
+        }
+    }
+    static bool readSend(void *context, std::int64_t sample, std::span<float> out) {
+        auto &s = *static_cast<StreamStore *>(context);
+        copy(s.send, sample - s.start, out);
+        return sample >= s.start;
+    }
+    static bool readDuck(void *context, std::int64_t sample, std::span<float> out) {
+        auto &s = *static_cast<StreamStore *>(context);
+        copy(s.duck, sample - s.start, out);
+        return sample >= s.start;
+    }
+    static bool accumulate(void *context, std::int64_t sample, std::span<const float> in) {
+        auto &s = *static_cast<StreamStore *>(context);
+        const auto offset = 2 * (sample - s.start);
+        if (sample == s.failAccumulateAt || offset < 0 ||
+            static_cast<std::size_t>(offset) + in.size() > s.pcm.size())
+            return false;
+        for (std::size_t i = 0; i < in.size(); ++i) {
+            auto &value = s.pcm[static_cast<std::size_t>(offset) + i];
+            value += in[i];
+            if (!std::isfinite(value))
+                return false;
+        }
+        return true;
+    }
+};
+
+KeysWetStreamRequest streamRequest(const KeysWetRenderRequest &r, StreamStore &store) {
+    store.start = r.identity.startSample;
+    store.send = r.keysSend;
+    store.duck = r.duckKey;
+    store.pcm.assign(2 * (r.identity.endSample - r.identity.startSample), 0.0f);
+    return {r.identity,
+            r.modulation,
+            r.harmonic,
+            r.initial,
+            r.changes,
+            &store,
+            StreamStore::readSend,
+            r.identity.duckKeyRevision ? StreamStore::readDuck : nullptr,
+            StreamStore::accumulate};
+}
+
+TEST(KeysTailContinuousTest, MatchesLegacyRenderAcrossPartitions) {
+    constexpr int start = 2400;
+    constexpr int frames = 30000;
+    const auto timeline = pitchTimeline(start + frames, 21000, 30);
+    ASSERT_TRUE(timeline.valid());
+    std::vector<float> send(2 * 12000), duck(2 * frames);
+    for (std::size_t i = 0; i < send.size() / 2; ++i) {
+        send[2 * i] = 0.3f * static_cast<float>(std::sin(2 * std::numbers::pi * 700 * i / 48000));
+        send[2 * i + 1] = -0.5f * send[2 * i];
+    }
+    send[2 * 5000] = 1.0f;
+    for (std::size_t i = 0; i < duck.size(); ++i)
+        duck[i] = i > 16000 && i < 30000 ? 0.6f : 0.0f;
+
+    for (const bool smart : {false, true}) {
+        SCOPED_TRACE(smart);
+        auto r = request(send, start + frames);
+        r.identity.startSample = start;
+        r.identity.modulationRevision = 7;
+        r.modulation = &timeline;
+        r.initial.tailEnabled = true;
+        if (smart) {
+            r.initial.reverb.enabled = true;
+            r.initial.reverb.reverb.enabled = true;
+            r.initial.reverb.duckingEnabled = true;
+            r.identity.duckKeyRevision = 3;
+            r.duckKey = duck;
+        }
+        auto second = r.initial;
+        second.tail.returnLevelDb = -3;
+        auto third = second;
+        third.tailEnabled = false;
+        // The last two generations share a tail config, reusing the replay cursor.
+        const std::array changes{
+            KeysWetChange{start + 4000, second}, KeysWetChange{start + 6500, third},
+            KeysWetChange{start + 9000, r.initial}, KeysWetChange{start + 15000, r.initial}};
+        r.changes = changes;
+        const auto expected = readAll(KeysTailRenderer::render(r));
+        ASSERT_EQ(expected.size(), 2 * static_cast<std::size_t>(frames));
+        for (const std::size_t partition : {4096u, 1u, 777u}) {
+            SCOPED_TRACE(partition);
+            StreamStore store;
+            const auto stream = streamRequest(r, store);
+            ASSERT_EQ(KeysTailRenderer::renderContinuous(stream, partition), Status::Ready);
+            double maxError = 0;
+            for (std::size_t i = 0; i < expected.size(); ++i)
+                maxError = std::max(maxError, std::abs(double{expected[i]} - store.pcm[i]));
+            EXPECT_LE(maxError, 2e-6);
+            EXPECT_EQ(store.pcm, expected); // Same summation order: bit-identical.
+        }
+    }
+}
+
+TEST(KeysTailContinuousTest, MoreThanFourAudibleGenerationsMatchIndependentSum) {
+    constexpr int frames = 16000;
+    constexpr std::int64_t release = 5760;
+    std::vector<float> send(2 * frames);
+    for (int i = 0; i < frames; i += 450)
+        send[2 * i] = send[2 * i + 1] = 0.5f;
+    auto r = request(send, frames);
+    const std::array<std::int64_t, 6> boundaries{600, 1200, 1800, 2400, 3000, 3600};
+    std::vector<KeysWetChange> changes;
+    for (const auto boundary : boundaries)
+        changes.push_back({boundary, r.initial});
+    r.changes = changes;
+    EXPECT_EQ(KeysTailRenderer::render(r).status, Status::Failed); // Legacy capacity.
+
+    StreamStore store;
+    ASSERT_EQ(KeysTailRenderer::renderContinuous(streamRequest(r, store)), Status::Ready);
+
+    // Oracle: each generation alone, from a fresh reverb, gated by its retirement gain.
+    std::vector<float> expected(2 * frames);
+    std::int64_t begin = 0;
+    for (std::size_t g = 0; g <= boundaries.size(); ++g) {
+        const bool last = g == boundaries.size();
+        const auto retire = last ? std::int64_t{frames} : boundaries[g];
+        const KeysWetRouting::Generation generation{r.initial, begin, retire, last ? 0 : release};
+        std::vector<float> isolated(2 * frames);
+        std::copy(send.begin() + 2 * begin, send.begin() + 2 * retire,
+                  isolated.begin() + 2 * begin);
+        const auto alone = readAll(KeysTailRenderer::render(request(isolated, frames)));
+        ASSERT_EQ(alone.size(), expected.size());
+        const auto end = std::min<std::int64_t>(frames, retire + generation.releaseFrames);
+        for (auto n = begin; n < end; ++n) {
+            const auto gain = KeysWetRouting::retirementGain(generation, n);
+            for (int c = 0; c < 2; ++c)
+                expected[2 * n + c] += static_cast<float>(alone[2 * n + c] * gain);
+        }
+        begin = retire;
+    }
+    double maxError = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        maxError = std::max(maxError, std::abs(double{expected[i]} - store.pcm[i]));
+    EXPECT_LE(maxError, 2e-6);
+    // Six retiring tails and the active generation are audible at the last boundary.
+    int retiring = 0;
+    for (const auto boundary : boundaries)
+        retiring += KeysWetRouting::retirementGain({r.initial, 0, boundary, release}, 3601) > 0;
+    EXPECT_EQ(retiring, 6);
+    EXPECT_GT(KeysWetRouting::retirementGain({r.initial, boundaries.back(), frames, 0}, 3601), 0);
+}
+
+TEST(KeysTailContinuousTest, RejectsInvalidRequestsAndNeverReportsPartialReady) {
+    const std::array impulse{1.0f, 1.0f};
+    auto r = request(impulse, 12000);
+    StreamStore store;
+    auto stream = streamRequest(r, store);
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(stream, 0), Status::Failed);
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(stream, 4097), Status::Failed);
+    auto noSend = stream;
+    noSend.readSend = nullptr;
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(noSend), Status::Missing);
+    auto unexpectedDuck = stream;
+    unexpectedDuck.readDuckKey = StreamStore::readDuck;
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(unexpectedDuck), Status::Stale);
+    auto noSink = stream;
+    noSink.accumulate = nullptr;
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(noSink), Status::Failed);
+    auto stale = stream;
+    const auto t = pitchTimeline(12000, 12000);
+    stale.identity.modulationRevision = 8;
+    stale.modulation = &t;
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(stale), Status::Stale);
+    EXPECT_TRUE(std::all_of(store.pcm.begin(), store.pcm.end(), [](float x) { return x == 0; }));
+
+    std::atomic_bool stop{true};
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(stream, 4096, {&stop}), Status::Cancelled);
+    store.failAccumulateAt = 4096;
+    stop.store(false);
+    EXPECT_EQ(KeysTailRenderer::renderContinuous(stream, 4096, {&stop}), Status::Failed);
+    store.failAccumulateAt = -1;
+    std::fill(store.pcm.begin(), store.pcm.end(), 0.0f);
+    ASSERT_EQ(KeysTailRenderer::renderContinuous(stream), Status::Ready);
+    EXPECT_EQ(store.pcm, readAll(KeysTailRenderer::render(r)));
+}
+
 } // namespace

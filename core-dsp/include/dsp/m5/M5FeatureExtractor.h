@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -17,6 +19,7 @@ struct AnalysisResult {
 
 class M5FeatureExtractor {
   public:
+    using FrameSink = bool (*)(void *, const ModulationFrame &) noexcept;
     struct Config {
         std::int32_t sampleRate = 48000;
         std::int32_t windowSize = 2048;
@@ -29,6 +32,29 @@ class M5FeatureExtractor {
 
     M5FeatureExtractor();
     explicit M5FeatureExtractor(const Config &cfg);
+
+    class IncrementalSession {
+      public:
+        IncrementalSession() = delete;
+        explicit IncrementalSession(const M5FeatureExtractor &owner);
+        ~IncrementalSession();
+        IncrementalSession(IncrementalSession &&) noexcept;
+        IncrementalSession &operator=(IncrementalSession &&) noexcept;
+        IncrementalSession(const IncrementalSession &) = delete;
+        IncrementalSession &operator=(const IncrementalSession &) = delete;
+
+        bool prepare(std::uint64_t revision, std::int64_t sourceStart, std::int64_t sourceLength);
+        bool consume(std::int64_t absoluteStart, std::span<const float> lead,
+                     std::span<const float> aggregate, void *context, FrameSink sink);
+        bool finish(void *context, FrameSink sink);
+        void reset() noexcept;
+        std::uint64_t revision() const noexcept;
+        std::int64_t sourceRange() const noexcept;
+
+      private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
 
     bool valid() const noexcept { return valid_; }
     const std::string &error() const noexcept { return error_; }

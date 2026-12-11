@@ -54,6 +54,7 @@ bool KeysTailControl::prepare(const KeysTailReturnConfig &cfg, int rate,
     invalidSince_ = 0;
     tuner_.reset();
     reader_ = {};
+    provider_ = nullptr;
     analysisEnd_ = 0;
     nextEvent_ = kMaxProjectSample + 1;
     if (timeline && timeline->valid() && !timeline->empty() && revision != 0 &&
@@ -61,6 +62,36 @@ bool KeysTailControl::prepare(const KeysTailReturnConfig &cfg, int rate,
         reader_ = TimelineReader(*timeline, revision);
         analysisEnd_ = projectSample(timeline->sourceLength(), rate);
         nextEvent_ = projectSample(timeline->windowSize(), rate);
+    }
+    return true;
+}
+
+bool KeysTailControl::prepare(const KeysTailReturnConfig &cfg, int rate,
+                              const ModulationControlProvider *provider,
+                              std::uint64_t revision) noexcept {
+    if (!validateConfig(cfg, rate))
+        return false;
+    config_ = cfg;
+    sampleRate_ = rate;
+    holdSamples_ = std::llround(static_cast<double>(cfg.holdMs) * rate / 1000.0);
+    releaseFactor_ =
+        std::exp(std::log(0.05) / (static_cast<double>(cfg.releaseMs) * rate / 1000.0));
+    sample_ = 0;
+    cents_ = 0;
+    valid_ = false;
+    invalidSince_ = 0;
+    tuner_.reset();
+    reader_ = {};
+    provider_ = nullptr;
+    analysisEnd_ = 0;
+    nextEvent_ = kMaxProjectSample + 1;
+    if (provider != nullptr && provider->identity() == revision && revision != 0 &&
+        provider->frameCount() != 0 && cfg.followAmount01 != 0 && cfg.maxShiftCents != 0) {
+        provider_ = provider;
+        analysisEnd_ = projectSample(provider->sourceRange(), rate);
+        nextEvent_ = projectSample(provider->windowSize(), rate);
+        if (analysisEnd_ < 0 || nextEvent_ < 0)
+            provider_ = nullptr;
     }
     return true;
 }
@@ -88,9 +119,16 @@ double KeysTailControl::tick() noexcept {
         return 0;
     const auto analysis = analysisSample(sample_, sampleRate_);
     if (sample_ == nextEvent_) {
-        const auto frame = reader_.read(analysis);
+        ModulationFrame frame = ModulationFrame::neutral();
+        if (provider_ != nullptr) {
+            if (provider_->lookupAtSample(analysis, frame) != M5ControlStatus::Valid)
+                frame = ModulationFrame::neutral();
+        } else {
+            frame = reader_.read(analysis);
+        }
         // Use frame timestamps rather than the rounded render clock for T2's filter state.
-        const auto boundary = reader_.nextBoundary(analysis);
+        const auto boundary =
+            provider_ != nullptr ? analysis + provider_->hopSize() : reader_.nextBoundary(analysis);
         const auto effective = frame.revision != 0 ? frame.frameIndex : analysis;
         tuner_.update(frame, effective);
         if (valid_ && !tuner_.validPitch())

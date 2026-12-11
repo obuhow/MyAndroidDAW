@@ -4,6 +4,7 @@
 #include "dsp/m5/MicroTunerControl.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -71,6 +72,77 @@ bool identical(const std::vector<float> &a, const std::vector<float> &b) {
 bool finite(const std::vector<float> &values) {
     return std::all_of(values.begin(), values.end(),
                        [](float value) { return std::isfinite(value); });
+}
+
+struct SessionInput {
+    std::span<const float> left, right;
+};
+
+bool readSessionInput(void *context, std::int64_t first, std::span<float> left,
+                      std::span<float> right) {
+    auto &input = *static_cast<SessionInput *>(context);
+    if (first < 0 || static_cast<std::uint64_t>(first) + left.size() > input.left.size() ||
+        input.right.size() != input.left.size() || left.size() != right.size())
+        return false;
+    const auto offset = static_cast<std::size_t>(first);
+    std::copy_n(input.left.begin() + offset, left.size(), left.begin());
+    std::copy_n(input.right.begin() + offset, right.size(), right.begin());
+    return true;
+}
+
+struct FixedTrajectory {
+    double cents;
+    static double read(void *context, std::int64_t) noexcept {
+        return static_cast<FixedTrajectory *>(context)->cents;
+    }
+};
+
+// Alternating polarity, a step, and a slow sweep exercise changing commands.
+double varyingCents(void *, std::int64_t sample) noexcept {
+    if (sample < 9000)
+        return 31.0;
+    if (sample < 21000)
+        return -44.0;
+    return 35.0 * std::sin(measure::kTurn * 1.7 * static_cast<double>(sample) / kFs);
+}
+
+struct SessionSink {
+    Stereo &output;
+    std::int64_t next = 0;
+    std::int64_t failAt = -1;
+    static bool write(void *context, std::int64_t first, std::span<const float> left,
+                      std::span<const float> right) {
+        auto &sink = *static_cast<SessionSink *>(context);
+        if (first != sink.next || first == sink.failAt || left.size() != right.size() ||
+            static_cast<std::uint64_t>(first) + left.size() > sink.output.left.size())
+            return false;
+        std::copy(left.begin(), left.end(), sink.output.left.begin() + first);
+        std::copy(right.begin(), right.end(), sink.output.right.begin() + first);
+        sink.next += static_cast<std::int64_t>(left.size());
+        return true;
+    }
+};
+
+ModulationTimeline lossTimeline(std::int64_t length, double cents, std::int64_t acquire,
+                                std::int64_t loss) {
+    ModulationTimeline::Config cfg;
+    cfg.revision = 7;
+    cfg.sourceLength = length;
+    std::vector<ModulationFrame> frames;
+    for (std::int64_t index = cfg.windowSize; index <= length; index += cfg.hopSize) {
+        auto frame = ModulationFrame::neutral();
+        frame.revision = cfg.revision;
+        frame.frameIndex = index;
+        if (index >= acquire && index < loss) {
+            frame.freqHz = static_cast<float>(440 * std::exp2(cents / 1200.0));
+            frame.midiNote = 69;
+            frame.voiced = true;
+            frame.pitchConfidence = 0.95f;
+            frame.validFlags = ModulationFrame::ValidPitch;
+        }
+        frames.push_back(frame);
+    }
+    return ModulationTimeline::fromFrames(cfg, std::move(frames));
 }
 } // namespace
 
@@ -266,6 +338,213 @@ TEST(VoiceMasterMicroTunerTest, LongContinuousProcessing) {
     EXPECT_EQ(samplesRead, 10 * kFs);
     EXPECT_TRUE(finite(out.left));
     EXPECT_TRUE(finite(out.right));
+}
+
+TEST(M5RenderSessionTest, PartitionBoundariesMatchWholeRenderBitExactly) {
+    constexpr std::size_t frames = 49153;
+    Stereo input(frames), expected(frames);
+    generate(input, 220, 0.7, 0.2, 440);
+    input.left[12003] += 0.8f;
+    input.right[32017] -= 0.6f;
+    FixedTrajectory cents{25.0};
+    const PitchShiftKernel::Trajectory trajectory{&cents, FixedTrajectory::read};
+    ASSERT_EQ(PitchShiftKernel::render(input.buffers(expected), trajectory),
+              PitchRenderStatus::Complete);
+
+    SessionInput source{input.left, input.right};
+    const auto partitions =
+        std::array<std::size_t, 12>{1, 64, 128, 256, 511, 512, 1024, 4096, 997, 17, 3073, 83};
+    for (const auto partition : partitions) {
+        SCOPED_TRACE(partition);
+        Stereo actual(frames);
+        M5RenderSession session(frames, {&source, readSessionInput}, trajectory);
+        std::size_t first = 0;
+        while (first < frames) {
+            const auto count = std::min(partition, frames - first);
+            const auto status = session.read(std::span(actual.left).subspan(first, count),
+                                             std::span(actual.right).subspan(first, count));
+            ASSERT_EQ(status, M5RenderSession::Status::Complete);
+            first += count;
+        }
+        EXPECT_EQ(session.position(), static_cast<std::int64_t>(frames));
+        EXPECT_TRUE(identical(expected.left, actual.left));
+        EXPECT_TRUE(identical(expected.right, actual.right));
+    }
+}
+
+TEST(M5RenderSessionTest, IrregularPartitionsMatchWholeRenderForChangingCommands) {
+    constexpr std::size_t frames = 2 * kFs + 1237;
+    Stereo input(frames);
+    generate(input, 330, -1); // Anti-phase stereo.
+    input.left[100] = 1.0f;   // Impulses inside the initial padding window and later.
+    input.right[100] = -1.0f;
+    input.left[30001] += 0.9f;
+    input.left.back() = -0.5f;
+    const std::array<PitchShiftKernel::Trajectory, 3> trajectories{
+        PitchShiftKernel::Trajectory{nullptr, varyingCents},
+        PitchShiftKernel::Trajectory{nullptr, [](void *, std::int64_t) noexcept { return -50.0; }},
+        PitchShiftKernel::Trajectory{},
+    };
+    const std::array<std::size_t, 9> irregular{4096, 1, 7, 511, 513, 2048, 3, 4095, 64};
+    SessionInput source{input.left, input.right};
+    for (std::size_t t = 0; t < trajectories.size(); ++t) {
+        SCOPED_TRACE(t);
+        Stereo expected(frames), actual(frames);
+        ASSERT_EQ(PitchShiftKernel::render(input.buffers(expected), trajectories[t]),
+                  PitchRenderStatus::Complete);
+        M5RenderSession session(static_cast<std::int64_t>(frames), {&source, readSessionInput},
+                                trajectories[t]);
+        for (std::size_t first = 0, step = 0; first < frames; ++step) {
+            const auto count = std::min(irregular[step % irregular.size()], frames - first);
+            ASSERT_EQ(session.read(std::span(actual.left).subspan(first, count),
+                                   std::span(actual.right).subspan(first, count)),
+                      M5RenderSession::Status::Complete);
+            first += count;
+        }
+        EXPECT_TRUE(identical(expected.left, actual.left));
+        EXPECT_TRUE(identical(expected.right, actual.right));
+        if (!trajectories[t].centsAt) {
+            EXPECT_TRUE(identical(input.left, actual.left));
+            EXPECT_TRUE(identical(input.right, actual.right));
+        }
+    }
+}
+
+TEST(M5RenderSessionTest, RejectsInvalidRequestsAndFailuresAreTerminal) {
+    constexpr std::size_t frames = 9000;
+    Stereo input(frames), output(frames);
+    generate(input, 440);
+    SessionInput source{input.left, input.right};
+    FixedTrajectory cents{20.0};
+    const PitchShiftKernel::Trajectory trajectory{&cents, FixedTrajectory::read};
+    auto left = std::span(output.left);
+    auto right = std::span(output.right);
+
+    M5RenderSession negative(-1, {&source, readSessionInput});
+    EXPECT_EQ(negative.read(left.first(1), right.first(1)), M5RenderSession::Status::InvalidRange);
+    M5RenderSession missing(10, {});
+    EXPECT_EQ(missing.read(left.first(1), right.first(1)), M5RenderSession::Status::InvalidRange);
+
+    M5RenderSession session(frames, {&source, readSessionInput}, trajectory);
+    EXPECT_EQ(session.read(left.first(4097), right.first(4097)),
+              M5RenderSession::Status::InvalidRange);
+    EXPECT_EQ(session.read(left.first(2), right.first(3)), M5RenderSession::Status::InvalidRange);
+    EXPECT_EQ(session.read(left.first(8), left.subspan(4, 8)),
+              M5RenderSession::Status::InvalidRange);
+    EXPECT_EQ(session.position(), 0); // Rejected requests leave the session usable.
+    ASSERT_EQ(session.read(left.first(4000), right.first(4000)), M5RenderSession::Status::Complete);
+    ASSERT_EQ(session.read(left.subspan(4000, 4000), right.subspan(4000, 4000)),
+              M5RenderSession::Status::Complete);
+    EXPECT_EQ(session.read(left.subspan(8000, 1001), right.subspan(8000, 1001)),
+              M5RenderSession::Status::InvalidRange); // Past the end.
+
+    std::atomic_bool stop{true};
+    M5RenderSession cancelled(frames, {&source, readSessionInput}, trajectory);
+    EXPECT_EQ(cancelled.read(left.first(16), right.first(16), {&stop}),
+              M5RenderSession::Status::Cancelled);
+    stop.store(false);
+    EXPECT_EQ(cancelled.read(left.first(16), right.first(16), {&stop}),
+              M5RenderSession::Status::Cancelled);
+
+    // The source reports a failure once the read passes 5000 frames.
+    SessionInput shortSource{std::span(input.left).first(5000), std::span(input.right).first(5000)};
+    for (const auto shifted : {false, true}) {
+        SCOPED_TRACE(shifted);
+        M5RenderSession failing(frames, {&shortSource, readSessionInput},
+                                shifted ? trajectory : PitchShiftKernel::Trajectory{});
+        auto status = M5RenderSession::Status::Complete;
+        for (std::size_t first = 0; first < frames && status == M5RenderSession::Status::Complete;
+             first += 1000)
+            status = failing.read(left.subspan(first, 1000), right.subspan(first, 1000));
+        EXPECT_EQ(status, M5RenderSession::Status::SourceFailed);
+        EXPECT_EQ(failing.read(left.first(1), right.first(1)),
+                  M5RenderSession::Status::SourceFailed);
+    }
+}
+
+TEST(M5RenderSessionTest, MicroTunerContinuousMatchesRender) {
+    constexpr std::int64_t frames = 3 * kFs;
+    Stereo input(frames);
+    generate(input, 440, 0.37, 0.7);
+    input.left[17000] += 0.7f;
+    const auto step = makeTimeline(frames + 6000, 25, true);
+    const auto acquireLoss = lossTimeline(frames + 6000, -30, 20000, 90000);
+    ASSERT_TRUE(step.valid());
+    ASSERT_TRUE(acquireLoss.valid());
+    MicroTunerConfig neutralConfig;
+    neutralConfig.followAmount01 = 0;
+    struct Case {
+        const ModulationTimeline *timeline;
+        MicroTunerConfig config;
+        std::uint64_t revision;
+        std::int64_t projectStart;
+        std::size_t partition;
+    };
+    const std::array cases{
+        Case{&step, {}, 7, 0, 4096},           Case{&step, {}, 7, 0, 777},
+        Case{&step, {}, 7, 6000, 1},           Case{&acquireLoss, {}, 7, 0, 513},
+        Case{&acquireLoss, {}, 7, 3001, 4096}, Case{&step, neutralConfig, 7, 0, 999},
+        Case{&step, {}, 8, 0, 4096},
+    };
+    SessionInput source{input.left, input.right};
+    for (std::size_t c = 0; c < cases.size(); ++c) {
+        SCOPED_TRACE(c);
+        const auto &k = cases[c];
+        VoiceMasterMicroTuner whole(k.config), continuous(k.config);
+        Stereo expected(frames), actual(frames);
+        ASSERT_EQ(whole.render(input.buffers(expected), *k.timeline, k.revision, k.projectStart),
+                  PitchRenderStatus::Complete);
+        SessionSink sink{actual};
+        ASSERT_EQ(continuous.renderContinuous({&source, readSessionInput},
+                                              {&sink, SessionSink::write}, frames, *k.timeline,
+                                              k.revision, k.projectStart, k.partition),
+                  PitchRenderStatus::Complete);
+        EXPECT_EQ(sink.next, frames);
+        EXPECT_TRUE(identical(expected.left, actual.left));
+        EXPECT_TRUE(identical(expected.right, actual.right));
+        EXPECT_EQ(whole.currentShiftCents(), continuous.currentShiftCents());
+        EXPECT_EQ(whole.estimatedCenterCents(), continuous.estimatedCenterCents());
+        if (c >= 5) { // Exact neutral paths.
+            EXPECT_TRUE(identical(input.left, actual.left));
+            EXPECT_TRUE(identical(input.right, actual.right));
+        }
+    }
+}
+
+TEST(M5RenderSessionTest, MicroTunerContinuousRejectsAndPropagatesFailures) {
+    constexpr std::int64_t frames = 20000;
+    Stereo input(frames), output(frames);
+    generate(input, 440);
+    const auto timeline = makeTimeline(frames, 25);
+    SessionInput source{input.left, input.right};
+    VoiceMasterMicroTuner tuner;
+    SessionSink sink{output};
+    const RenderStereoSink writer{&sink, SessionSink::write};
+    EXPECT_EQ(
+        tuner.renderContinuous({&source, readSessionInput}, writer, frames, timeline, 7, 0, 0),
+        PitchRenderStatus::InvalidRange);
+    EXPECT_EQ(
+        tuner.renderContinuous({&source, readSessionInput}, writer, frames, timeline, 7, 0, 4097),
+        PitchRenderStatus::InvalidRange);
+    EXPECT_EQ(tuner.renderContinuous({}, writer, frames, timeline, 7),
+              PitchRenderStatus::InvalidBuffers);
+    EXPECT_EQ(tuner.renderContinuous({&source, readSessionInput}, writer, frames, timeline, 7, -1),
+              PitchRenderStatus::InvalidRange);
+    EXPECT_EQ(sink.next, 0);
+
+    sink.failAt = 8192;
+    EXPECT_EQ(
+        tuner.renderContinuous({&source, readSessionInput}, writer, frames, timeline, 7, 0, 4096),
+        PitchRenderStatus::InvalidBuffers);
+    EXPECT_EQ(tuner.currentShiftCents(), 0); // State is committed only on completion.
+
+    std::atomic_bool stop{true};
+    SessionSink cancelledSink{output};
+    EXPECT_EQ(tuner.renderContinuous({&source, readSessionInput},
+                                     {&cancelledSink, SessionSink::write}, frames, timeline, 7, 0,
+                                     4096, {&stop}),
+              PitchRenderStatus::Cancelled);
+    EXPECT_EQ(cancelledSink.next, 0);
 }
 
 TEST(VoiceMasterMicroTunerTest, PolyphonicComponents) {

@@ -51,7 +51,7 @@ bool KeysWetRouting::update(std::int64_t sample, const KeysWetConfig *config, in
 
     const bool replace = config || (bass >= 0 && bassMidiNote_ >= 0 && bass != bassMidiNote_);
     const auto &next = config ? *config : config_;
-    if (replace && mode(next) != ReverbMode::Off) {
+    if (scheduling_ == Scheduling::Concurrent && replace && mode(next) != ReverbMode::Off) {
         const auto tails =
             static_cast<std::size_t>(std::count_if(retirementEnds_.begin(), retirementEnds_.end(),
                                                    [sample](auto end) { return end > sample; }));
@@ -65,9 +65,11 @@ bool KeysWetRouting::update(std::int64_t sample, const KeysWetConfig *config, in
             const auto release =
                 std::llround(static_cast<double>(config_.tail.releaseMs) * sampleRate_ / 1000.0);
             retired = Generation{config_, *activeStart_, sample, release};
-            const auto slot = std::find_if(retirementEnds_.begin(), retirementEnds_.end(),
-                                           [sample](auto end) { return end <= sample; });
-            *slot = sample + release;
+            if (scheduling_ == Scheduling::Concurrent) {
+                const auto slot = std::find_if(retirementEnds_.begin(), retirementEnds_.end(),
+                                               [sample](auto end) { return end <= sample; });
+                *slot = sample + release;
+            }
         }
         activeStart_ =
             mode(next) == ReverbMode::Off ? std::nullopt : std::optional<std::int64_t>{sample};

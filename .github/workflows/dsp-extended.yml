@@ -180,7 +180,9 @@ jobs:
         if: always()
         with:
           name: witness-metrics
-          path: ${{ env.WITNESS_ROOT }}
+          path: |
+            ${{ env.WITNESS_ROOT }}/**/*.log
+            ${{ env.WITNESS_ROOT }}/**/*.json
           retention-days: 14
 
   report:

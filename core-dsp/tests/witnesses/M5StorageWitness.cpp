@@ -449,6 +449,7 @@ int main(int argc, char **argv) {
                 (sampledControl.validFlags & ModulationFrame::ValidPitch) != 0)
                 ++validPitchFrames;
         }
+        std::printf("valid_pitch_frames=%llu\n", static_cast<unsigned long long>(validPitchFrames));
         require(validPitchFrames != 0, "incremental provider has no valid pitch frames");
         std::printf("dry_frames=%lld seconds=%.3f final_shift_cents=%.9g maxRSS_KiB=%ld\n",
                     static_cast<long long>(sink.next), elapsed(begin), tuner.currentShiftCents(),

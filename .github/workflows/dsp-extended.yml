@@ -1,0 +1,182 @@
+name: DSP Extended Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Verification profile
+        required: true
+        default: smoke
+        type: choice
+        options: [smoke, storage-5min, storage-30min, full]
+      candidate_sha:
+        description: Candidate commit SHA (leave empty for current branch HEAD)
+        required: false
+        type: string
+      sanitizer_profile:
+        description: Sanitizer profile
+        required: false
+        default: both
+        type: choice
+        options: [none, asan, tsan, both]
+  push:
+    branches: ['feat/m5-spec021-signal-path-integration']
+
+concurrency:
+  group: dsp-extended-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve candidate SHA
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+      tree: ${{ steps.sha.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+      - id: sha
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "tree=$(git rev-parse HEAD^{tree})" >> $GITHUB_OUTPUT
+
+  release:
+    name: Strict Release + manifest
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - name: Configure & build
+        run: bash scripts/qa/build_release.sh build 2
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+      - name: Capture manifest
+        run: bash scripts/qa/run_ctest_manifest.sh build qa-out
+      - name: Generate JUnit XML
+        run: |
+          mkdir -p junit
+          ./build/core_dsp_tests --gtest_output=xml:junit/core_dsp.xml || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-manifest
+          path: |
+            qa-out/
+            junit/
+          retention-days: 14
+
+  asan:
+    name: ASan + UBSan
+    needs: resolve
+    if: ${{ inputs.sanitizer_profile != 'none' && inputs.sanitizer_profile != 'tsan' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - name: Build
+        run: bash scripts/qa/build_asan.sh build-asan 2
+      - name: Test
+        env:
+          ASAN_OPTIONS: abort_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: setarch "$(uname -m)" -R ctest --test-dir build-asan --output-on-failure
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: asan-logs
+          path: build-asan/Testing/
+          retention-days: 14
+
+  tsan:
+    name: TSan
+    needs: resolve
+    if: ${{ inputs.sanitizer_profile != 'none' && inputs.sanitizer_profile != 'asan' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - name: Build
+        run: bash scripts/qa/build_tsan.sh build-tsan 2
+      - name: Test
+        run: setarch "$(uname -m)" -R ctest --test-dir build-tsan --output-on-failure
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tsan-logs
+          path: build-tsan/Testing/
+          retention-days: 14
+
+  storage-witness:
+    name: Storage Witness
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - name: Build witness
+        run: |
+          bash scripts/qa/build_release.sh build 2
+          cmake --build build --target m5_storage_witness --parallel 2
+      - name: Generate PCM fixture
+        run: python3 scripts/qa/generate_pcm_fixture.py --out /tmp/scratchpad/fixture.wav --seconds 60 --seed 20261211
+      - name: Disk space check
+        run: |
+          avail=$(df --output=avail / | tail -1)
+          echo "Available KB: $avail"
+          if [ "$avail" -lt 41943040 ]; then echo "::error::BLOCKED_RESOURCE insufficient disk"; exit 1; fi
+      - name: Run witness
+        run: |
+          SECS=30
+          if [ "${{ inputs.profile }}" = "storage-5min" ]; then SECS=300; fi
+          if [ "${{ inputs.profile }}" = "storage-30min" ]; then SECS=1800; fi
+          if [ "${{ inputs.profile }}" = "full" ]; then SECS=300; fi
+          QUOTA=34359738368
+          if [ "${{ inputs.profile }}" = "storage-30min" ]; then QUOTA=34359738368; fi
+          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness /tmp/scratchpad/witness-out /tmp/scratchpad/fixture.wav "$SECS" "$QUOTA"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: witness-metrics
+          path: /tmp/scratchpad/witness-out/
+          retention-days: 14
+
+  report:
+    name: Aggregate report
+    needs: [resolve, release, asan, tsan, storage-witness]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - name: Generate report
+        env:
+          CANDIDATE_SHA: ${{ needs.resolve.outputs.sha }}
+          TREE_SHA: ${{ needs.resolve.outputs.tree }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: python3 scripts/qa/generate_report.py --out verification-report.json --profile ${{ inputs.profile }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-report
+          path: verification-report.json
+          retention-days: 30
+      - name: Job summary
+        run: |
+          echo "## DSP Extended Verification" >> $GITHUB_STEP_SUMMARY
+          echo "Profile: ${{ inputs.profile }}" >> $GITHUB_STEP_SUMMARY
+          echo "Candidate: ${{ needs.resolve.outputs.sha }}" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,13 @@
+{
+  "task_id": "CI-01",
+  "current_stage": "SUBMITTED_FOR_CI",
+  "branch": "feat/m5-spec021-signal-path-integration",
+  "base_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
+  "checkpoint_sha": "d88766d1d42e4be0a6089dab36d4f1895f917c7f",
+  "candidate_sha": null,
+  "workflow_run_reference": null,
+  "completed_criteria": ["checkpoint_commit", "infra_implementation"],
+  "pending_criteria": ["push", "ci_run", "report_review"],
+  "blockers": [],
+  "next_action": "push_and_trigger"
+}

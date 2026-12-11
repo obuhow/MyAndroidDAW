@@ -17,3 +17,31 @@ Kotlin + Compose, JNI (C++20/Oboe), изолированный `core-dsp`. Ха�
 ## Workflow
 - Одна задача на ветку: `feat/...`, `fix/...`, `docs/...`, `chore/...`; Conventional Commits (`feat(core-dsp): ...`).
 - Перед коммитом: `clang-format`; `ctest` в Release с `-Werror`; при изменении C++ — ASan/UBSan и TSan прогоны; `git status` без мусора.
+
+## CI-first development policy
+
+### Implementation session
+1. Read current task and relevant source files.
+2. Implement one coherent checkpoint.
+3. Run short targeted local checks.
+4. Commit and push to the feature branch.
+5. Trigger or identify required CI workflow.
+6. Update task status.
+7. End session without waiting for long CI.
+
+### Verification session
+1. Read exact candidate SHA.
+2. Retrieve CI results and artifacts.
+3. Inspect failed or missing mandatory criteria.
+4. Implement only necessary corrections.
+5. Push new candidate if source changes.
+6. End session.
+
+### Acceptance
+- Required verification must pass on exact accepted SHA.
+- Earlier successful runs remain historical evidence.
+- Feature-branch checkpoint commits allowed.
+- Integration advancement requires architect acceptance.
+- Main merge and release tags require explicit approval.
+
+Retain RESOURCE-GUARD-02 for local heavy operations. Normal local session avoids heavy compilation and long witnesses.

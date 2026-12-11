@@ -191,4 +191,11 @@ if(CORE_DSP_BUILD_TESTS)
         "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=aligned_alloc,--wrap=posix_memalign"
     )
     gtest_discover_tests(m5_keys_routing_tail_rt_tests)
+
+    # Version-controlled storage witness (not an ordinary CTest; manual dispatch).
+    add_executable(m5_storage_witness tests/witnesses/M5StorageWitness.cpp)
+    target_link_libraries(m5_storage_witness PRIVATE android_daw::core_dsp)
+    target_compile_features(m5_storage_witness PRIVATE cxx_std_20)
+    set_target_properties(m5_storage_witness PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_options(m5_storage_witness PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()

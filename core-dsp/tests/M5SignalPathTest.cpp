@@ -1,11 +1,14 @@
 #include "dsp/m5/M5SignalPath.h"
 #include "dsp/SignalPath.h"
+#include "support/BreathGlueReference.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -388,6 +391,281 @@ TEST(M5SignalPathTest, ActiveSignalPathPhysicallyAlignsSerialPdcAtBothRates) {
     }
 }
 
+TEST(M5SignalPathTest, OrdinaryReverbReturnSharesMicroDetuneCompensation) {
+    constexpr std::size_t frames = 2048;
+    constexpr float centered = 0.70710678F;
+    for (const int rate : {44100, 48000}) {
+        SCOPED_TRACE(rate);
+        std::array<float, frames * 2> bass{}, other{}, wet{}, output{};
+        other[0] = 0.5F;
+        other[1] = -0.125F;
+        IndexedPcm source{bass};
+        dsp::SignalPath path;
+        path.prepare(rate);
+        ASSERT_TRUE(path.configureM5(activeConfig(source, rate, true, false)));
+        const dsp::SignalPathTrack track{
+            .data = other.data(), .numFrames = frames, .reverbSend = 0.75F};
+        dsp::SmartReverbParams params{};
+        params.masterReverb.enabled = true;
+        dsp::StereoReverb reference;
+        reference.prepare(rate);
+        reference.setParams(params.masterReverb);
+        wet[0] = other[0] * 0.75F * centered;
+        wet[1] = other[1] * 0.75F * centered;
+        reference.processWetStereoInPlace(wet.data(), frames);
+
+        const auto delay = static_cast<std::size_t>(rate == 44100 ? 11 : 12);
+        for (int run = 0; run < 2; ++run) {
+            path.process(std::span(&track, 1), output.data(), frames, 1.0F, {}, params);
+            ASSERT_EQ(source.reads, static_cast<std::size_t>(run + 1));
+            float maxError = 0.0F;
+            for (std::size_t i = 0; i < output.size(); ++i) {
+                const auto shifted = i >= 2 * delay ? i - 2 * delay : output.size();
+                const float expected =
+                    shifted < wet.size() ? other[shifted] * centered + wet[shifted] : 0.0F;
+                ASSERT_TRUE(std::isfinite(output[i]));
+                maxError = std::max(maxError, std::abs(output[i] - expected));
+            }
+            EXPECT_LE(maxError, 2e-6F);
+            path.reset();
+        }
+    }
+}
+
+TEST(M5SignalPathTest, KeysTailReplacesOnlyKeysSendAndUnavailableTailPreservesBothSends) {
+    constexpr std::size_t frames = 2048;
+    constexpr float centered = 0.70710678F;
+    std::array<float, frames * 2> bass{}, keys{}, other{}, tail{}, wet{}, output{};
+    keys[0] = keys[1] = 0.5F;
+    other[0] = other[1] = 0.25F;
+    tail[6] = 0.125F;
+    IndexedPcm bassSource{bass}, tailSource{tail};
+    auto config = activeConfig(bassSource, 48000, false, false);
+    config.keysTailEnabled = true;
+    config.keysTail = config.tunedBass;
+    config.keysTail.context = &tailSource;
+    const std::array tracks{
+        dsp::SignalPathTrack{.data = keys.data(),
+                             .numFrames = frames,
+                             .role = dsp::TrackRole::Keys,
+                             .reverbSend = 1.0F},
+        dsp::SignalPathTrack{.data = other.data(), .numFrames = frames, .reverbSend = 1.0F}};
+    dsp::SmartReverbParams params{};
+    params.masterReverb.enabled = true;
+
+    for (const auto status : {M5PathStatus::Ready, M5PathStatus::Stale, M5PathStatus::Missing}) {
+        SCOPED_TRACE(static_cast<int>(status));
+        const bool ready = status == M5PathStatus::Ready;
+        config.keysTail.expectedIdentity = status == M5PathStatus::Stale ? 2 : 1;
+        config.keysTail.read = status == M5PathStatus::Missing ? nullptr : indexedPcm;
+        dsp::SignalPath path;
+        path.prepare(48000);
+        ASSERT_TRUE(path.configureM5(config));
+        EXPECT_EQ(path.m5Status(), status);
+        path.process(tracks, output.data(), frames, 1.0F, {}, params);
+        EXPECT_EQ(tailSource.reads, 1U);
+        dsp::StereoReverb reference;
+        reference.prepare(48000);
+        reference.setParams(params.masterReverb);
+        wet.fill(0.0F);
+        wet[0] = wet[1] = (ready ? 0.25F : 0.75F) * centered;
+        reference.processWetStereoInPlace(wet.data(), frames);
+        float maxError = 0.0F;
+        for (std::size_t i = 0; i < output.size(); ++i) {
+            const float expected =
+                (keys[i] + other[i]) * centered + wet[i] + (ready ? tail[i] : 0.0F);
+            ASSERT_TRUE(std::isfinite(output[i]));
+            maxError = std::max(maxError, std::abs(output[i] - expected));
+        }
+        EXPECT_LE(maxError, 2e-6F);
+    }
+}
+
+TEST(M5SignalPathTest, ActiveSignalPathUsesCurrentPrePanVocalKeyAndExcludesMutedOrSoloedOutVocal) {
+    constexpr std::size_t frames = 32;
+    std::array<float, frames * 2> prepared{}, vocal{}, output{};
+    IndexedPcm source{prepared};
+    dsp::SignalPath path;
+    path.prepare(48000);
+    ASSERT_TRUE(path.configureM5(activeConfig(source, 48000, false, false)));
+    std::array tracks{dsp::SignalPathTrack{
+                          .data = vocal.data(), .numFrames = frames, .role = dsp::TrackRole::Vocal},
+                      dsp::SignalPathTrack{.data = nullptr, .numFrames = frames}};
+    tracks[0].mix.gain = 0.5F;
+    tracks[0].mix.pan = -1.0F;
+    for (int block = 0; block < 4; ++block) {
+        vocal.fill(0.25F * static_cast<float>(block + 1));
+        tracks[0].mix.muted = block == 1;
+        tracks[1].mix.solo = block == 3;
+        path.setM5ProjectSample(0);
+        path.process(tracks, output.data(), frames, 1.0F, {}, {});
+        const auto key = path.lastDryVocalKey();
+        ASSERT_EQ(key.size(), vocal.size());
+        EXPECT_EQ(source.reads, static_cast<std::size_t>(block + 1));
+        for (const float value : key)
+            EXPECT_FLOAT_EQ(value, block % 2 == 0 ? vocal[0] * 0.5F : 0.0F);
+    }
+}
+
+TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
+    using namespace dsp::m5;
+    constexpr int rate = 48000;
+    constexpr std::int64_t start = 8192, end = start + 8192, hop = 512;
+    // Harmonic context uses an exclusive source end, unlike modulation.
+    constexpr std::int64_t harmonyEnd = end + 1;
+    constexpr std::uint64_t revision = 7;
+    std::vector<ModulationFrame> vocalFrames;
+    std::vector<HarmonicContextFrame> harmonyFrames;
+    for (std::int64_t sample = 2048; sample <= end; sample += hop) {
+        ModulationFrame frame{};
+        frame.frameIndex = sample;
+        frame.revision = revision;
+        frame.validFlags = ModulationFrame::ValidPitch | ModulationFrame::ValidEnvelope;
+        frame.voiced = true;
+        frame.freqHz = 261.6256F;
+        frame.midiNote = 60;
+        frame.pitchConfidence = 1.0F;
+        frame.vocalEnvelope = 0.6F;
+        vocalFrames.push_back(frame);
+        if (sample >= start) {
+            HarmonicContextFrame harmony{};
+            harmony.frameIndex = sample;
+            harmony.revision = revision;
+            harmony.validFlags =
+                HarmonicContextFrame::ValidBass | HarmonicContextFrame::ValidActiveNotes;
+            harmony.bassMidiNote = 48;
+            harmony.activeNoteCount = 1;
+            harmony.activeNotes[0] = {48, 1.0F, start, harmonyEnd};
+            harmonyFrames.push_back(harmony);
+        }
+    }
+    const auto modulation =
+        ModulationTimeline::fromFrames({.revision = revision, .sourceLength = end}, vocalFrames);
+    const auto harmony =
+        HarmonicContextTimeline::create({.sourceLength = harmonyEnd, .revision = revision},
+                                        std::vector<HarmonicContextFrame>(harmonyFrames));
+    ASSERT_TRUE(modulation.valid());
+    ASSERT_TRUE(harmony.has_value());
+    const InMemoryModulationProvider modulationProvider(modulation);
+    const InMemoryHarmonicProvider harmonyProvider(*harmony);
+
+    M5SignalPathConfig config{};
+    config.enabled = true;
+    config.requireTunedBass = false;
+    config.projectSample = start;
+    config.modulationRevision = config.harmonicRevision = revision;
+    config.modulation = &modulationProvider;
+    config.harmonic = &harmonyProvider;
+    config.resonator.enabled = config.ghost.enabled = true;
+    config.microDetune = {.enabled = true, .amplitudeMs = 0.0};
+    dsp::SignalPath path;
+    path.prepare(rate);
+    ASSERT_TRUE(path.configureM5(config));
+    ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
+
+    SympatheticResonator resonator;
+    GhostHarmonySelector selector;
+    GhostHarmony ghost;
+    ASSERT_TRUE(resonator.prepare(config.resonator));
+    ASSERT_TRUE(selector.prepare(config.ghostSelector));
+    ASSERT_TRUE(ghost.prepare(config.ghost));
+    resonator.setRevision(revision);
+    selector.setRevision(revision);
+    ghost.setRevision(revision);
+    constexpr std::size_t frames = end - start, delay = 12, block = hop;
+    std::vector<float> vocal(2 * frames), expected(vocal.size()), output(vocal.size());
+    float resonatorPeak = 0.0F, ghostPeak = 0.0F;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const auto sample = start + static_cast<std::int64_t>(i);
+        vocal[2 * i] = static_cast<float>(0.4 * std::sin(i * 0.0685));
+        vocal[2 * i + 1] = -0.5F * vocal[2 * i];
+        if (i % hop == 0) {
+            const auto &context = harmonyFrames[i / hop];
+            const auto &key = vocalFrames[(sample - 2048) / hop];
+            resonator.updateContext(context, sample);
+            selector.updateVocal(key, sample, hop, {revision, 60, 0, true});
+            selector.updateContext(context, sample, sample + hop);
+        }
+        float left = 0.0F, right = 0.0F;
+        resonator.process(&vocal[2 * i], &vocal[2 * i + 1], &left, &right, 1);
+        const float ghostSample = ghost.tick(selector.tick(sample));
+        resonatorPeak = std::max(resonatorPeak, std::abs(left));
+        ghostPeak = std::max(ghostPeak, std::abs(ghostSample));
+        if (i + delay < frames) {
+            expected[2 * (i + delay)] = vocal[2 * i] * std::sqrt(0.5F) + left + ghostSample;
+            expected[2 * (i + delay) + 1] =
+                vocal[2 * i + 1] * std::sqrt(0.5F) + right + ghostSample;
+        }
+    }
+    ASSERT_GT(resonatorPeak, 2e-6F);
+    ASSERT_GT(ghostPeak, 2e-6F);
+    for (std::size_t i = 0; i < frames; i += block) {
+        const dsp::SignalPathTrack track{
+            .data = vocal.data() + 2 * i, .numFrames = block, .role = dsp::TrackRole::Vocal};
+        path.process(std::span(&track, 1), output.data() + 2 * i, block, 1.0F, {}, {});
+    }
+    for (std::size_t i = 0; i < output.size(); ++i)
+        ASSERT_NEAR(output[i], expected[i], 2e-6F) << "sample " << i;
+}
+
+TEST(M5SignalPathTest, StoppedResetAndSeekClearPdcAndReadFromTheNewSample) {
+    constexpr std::size_t block = 64;
+    std::array<float, block * 4> pcm{};
+    std::array<float, block * 2> output{};
+    pcm[2 * (block - 1)] = 0.75F; // Pending in both delay stages when reset.
+    pcm[2 * block + 1] = -0.375F;
+    IndexedPcm source{pcm};
+    dsp::SignalPath path;
+    path.prepare(48000);
+    auto config = activeConfig(source, 48000, true, true);
+    config.glue.mix = 0.0;
+    ASSERT_TRUE(path.configureM5(config));
+    path.process({}, output.data(), block, 1.0F, {}, {});
+    path.reset();
+    path.setM5ProjectSample(block);
+    path.process({}, output.data(), block, 1.0F, {}, {});
+    ASSERT_EQ(source.reads, 2U);
+    for (std::size_t i = 0; i < output.size(); ++i)
+        EXPECT_FLOAT_EQ(output[i], i == 2 * 59 + 1 ? -0.375F : 0.0F) << i;
+}
+
+TEST(M5SignalPathTest, GlueProcessesTheSumOnceBeforeTheLimiter) {
+    constexpr std::size_t frames = 256;
+    std::array<float, frames * 2> bass{}, riff{}, other{}, output{}, expected{};
+    std::array<float, frames> sum{};
+    for (std::size_t i = 0; i < frames; ++i) {
+        bass[2 * i] = bass[2 * i + 1] = i % 31 < 15 ? 0.48F : -0.48F;
+        riff[2 * i] = riff[2 * i + 1] = 0.35F;
+        other[2 * i] = other[2 * i + 1] = 0.25F;
+        sum[i] = bass[2 * i] + (0.35F + 0.25F) * std::sqrt(0.5F);
+    }
+    IndexedPcm source{bass};
+    dsp::SignalPath path;
+    path.prepare(48000);
+    auto config = activeConfig(source, 48000, false, true);
+    config.glue.mix = 0.65;
+    ASSERT_TRUE(path.configureM5(config));
+    const std::array tracks{dsp::SignalPathTrack{.data = riff.data(),
+                                                 .numFrames = frames,
+                                                 .role = dsp::TrackRole::Keys},
+                            dsp::SignalPathTrack{.data = other.data(), .numFrames = frames}};
+    const dsp::MasterLimiterParams limit{.enabled = true, .ceilingDb = -6.0F};
+    path.process(tracks, output.data(), frames, 1.0F, limit, {});
+    ASSERT_EQ(source.reads, 1U);
+    EXPECT_LT(path.lastMasterGainReductionDb(), 0.0F);
+
+    const std::array controls{breath_glue_ref::GlueControls{.mix = 0.65}};
+    const auto shaped = breath_glue_ref::glue(sum, 48000, controls);
+    for (std::size_t i = 0; i < frames; ++i)
+        expected[2 * i] = expected[2 * i + 1] = static_cast<float>(shaped[i]);
+    dsp::MasterLimiter referenceLimiter;
+    referenceLimiter.prepare(48000);
+    referenceLimiter.setParams(limit);
+    referenceLimiter.processStereoInPlace(expected.data(), frames);
+    for (std::size_t i = 0; i < output.size(); ++i)
+        ASSERT_NEAR(output[i], expected[i], 2e-6F) << "sample " << i;
+}
+
 TEST(M5SignalPathTest, ActiveSignalPathIsPartitionInvariantAcrossSupportedBlocks) {
     constexpr std::size_t totalFrames = 4096;
     std::array<float, totalFrames * 2> prepared{};
@@ -404,12 +682,9 @@ TEST(M5SignalPathTest, ActiveSignalPathIsPartitionInvariantAcrossSupportedBlocks
         IndexedPcm source{prepared};
         dsp::SignalPath path;
         path.prepare(48000.0);
-        auto config = activeConfig(source, 48000, false, false);
-        config.mirror.enabled = false;
-        config.breath.enabled = false;
-        config.tremolo.enabled = false;
-        config.resonator.enabled = false;
-        config.ghost.enabled = false;
+        auto config = activeConfig(source, 48000, true, true);
+        config.microDetune.amplitudeMs = 0.10;
+        config.glue.mix = 0.65;
         if (!path.configureM5(config)) {
             ADD_FAILURE() << "active M5 configuration failed";
             return std::vector<float>{};
@@ -430,34 +705,45 @@ TEST(M5SignalPathTest, ActiveSignalPathIsPartitionInvariantAcrossSupportedBlocks
             path.process(std::span<const dsp::SignalPathTrack>(&track, 1),
                          output.data() + 2 * offset, block, 1.0F, limiter, reverb);
         }
+        EXPECT_EQ(source.reads, (totalFrames + partition - 1) / partition);
         return output;
     };
 
-    const auto reference = render(totalFrames);
+    const auto reference = render(1);
+    ASSERT_EQ(reference.size(), totalFrames * 2);
     for (const auto partition :
          {std::size_t{1}, std::size_t{64}, std::size_t{128}, std::size_t{256}, std::size_t{511},
           std::size_t{512}, std::size_t{1024}, std::size_t{4096}}) {
         const auto actual = render(partition);
+        ASSERT_EQ(actual.size(), reference.size());
         float maxAbs = 0.0F;
         double squared = 0.0;
         std::size_t firstMismatch = actual.size();
         std::size_t nanCount = 0;
         for (std::size_t i = 0; i < actual.size(); ++i) {
-            if (!std::isfinite(actual[i]))
+            if (!std::isfinite(actual[i]) || !std::isfinite(reference[i])) {
                 ++nanCount;
+                firstMismatch = std::min(firstMismatch, i);
+                continue;
+            }
             const auto error = std::abs(actual[i] - reference[i]);
             maxAbs = std::max(maxAbs, error);
             squared += static_cast<double>(error) * error;
             if (firstMismatch == actual.size() && error > 2.0e-6F)
                 firstMismatch = i;
         }
-        RecordProperty("partition", static_cast<int>(partition));
-        RecordProperty("sample_count", static_cast<int>(actual.size()));
-        RecordProperty("max_abs", maxAbs);
-        RecordProperty("rms", std::sqrt(squared / static_cast<double>(actual.size())));
-        RecordProperty("first_mismatch", static_cast<int>(firstMismatch));
-        RecordProperty("nan_count", static_cast<int>(nanCount));
-        EXPECT_EQ(actual.size(), reference.size());
+        std::ostringstream metrics;
+        metrics << "samples=" << actual.size() << " reference_samples=" << reference.size()
+                << " max_abs=" << maxAbs
+                << " rms=" << std::sqrt(squared / static_cast<double>(actual.size()))
+                << " first_mismatch=";
+        if (firstMismatch == actual.size())
+            metrics << "none";
+        else
+            metrics << firstMismatch;
+        metrics << " non_finite=" << nanCount;
+        RecordProperty("partition_" + std::to_string(partition), metrics.str());
+        SCOPED_TRACE(metrics.str());
         EXPECT_EQ(nanCount, 0U);
         EXPECT_LE(maxAbs, 2.0e-6F) << "partition " << partition;
     }

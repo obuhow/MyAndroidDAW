@@ -17,13 +17,15 @@ namespace {
 
 struct ConstantPreparedPcm {
     float value = 0.0F;
+    unsigned reads = 0;
 };
 
 dsp::m5::M5PcmStatus readConstantPreparedPcm(void *context, std::int64_t,
                                              std::span<float> output) noexcept {
-    const auto *source = static_cast<const ConstantPreparedPcm *>(context);
+    auto *source = static_cast<ConstantPreparedPcm *>(context);
     if (source == nullptr)
         return dsp::m5::M5PcmStatus::Invalid;
+    ++source->reads;
     std::fill(output.begin(), output.end(), source->value);
     return dsp::m5::M5PcmStatus::Ready;
 }
@@ -398,6 +400,8 @@ TEST(M5BreathGlueRtSafety, ActiveSignalPathM5BlockProcessingIsAllocationFree) {
                         .startSample = 0,
                         .endSample = frames * 16};
     config.mirror.enabled = false;
+    config.microDetune.enabled = true;
+    config.glue.enabled = true;
 
     dsp::SignalPath path;
     path.prepare(rate);
@@ -424,6 +428,8 @@ TEST(M5BreathGlueRtSafety, ActiveSignalPathM5BlockProcessingIsAllocationFree) {
 
     dsp::MasterLimiterParams limiter{};
     dsp::SmartReverbParams reverb{};
+    reverb.masterReverb.enabled = true;
+    tracks[1].reverbSend = 0.5F;
     path.process(tracks, output.data(), frames, 1.0F, limiter, reverb);
 
     Counts count;
@@ -434,6 +440,7 @@ TEST(M5BreathGlueRtSafety, ActiveSignalPathM5BlockProcessingIsAllocationFree) {
     }
     EXPECT_EQ(count.allocations, 0u);
     EXPECT_EQ(count.frees, 0u);
+    EXPECT_EQ(preparedBass.reads, 9u);
     for (const float sample : output)
         EXPECT_TRUE(std::isfinite(sample));
 }

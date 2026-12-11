@@ -22,6 +22,18 @@ struct KeysWetRenderRequest {
     std::span<const KeysWetChange> changes; // Strictly increasing; inside the render after start.
     const ModulationControlProvider *modulationProvider = nullptr;
     const HarmonicControlProvider *harmonicProvider = nullptr;
+    const struct KeysWetRenderObserver *observer = nullptr;
+};
+
+// Optional non-RT witness hooks. Callers must provide preallocated state; the
+// renderer only invokes callbacks and never allocates or logs for observation.
+struct KeysWetRenderObserver {
+    void *context = nullptr;
+    void (*generationCreated)(void *, const KeysWetRouting::Generation &) noexcept = nullptr;
+    void (*generationRetired)(void *, const KeysWetRouting::Generation &) noexcept = nullptr;
+    void (*retirementCompleted)(void *, const KeysWetRouting::Generation &) noexcept = nullptr;
+    void (*generationExcited)(void *, const KeysWetRouting::Generation &,
+                              double) noexcept = nullptr;
 };
 
 struct KeysWetRenderResult {
@@ -46,6 +58,7 @@ struct KeysWetStreamRequest {
     bool (*accumulate)(void *, std::int64_t, std::span<const float>) = nullptr;
     const ModulationControlProvider *modulationProvider = nullptr;
     const HarmonicControlProvider *harmonicProvider = nullptr;
+    const KeysWetRenderObserver *observer = nullptr;
 };
 
 class KeysTailRenderer {

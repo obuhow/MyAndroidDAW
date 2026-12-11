@@ -1,5 +1,6 @@
 // Standalone evidence harness; does not register or replace repository tests.
-// Usage: storage_witness <seconds> <fresh-output-dir> <48k-stereo-s16-wav> [test-quota-bytes]
+// Usage: storage_witness <seconds> <fresh-output-dir> <keys-wav> [test-quota-bytes]
+#include "dsp/PitchTracker.h"
 #include "dsp/m5/HarmonicContextAnalyzer.h"
 #include "dsp/m5/HarmonicContextTimeline.h"
 #include "dsp/m5/KeysTailRenderer.h"
@@ -138,8 +139,14 @@ struct ModulationStoreSink {
 struct HarmonicStoreSink {
     M5TimelineStore *store = nullptr;
     std::string error;
+    std::uint64_t bassFrames = 0;
+    double bassEnergy = 0;
     static bool put(void *context, const HarmonicContextFrame &frame) noexcept {
         auto &self = *static_cast<HarmonicStoreSink *>(context);
+        if ((frame.validFlags & HarmonicContextFrame::ValidBass) != 0) {
+            ++self.bassFrames;
+            self.bassEnergy += static_cast<double>(frame.bassMidiNote) * frame.bassMidiNote;
+        }
         return self.store != nullptr && self.store->append(frame, &self.error);
     }
 };
@@ -235,6 +242,104 @@ struct WetStore {
     }
 };
 
+double wetEnergy(File &output) {
+    std::array<float, 2 * kPage> block{};
+    require(std::fflush(output.get()) == 0, "wet flush for energy");
+    require(std::fseek(output.get(), 0, SEEK_SET) == 0, "wet rewind for energy");
+    double energy = 0;
+    while (true) {
+        const auto count = std::fread(block.data(), sizeof(float), block.size(), output.get());
+        for (std::size_t i = 0; i < count; ++i) {
+            require(std::isfinite(block[i]), "finite wet PCM");
+            energy += static_cast<double>(block[i]) * block[i];
+        }
+        if (count != block.size()) {
+            require(std::feof(output.get()) != 0, "wet energy read");
+            break;
+        }
+    }
+    return energy;
+}
+
+struct RenderObserver {
+    std::size_t generationsCreated = 0;
+    std::size_t generationsRetired = 0;
+    std::size_t retirementCompleted = 0;
+    std::size_t generationsExcited = 0;
+    double excitationEnergy = 0;
+    static void created(void *context, const KeysWetRouting::Generation &) noexcept {
+        ++static_cast<RenderObserver *>(context)->generationsCreated;
+    }
+    static void retired(void *context, const KeysWetRouting::Generation &generation) noexcept {
+        auto &self = *static_cast<RenderObserver *>(context);
+        ++self.generationsRetired;
+        (void)generation;
+    }
+    static void completed(void *context, const KeysWetRouting::Generation &) noexcept {
+        ++static_cast<RenderObserver *>(context)->retirementCompleted;
+    }
+    static void excited(void *context, const KeysWetRouting::Generation &, double energy) noexcept {
+        auto &self = *static_cast<RenderObserver *>(context);
+        ++self.generationsExcited;
+        self.excitationEnergy += energy;
+    }
+};
+
+struct BassDiagnostic {
+    std::vector<float> pcm;
+    std::vector<dsp::PitchTracker::Result> results;
+};
+
+BassDiagnostic diagnoseBass(Wav &wav) {
+    BassDiagnostic diagnostic;
+    diagnostic.pcm.resize(static_cast<std::size_t>(wav.frames));
+    std::array<float, 2 * kPage> block{};
+    for (std::int64_t start = 0; start < wav.frames; start += kPage) {
+        const auto count = std::min<std::int64_t>(kPage, wav.frames - start);
+        auto out = std::span(block).first(2 * static_cast<std::size_t>(count));
+        wav.read(start, out);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i)
+            diagnostic.pcm[static_cast<std::size_t>(start) + i] =
+                0.5f * (out[2 * i] + out[2 * i + 1]);
+    }
+    dsp::PitchTracker tracker({dsp::PitchTracker::Algorithm::MPM, static_cast<std::int32_t>(kRate),
+                               8192, 512, 55.0f, 120.0f, .8f, 1e-3f, false});
+    diagnostic.results = tracker.processOffline(diagnostic.pcm.data(),
+                                                static_cast<std::int64_t>(diagnostic.pcm.size()));
+    return diagnostic;
+}
+
+void printBassDiagnostic(const BassDiagnostic &diagnostic) {
+    std::int64_t invalidStart = -1;
+    int lastNote = -1;
+    for (const auto &result : diagnostic.results) {
+        if (!result.voiced) {
+            if (invalidStart < 0)
+                invalidStart = result.frameIndex;
+            continue;
+        }
+        if (invalidStart >= 0) {
+            std::printf("bass_invalid_interval start=%lld end=%lld duration=%lld\n",
+                        static_cast<long long>(invalidStart),
+                        static_cast<long long>(result.frameIndex),
+                        static_cast<long long>(result.frameIndex - invalidStart));
+            invalidStart = -1;
+        }
+        if (lastNote != result.midiNote) {
+            std::printf("bass_detected sample=%lld note=%d confidence=%.6f\n",
+                        static_cast<long long>(result.frameIndex), result.midiNote,
+                        result.confidence);
+            lastNote = result.midiNote;
+        }
+    }
+    if (invalidStart >= 0) {
+        const auto end = diagnostic.pcm.size();
+        std::printf("bass_invalid_interval start=%lld end=%zu duration=%lld\n",
+                    static_cast<long long>(invalidStart), end,
+                    static_cast<long long>(end) - invalidStart);
+    }
+}
+
 void verifyPcm(M5PcmStore &store) {
     PagedPcm resident(store);
     std::array<float, 2 * kPage> a{}, b{};
@@ -327,8 +432,7 @@ void revisions(M5PcmStore &store) {
 }
 } // namespace
 
-template <class Inner>
-struct CountingHarmonicProvider final : HarmonicControlProvider {
+template <class Inner> struct CountingHarmonicProvider final : HarmonicControlProvider {
     const Inner *inner = nullptr;
     mutable int lastBass = -1;
     mutable std::int64_t validBassNotes = 0;
@@ -341,7 +445,7 @@ struct CountingHarmonicProvider final : HarmonicControlProvider {
     std::int32_t hopSize() const noexcept override { return inner->hopSize(); }
     std::uint64_t frameCount() const noexcept override { return inner->frameCount(); }
     M5ControlStatus lookupAtSample(std::int64_t sample,
-                                  HarmonicContextFrame &out) const noexcept override {
+                                   HarmonicContextFrame &out) const noexcept override {
         auto status = inner->lookupAtSample(sample, out);
         if (status == M5ControlStatus::Valid && out.bassMidiNote >= 0) {
             if (std::find(validSamples.begin(), validSamples.end(), sample) == validSamples.end()) {
@@ -349,8 +453,9 @@ struct CountingHarmonicProvider final : HarmonicControlProvider {
                 ++validBassNotes;
             }
             if (lastBass >= 0 && out.bassMidiNote != lastBass) {
-                const bool seen = std::any_of(transitions.begin(), transitions.end(),
-                                             [sample](const auto &t) { return std::get<0>(t) == sample; });
+                const bool seen =
+                    std::any_of(transitions.begin(), transitions.end(),
+                                [sample](const auto &t) { return std::get<0>(t) == sample; });
                 if (!seen)
                     transitions.emplace_back(sample, lastBass, out.bassMidiNote);
             }
@@ -359,7 +464,7 @@ struct CountingHarmonicProvider final : HarmonicControlProvider {
         return status;
     }
     M5ControlStatus readFrameByIndex(std::uint64_t index,
-                                    HarmonicContextFrame &out) const noexcept override {
+                                     HarmonicContextFrame &out) const noexcept override {
         return inner->readFrameByIndex(index, out);
     }
 };
@@ -376,7 +481,7 @@ void negativeControls() {
         for (std::size_t i = 0; i < count; ++i) {
             harmonic[i].revision = 9;
             harmonic[i].frameIndex = HarmonicContextTimeline::kWindow +
-                                    static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
+                                     static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop;
             harmonic[i].validFlags = validAt(i, count) ? HarmonicContextFrame::ValidBass : 0;
             harmonic[i].bassMidiNote = bassAt(i, count);
         }
@@ -386,13 +491,14 @@ void negativeControls() {
         CountingHarmonicProvider<InMemoryHarmonicProvider> wrapped;
         wrapped.inner = &inner;
         std::vector<float> input(2 * frames, 0.0f);
-        KeysWetRenderRequest r{{.keysRevision = 1, .settingsRevision = 2, .endSample = frames, .sampleRate = kRate},
-                              std::span<const float>(input),
-                              {},
-                              nullptr,
-                              nullptr,
-                              config,
-                              {}};
+        KeysWetRenderRequest r{
+            {.keysRevision = 1, .settingsRevision = 2, .endSample = frames, .sampleRate = kRate},
+            std::span<const float>(input),
+            {},
+            nullptr,
+            nullptr,
+            config,
+            {}};
         r.identity.harmonicRevision = 9;
         r.harmonic = &*timeline;
         r.harmonicProvider = &wrapped;
@@ -400,37 +506,43 @@ void negativeControls() {
         require(result.status == RenderedWetStatus::Ready, std::string(name) + ": render");
         for (const auto &transition : wrapped.transitions)
             std::printf("  nc_%s transition sample=%lld prev=%d new=%d\n", name,
-                        static_cast<long long>(std::get<0>(transition)),
-                        std::get<1>(transition), std::get<2>(transition));
+                        static_cast<long long>(std::get<0>(transition)), std::get<1>(transition),
+                        std::get<2>(transition));
         std::printf("negative_control_%s transitions=%zu valid_bass=%lld\n", name,
                     wrapped.transitions.size(), static_cast<long long>(wrapped.validBassNotes));
         return wrapped.transitions.size();
     };
-    require(runCase("constant", [](std::size_t, std::size_t) { return 48; }, [](std::size_t, std::size_t) { return true; }) == 0,
+    require(runCase(
+                "constant", [](std::size_t, std::size_t) { return 48; },
+                [](std::size_t, std::size_t) { return true; }) == 0,
             "constant bass transitions");
-    require(runCase("absent", [](std::size_t, std::size_t) { return -1; }, [](std::size_t, std::size_t) { return false; }) == 0,
+    require(runCase(
+                "absent", [](std::size_t, std::size_t) { return -1; },
+                [](std::size_t, std::size_t) { return false; }) == 0,
             "absent bass transitions");
-    require(runCase("aba",
-                    [](std::size_t i, std::size_t n) {
-                        if (i < n / 3)
-                            return 48;
-                        if (i < 2 * n / 3)
-                            return 55;
+    require(runCase(
+                "aba",
+                [](std::size_t i, std::size_t n) {
+                    if (i < n / 3)
                         return 48;
-                    },
-                    [](std::size_t, std::size_t) { return true; }) == 2,
+                    if (i < 2 * n / 3)
+                        return 55;
+                    return 48;
+                },
+                [](std::size_t, std::size_t) { return true; }) == 2,
             "aba bass transitions");
-    require(runCase("repeated", [](std::size_t, std::size_t) { return 48; }, [](std::size_t, std::size_t) { return true; }) == 0,
+    require(runCase(
+                "repeated", [](std::size_t, std::size_t) { return 48; },
+                [](std::size_t, std::size_t) { return true; }) == 0,
             "repeated bass transitions");
-    require(runCase("invalid_gap",
-                    [](std::size_t i, std::size_t n) {
-                        if (i >= n / 3 && i < 2 * n / 3)
-                            return -1;
-                        return 48;
-                    },
-                    [](std::size_t i, std::size_t n) {
-                        return !(i >= n / 3 && i < 2 * n / 3);
-                    }) == 0,
+    require(runCase(
+                "invalid_gap",
+                [](std::size_t i, std::size_t n) {
+                    if (i >= n / 3 && i < 2 * n / 3)
+                        return -1;
+                    return 48;
+                },
+                [](std::size_t i, std::size_t n) { return !(i >= n / 3 && i < 2 * n / 3); }) == 0,
             "invalid gap bass transitions");
     std::printf("negative_controls=PASS\n");
 }
@@ -438,19 +550,41 @@ void negativeControls() {
 int main(int argc, char **argv) {
     try {
         negativeControls();
-        require(argc == 4 || argc == 5, "storage_witness seconds fresh-dir wav [test-quota-bytes]");
+        require(argc == 4 || argc == 5 || argc == 6 || argc == 7,
+                "storage_witness seconds fresh-dir wav [quota] or seconds fresh-dir keys vocal "
+                "bass [quota]");
         const auto frames = std::stoll(argv[1]) * kRate;
         require(frames > 8192, "duration");
+        std::printf("bass_expected_transition sample=%lld note=45->40\n",
+                    static_cast<long long>(4 * kRate));
+        std::printf("bass_expected_transition sample=%lld note=40->45\n",
+                    static_cast<long long>(8 * kRate));
         const std::filesystem::path root = argv[2];
         require(std::filesystem::create_directory(root), "fresh witness directory required");
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
-        Wav wav(argv[3]);
+        Wav keysWav(argv[3]);
+        std::unique_ptr<Wav> vocalOwned;
+        std::unique_ptr<Wav> bassOwned;
+        Wav *vocalWav = &keysWav;
+        Wav *bassWav = &keysWav;
+        if (argc >= 6) {
+            vocalOwned = std::make_unique<Wav>(argv[4]);
+            bassOwned = std::make_unique<Wav>(argv[5]);
+            require(keysWav.frames == vocalOwned->frames && keysWav.frames == bassOwned->frames,
+                    "role WAV frame counts must match");
+            vocalWav = vocalOwned.get();
+            bassWav = bassOwned.get();
+        }
+        const auto bassDiagnostic = diagnoseBass(*bassWav);
+        printBassDiagnostic(bassDiagnostic);
+        Wav &wav = keysWav;
         const auto id = identity(frames);
         const auto modulationCount =
             frames >= 2048 ? static_cast<std::uint64_t>(1 + (frames - 2048) / 512) : 0;
         const auto harmonicCount =
             frames > 8192 ? static_cast<std::uint64_t>(1 + (frames - 8192 - 1) / 512) : 0;
-        const auto witnessQuota = argc == 5 ? std::stoull(argv[4]) : kDefaultWitnessQuota;
+        const auto witnessQuota =
+            (argc == 5 || argc == 7) ? std::stoull(argv[argc - 1]) : kDefaultWitnessQuota;
         require(witnessQuota >= kProductionQuota, "test quota must include production quota");
         M5Quota quota(witnessQuota);
         const auto reserved = static_cast<std::uint64_t>(frames) * 8 +
@@ -499,25 +633,33 @@ int main(int argc, char **argv) {
         require(harmonicSession.prepare(frames), "harmonic session prepare");
         HarmonicStoreSink harmonicSink{&harmonicStore, {}};
         std::array<float, 2 * kPage> analysisBlock{};
+        std::array<float, 2 * kPage> vocalBlock{};
+        std::array<float, 2 * kPage> bassBlock{};
         for (std::int64_t start = 0; start < frames; start += kPage) {
             const auto count = std::min<std::int64_t>(kPage, frames - start);
             const auto block = std::span(analysisBlock).first(2 * static_cast<std::size_t>(count));
             require(source.read(start, block, id) == M5CacheStatus::Ready, "analysis source read");
+            auto vocal = std::span(vocalBlock).first(2 * static_cast<std::size_t>(count));
+            auto bassInput = std::span(bassBlock).first(2 * static_cast<std::size_t>(count));
+            vocalWav->read(start, vocal);
+            bassWav->read(start, bassInput);
             std::array<float, kPage> mono{};
-            std::array<float, kPage> bass{};
-            static double bassPhase = 0.0;
             for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
                 mono[i] = 0.5f * (block[2 * i] + block[2 * i + 1]);
-                const double t = static_cast<double>(start + static_cast<std::int64_t>(i)) / kRate;
-                const double bassFreq = (static_cast<int>(t) / 4) % 2 == 0 ? 110.0 : 82.4069;
-                bassPhase += 2.0 * 3.14159265358979323846 * bassFreq / kRate;
-                bass[i] = static_cast<float>(0.25 * std::sin(bassPhase));
             }
             const auto samples =
                 std::span<const float>(mono).first(static_cast<std::size_t>(count));
+            std::array<float, kPage> vocalMono{};
+            std::array<float, kPage> bassMono{};
+            for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+                vocalMono[i] = 0.5f * (vocal[2 * i] + vocal[2 * i + 1]);
+                bassMono[i] = 0.5f * (bassInput[2 * i] + bassInput[2 * i + 1]);
+            }
+            const auto vocalSamples =
+                std::span<const float>(vocalMono).first(static_cast<std::size_t>(count));
             const auto bassSamples =
-                std::span<const float>(bass).first(static_cast<std::size_t>(count));
-            require(modulationSession.consume(start, samples, samples, &modulationSink,
+                std::span<const float>(bassMono).first(static_cast<std::size_t>(count));
+            require(modulationSession.consume(start, vocalSamples, samples, &modulationSink,
                                               ModulationStoreSink::put),
                     "incremental modulation");
             require(harmonicSession.consume(start, samples, bassSamples, &harmonicSink,
@@ -530,6 +672,9 @@ int main(int argc, char **argv) {
         require(harmonicSession.finish(&harmonicSink, HarmonicStoreSink::put) &&
                     harmonicStore.finalize(&error),
                 "harmonic finalize: " + error);
+        std::printf("incremental_bass_frames=%llu bass_note_energy=%.9g\n",
+                    static_cast<unsigned long long>(harmonicSink.bassFrames),
+                    harmonicSink.bassEnergy);
         std::printf("incremental_build_frames=%llu/%llu builder_scratch_bytes=%zu maxRSS_KiB=%ld\n",
                     static_cast<unsigned long long>(modulationCount),
                     static_cast<unsigned long long>(harmonicCount),
@@ -595,12 +740,20 @@ int main(int argc, char **argv) {
         verifyTimeline<ModulationFrame>(committedModulation, true);
         verifyTimeline<HarmonicContextFrame>(committedHarmonic, false);
         revisions(reopened);
+        // The transaction publishes by renaming its temporary directory. Reopen
+        // providers from the Ready bundle before measuring downstream behavior;
+        // a provider bound to the build path would report Missing, not evidence.
+        PagedModulationProvider committedModulationProvider(committedModulation);
+        PagedHarmonicProvider committedHarmonicProvider(committedHarmonic);
+        CountingHarmonicProvider<PagedHarmonicProvider> committedCountingHarmonic;
+        committedCountingHarmonic.inner = &committedHarmonicProvider;
         std::int64_t bassFrames = 0;
         std::int64_t expectedTransitions = 0;
         int expectedLast = -1;
-        for (std::uint64_t index = 0; index < harmonicProvider.frameCount(); ++index) {
+        for (std::uint64_t index = 0; index < committedHarmonicProvider.frameCount(); ++index) {
             HarmonicContextFrame frame{};
-            if (harmonicProvider.readFrameByIndex(index, frame) == M5ControlStatus::Valid &&
+            if (committedHarmonicProvider.readFrameByIndex(index, frame) ==
+                    M5ControlStatus::Valid &&
                 frame.bassMidiNote >= 0) {
                 ++bassFrames;
                 if (expectedLast >= 0 && frame.bassMidiNote != expectedLast)
@@ -609,6 +762,7 @@ int main(int argc, char **argv) {
             }
         }
         WetStore wet{paged, file(root / "wet-reference.f32", "w+b")};
+        RenderObserver observer;
         KeysWetConfig config;
         config.reverb.masterReverb.enabled = true;
         config.tailEnabled = true;
@@ -623,31 +777,44 @@ int main(int argc, char **argv) {
         request.context = &wet;
         request.readSend = WetStore::read;
         request.accumulate = WetStore::add;
-        request.modulationProvider = &modulationProvider;
-        request.harmonicProvider = &countingHarmonic;
+        request.modulationProvider = &committedModulationProvider;
+        request.harmonicProvider = &committedCountingHarmonic;
+        const KeysWetRenderObserver renderObserver{
+            &observer, RenderObserver::created, RenderObserver::retired, RenderObserver::completed,
+            RenderObserver::excited};
+        request.observer = &renderObserver;
         begin = Clock::now();
         require(KeysTailRenderer::renderContinuous(request) == RenderedWetStatus::Ready,
                 "wet continuous");
-        require(std::fflush(wet.output.get()) == 0, "wet flush");
+        const auto measuredWetEnergy = wetEnergy(wet.output);
         const auto wetBytes = std::filesystem::file_size(root / "wet-reference.f32");
         require(wetBytes == static_cast<std::uint64_t>(frames) * 8, "wet exact frame count");
-        const auto bassChanges = countingHarmonic.transitions.size();
-        for (const auto &transition : countingHarmonic.transitions) {
+        const auto bassChanges = committedCountingHarmonic.transitions.size();
+        for (const auto &transition : committedCountingHarmonic.transitions) {
             std::printf("bass_transition sample=%lld prev=%d new=%d\n",
-                        static_cast<long long>(std::get<0>(transition)),
-                        std::get<1>(transition), std::get<2>(transition));
+                        static_cast<long long>(std::get<0>(transition)), std::get<1>(transition),
+                        std::get<2>(transition));
         }
-        const auto wetGenerationsCreated = bassChanges + 1;
-        const auto wetGenerationsRetired = bassChanges;
-        std::printf("wet_frames=%lld seconds=%.3f measured_transitions=%zu expected_transitions=%lld harmonic_bass_frames=%lld valid_bass_notes=%lld wet_generations_created=%zu wet_generations_retired=%zu new_generation_excitation=%zu retirement_completion=%zu maxRSS_KiB=%ld\n",
-                    static_cast<long long>(frames), elapsed(begin), bassChanges,
-                    static_cast<long long>(expectedTransitions),
-                    static_cast<long long>(bassFrames),
-                    static_cast<long long>(countingHarmonic.validBassNotes),
-                    wetGenerationsCreated, wetGenerationsRetired, wetGenerationsCreated,
-                    wetGenerationsRetired, rss());
+        std::printf(
+            "wet_frames=%lld seconds=%.3f measured_transitions=%zu expected_transitions=%lld "
+            "harmonic_bass_frames=%lld valid_bass_notes=%lld wet_generations_created=%zu "
+            "wet_generations_retired=%zu new_generation_excitation=%zu retirement_completion=%zu "
+            "wet_energy=%.9g maxRSS_KiB=%ld\n",
+            static_cast<long long>(frames), elapsed(begin), bassChanges,
+            static_cast<long long>(expectedTransitions), static_cast<long long>(bassFrames),
+            static_cast<long long>(committedCountingHarmonic.validBassNotes),
+            observer.generationsCreated, observer.generationsRetired, observer.generationsExcited,
+            observer.retirementCompleted, measuredWetEnergy, rss());
         require(bassChanges >= 2, "requires at least two measured bass transitions");
-        require(wetBytes > 0, "nonzero wet output required");
+        require(observer.generationsCreated == bassChanges + 1,
+                "renderer lifecycle creation count mismatch");
+        require(observer.generationsRetired == bassChanges &&
+                    observer.retirementCompleted == observer.generationsRetired,
+                "renderer lifecycle retirement was not completed");
+        require(observer.generationsExcited == observer.generationsCreated &&
+                    observer.excitationEnergy > 0,
+                "renderer lifecycle excitation was not measured");
+        require(measuredWetEnergy > 0, "nonzero wet PCM energy required");
         // A second complete full-length stream must use the same aggregate quota.
         auto wetTx = M5CacheTransaction::begin(root, "wet-ready", id, M5PcmStream, quota,
                                                wetBytes + 192, &error);

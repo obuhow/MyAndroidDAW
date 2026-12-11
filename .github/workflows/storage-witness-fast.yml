@@ -87,7 +87,12 @@ jobs:
         if: always()
         run: ccache -s || true
       - name: Generate PCM fixture
-        run: python3 scripts/qa/generate_pcm_fixture.py --out /tmp/scratchpad/fixture.wav --seconds 15 --seed 20261211
+        run: |
+          python3 scripts/qa/generate_pcm_fixture.py \
+            --keys-out /tmp/scratchpad/keys.wav \
+            --vocal-out /tmp/scratchpad/vocal.wav \
+            --bass-out /tmp/scratchpad/bass.wav \
+            --seconds 15 --seed 20261211
       - name: Prepare witness root
         run: |
           ROOT="/tmp/scratchpad/witness-${{ github.run_id }}"
@@ -100,7 +105,9 @@ jobs:
           if [ "$PROFILE" = "storage-30min" ]; then SECONDS_VAL=1800; fi
           QUOTA=1073741824
           if [ "$PROFILE" = "storage-30min" ]; then QUOTA=34359738368; fi
-          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/run" /tmp/scratchpad/fixture.wav "$SECONDS_VAL" "$QUOTA"
+          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/run" \
+             /tmp/scratchpad/keys.wav "$SECONDS_VAL" "$QUOTA" \
+             /tmp/scratchpad/vocal.wav /tmp/scratchpad/bass.wav
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4

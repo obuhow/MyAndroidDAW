@@ -76,7 +76,8 @@ std::int64_t nextHarmonicFrame(const HarmonicContextTimeline *timeline,
 template <typename Request, typename Visit>
 Status
 visitGenerations(const Request &r, PitchRenderCancellation stop, Visit visit,
-                 KeysWetRouting::Scheduling scheduling = KeysWetRouting::Scheduling::Concurrent) {
+                 KeysWetRouting::Scheduling scheduling = KeysWetRouting::Scheduling::Concurrent,
+                 bool observe = true) {
     const auto &id = r.identity;
     KeysWetRouting routing(id.sampleRate, scheduling);
     auto sample = id.startSample;
@@ -100,9 +101,13 @@ visitGenerations(const Request &r, PitchRenderCancellation stop, Visit visit,
         if (!routing.update(sample, config, bass, retired))
             return Status::Failed;
         if (retired) {
+            if (observe && r.observer != nullptr && r.observer->generationRetired != nullptr)
+                r.observer->generationRetired(r.observer->context, *retired);
             const auto status = visit(*retired);
             if (status != Status::Ready)
                 return status;
+            if (observe && r.observer != nullptr && r.observer->retirementCompleted != nullptr)
+                r.observer->retirementCompleted(r.observer->context, *retired);
         }
         const auto harmonic =
             nextHarmonicFrame(r.harmonic, r.harmonicProvider, sample, id.sampleRate, id.endSample);
@@ -167,6 +172,8 @@ Status renderGeneration(const KeysWetRenderRequest &r, const Generation &g,
     const auto start = static_cast<std::size_t>(g.startSample - id.startSample);
     const auto &tail = g.config.tail;
     const bool shapeTail = g.config.tailEnabled && !g.config.styleBypass;
+    if (r.observer != nullptr && r.observer->generationCreated != nullptr)
+        r.observer->generationCreated(r.observer->context, g);
 
     Commands commands{{}, g.retireSample - g.startSample};
     bool shift = false;
@@ -204,6 +211,7 @@ Status renderGeneration(const KeysWetRenderRequest &r, const Generation &g,
     std::array<float, 2 * kBlockFrames> wet, key;
     std::array<float, kBlockFrames> blockLeft, blockRight;
     std::vector<float> work(shift ? 4 * frames : 0);
+    double energy = 0;
     for (std::size_t offset = 0; offset < frames; offset += kBlockFrames) {
         if (stop.requested())
             return Status::Cancelled;
@@ -225,6 +233,8 @@ Status renderGeneration(const KeysWetRenderRequest &r, const Generation &g,
         for (std::size_t i = 0; i < count; ++i) {
             left[i] = block[2 * i];
             right[i] = block[2 * i + 1];
+            energy +=
+                static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i];
         }
         if (!shift) {
             const auto status =
@@ -234,6 +244,9 @@ Status renderGeneration(const KeysWetRenderRequest &r, const Generation &g,
                 return status;
         }
     }
+    if (!shift)
+        if (r.observer != nullptr && r.observer->generationExcited != nullptr)
+            r.observer->generationExcited(r.observer->context, g, energy);
     if (!shift)
         return Status::Ready;
 
@@ -248,12 +261,17 @@ Status renderGeneration(const KeysWetRenderRequest &r, const Generation &g,
         if (stop.requested())
             return Status::Cancelled;
         const auto count = std::min(kBlockFrames, frames - offset);
+        for (std::size_t i = 0; i < count; ++i)
+            energy += static_cast<double>(left[offset + i]) * left[offset + i] +
+                      static_cast<double>(right[offset + i]) * right[offset + i];
         const auto mixed = mixReturn(g, g.startSample + static_cast<std::int64_t>(offset),
                                      left.subspan(offset, count), right.subspan(offset, count),
                                      level, output.subspan(2 * (start + offset), 2 * count));
         if (mixed != Status::Ready)
             return mixed;
     }
+    if (r.observer != nullptr && r.observer->generationExcited != nullptr)
+        r.observer->generationExcited(r.observer->context, g, energy);
     return Status::Ready;
 }
 
@@ -314,6 +332,8 @@ Status renderStreamGeneration(const KeysWetStreamRequest &r, const Generation &g
     const auto frames = generationEnd(g, r.identity.endSample) - g.startSample;
     const auto &tail = g.config.tail;
     const bool shapeTail = g.config.tailEnabled && !g.config.styleBypass;
+    if (r.observer != nullptr && r.observer->generationCreated != nullptr)
+        r.observer->generationCreated(r.observer->context, g);
     Commands commands{{}, g.retireSample - g.startSample};
     bool shift = false;
     if (shapeTail && (r.modulation || r.modulationProvider) && tail.followAmount01 != 0 &&
@@ -360,6 +380,7 @@ Status renderStreamGeneration(const KeysWetStreamRequest &r, const Generation &g
     M5RenderSession render(frames, {&source, WetSource::read}, trajectory);
     std::array<float, kBlockFrames> left, right;
     std::array<float, 2 * kBlockFrames> contribution;
+    double energy = 0;
     for (std::int64_t first = 0; first < frames;) {
         const auto count = std::min<std::int64_t>(partition, frames - first);
         const auto l = std::span(left).first(count);
@@ -372,10 +393,14 @@ Status renderStreamGeneration(const KeysWetStreamRequest &r, const Generation &g
         std::fill(pcm.begin(), pcm.end(), 0.0f);
         const auto sample = g.startSample + first;
         const auto mixed = mixReturn(g, sample, l, rr, level, pcm);
+        for (std::size_t i = 0; i < pcm.size(); ++i)
+            energy += static_cast<double>(pcm[i]) * pcm[i];
         if (mixed != Status::Ready || !r.accumulate(r.context, sample, pcm))
             return Status::Failed;
         first += count;
     }
+    if (r.observer != nullptr && r.observer->generationExcited != nullptr)
+        r.observer->generationExcited(r.observer->context, g, energy);
     return stop.requested() ? Status::Cancelled : Status::Ready;
 }
 
@@ -390,15 +415,19 @@ KeysWetRenderResult KeysTailRenderer::render(const KeysWetRenderRequest &r,
     const auto &id = r.identity;
     const auto frames = static_cast<std::size_t>(id.endSample - id.startSample);
     const auto scratchBudget = kMaxWorkingBytes - frames * kStereoFrameBytes - kFixedWorkingBytes;
-    const auto preflight = visitGenerations(r, stop, [&](const Generation &g) {
-        const auto count = static_cast<std::size_t>(generationEnd(g, id.endSample) - g.startSample);
-        const auto &tail = g.config.tail;
-        const bool mayShift = g.config.tailEnabled && !g.config.styleBypass &&
-                              (r.modulation || r.modulationProvider) && tail.followAmount01 != 0 &&
-                              tail.maxShiftCents != 0;
-        return mayShift && count > scratchBudget / kPitchFrameBytes ? Status::Failed
-                                                                    : Status::Ready;
-    });
+    const auto preflight = visitGenerations(
+        r, stop,
+        [&](const Generation &g) {
+            const auto count =
+                static_cast<std::size_t>(generationEnd(g, id.endSample) - g.startSample);
+            const auto &tail = g.config.tail;
+            const bool mayShift = g.config.tailEnabled && !g.config.styleBypass &&
+                                  (r.modulation || r.modulationProvider) &&
+                                  tail.followAmount01 != 0 && tail.maxShiftCents != 0;
+            return mayShift && count > scratchBudget / kPitchFrameBytes ? Status::Failed
+                                                                        : Status::Ready;
+        },
+        KeysWetRouting::Scheduling::Concurrent, false);
     if (preflight != Status::Ready)
         return {preflight, {}};
     try {
@@ -431,8 +460,8 @@ RenderedWetStatus KeysTailRenderer::renderContinuous(const KeysWetStreamRequest 
     if (!r.accumulate || partition == 0 || partition > kBlockFrames)
         return Status::Failed;
     constexpr auto scheduling = KeysWetRouting::Scheduling::Sequential;
-    const auto status =
-        visitGenerations(r, stop, [](const Generation &) { return Status::Ready; }, scheduling);
+    const auto status = visitGenerations(
+        r, stop, [](const Generation &) { return Status::Ready; }, scheduling, false);
     if (status != Status::Ready)
         return status;
     try {

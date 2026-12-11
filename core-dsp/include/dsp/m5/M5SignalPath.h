@@ -89,6 +89,7 @@ class M5SignalPath {
                                     std::size_t frames) noexcept;
     void processGlue(float *left, float *right, std::size_t frames) noexcept;
     void processGlueInterleaved(float *stereo, std::size_t frames) noexcept;
+    void alignReverbReturn(float *stereo, std::size_t frames) noexcept;
 
   private:
     M5PathStatus preflight(std::int64_t sample, std::size_t frames) const noexcept;
@@ -110,7 +111,7 @@ class M5SignalPath {
     SympatheticResonator resonator_{};
     GhostHarmonySelector selector_{};
     GhostHarmony ghost_{};
-    DelayLine bassDelay_{}, riffDelay_{}, otherDelay_{}, vocalDelay_{}, wetDelay_{};
+    DelayLine bassDelay_{}, reverbDelay_{}, otherDelay_{}, vocalDelay_{}, wetDelay_{};
     std::int64_t totalLatency_ = 0;
     std::array<float, 2 * kMaxFrames> scratchA_{}, scratchB_{}, scratchC_{}, pcm_{}, tailPcm_{};
     std::array<float, kMaxFrames> vocalLeft_{}, vocalRight_{}, wetLeft_{}, wetRight_{};

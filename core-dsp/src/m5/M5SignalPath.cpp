@@ -117,7 +117,7 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
     }
 
     const auto microLatency = static_cast<std::int64_t>(microDetune_.latencySamples());
-    if (!bassDelay_.prepare(microLatency) || !riffDelay_.prepare(0) ||
+    if (!bassDelay_.prepare(microLatency) || !reverbDelay_.prepare(microLatency) ||
         !otherDelay_.prepare(microLatency) || !vocalDelay_.prepare(microLatency) ||
         !wetDelay_.prepare(microLatency)) {
         status_ = M5PathStatus::Unavailable;
@@ -125,6 +125,7 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
     }
     totalLatency_ = microLatency + glue_.latencySamples();
     selector_.setRevision(modulationRevision_);
+    ghost_.setRevision(modulationRevision_);
     resonator_.setRevision(harmonicRevision_);
     breath_.setRevision(modulationRevision_);
     tremolo_.setRevision(modulationRevision_);
@@ -162,7 +163,7 @@ void M5SignalPath::reset() noexcept {
     selector_.reset();
     ghost_.reset();
     bassDelay_.reset();
-    riffDelay_.reset();
+    reverbDelay_.reset();
     otherDelay_.reset();
     vocalDelay_.reset();
     wetDelay_.reset();
@@ -176,6 +177,8 @@ std::size_t M5SignalPath::preparedBytes() const noexcept { return sizeof(*this);
 M5PathStatus M5SignalPath::preflight(std::int64_t sample, std::size_t frames) const noexcept {
     if (!prepared_ || !enabled_)
         return M5PathStatus::Disabled;
+    if (status_ != M5PathStatus::Ready)
+        return status_;
     if (frames == 0 || frames > kMaxFrames || sample < 0 ||
         sample > std::numeric_limits<std::int64_t>::max() - static_cast<std::int64_t>(frames))
         return M5PathStatus::Invalid;
@@ -345,6 +348,21 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
     }
     projectSample_ += static_cast<std::int64_t>(frames);
     return M5PathStatus::Ready;
+}
+
+void M5SignalPath::alignReverbReturn(float *stereo, std::size_t frames) noexcept {
+    if (stereo == nullptr || frames > kMaxFrames || reverbDelay_.delay() == 0)
+        return;
+    for (std::size_t i = 0; i < frames; ++i) {
+        wetOutL_[i] = stereo[2 * i];
+        wetOutR_[i] = stereo[2 * i + 1];
+    }
+    reverbDelay_.process(wetOutL_.data(), wetOutR_.data(), wetOutL_.data(), wetOutR_.data(),
+                         static_cast<std::int32_t>(frames));
+    for (std::size_t i = 0; i < frames; ++i) {
+        stereo[2 * i] = wetOutL_[i];
+        stereo[2 * i + 1] = wetOutR_[i];
+    }
 }
 
 void M5SignalPath::processGlue(float *left, float *right, std::size_t frames) noexcept {

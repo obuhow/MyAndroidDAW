@@ -506,8 +506,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             otherBus_.data(), m5WetBuffer_.data(), outStereo, numFrames);
         if (m5Status == m5::M5PathStatus::Ready) {
             // M5 has produced the aligned musical sum and its harmonic/tail return.
-            // Keep the ordinary Vocal/Other reverb send here; Keys sends were
-            // excluded above when the prepared KeysTail stream owns that return.
+            // Keep Vocal/Other sends and any Keys sends not owned by KeysTail.
             for (std::size_t i = 0; i < sampleCount; ++i)
                 outStereo[i] *= dryMasterGain;
             if (reverbActive) {
@@ -528,14 +527,16 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                     const float coeff = reverbRampCoeff_;
                     for (std::size_t i = 0; i < sampleCount; i += 2) {
                         gain += (styleWetTarget - gain) * coeff;
-                        outStereo[i] += sendBuffer_[i] * masterGain * gain;
-                        outStereo[i + 1] += sendBuffer_[i + 1] * masterGain * gain;
+                        sendBuffer_[i] *= gain;
+                        sendBuffer_[i + 1] *= gain;
                     }
                     reverbStyleGain_ = gain;
-                } else {
-                    for (std::size_t i = 0; i < sampleCount; ++i)
-                        outStereo[i] += sendBuffer_[i] * masterGain;
                 }
+            }
+            m5Path_->alignReverbReturn(sendBuffer_.data(), numFrames);
+            if (reverbActive) {
+                for (std::size_t i = 0; i < sampleCount; ++i)
+                    outStereo[i] += sendBuffer_[i] * masterGain;
             }
             m5Path_->processGlueInterleaved(outStereo, numFrames);
             limiter_.setParams(limiterParams);

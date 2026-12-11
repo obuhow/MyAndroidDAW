@@ -1,10 +1,10 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_2_SUBMITTED_FOR_CI`.
+Status: `T7_2_LOCAL_OFFLINE_VERIFICATION_COMPLETE_CI_UNVERIFIED`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `e3b3b1e7403c73753e4da68c520d8bd7e888bc2f`
-Checkpoint SHA: `d88766d1d42e4be0a6089dab36d4f1895f917c7f`
+Checkpoint SHA: `5242093`
 Accepted SHA: `bb647ea1ec0820b6859197cea93287a7af047697`
 
 T7.1 status: `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
@@ -37,11 +37,20 @@ Open obligations:
 - T7.4: aggregate 224 MiB verification and final complete CI.
 - T9: Android hardware performance and HIL.
 
-## T7.2 implementation checkpoint
+## T7.2 implementation and local verification checkpoint
 
-Status: `IMPLEMENTED_VERIFICATION_PENDING`.
+Status: `LOCAL_OFFLINE_VERIFICATION_COMPLETE_CI_UNVERIFIED`.
 
 Base SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`.
+
+Local verification commits:
+- `5242093` — prepared MicroTuner PCM is routed to the aligned Bass role;
+  caller-provided Riff remains the only input to the Riff adaptive chain.
+- QA commit — active SignalPath routing, fallback/recovery, physical PDC,
+  partition invariance, and active-path RT allocation evidence.
+
+Offline constraint: GitHub/CI was unavailable. No CI result is claimed and no
+merge or integration advancement is authorized by this handoff.
 
 Changed files:
 - `app/src/main/cpp/AudioEngine.cpp`
@@ -74,9 +83,15 @@ Fallback contract:
 PDC evidence:
 - Declared serial latency: 44.1 kHz = 58 samples; 48 kHz = 59 samples.
 - Disabled M5 topology reports 0 samples.
-- These are component/API latency declarations verified by `M5SignalPathTest`; integrated
-  physical impulse alignment and production Live/Export M5 parity are `UNVERIFIED` because
-  `configureM5()` has not yet been wired by T7.3.
+- `M5SignalPathTest` additionally verifies physical impulse onset through the
+  active `SignalPath::process()` entry point: parallel MicroDetune at 44.1/48
+  kHz, Glue post-sum delay, and serial MicroDetune+Glue at 58/59 samples.
+- Partitioned active-path rendering is checked against a single-block
+  reference for 1, 64, 128, 256, 511, 512, 1024, and 4096 frames with a
+  maximum deviation of `2e-6`, including sample count and non-finite checks.
+- Production Live/Export M5 parity and independent M4 maxAbs parity remain
+  `UNVERIFIED`; `configureM5()` still has no application publication call
+  site and T7.3 owns that wiring.
 
 Memory evidence (local prepared-capacity inspection, not aggregate acceptance):
 - `sizeof(M5SignalPath)`: 3,034,568 bytes; heap-owned through `SignalPath::m5Path_`.
@@ -92,8 +107,17 @@ Memory evidence (local prepared-capacity inspection, not aggregate acceptance):
   allocations remain `UNVERIFIED`; aggregate 224 MiB compliance remains T7.4.
 
 Numerical/RT evidence:
-- Release CTest: 611/611 passed.
-- M5 readiness/PDC tests: 5/5 passed (`M5SignalPathTest.*`).
+- Historical independent M4 baseline: `ctest -R 'SignalPathTest|LiveExportParityTest'`
+  passed 56/56 from `build/m5-t5/baseline-release`.
+- Current targeted Release evidence: 21/21 passed for
+  `M5SignalPathTest`, `M5HarmonicReturnsRtSafety`, `M5BreathGlueRtSafety`,
+  and `M5KeysRoutingTailRtSafety`.
+- `M5SignalPathTest`: 11/11 passed, including active Bass/Riff routing,
+  failed prepared-read fallback and recovery, physical PDC, and partition
+  invariance.
+- The active configured `SignalPath::process()` path was measured at the
+  maximum 4096-frame block for eight warmed blocks: zero observed allocation
+  and free calls under the existing host linker interposition witness.
 - RT witnesses: 9/9 passed; calibrated allocation tests report zero allocations/frees during
   processing, including harmonic, Breath/Glue and Keys routing/tail witnesses.
 - No independent M4 maxAbs parity measurement or integrated production Live/Export M5

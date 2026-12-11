@@ -1,3 +1,4 @@
+#include "dsp/SignalPath.h"
 #include "dsp/m5/BreathGroove.h"
 #include "dsp/m5/Glue.h"
 #include "dsp/m5/MicroDetune.h"
@@ -6,11 +7,26 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <new>
 
 namespace {
+
+struct ConstantPreparedPcm {
+    float value = 0.0F;
+};
+
+dsp::m5::M5PcmStatus readConstantPreparedPcm(void *context, std::int64_t,
+                                             std::span<float> output) noexcept {
+    const auto *source = static_cast<const ConstantPreparedPcm *>(context);
+    if (source == nullptr)
+        return dsp::m5::M5PcmStatus::Invalid;
+    std::fill(output.begin(), output.end(), source->value);
+    return dsp::m5::M5PcmStatus::Ready;
+}
 
 struct Counts {
     unsigned allocations = 0, frees = 0;
@@ -363,5 +379,62 @@ TEST(M5BreathGlueRtSafety, ColdResetStoppedAndSampleApisAreAllocationFree) {
     EXPECT_TRUE(std::isfinite(y));
     EXPECT_EQ(count.allocations, 0u);
     EXPECT_EQ(count.frees, 0u);
+}
+
+TEST(M5BreathGlueRtSafety, ActiveSignalPathM5BlockProcessingIsAllocationFree) {
+    constexpr std::size_t frames = 4096;
+    ConstantPreparedPcm preparedBass{.value = 0.125F};
+    dsp::m5::M5SignalPathConfig config{};
+    config.enabled = true;
+    config.sampleRate = rate;
+    config.requireModulation = false;
+    config.requireHarmonic = false;
+    config.requireTunedBass = true;
+    config.tunedBass = {.context = &preparedBass,
+                        .read = readConstantPreparedPcm,
+                        .identity = 1,
+                        .expectedIdentity = 1,
+                        .sampleRate = rate,
+                        .startSample = 0,
+                        .endSample = frames * 16};
+    config.mirror.enabled = false;
+
+    dsp::SignalPath path;
+    path.prepare(rate);
+    ASSERT_TRUE(path.configureM5(config));
+
+    std::array<float, frames * 2> bass{};
+    std::array<float, frames * 2> riff{};
+    std::array<float, frames * 2> output{};
+    bass.fill(0.25F);
+    riff.fill(0.5F);
+    std::array<dsp::SignalPathTrack, 2> tracks{};
+    tracks[0].data = bass.data();
+    tracks[0].numFrames = frames;
+    tracks[0].trackIndex = 0;
+    tracks[0].trackId = 1;
+    tracks[0].role = dsp::TrackRole::Keys;
+    tracks[0].m5KeysRole = dsp::M5KeysRole::Bass;
+    tracks[1].data = riff.data();
+    tracks[1].numFrames = frames;
+    tracks[1].trackIndex = 1;
+    tracks[1].trackId = 2;
+    tracks[1].role = dsp::TrackRole::Keys;
+    tracks[1].m5KeysRole = dsp::M5KeysRole::Riff;
+
+    dsp::MasterLimiterParams limiter{};
+    dsp::SmartReverbParams reverb{};
+    path.process(tracks, output.data(), frames, 1.0F, limiter, reverb);
+
+    Counts count;
+    {
+        AllocationScope guard(count);
+        for (int block = 0; block < 8; ++block)
+            path.process(tracks, output.data(), frames, 1.0F, limiter, reverb);
+    }
+    EXPECT_EQ(count.allocations, 0u);
+    EXPECT_EQ(count.frees, 0u);
+    for (const float sample : output)
+        EXPECT_TRUE(std::isfinite(sample));
 }
 } // namespace

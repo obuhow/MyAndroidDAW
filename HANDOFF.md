@@ -1,11 +1,14 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_2_LOCAL_OFFLINE_VERIFICATION_COMPLETE_CI_UNVERIFIED`.
+Status: `T7_2_LOCAL_QA_CHECKPOINT_CI_UNVERIFIED`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `e3b3b1e7403c73753e4da68c520d8bd7e888bc2f`
-Checkpoint SHA: `5242093`
-Accepted SHA: `bb647ea1ec0820b6859197cea93287a7af047697`
+Checkpoint SHA: `fb706b4ce559ed4682f8ca1ce172db2fd88b0de0`
+Historical accepted/integration SHA: `bb647ea1ec0820b6859197cea93287a7af047697`
+
+Current code/QA candidate: `fb706b4ce559ed4682f8ca1ce172db2fd88b0de0`.
+This handoff is recorded in a separate documentation commit.
 
 T7.1 status: `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
 
@@ -39,15 +42,20 @@ Open obligations:
 
 ## T7.2 implementation and local verification checkpoint
 
-Status: `LOCAL_OFFLINE_VERIFICATION_COMPLETE_CI_UNVERIFIED`.
+Status: `LOCAL_QA_CHECKPOINT_CI_UNVERIFIED`.
 
 Base SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`.
 
 Local verification commits:
 - `5242093` — prepared MicroTuner PCM is routed to the aligned Bass role;
   caller-provided Riff remains the only input to the Riff adaptive chain.
-- QA commit — active SignalPath routing, fallback/recovery, physical PDC,
+- `974eafc` (historical) — active SignalPath routing, fallback/recovery, physical PDC,
   partition invariance, and active-path RT allocation evidence.
+- `1c9d799fb16b48036f3ddc375edf0bb10504ff1e` — align the ordinary/SmartReverb
+  return before Glue, reject non-Ready prepared topology before PCM reads, and
+  initialize the Ghost renderer's modulation revision.
+- `fb706b4ce559ed4682f8ca1ce172db2fd88b0de0` — active-path QA follow-up,
+  including the inclusive-timestamp fixture and Resonator/Ghost PDC witness.
 
 Offline constraint: GitHub/CI was unavailable. No CI result is claimed and no
 merge or integration advancement is authorized by this handoff.
@@ -61,6 +69,7 @@ Changed files:
 - `core-dsp/src/SignalPath.cpp`
 - `core-dsp/src/m5/M5SignalPath.cpp`
 - `core-dsp/tests/M5SignalPathTest.cpp`
+- `core-dsp/tests/M5BreathGlueRtSafetyTest.cpp`
 
 Ownership and activation contract:
 - `SignalPath` owns `M5SignalPath` through `std::unique_ptr`; construction and destruction
@@ -86,18 +95,22 @@ PDC evidence:
 - `M5SignalPathTest` additionally verifies physical impulse onset through the
   active `SignalPath::process()` entry point: parallel MicroDetune at 44.1/48
   kHz, Glue post-sum delay, and serial MicroDetune+Glue at 58/59 samples.
-- Partitioned active-path rendering is checked against a single-block
-  reference for 1, 64, 128, 256, 511, 512, 1024, and 4096 frames with a
-  maximum deviation of `2e-6`, including sample count and non-finite checks.
-- Production Live/Export M5 parity and independent M4 maxAbs parity remain
-  `UNVERIFIED`; `configureM5()` still has no application publication call
-  site and T7.3 owns that wiring.
+- In the follow-up, modulated MicroDetune and wet Glue produced 8,192
+  interleaved samples per partition (`1/64/128/256/511/512/1024/4096`), with
+  `maxAbs = RMS = 0`, no length mismatch and no non-finite values against
+  the one-frame schedule.
+- The active 48 kHz harmonic fixture matches the independently assembled
+  dry Vocal, Resonator and Ghost sum delayed by 12 samples within `2e-6`.
+- The stopped reset/seek test verifies delay clearing and reading prepared PCM
+  at the new sample; nonzero stopped-seek state reconstruction is `UNVERIFIED`.
+- Production Live/Export M5 parity remains `UNVERIFIED`; `configureM5()` still
+  has no application publication call site and T7.3 owns that wiring.
 
 Memory evidence (local prepared-capacity inspection, not aggregate acceptance):
 - `sizeof(M5SignalPath)`: 3,034,568 bytes; heap-owned through `SignalPath::m5Path_`.
-- Five stereo delay lines are prepared at 12/0/12/12/12 samples for the default 48 kHz
-  enabled MicroDetune topology; raw delay storage is 192 float bytes (plus vector/object
-  overhead; exact allocator overhead is unverified).
+- Five stereo delay lines now each hold 12 samples per channel at 48 kHz
+  with MicroDetune enabled (`480` bytes total). The previously unused Riff
+  delay slot now aligns the ordinary/SmartReverb return before Glue.
 - `sizeof(SignalPath)`: 218,776 bytes excluding heap-owned M5 and vector backing storage.
 - Per-track state: 13,296 bytes × 16 slots = 212,736 bytes inline; track scratch capacity is
   16 × 8,192 floats = 524,288 bytes when prepared.
@@ -109,21 +122,29 @@ Memory evidence (local prepared-capacity inspection, not aggregate acceptance):
 Numerical/RT evidence:
 - Historical independent M4 baseline: `ctest -R 'SignalPathTest|LiveExportParityTest'`
   passed 56/56 from `build/m5-t5/baseline-release`.
-- Current targeted Release evidence: 21/21 passed for
+- Targeted Release evidence on the code/QA candidate: 27/27 passed for
   `M5SignalPathTest`, `M5HarmonicReturnsRtSafety`, `M5BreathGlueRtSafety`,
   and `M5KeysRoutingTailRtSafety`.
-- `M5SignalPathTest`: 11/11 passed, including active Bass/Riff routing,
+- `M5SignalPathTest`: 17/17 passed, including active Bass/Riff routing,
   failed prepared-read fallback and recovery, physical PDC, and partition
-  invariance.
+  invariance. The focused harmonic and stopped-reset cases passed 2/2.
+- `SignalPathTest` and `LiveExportParityTest` passed 56/56 in the candidate's
+  Release build, covering the existing M4 path.
 - The active configured `SignalPath::process()` path was measured at the
   maximum 4096-frame block for eight warmed blocks: zero observed allocation
   and free calls under the existing host linker interposition witness.
-- RT witnesses: 9/9 passed; calibrated allocation tests report zero allocations/frees during
-  processing, including harmonic, Breath/Glue and Keys routing/tail witnesses.
-- No independent M4 maxAbs parity measurement or integrated production Live/Export M5
-  numerical parity measurement is available; mark both `UNVERIFIED`.
+- RT suites: 10/10 passed, including calibrated counters and zero observed
+  allocations/frees in the instrumented processing cases.
+- See the follow-up measurements and remaining gaps in `docs/tasks/M5-T7/ACCEPTANCE.md`.
 
-Required CI after push: standard `core-dsp Linux CI` jobs for clang-format, Release,
-ASan+UBSan, TSan and Android debug APK. No storage profile marker is used.
+## Remaining verification
+
+CI, production Live/Export M5 parity, aggregate memory, Android/HIL and nonzero
+stopped-seek state reconstruction remain `UNVERIFIED`.
+
+When connectivity returns, run the required standard `core-dsp Linux CI` jobs
+for clang-format, Release, ASan+UBSan, TSan and Android debug APK on the exact
+submitted candidate SHA. No storage profile marker is used. T7.2 has no
+architect acceptance; integration was not advanced.
 
 Task state: `docs/tasks/M5-T7/STATUS.json`.

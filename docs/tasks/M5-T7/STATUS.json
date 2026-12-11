@@ -1,10 +1,11 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_2_LOCAL_OFFLINE_VERIFICATION_COMPLETE_CI_UNVERIFIED",
+  "current_stage": "T7_2_LOCAL_QA_CHECKPOINT_CI_UNVERIFIED",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
-  "checkpoint_sha": "5242093",
-  "candidate_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
+  "checkpoint_sha": "fb706b4ce559ed4682f8ca1ce172db2fd88b0de0",
+  "candidate_sha": "fb706b4ce559ed4682f8ca1ce172db2fd88b0de0",
+  "t7_2_production_fix_sha": "1c9d799fb16b48036f3ddc375edf0bb10504ff1e",
   "accepted_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
   "t7_2_base_sha": "73bf4c1a9f4d067974eee29b74714bf7fdae1a54",
   "t7_1_status": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
@@ -32,24 +33,30 @@
     "t7_2_implementation_checkpoint",
     "t7_2_local_active_signal_path_verification",
     "t7_2_local_physical_pdc_verification",
-    "t7_2_local_rt_allocation_witness"
+    "t7_2_local_rt_allocation_witness",
+    "t7_2_local_m4_off_numeric_parity",
+    "t7_2_local_prepared_capacity_and_host_timing",
+    "t7_2_local_active_resonator_ghost_routing_and_pdc",
+    "t7_2_local_stopped_reset_pdc_clear_and_pcm_offset",
+    "t7_2_local_targeted_release_27_of_27",
+    "t7_2_local_m4_regression_56_of_56"
   ],
   "pending_criteria": [
-    "T7.2 CI verification",
-    "T7.2 independent M4 parity",
-    "T7.2 production Live/Export M5 parity",
+    "T7.2 CI verification: UNVERIFIED",
+    "T7.2 production Live/Export M5 parity: UNVERIFIED",
+    "T7.2 nonzero stopped-seek state reconstruction: UNVERIFIED",
     "final_extended_ci aggregate report correction",
-    "aggregate_memory_accounting",
+    "aggregate_memory_accounting: UNVERIFIED",
     "production_quota_admission",
     "T7.2",
     "T7.3",
     "T7.4",
-    "T9"
+    "T9 Android/HIL: UNVERIFIED"
   ],
   "blockers": [
     "Offline session: GitHub/CI unavailable; no CI PASS is claimed",
     "configureM5() has no application publication call site; T7.3 owns wiring",
     "Aggregate memory and Android hardware evidence remain pending"
   ],
-  "next_action": "Run required CI on the exact QA commit when connectivity is restored; do not merge without architect acceptance"
+  "next_action": "When connectivity is restored, submit the candidate for required CI on its exact SHA. Architect acceptance is pending; do not advance integration."
 }

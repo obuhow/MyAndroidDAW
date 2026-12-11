@@ -14,7 +14,7 @@ Evidence: CI artifacts, not local runs.
 
 ## T7.1 Acceptance Record
 
-Status: `T7_2_LOCAL_OFFLINE_VERIFICATION_COMPLETE_CI_UNVERIFIED`.
+Status: `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
 
 Accepted SHA: `bb647ea1ec0820b6859197cea93287a7af047697`.
 
@@ -50,34 +50,87 @@ Open obligations:
 
 ## T7.2 local offline verification checkpoint
 
-Status: `LOCAL_OFFLINE_VERIFICATION_COMPLETE_CI_UNVERIFIED`.
+Status: `LOCAL_QA_CHECKPOINT_CI_UNVERIFIED`.
 
 Base SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`.
 
 Local evidence (not a substitute for CI acceptance):
 - Production fix commit: `5242093`, prepared PCM is routed to Bass and the
   caller Riff bus remains the Riff adaptive input.
+- Historical QA commit: `974eafc`.
+- Follow-up production fix: `1c9d799fb16b48036f3ddc375edf0bb10504ff1e`.
+- Code/QA candidate: `fb706b4ce559ed4682f8ca1ce172db2fd88b0de0`
+  (`test(m5): verify active signal path routing and physical latency (#T7.2-QA)`).
 - Historical independent M4 baseline: 56/56 `SignalPathTest` and
   `LiveExportParityTest` tests passed from `build/m5-t5/baseline-release`.
-- Current targeted Release subset: 21/21 passed with `-j1`, including 11
-  `M5SignalPathTest` cases, three harmonic-return RT cases, five Breath/Glue
-  RT cases, and three Keys routing/tail RT cases.
+- Targeted Release subset on the code/QA candidate: 27/27 passed with `-j1`,
+  including 17 `M5SignalPathTest` cases, three harmonic-return RT cases, four
+  Breath/Glue RT cases, and three Keys routing/tail RT cases. Focused harmonic
+  and stopped-reset tests passed 2/2; the M4 `SignalPathTest` and
+  `LiveExportParityTest` subset passed 56/56 in the same candidate build.
 - Active tests cover prepared Bass routing, Riff isolation, atomic fallback
   and recovery, physical parallel/serial PDC at 44.1/48 kHz, and partition
   invariance for 1/64/128/256/511/512/1024/4096 frames against `2e-6`.
-- RT witnesses: 9/9 passed with zero processing allocations/frees where instrumented.
+- RT suites: 10/10 passed, with zero processing allocations/frees where instrumented.
 - The configured active `SignalPath::process()` host witness reports zero
   allocation/free calls over eight warmed 4096-frame blocks.
 - ASan/UBSan local build was stopped after the harness timeout while compiling the final test
   object; no compiler diagnostic was emitted. CI evidence is required.
 - TSan was not run locally; CI evidence is required.
-- Integrated production M5 Live/Export numerical parity and independent M4
-  maxAbs parity are `UNVERIFIED`; no production `configureM5()` publication
-  call site exists yet and T7.3 owns publication/wiring.
+- Integrated production M5 Live/Export numerical parity is `UNVERIFIED`; no
+  production `configureM5()` publication call site exists yet and T7.3 owns
+  publication/wiring. The separate local M4-off PCM comparison is below.
 - Full CI, ASan/UBSan, TSan, aggregate memory, production quota admission,
   Android performance, and HIL remain `UNVERIFIED` in this offline session.
 - Memory measurements are partial prepared-capacity accounting only; aggregate memory
   compliance remains unresolved and belongs to T7.4.
 
-Final Extended CI status: storage witness PASS; aggregate report FAIL. Aggregate report
-correction remains a T7.4 obligation.
+Historical T7.1 Final Extended CI status: storage witness PASS; aggregate
+report FAIL. Aggregate report correction remains a T7.4 obligation.
+
+### Offline follow-up
+
+- RED → GREEN: with MicroDetune enabled, the ordinary reverb return arrived
+  11/12 samples early at 44.1/48 kHz (`maxAbs = 0.00149155327` before the fix).
+  The regression compares both channels against an independently assembled
+  dry plus standalone `StereoReverb` return shifted by the expected offset,
+  and repeats after reset. The fix aligns the live return before Glue.
+- RED → GREEN: a stale KeysTail was read and leaked `0.125` into the output.
+  Runtime now rejects an unready prepared configuration before calling its PCM
+  providers. A ready tail is included once and replaces only the Keys send;
+  stale and missing tails preserve both conventional sends through fallback.
+- RED → GREEN: after both timelines validated, the active path differed from
+  the standalone Resonator/Ghost sum by `2.913177e-6` at the first failing
+  interleaved sample (14434). Ghost rejected the selector's commands because
+  its revision was never initialized. With the renderer revision set during
+  prepare, both active output channels match dry Vocal plus the two nonzero
+  returns, summed once and delayed 12 samples at 48 kHz, within `2e-6`.
+- Stopped reset/seek clears pending PDC and reads prepared PCM at the new
+  sample with the expected 59-sample serial delay.
+- Independent M4-off PCM comparison: the same 48 kHz driver was built against
+  the historical `b260ea120e5cdf8fee57831a167b62c1b6b933d4` headers/library
+  (`build/m5-t5/baseline-release`) and current Release library. The driver used
+  overlapping Vocal/Keys/Other with pan, gain, mute and solo transitions, static
+  carving, style intensity/A/B, ordinary and SmartReverb, limiting and tail drain.
+  245,760 interleaved samples matched bit for bit (`maxAbs = RMS = 0`, no length
+  difference or first mismatch). PCM SHA-256:
+  `e3a0736956a35e17bac9aa8824e04ee2573e23551d5808373bc4301d7d90e061`.
+  The local probe and PCM are under `/tmp/opencode/t72-baseline/`.
+- Host prepared capacity at 48 kHz: `sizeof(SignalPath) = 218,776`,
+  `sizeof(M5SignalPath) = 3,034,568`; instrumented ordinary `operator new`
+  requested 4,638,160 bytes in 92 calls during `prepare()` (includes the
+  M5 object and indirect M4 allocations), and 480 bytes in 10 calls during
+  active `configureM5()` (five stereo 12-frame lines). Requested bytes exclude
+  allocator metadata and borrowed PCM/control storage.
+- Host benchmark, Ryzen 7 7840H Release, 48 kHz, three tracks, active MicroDetune,
+  wet Glue, ordinary reverb and limiter; 50 warmup and 500 measured callbacks:
+
+  | Frames | Median µs | p95 µs | Max µs |
+  | ---: | ---: | ---: | ---: |
+  | 128 | 35.63 | 40.38 | 92.60 |
+  | 256 | 71.63 | 77.89 | 110.83 |
+  | 512 | 142.67 | 160.60 | 205.06 |
+
+`UNVERIFIED`: nonzero stopped-seek state reconstruction, production Live/Export
+M5 parity, aggregate memory, Android/HIL and required CI on the new candidate.
+Architect acceptance remains pending.

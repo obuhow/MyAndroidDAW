@@ -35,7 +35,7 @@ def main():
                 residual = 1.0 + 0.004 * math.sin(2.0 * math.pi * t / 17.0 + 0.3)
                 freq = base * residual
                 # Bass transitions: alternate every 10s.
-                bass_freq = 110.0 if (int(t // 5) % 2 == 0) else 82.4069
+                bass_freq = 110.0 if (int(t // 4) % 2 == 0) else 82.4069
                 if silence:
                     val = 0.0
                 else:
@@ -48,7 +48,7 @@ def main():
                         val += (0.12 / h) * math.sin(harmonic_phases[h-2] + 0.05 * h)
                     # Bass continuous phase.
                     bass_phase += 2.0 * math.pi * bass_freq / sr
-                    val += 0.18 * math.sin(bass_phase)
+                    val += 0.4 * math.sin(bass_phase)
                 sample = int(val * 32767 * 0.7)
                 sample = max(-32768, min(32767, sample))
                 data += struct.pack('<hh', sample, sample)

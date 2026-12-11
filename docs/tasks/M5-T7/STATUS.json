@@ -1,13 +1,43 @@
 {
   "task_id": "CI-01",
-  "current_stage": "SUBMITTED_FOR_CI",
+  "current_stage": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
   "checkpoint_sha": "d88766d1d42e4be0a6089dab36d4f1895f917c7f",
-  "candidate_sha": null,
-  "workflow_run_reference": null,
-  "completed_criteria": ["checkpoint_commit", "infra_implementation"],
-  "pending_criteria": ["push", "ci_run", "report_review"],
+  "candidate_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
+  "accepted_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
+  "t7_1_status": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
+  "integration_branch": "feat/m5-adaptive-acoustics",
+  "integration_before_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
+  "integration_after_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
+  "workflow_run_reference": {
+    "smoke_r7": "48726678342",
+    "storage_5min_r8": "48734619593",
+    "storage_30min_r8": "48738155079",
+    "final_linux_ci": "48744234856",
+    "final_extended_ci": "48744234765",
+    "final_fast_feedback_ci": "48744234975"
+  },
+  "completed_criteria": [
+    "checkpoint_commit",
+    "infra_implementation",
+    "push",
+    "final_linux_ci_pass",
+    "final_fast_feedback_ci_pass",
+    "five_min_storage_witness_pass_historical",
+    "thirty_min_storage_witness_pass_historical",
+    "acceptance_documented",
+    "integration_fast_forward"
+  ],
+  "pending_criteria": [
+    "final_extended_ci (storage witness in progress)",
+    "aggregate_memory_accounting",
+    "production_quota_admission",
+    "T7.2",
+    "T7.3",
+    "T7.4",
+    "T9"
+  ],
   "blockers": [],
-  "next_action": "push_and_trigger"
+  "next_action": "T7.2 on source branch at accepted SHA bb647ea1ec0820b6859197cea93287a7af047697"
 }

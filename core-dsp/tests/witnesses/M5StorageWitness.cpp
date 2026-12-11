@@ -32,14 +32,21 @@ constexpr std::uint64_t kProductionQuota = 1ull << 30;
 constexpr std::uint64_t kDefaultWitnessQuota = 16ull << 30;
 constexpr std::uint32_t kStreams = M5PcmStream | M5ModulationStream | M5HarmonicStream;
 using Clock = std::chrono::steady_clock;
-using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+struct FileCloser {
+    void operator()(std::FILE *value) const noexcept {
+        if (value != nullptr)
+            std::fclose(value);
+    }
+};
+
+using File = std::unique_ptr<std::FILE, FileCloser>;
 
 void require(bool ok, const std::string &message) {
     if (!ok)
         throw std::runtime_error(message);
 }
 File file(const std::filesystem::path &path, const char *mode) {
-    File result(std::fopen(path.c_str(), mode), std::fclose);
+    File result(std::fopen(path.c_str(), mode));
     require(result != nullptr, "open: " + path.string());
     return result;
 }

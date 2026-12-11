@@ -36,6 +36,8 @@ jobs:
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
       tree: ${{ steps.sha.outputs.tree }}
+      profile: ${{ steps.profile.outputs.profile }}
+      sanitizer_profile: ${{ steps.sanitizer.outputs.sanitizer_profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +46,24 @@ jobs:
         run: |
           echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
           echo "tree=$(git rev-parse HEAD^{tree})" >> $GITHUB_OUTPUT
+      - id: profile
+        run: |
+          profile="${{ inputs.profile }}"
+          if [ -z "$profile" ]; then profile="full"; fi
+          case "$profile" in
+            smoke|storage-5min|storage-30min|full) ;;
+            *) echo "::error::unsupported profile: $profile"; exit 1 ;;
+          esac
+          echo "profile=$profile" >> $GITHUB_OUTPUT
+      - id: sanitizer
+        run: |
+          sanitizer="${{ inputs.sanitizer_profile }}"
+          if [ -z "$sanitizer" ]; then sanitizer="both"; fi
+          case "$sanitizer" in
+            none|asan|tsan|both) ;;
+            *) echo "::error::unsupported sanitizer profile: $sanitizer"; exit 1 ;;
+          esac
+          echo "sanitizer_profile=$sanitizer" >> $GITHUB_OUTPUT
 
   release:
     name: Strict Release + manifest
@@ -57,13 +77,11 @@ jobs:
       - name: Configure & build
         run: bash scripts/qa/build_release.sh build 2
       - name: Run CTest
-        run: ctest --test-dir build --output-on-failure
-      - name: Capture manifest
-        run: bash scripts/qa/run_ctest_manifest.sh build qa-out
-      - name: Generate JUnit XML
         run: |
           mkdir -p junit
-          ./build/core_dsp_tests --gtest_output=xml:junit/core_dsp.xml || true
+          ctest --test-dir build --output-on-failure --output-junit "$PWD/junit/core_dsp.xml"
+      - name: Capture manifest
+        run: bash scripts/qa/run_ctest_manifest.sh build qa-out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -76,7 +94,7 @@ jobs:
   asan:
     name: ASan + UBSan
     needs: resolve
-    if: ${{ inputs.sanitizer_profile != 'none' && inputs.sanitizer_profile != 'tsan' }}
+    if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -100,7 +118,7 @@ jobs:
   tsan:
     name: TSan
     needs: resolve
-    if: ${{ inputs.sanitizer_profile != 'none' && inputs.sanitizer_profile != 'asan' }}
+    if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -123,6 +141,8 @@ jobs:
     needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    env:
+      PROFILE: ${{ needs.resolve.outputs.profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,25 +153,34 @@ jobs:
           cmake --build build --target m5_storage_witness --parallel 2
       - name: Generate PCM fixture
         run: python3 scripts/qa/generate_pcm_fixture.py --out /tmp/scratchpad/fixture.wav --seconds 60 --seed 20261211
+      - name: Prepare witness root
+        run: |
+          ROOT="/tmp/scratchpad/witness-${{ github.run_id }}"
+          mkdir -p "$ROOT"
+          echo "WITNESS_ROOT=$ROOT" >> $GITHUB_ENV
       - name: Disk space check
         run: |
           avail=$(df --output=avail / | tail -1)
-          echo "Available KB: $avail"
-          if [ "$avail" -lt 41943040 ]; then echo "::error::BLOCKED_RESOURCE insufficient disk"; exit 1; fi
-      - name: Run witness
+          secs=30
+          if [ "$PROFILE" = "storage-5min" ]; then secs=300; fi
+          if [ "$PROFILE" = "storage-30min" ]; then secs=1800; fi
+          if [ "$PROFILE" = "full" ]; then secs=1800; fi
+          required_kb=$(( (secs * 48000 * 8 * 3) / 1024 + 1048576 ))
+          echo "Available KB: $avail; required KB: $required_kb"
+          if [ "$avail" -lt "$required_kb" ]; then echo "::error::BLOCKED_RESOURCE insufficient disk"; exit 1; fi
+      - name: Run 5-minute witness
+        if: ${{ env.PROFILE == 'storage-5min' || env.PROFILE == 'full' }}
         run: |
-          SECS=30
-          if [ "${{ inputs.profile }}" = "storage-5min" ]; then SECS=300; fi
-          if [ "${{ inputs.profile }}" = "storage-30min" ]; then SECS=1800; fi
-          if [ "${{ inputs.profile }}" = "full" ]; then SECS=300; fi
-          QUOTA=34359738368
-          if [ "${{ inputs.profile }}" = "storage-30min" ]; then QUOTA=34359738368; fi
-          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness /tmp/scratchpad/witness-out /tmp/scratchpad/fixture.wav "$SECS" "$QUOTA"
+          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/out-5min" /tmp/scratchpad/fixture.wav 300 1073741824
+      - name: Run 30-minute witness
+        if: ${{ env.PROFILE == 'storage-30min' || env.PROFILE == 'full' }}
+        run: |
+          bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/out-30min" /tmp/scratchpad/fixture.wav 1800 34359738368
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: witness-metrics
-          path: /tmp/scratchpad/witness-out/
+          path: ${{ env.WITNESS_ROOT }}
           retention-days: 14
 
   report:
@@ -163,12 +192,44 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.sha }}
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: release-manifest
+          path: release-artifacts
+      - name: Download ASan artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: asan-logs
+          path: asan-artifacts
+      - name: Download TSan artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: tsan-logs
+          path: tsan-artifacts
+      - name: Download witness artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: witness-metrics
+          path: witness-artifacts
       - name: Generate report
         env:
           CANDIDATE_SHA: ${{ needs.resolve.outputs.sha }}
           TREE_SHA: ${{ needs.resolve.outputs.tree }}
           GITHUB_RUN_ID: ${{ github.run_id }}
-        run: python3 scripts/qa/generate_report.py --out verification-report.json --profile ${{ inputs.profile }}
+        run: |
+          python3 scripts/qa/generate_report.py \
+            --out verification-report.json \
+            --profile "${{ needs.resolve.outputs.profile }}" \
+            --candidate-sha "${{ needs.resolve.outputs.sha }}" \
+            --release-dir release-artifacts \
+            --asan-dir asan-artifacts \
+            --tsan-dir tsan-artifacts \
+            --witness-dir witness-artifacts
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -178,5 +239,5 @@ jobs:
       - name: Job summary
         run: |
           echo "## DSP Extended Verification" >> $GITHUB_STEP_SUMMARY
-          echo "Profile: ${{ inputs.profile }}" >> $GITHUB_STEP_SUMMARY
+          echo "Profile: ${{ needs.resolve.outputs.profile }}" >> $GITHUB_STEP_SUMMARY
           echo "Candidate: ${{ needs.resolve.outputs.sha }}" >> $GITHUB_STEP_SUMMARY

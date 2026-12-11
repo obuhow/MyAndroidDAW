@@ -5,5 +5,9 @@ OUT_DIR="${2:?output dir}"
 WAV="${3:?wav}"
 SECONDS_VAL="${4:?seconds}"
 QUOTA="${5:-34359738368}"
-mkdir -p "$OUT_DIR"
-"$WITNESS_BIN" "$SECONDS_VAL" "$OUT_DIR" "$WAV" "$QUOTA" | tee "$OUT_DIR/witness.log"
+
+PARENT_DIR="$(dirname "$OUT_DIR")"
+mkdir -p "$PARENT_DIR"
+LOG_FILE="$PARENT_DIR/witness-${SECONDS_VAL}.log"
+
+"$WITNESS_BIN" "$SECONDS_VAL" "$OUT_DIR" "$WAV" "$QUOTA" | tee "$LOG_FILE"

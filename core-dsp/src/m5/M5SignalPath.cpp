@@ -78,11 +78,11 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
     harmonicRevision_ = config.harmonicRevision;
     modulation_ = config.modulation;
     harmonic_ = config.harmonic;
-    tunedRiff_ = config.tunedRiff;
+    tunedBass_ = config.tunedBass;
     keysTail_ = config.keysTail;
     requireModulation_ = config.requireModulation;
     requireHarmonic_ = config.requireHarmonic;
-    requireTunedRiff_ = config.requireTunedRiff;
+    requireTunedBass_ = config.requireTunedBass;
     keysTailEnabled_ = config.keysTailEnabled;
     featuresContext_ = config.featuresContext;
     readFeatures_ = config.readFeatures;
@@ -139,15 +139,15 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
         (!requireHarmonic_ ||
          (harmonic_ != nullptr && harmonicRevision_ != 0 &&
           harmonic_->identity() == harmonicRevision_ && harmonic_->sampleRate() == sampleRate_));
-    const auto riffStatus =
-        requireTunedRiff_ ? streamStatus(tunedRiff_, sampleRate_) : M5PathStatus::Ready;
+    const auto bassStatus =
+        requireTunedBass_ ? streamStatus(tunedBass_, sampleRate_) : M5PathStatus::Ready;
     const auto tailStatus =
         keysTailEnabled_ ? streamStatus(keysTail_, sampleRate_) : M5PathStatus::Ready;
     status_ =
-        controlsReady && riffStatus == M5PathStatus::Ready && tailStatus == M5PathStatus::Ready
+        controlsReady && bassStatus == M5PathStatus::Ready && tailStatus == M5PathStatus::Ready
             ? M5PathStatus::Ready
             : (!controlsReady                      ? M5PathStatus::Missing
-               : riffStatus != M5PathStatus::Ready ? riffStatus
+               : bassStatus != M5PathStatus::Ready ? bassStatus
                                                    : tailStatus);
     return true;
 }
@@ -180,7 +180,7 @@ M5PathStatus M5SignalPath::preflight(std::int64_t sample, std::size_t frames) co
         sample > std::numeric_limits<std::int64_t>::max() - static_cast<std::int64_t>(frames))
         return M5PathStatus::Invalid;
     const auto end = sample + static_cast<std::int64_t>(frames);
-    if (requireTunedRiff_ && (sample < tunedRiff_.startSample || end > tunedRiff_.endSample))
+    if (requireTunedBass_ && (sample < tunedBass_.startSample || end > tunedBass_.endSample))
         return M5PathStatus::Missing;
     if (keysTailEnabled_ && (sample < keysTail_.startSample || end > keysTail_.endSample))
         return M5PathStatus::Missing;
@@ -236,9 +236,9 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         }
     }
 
-    if (requireTunedRiff_) {
+    if (requireTunedBass_) {
         const auto state =
-            tunedRiff_.read(tunedRiff_.context, projectSample_, {pcm_.data(), 2 * frames});
+            tunedBass_.read(tunedBass_.context, projectSample_, {pcm_.data(), 2 * frames});
         if (state != M5PcmStatus::Ready)
             return pcmStatus(state);
     }
@@ -256,13 +256,14 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
     std::copy_n(vocalKeyL, frames, vocalKeyL_.data());
     std::copy_n(vocalKeyR, frames, vocalKeyR_.data());
     for (std::size_t i = 0; i < frames; ++i) {
-        scratchA_[i] = requireTunedRiff_ ? pcm_[2 * i] : riffL[i];
-        scratchA_[kMaxFrames + i] = requireTunedRiff_ ? pcm_[2 * i + 1] : riffR[i];
-        if (requireTunedRiff_) {
-            // A prepared stream is already aligned. Preserve finite PCM at the boundary.
-            scratchA_[i] = finite(scratchA_[i]);
-            scratchA_[kMaxFrames + i] = finite(scratchA_[kMaxFrames + i]);
+        // Prepared Bass PCM is already aligned and bypasses the Riff-only
+        // adaptive chain. The Riff role always starts from the caller bus.
+        if (requireTunedBass_) {
+            bassL[i] = finite(pcm_[2 * i]);
+            bassR[i] = finite(pcm_[2 * i + 1]);
         }
+        scratchA_[i] = finite(riffL[i]);
+        scratchA_[kMaxFrames + i] = finite(riffR[i]);
     }
 
     mirror_.setRevision(modulationRevision_);

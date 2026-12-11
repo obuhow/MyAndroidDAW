@@ -40,7 +40,7 @@ struct M5SignalPathConfig {
     bool enabled = false;
     bool requireModulation = true;
     bool requireHarmonic = true;
-    bool requireTunedRiff = true;
+    bool requireTunedBass = true;
     bool keysTailEnabled = false;
     std::int32_t sampleRate = 48000;
     std::uint64_t modulationRevision = 0;
@@ -50,7 +50,9 @@ struct M5SignalPathConfig {
     const HarmonicControlProvider *harmonic = nullptr;
     void *featuresContext = nullptr;
     M5FeaturesRead readFeatures = nullptr;
-    M5PreparedPcm tunedRiff{};
+    // Prepared MicroTuner PCM replaces the live Bass role. Riff remains the
+    // caller-provided role bus and is the only input to the Riff processors.
+    M5PreparedPcm tunedBass{};
     M5PreparedPcm keysTail{};
     TimbralMirrorConfig mirror{};
     BreathGrooveConfig breath{};
@@ -99,7 +101,7 @@ class M5SignalPath {
     std::uint64_t modulationRevision_ = 0, harmonicRevision_ = 0;
     const ModulationControlProvider *modulation_ = nullptr;
     const HarmonicControlProvider *harmonic_ = nullptr;
-    M5PreparedPcm tunedRiff_{}, keysTail_{};
+    M5PreparedPcm tunedBass_{}, keysTail_{};
     TimbralMirror mirror_{};
     BreathGroove breath_{};
     Tremolo tremolo_{};
@@ -115,7 +117,7 @@ class M5SignalPath {
     std::array<GhostCommand, kMaxFrames> ghostCommands_{};
     std::array<ModulationFrame, kMaxFrames> modulationFrames_{};
     std::array<HarmonicContextFrame, kMaxFrames> harmonicFrames_{};
-    bool requireModulation_ = true, requireHarmonic_ = true, requireTunedRiff_ = true;
+    bool requireModulation_ = true, requireHarmonic_ = true, requireTunedBass_ = true;
     bool keysTailEnabled_ = false;
     void *featuresContext_ = nullptr;
     M5FeaturesRead readFeatures_ = nullptr;

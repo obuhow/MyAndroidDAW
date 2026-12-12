@@ -178,8 +178,8 @@ class M5RenderBundle {
         if (!identity_.valid() || requiredStreams_ == 0 || end_ < start_)
             readiness_ = Readiness::Failed;
     }
-    M5RenderBundle(M5RenderBundle &&) noexcept = default;
-    M5RenderBundle &operator=(M5RenderBundle &&) noexcept = default;
+    M5RenderBundle(M5RenderBundle &&) = delete;
+    M5RenderBundle &operator=(M5RenderBundle &&) = delete;
     M5RenderBundle(const M5RenderBundle &) = delete;
     M5RenderBundle &operator=(const M5RenderBundle &) = delete;
 

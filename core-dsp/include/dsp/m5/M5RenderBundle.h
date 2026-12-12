@@ -1,15 +1,125 @@
 #pragma once
 
+#include "dsp/m5/M5CacheStore.h"
+#include "dsp/m5/M5PagePool.h"
+#include "dsp/m5/M5Prefetch.h"
 #include "dsp/m5/M5RenderIdentity.h"
+#include "dsp/m5/M5TimelineStore.h"
+#include "dsp/m5/RenderedWetTimeline.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace dsp::m5 {
+
+enum class M5RenderStream : std::uint8_t { Pcm, Modulation, Harmonic, KeysWet };
+
+enum class M5CompletionStatus : std::uint8_t { Ready, Cancelled, Failed, ResourceLimited };
+
+// A finalized resource is the ownership boundary between the worker and the
+// published bundle.  A Ready completion must carry one of these handles; a
+// metadata record alone can never make a bundle publishable.
+class M5FinalizedResource {
+  public:
+    struct Metadata {
+        M5RenderStream stream = M5RenderStream::Pcm;
+        std::uint64_t dependencyIdentity = 0;
+        std::int32_t sampleRate = 0;
+        std::int64_t startSample = 0;
+        std::int64_t endSample = 0;
+        std::uint64_t residentBytes = 0;
+    };
+
+    explicit M5FinalizedResource(Metadata metadata) noexcept : metadata_(metadata) {}
+    virtual ~M5FinalizedResource() = default;
+    M5FinalizedResource(const M5FinalizedResource &) = delete;
+    M5FinalizedResource &operator=(const M5FinalizedResource &) = delete;
+
+    const Metadata &metadata() const noexcept { return metadata_; }
+    virtual bool finalized() const noexcept = 0;
+
+  private:
+    Metadata metadata_;
+};
+
+// Small in-memory resource used by control-plane callers and deterministic
+// tests. Production workers use the typed store resources below.
+class M5MemoryResource final : public M5FinalizedResource {
+  public:
+    M5MemoryResource(Metadata metadata, std::vector<std::byte> bytes)
+        : M5FinalizedResource(metadata), bytes_(std::move(bytes)) {}
+    bool finalized() const noexcept override { return true; }
+    const std::vector<std::byte> &bytes() const noexcept { return bytes_; }
+
+  private:
+    std::vector<std::byte> bytes_;
+};
+
+class M5PcmResource final : public M5FinalizedResource {
+  public:
+    M5PcmResource(Metadata metadata, M5PcmStore store, std::unique_ptr<M5PagePool> pool,
+                  std::unique_ptr<M5Prefetch> prefetch) noexcept
+        : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
+          prefetch_(std::move(prefetch)) {}
+    bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
+    const M5PcmStore &store() const noexcept { return store_; }
+    M5PcmStore &store() noexcept { return store_; }
+    M5PagePool *pagePool() noexcept { return pool_.get(); }
+    M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
+
+  private:
+    M5PcmStore store_;
+    std::unique_ptr<M5PagePool> pool_;
+    std::unique_ptr<M5Prefetch> prefetch_;
+};
+
+class M5TimelineResource final : public M5FinalizedResource {
+  public:
+    M5TimelineResource(Metadata metadata, M5TimelineStore store, std::unique_ptr<M5PagePool> pool,
+                       std::unique_ptr<M5Prefetch> prefetch) noexcept
+        : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
+          prefetch_(std::move(prefetch)) {}
+    bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
+    const M5TimelineStore &store() const noexcept { return store_; }
+    M5TimelineStore &store() noexcept { return store_; }
+    M5PagePool *pagePool() noexcept { return pool_.get(); }
+    M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
+
+  private:
+    M5TimelineStore store_;
+    std::unique_ptr<M5PagePool> pool_;
+    std::unique_ptr<M5Prefetch> prefetch_;
+};
+
+class M5WetResource final : public M5FinalizedResource {
+  public:
+    M5WetResource(Metadata metadata, std::unique_ptr<const RenderedWetTimeline> timeline) noexcept
+        : M5FinalizedResource(metadata), timeline_(std::move(timeline)) {}
+    bool finalized() const noexcept override { return timeline_ != nullptr; }
+    const RenderedWetTimeline *timeline() const noexcept { return timeline_.get(); }
+
+  private:
+    std::unique_ptr<const RenderedWetTimeline> timeline_;
+};
+
+struct M5StreamCompletion {
+    M5RenderIdentity identity{};
+    std::uint64_t requestGeneration = 0;
+    M5RenderStream stream = M5RenderStream::Pcm;
+    std::uint64_t dependencyIdentity = 0;
+    std::int32_t sampleRate = 0;
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    M5CompletionStatus status = M5CompletionStatus::Failed;
+    std::unique_ptr<M5FinalizedResource> resource;
+};
 
 class M5RenderBundle {
   public:
     enum class Readiness : std::uint8_t { Pending, Ready, Cancelled, Failed, Stale };
+
     M5RenderBundle(M5RenderIdentity identity, std::uint32_t requiredStreams,
                    std::int64_t startSample, std::int64_t endSample) noexcept
         : identity_(identity), requiredStreams_(requiredStreams), start_(startSample),
@@ -17,16 +127,18 @@ class M5RenderBundle {
         if (!identity_.valid() || requiredStreams_ == 0 || end_ < start_)
             readiness_ = Readiness::Failed;
     }
-    bool markStreamComplete() noexcept {
-        if (readiness_ != Readiness::Pending)
-            return false;
-        if (completed_ == requiredStreams_)
-            return false;
-        ++completed_;
-        if (completed_ == requiredStreams_)
-            readiness_ = Readiness::Ready;
-        return true;
-    }
+    M5RenderBundle(M5RenderBundle &&) noexcept = default;
+    M5RenderBundle &operator=(M5RenderBundle &&) noexcept = default;
+    M5RenderBundle(const M5RenderBundle &) = delete;
+    M5RenderBundle &operator=(const M5RenderBundle &) = delete;
+
+    // Validates identity, generation, range, format, dependency and finalized
+    // ownership before accepting a completion. Duplicate and unexpected stream
+    // bits are rejected by the coordinator before this method is called.
+    bool accept(M5StreamCompletion completion) noexcept;
+    // Compatibility helper for the storage smoke test. It still creates and
+    // stores a real finalized resource; it is not a count-only publication.
+    bool markStreamComplete() noexcept;
     void cancel() noexcept {
         if (readiness_ == Readiness::Pending)
             readiness_ = Readiness::Cancelled;
@@ -39,21 +151,28 @@ class M5RenderBundle {
         if (readiness_ == Readiness::Pending)
             readiness_ = Readiness::Stale;
     }
+
     const M5RenderIdentity &identity() const noexcept { return identity_; }
     Readiness readiness() const noexcept { return readiness_; }
-    std::uint32_t completedStreams() const noexcept { return completed_; }
+    std::uint32_t completedStreams() const noexcept { return completedCount_; }
+    std::uint32_t completedMask() const noexcept { return completedMask_; }
     std::uint32_t requiredStreams() const noexcept { return requiredStreams_; }
     bool matches(const M5RenderIdentity &identity) const noexcept { return identity_ == identity; }
     std::int64_t startSample() const noexcept { return start_; }
     std::int64_t endSample() const noexcept { return end_; }
+    const M5FinalizedResource *resource(M5RenderStream stream) const noexcept;
 
   private:
+    static std::uint32_t bit(M5RenderStream stream) noexcept;
+
     M5RenderIdentity identity_;
     std::uint32_t requiredStreams_;
-    std::uint32_t completed_ = 0;
+    std::uint32_t completedMask_ = 0;
+    std::uint32_t completedCount_ = 0;
     std::int64_t start_;
     std::int64_t end_;
     Readiness readiness_ = Readiness::Pending;
+    std::vector<std::unique_ptr<M5FinalizedResource>> resources_;
 };
 
 } // namespace dsp::m5

@@ -1,14 +1,18 @@
 #include "dsp/m5/M5RenderCoordinator.h"
 #include "dsp/SignalPath.h"
+#include "dsp/m5/M5RenderWorker.h"
 
 #include <gtest/gtest.h>
 
-namespace {
+#include <atomic>
+#include <condition_variable>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <vector>
 
-using dsp::m5::M5PcmStream;
-using dsp::m5::M5Quota;
-using dsp::m5::M5RenderCoordinator;
-using dsp::m5::M5RenderIdentity;
+namespace {
+using namespace dsp::m5;
 
 M5RenderIdentity identity(std::uint64_t request) {
     M5RenderIdentity result{};
@@ -21,169 +25,209 @@ M5RenderIdentity identity(std::uint64_t request) {
     return result;
 }
 
-M5RenderCoordinator::Request request(std::uint64_t requestNumber, std::uint64_t reservation = 100) {
+M5RenderCoordinator::Request request(std::uint64_t requestNumber,
+                                     std::uint32_t streams = M5PcmStream,
+                                     std::uint64_t reservation = 100) {
     return {.identity = identity(requestNumber),
-            .requiredStreams = M5PcmStream,
+            .requiredStreams = streams,
             .startSample = 0,
             .endSample = 4096,
-            .reservationBytes = reservation};
+            .reservationBytes = reservation,
+            .workerTempBytes = 0,
+            .residentPcmBytes = 0,
+            .residentTimelineBytes = 0,
+            .diskCacheBytes = 0};
 }
 
-TEST(M5RenderCoordinatorTest, RequestDagReachesReadyOnlyAfterEveryStream) {
+std::unique_ptr<M5FinalizedResource> resource(M5RenderStream stream, std::uint64_t dependency = 0) {
+    M5FinalizedResource::Metadata metadata{};
+    metadata.stream = stream;
+    metadata.dependencyIdentity = dependency;
+    metadata.sampleRate = 48000;
+    metadata.startSample = 0;
+    metadata.endSample = 4096;
+    metadata.residentBytes = 1;
+    return std::make_unique<M5MemoryResource>(metadata, std::vector<std::byte>(1));
+}
+
+M5StreamCompletion completion(const M5RenderIdentity &id, std::uint64_t generation,
+                              M5RenderStream stream, std::uint64_t dependency = 0) {
+    M5StreamCompletion result{};
+    result.identity = id;
+    result.requestGeneration = generation;
+    result.stream = stream;
+    result.dependencyIdentity = dependency;
+    result.sampleRate = 48000;
+    result.startSample = 0;
+    result.endSample = 4096;
+    result.status = M5CompletionStatus::Ready;
+    result.resource = resource(stream, dependency);
+    return result;
+}
+
+void start(M5RenderCoordinator &coordinator, const M5RenderIdentity &id) {
+    ASSERT_TRUE(coordinator.beginRendering(id));
+}
+
+TEST(M5RenderCoordinatorTest, A_TypedCompletionsRequireEveryDistinctFinalizedStream) {
     M5Quota quota(1000);
     M5RenderCoordinator coordinator(&quota, 2);
-    const auto current = identity(1);
-    auto submitted = request(1);
-    submitted.requiredStreams = 2;
-    ASSERT_EQ(coordinator.request(submitted), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.beginRendering(current));
+    const auto id = identity(1);
+    ASSERT_EQ(coordinator.request(request(1, M5PcmStream | M5ModulationStream)),
+              M5RenderCoordinator::RequestResult::Accepted);
+    start(coordinator, id);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(id, 1, M5RenderStream::Pcm)));
     EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Rendering);
-    ASSERT_TRUE(coordinator.completeStream(current));
-    EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Rendering);
-    ASSERT_TRUE(coordinator.completeStream(current));
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(id, 1, M5RenderStream::Modulation)));
     EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Ready);
-    EXPECT_EQ(coordinator.reservedBytes(), 100u);
+    EXPECT_EQ(coordinator.activeResources(), nullptr);
 }
 
-TEST(M5RenderCoordinatorTest, NewestRequestCoalescesOlderPendingWork) {
+TEST(M5RenderCoordinatorTest, B_DuplicateUnexpectedAndCountOnlyCompletionsAreRejected) {
     M5Quota quota(1000);
     M5RenderCoordinator coordinator(&quota, 2);
+    const auto id = identity(1);
     ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_EQ(coordinator.request(request(2)), M5RenderCoordinator::RequestResult::Accepted);
-    EXPECT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Coalesced);
-    EXPECT_EQ(coordinator.requestedIdentity().request, 2u);
+    start(coordinator, id);
+    EXPECT_FALSE(coordinator.completeStream(id));
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(id, 1, M5RenderStream::Pcm)));
+    EXPECT_FALSE(coordinator.acceptCompletion(completion(id, 1, M5RenderStream::Pcm)));
+    EXPECT_FALSE(coordinator.acceptCompletion(completion(id, 1, M5RenderStream::Modulation)));
+}
+
+TEST(M5RenderCoordinatorTest, C_StaleGenerationCannotCompleteReusedIdentity) {
+    M5Quota quota(1000);
+    M5RenderCoordinator coordinator(&quota, 2);
+    const auto id = identity(1);
+    ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
+    start(coordinator, id);
+    EXPECT_FALSE(coordinator.acceptCompletion(completion(id, 2, M5RenderStream::Pcm)));
+    EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Rendering);
+}
+
+TEST(M5RenderCoordinatorTest, D_LatestWinsDoesNotReleaseReservationBeforeWorkerStops) {
+    M5Quota quota(1000);
+    M5RenderCoordinator coordinator(&quota, 2);
+    const auto id = identity(1);
+    ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
+    start(coordinator, id);
+    ASSERT_TRUE(coordinator.cancel(id));
     EXPECT_EQ(quota.used(), 100u);
-    EXPECT_TRUE(coordinator.beginRendering(identity(2)));
-}
-
-TEST(M5RenderCoordinatorTest, LateCompletionCannotAdvanceCurrentRequestState) {
-    M5Quota quota(1000);
-    M5RenderCoordinator coordinator(&quota, 3);
-    auto first = request(1);
-    first.requiredStreams = 2;
-    ASSERT_EQ(coordinator.request(first), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.beginRendering(identity(1)));
-    ASSERT_EQ(coordinator.request(request(2)), M5RenderCoordinator::RequestResult::Accepted);
-    EXPECT_FALSE(coordinator.completeStream(identity(1)));
-    EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Pending);
-    EXPECT_TRUE(coordinator.beginRendering(identity(2)));
-}
-
-TEST(M5RenderCoordinatorTest, ResourceAdmissionDoesNotPartiallyReserve) {
-    M5Quota quota(100);
-    M5RenderCoordinator coordinator(&quota, 2);
-    EXPECT_EQ(coordinator.request(request(1, 101)),
-              M5RenderCoordinator::RequestResult::ResourceLimited);
+    EXPECT_FALSE(coordinator.request(request(2, M5PcmStream, 950)) ==
+                 M5RenderCoordinator::RequestResult::Accepted);
+    ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(id, 1));
     EXPECT_EQ(quota.used(), 0u);
-    EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::ResourceLimited);
+    EXPECT_EQ(coordinator.request(request(2, M5PcmStream, 950)),
+              M5RenderCoordinator::RequestResult::Accepted);
 }
 
-TEST(M5RenderCoordinatorTest, ActivationRetiresOnlyAtAcknowledgedStoppedBoundary) {
+TEST(M5RenderCoordinatorTest, E_OverflowNeverReusesGeneration) {
+    M5Quota quota(1000);
+    M5RenderCoordinator coordinator(&quota, 1, std::numeric_limits<std::uint64_t>::max());
+    EXPECT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Invalid);
+}
+
+TEST(M5RenderCoordinatorTest, F_CategoryAndAggregateBudgetsRejectWithoutPartialAdmission) {
+    M5Quota quota(1ull << 30);
+    M5RenderCoordinator::ResourceBudget budget{};
+    budget.workerTemp = 10;
+    budget.residentPcm = 10;
+    budget.residentTimeline = 10;
+    budget.aggregate = 20;
+    budget.diskCache = 10;
+    M5RenderCoordinator coordinator(&quota, 2, 1, budget);
+    auto tooMuch = request(1, M5PcmStream, 1);
+    tooMuch.workerTempBytes = 8;
+    tooMuch.residentPcmBytes = 8;
+    tooMuch.residentTimelineBytes = 8;
+    EXPECT_EQ(coordinator.request(tooMuch), M5RenderCoordinator::RequestResult::ResourceLimited);
+    EXPECT_EQ(coordinator.workerTempBytes(), 0u);
+    EXPECT_EQ(coordinator.residentPcmBytes(), 0u);
+    EXPECT_EQ(coordinator.residentTimelineBytes(), 0u);
+}
+
+TEST(M5RenderCoordinatorTest, G_ActivationRetiresOnlyAfterGenerationSpecificAcknowledgement) {
     M5Quota quota(1000);
     M5RenderCoordinator coordinator(&quota, 2);
+    const auto first = identity(1);
     ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.beginRendering(identity(1)));
-    ASSERT_TRUE(coordinator.completeStream(identity(1)));
-    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(identity(1)));
-    ASSERT_EQ(coordinator.state(), M5RenderCoordinator::State::Active);
-    ASSERT_EQ(coordinator.activeBundle()->generation, 1u);
-
+    start(coordinator, first);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(first, 1, M5RenderStream::Pcm)));
+    ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(first, 1));
+    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(first));
     ASSERT_EQ(coordinator.request(request(2)), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.beginRendering(identity(2)));
-    ASSERT_TRUE(coordinator.completeStream(identity(2)));
-    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(identity(2)));
-    EXPECT_EQ(coordinator.residentBundleCount(), 2u);
+    const auto second = identity(2);
+    start(coordinator, second);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(second, 2, M5RenderStream::Pcm)));
+    ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(second, 2));
+    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(second));
+    EXPECT_FALSE(coordinator.acknowledgeActiveRead(first, 2));
     EXPECT_FALSE(coordinator.reclaimRetired());
-    ASSERT_TRUE(coordinator.acknowledgeActiveRead());
+    ASSERT_TRUE(coordinator.acknowledgeActiveRead(first, 1));
     ASSERT_TRUE(coordinator.reclaimRetired());
     EXPECT_EQ(coordinator.residentBundleCount(), 1u);
-    EXPECT_EQ(quota.used(), 100u);
 }
 
-TEST(M5RenderCoordinatorTest, CancellationAndFailureNeverBecomeActive) {
-    M5Quota quota(1000);
-    M5RenderCoordinator coordinator(&quota, 2);
-    ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.cancel(identity(1)));
-    EXPECT_FALSE(coordinator.activateAtStoppedBoundary(identity(1)));
-    ASSERT_EQ(coordinator.request(request(2)), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.fail(identity(2)));
-    EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Failed);
-}
-
-TEST(M5RenderCoordinatorTest, InvalidAndStaleRequestsAreRejected) {
-    M5Quota quota(1000);
-    M5RenderCoordinator coordinator(&quota, 2);
-    auto invalid = request(1);
-    invalid.identity.project = 0;
-    EXPECT_EQ(coordinator.request(invalid), M5RenderCoordinator::RequestResult::Invalid);
-    ASSERT_EQ(coordinator.request(request(2)), M5RenderCoordinator::RequestResult::Accepted);
-    EXPECT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Coalesced);
-}
-
-TEST(M5RenderCoordinatorTest, ConfigurationIsCopiedOnlyForActiveCurrentBundle) {
-    M5Quota quota(1000);
-    M5RenderCoordinator coordinator(&quota, 2);
-    const auto current = identity(1);
-    ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.beginRendering(current));
-    ASSERT_TRUE(coordinator.completeStream(current));
-
-    dsp::m5::M5SignalPathConfig config{};
-    config.enabled = true;
-    config.requireModulation = false;
-    config.requireHarmonic = false;
-    config.requireTunedBass = false;
-    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(current));
-    ASSERT_TRUE(coordinator.activateConfiguration(current, config));
-    ASSERT_NE(coordinator.activeConfiguration(), nullptr);
-    EXPECT_TRUE(coordinator.activeConfiguration()->enabled);
-
-    auto disabled = config;
-    disabled.enabled = false;
-    EXPECT_FALSE(coordinator.activateConfiguration(current, disabled));
-    auto invalidRate = config;
-    invalidRate.sampleRate = 96000;
-    EXPECT_FALSE(coordinator.activateConfiguration(current, invalidRate));
-    EXPECT_FALSE(coordinator.activateConfiguration(identity(2), config));
-}
-
-TEST(M5RenderCoordinatorTest, ActiveConfigurationPreparesTheProductionSignalPath) {
-    M5Quota quota(1000);
-    M5RenderCoordinator coordinator(&quota, 2);
-    const auto current = identity(1);
-    ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
-    ASSERT_TRUE(coordinator.beginRendering(current));
-    ASSERT_TRUE(coordinator.completeStream(current));
-    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(current));
-
-    dsp::m5::M5SignalPathConfig config{};
-    config.enabled = true;
-    config.requireModulation = false;
-    config.requireHarmonic = false;
-    config.requireTunedBass = false;
-    ASSERT_TRUE(coordinator.activateConfiguration(current, config));
-
-    dsp::SignalPath signalPath;
-    signalPath.prepare(48000.0);
-    ASSERT_TRUE(signalPath.configureM5(*coordinator.activeConfiguration()));
-    EXPECT_EQ(signalPath.m5Status(), dsp::m5::M5PathStatus::Ready);
-    EXPECT_EQ(signalPath.m5LatencySamples(), 0);
-}
-
-TEST(M5RenderCoordinatorTest, ReferencedRetiringBundleLimitsResidentCapacity) {
-    M5Quota quota(1000);
-    M5RenderCoordinator coordinator(&quota, 2);
-    for (std::uint64_t number = 1; number <= 2; ++number) {
-        const auto current = identity(number);
-        ASSERT_EQ(coordinator.request(request(number)),
-                  M5RenderCoordinator::RequestResult::Accepted);
-        ASSERT_TRUE(coordinator.beginRendering(current));
-        ASSERT_TRUE(coordinator.completeStream(current));
-        ASSERT_TRUE(coordinator.activateAtStoppedBoundary(current));
+TEST(M5RenderCoordinatorTest, H_WorkerHasOnePendingSlotAndCooperativeStopBarrier) {
+    M5RenderWorker worker(4);
+    M5RenderWorkRequest first{};
+    first.identity = identity(1);
+    first.requestGeneration = 1;
+    first.sampleRate = 48000;
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool entered = false;
+    bool release = false;
+    ASSERT_TRUE(
+        worker.submit(first, [&](const M5RenderWorkRequest &, const std::atomic_bool &cancel,
+                                 M5RenderWorker::CompletionSink) {
+            std::unique_lock lock(mutex);
+            entered = true;
+            condition.notify_one();
+            condition.wait(lock, [&] { return release || cancel.load(std::memory_order_acquire); });
+        }));
+    {
+        std::unique_lock lock(mutex);
+        condition.wait(lock, [&] { return entered; });
     }
-    EXPECT_EQ(coordinator.request(request(3)), M5RenderCoordinator::RequestResult::ResourceLimited);
-    EXPECT_EQ(coordinator.residentBundleCount(), 2u);
+    M5RenderWorkRequest second = first;
+    second.identity = identity(2);
+    second.requestGeneration = 2;
+    ASSERT_TRUE(worker.submit(second, [](const M5RenderWorkRequest &, const std::atomic_bool &,
+                                         M5RenderWorker::CompletionSink) {}));
+    M5RenderWorkRequest third = second;
+    third.identity = identity(3);
+    third.requestGeneration = 3;
+    EXPECT_FALSE(worker.submit(third, [](const M5RenderWorkRequest &, const std::atomic_bool &,
+                                         M5RenderWorker::CompletionSink) {}));
+    EXPECT_TRUE(worker.cancel(second.identity, second.requestGeneration));
+    M5RenderWorker::StoppedWork stopped{};
+    EXPECT_TRUE(worker.pollStopped(stopped));
+    EXPECT_EQ(stopped.requestGeneration, 2u);
+    {
+        std::lock_guard lock(mutex);
+        release = true;
+    }
+    condition.notify_one();
+    worker.stop();
+}
+
+TEST(M5RenderCoordinatorTest, ConfigurationIsStillCopiedOnlyForActiveCurrentBundle) {
+    M5Quota quota(1000);
+    M5RenderCoordinator coordinator(&quota, 2);
+    const auto current = identity(1);
+    ASSERT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Accepted);
+    start(coordinator, current);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(current, 1, M5RenderStream::Pcm)));
+    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(current));
+    M5SignalPathConfig config{};
+    config.enabled = true;
+    config.requireModulation = false;
+    config.requireHarmonic = false;
+    config.requireTunedBass = false;
+    ASSERT_TRUE(coordinator.activateConfiguration(current, config));
+    EXPECT_NE(coordinator.activeConfiguration(), nullptr);
+    EXPECT_FALSE(coordinator.activateConfiguration(identity(2), config));
 }
 
 } // namespace

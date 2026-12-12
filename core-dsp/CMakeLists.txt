@@ -61,6 +61,8 @@ add_library(core_dsp STATIC
     src/m5/M5Prefetch.cpp
     src/m5/M5ResidentReader.cpp
     src/m5/M5ControlProvider.cpp
+    src/m5/M5RenderBundle.cpp
+    src/m5/M5RenderWorker.cpp
     src/m5/M5RenderCoordinator.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)

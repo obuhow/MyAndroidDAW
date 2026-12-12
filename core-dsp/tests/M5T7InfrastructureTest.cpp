@@ -71,7 +71,7 @@ TEST(M5T7InfrastructureTest, BundleCannotPublishPartialStreamsAndQuotaIsChecked)
     id.project = 1;
     id.sourceRevision = 1;
     id.request = 1;
-    M5RenderBundle bundle(id, 2, 0, 10);
+    M5RenderBundle bundle(id, M5PcmStream | M5ModulationStream, 0, 10);
     EXPECT_EQ(bundle.readiness(), M5RenderBundle::Readiness::Pending);
     EXPECT_TRUE(bundle.markStreamComplete());
     EXPECT_EQ(bundle.readiness(), M5RenderBundle::Readiness::Pending);

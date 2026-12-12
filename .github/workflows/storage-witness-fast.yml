@@ -40,7 +40,8 @@ jobs:
             count=0
             if echo "$msg" | grep -Fq "[storage-5min]"; then count=$((count+1)); fi
             if echo "$msg" | grep -Fq "[storage-30min]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fiq "[full-ci]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[full-ci]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[verify-no-storage]"; then count=$((count+1)); fi
             if [ "$count" -gt 1 ]; then echo "::error::conflicting profile markers"; exit 1; fi
             if echo "$msg" | grep -Fq "[storage-5min]"; then profile="storage-5min";
             elif echo "$msg" | grep -Fq "[storage-30min]"; then profile="storage-30min";

@@ -54,11 +54,12 @@ jobs:
             count=0
             if echo "$msg" | grep -Fq "[storage-5min]"; then count=$((count+1)); fi
             if echo "$msg" | grep -Fq "[storage-30min]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fiq "[full-ci]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[full-ci]"; then count=$((count+1)); fi
+            if echo "$msg" | grep -Fq "[verify-no-storage]"; then count=$((count+1)); fi
             if [ "$count" -gt 1 ]; then echo "::error::conflicting profile markers"; exit 1; fi
             if echo "$msg" | grep -Fq "[storage-5min]"; then profile="storage-5min";
             elif echo "$msg" | grep -Fq "[storage-30min]"; then profile="storage-30min";
-            elif echo "$msg" | grep -Fiq "[full-ci]"; then profile="full";
+            elif echo "$msg" | grep -Fq "[full-ci]"; then profile="full";
             else profile="smoke"; fi
           fi
           case "$profile" in
@@ -77,7 +78,7 @@ jobs:
           echo "sanitizer_profile=$sanitizer" >> $GITHUB_OUTPUT
 
   release:
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: Strict Release + manifest
     needs: resolve
     runs-on: ubuntu-24.04
@@ -106,7 +107,7 @@ jobs:
   asan:
     name: ASan + UBSan
     needs: resolve
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -130,7 +131,7 @@ jobs:
   tsan:
     name: TSan
     needs: resolve
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -149,7 +150,7 @@ jobs:
           retention-days: 14
 
   storage-witness:
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: Storage Witness
     needs: resolve
     runs-on: ubuntu-24.04
@@ -208,7 +209,7 @@ jobs:
   report:
     name: Aggregate report
     needs: [resolve, release, asan, tsan, storage-witness]
-    if: ${{ always() && !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]')) }}
+    if: ${{ always() && !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

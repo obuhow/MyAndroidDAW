@@ -22,7 +22,7 @@ M5RenderCoordinator::M5RenderCoordinator(M5Quota *quota, std::size_t capacity,
 M5RenderCoordinator::M5RenderCoordinator(M5Quota *quota, std::size_t capacity,
                                          std::uint64_t initialGeneration,
                                          const ResourceBudget &budget) noexcept
-    : quota_(quota), capacity_(std::min(capacity, entries_.size())),
+    : quota_(quota), capacity_(std::min(capacity, kMaxEntries)),
       budget_{std::min(budget.workerTemp, ResourceBudget::kWorkerTemp),
               std::min(budget.residentPcm, ResourceBudget::kResidentPcm),
               std::min(budget.residentTimeline, ResourceBudget::kResidentTimeline),

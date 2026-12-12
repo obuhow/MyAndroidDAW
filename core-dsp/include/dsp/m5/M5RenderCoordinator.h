@@ -139,7 +139,8 @@ class M5RenderCoordinator {
 
     M5Quota *quota_ = nullptr;
     std::size_t capacity_ = 0;
-    std::array<Entry, 8> entries_{};
+    static constexpr std::size_t kMaxEntries = 8;
+    std::array<Entry, kMaxEntries> entries_{};
     ResourceBudget budget_{};
     std::uint64_t nextGeneration_ = 1;
     std::uint64_t reservedBytes_ = 0;

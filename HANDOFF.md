@@ -1,10 +1,10 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_2_INTEGRATED_WITH_LIMITATIONS`.
+Status: `T7_3A_SUBMITTED_FOR_CI`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
-Base SHA: `e3b3b1e7403c73753e4da68c520d8bd7e888bc2f`
-Checkpoint SHA: `6d63a14b8fb3056cf2516a71fc6afc18e78466c9`
+Base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`
+Checkpoint SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`
 Historical accepted/integration SHA: `bb647ea1ec0820b6859197cea93287a7af047697`
 
 Accepted code SHA: `6d63a14b8fb3056cf2516a71fc6afc18e78466c9`.
@@ -42,6 +42,44 @@ Evidence:
 - Physical PDC and routing evidence recorded by T7.2-QA.
 
 T7.2 is accepted as `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
+
+## T7.3a submission
+
+Candidate status: `T7_3A_SUBMITTED_FOR_CI`.
+
+The submitted T7.3a candidate adds `M5RenderCoordinator` under `core-dsp/` and
+registers its lifecycle tests without removing any existing CTest registration.
+It coordinates immutable bundle identities, per-stream readiness, bounded
+resource admission, latest-request-wins cancellation/coalescing, stopped-boundary
+activation, callback-read acknowledgement, retirement, and copied active
+configuration. Late completions are rejected unless their identity is still
+current. The coordinator remains control/worker-thread only; the callback does
+not invoke it.
+
+Checkpoint A (identity/DAG/state/ownership), B
+(coordinator/cancellation/publication/resource admission), and C
+(preparation/negative controls/targeted verification) are complete.
+
+Local verification was intentionally CI-first: the incremental Release build
+passed with two jobs, and the single targeted `M5RenderCoordinatorTest` CTest
+run passed 10/10 with one job. No local sanitizer or long storage witness was
+run. CI must provide Release, ASan+UBSan, TSan, Android, storage-witness,
+aggregate-accounting, and verification-artifact evidence.
+
+### Deferred T7.3 wiring and export contract
+
+T7.3a does not claim a production `SignalPath::configureM5()` call site.
+`AudioEngine` stopped-boundary preparation/start/stop wiring remains T7.3 work;
+borrowed PCM and providers must stay owned through the acknowledged retirement
+epoch. `OfflineMixdown` remains on its current export implementation for this
+candidate. T7.3 must make export wait for or construct the requested Ready
+bundle, or explicitly choose and report a coherent fallback and effective
+bundle identity, preserving Live/Offline configuration parity.
+
+Do not merge to `feat/m5-adaptive-acoustics` before architect acceptance. Do
+not start T7.3b. Existing T7.2 limitations, aggregate memory accounting,
+production quota evidence, nonzero stopped-seek reconstruction, and Android/HIL
+acceptance remain unverified.
 
 Dry/wet bitwise equality verified. Actual bass transitions: 79 / 479.
 Actual wet-generation lifecycle verified. Peak RSS: 14608 / 15712 KiB.
@@ -157,6 +195,7 @@ Production Live/Export M5 parity, aggregate memory, Android/HIL and nonzero
 stopped-seek state reconstruction remain `UNVERIFIED`.
 
 Do not claim complete production Live/Export parity, aggregate memory compliance
-or HIL acceptance. T7.3a has not started.
+or HIL acceptance. The preceding T7.2 section is historical; the current task
+state and T7.3a submission are recorded above.
 
 Task state: `docs/tasks/M5-T7/STATUS.json`.

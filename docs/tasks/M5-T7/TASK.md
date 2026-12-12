@@ -8,7 +8,7 @@ Spec: docs/specs/021-m5-signal-path-integration.md
 
 Authorized: .github/workflows, scripts/qa, core-dsp/CMakeLists.txt, witness source, docs/tasks, AGENTS.md, HANDOFF.md.
 
-Status: `T7_2_INTEGRATED_WITH_LIMITATIONS`.
+Status: `T7_3A_SUBMITTED_FOR_CI`.
 
 Accepted SHA: `bb647ea1ec0820b6859197cea93287a7af047697`
 Integrated into: `feat/m5-adaptive-acoustics` (fast-forward).
@@ -30,4 +30,37 @@ routing evidence is recorded by T7.2-QA.
 Production Live/Export parity, aggregate memory compliance, production quota
 admission, nonzero stopped-seek reconstruction, Android/HIL acceptance, and
 T7.3/T7.4 criteria remain UNVERIFIED. No complete production parity, aggregate
-memory compliance, or HIL acceptance is claimed. T7.3a has not started.
+memory compliance, or HIL acceptance is claimed. The preceding T7.2 record is
+historical; the current task status is recorded below as T7.3a submitted for CI.
+
+## T7.3a submission
+
+Status: `T7_3A_SUBMITTED_FOR_CI`.
+
+T7.3a adds the bounded `M5RenderCoordinator` control/worker lifecycle for
+immutable render bundles. It covers request identity and latest-request-wins
+coalescing, per-bundle DAG completion, quota/capacity admission, cancellation
+and failure release, stopped-boundary activation, callback-epoch retirement,
+and copied active `M5SignalPathConfig` publication. The coordinator is
+control/worker-thread only; the RT callback does not call it and no atomics are
+introduced into the coordinator.
+
+Checkpoint A (identity/DAG/state/ownership), checkpoint B
+(coordinator/cancellation/publication/resource admission), and checkpoint C
+(preparation and negative-control verification) are complete in the candidate.
+The new coordinator tests are registered additively in `core-dsp/CMakeLists.txt`.
+
+Local CI-first evidence is limited to the incremental Release target build
+with `-Wall -Wextra -Wpedantic -Werror` and one targeted CTest invocation:
+`M5RenderCoordinatorTest` passed 10/10 with `-j1`. Full Release, ASan+UBSan,
+TSan, Android, storage witnesses, aggregate memory accounting, and the
+verification artifact remain CI obligations; no local sanitizer or long
+witness result is claimed.
+
+Production wiring is deliberately deferred to T7.3: there is still no
+application call site for `SignalPath::configureM5()`. In particular,
+`AudioEngine` stopped-boundary preparation/start/stop wiring must be added by
+T7.3 without replacing borrowed providers before their acknowledged epoch.
+`OfflineMixdown` likewise remains on its existing export path; T7.3 must make
+export wait for or construct the requested Ready bundle, or explicitly select
+and report a coherent fallback, so Live and Offline cannot silently diverge.

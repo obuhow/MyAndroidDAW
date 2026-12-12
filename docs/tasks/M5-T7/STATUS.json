@@ -1,10 +1,11 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_2_INTEGRATED_WITH_LIMITATIONS",
+  "current_stage": "T7_3A_SUBMITTED_FOR_CI",
   "branch": "feat/m5-spec021-signal-path-integration",
-  "base_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
-  "checkpoint_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
-  "candidate_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
+  "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
+  "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
+  "candidate_sha": "submitted commit (resolve with git rev-parse HEAD)",
+  "t7_3a_base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "t7_2_production_fix_sha": "1c9d799fb16b48036f3ddc375edf0bb10504ff1e",
   "accepted_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
   "t7_2_base_sha": "73bf4c1a9f4d067974eee29b74714bf7fdae1a54",
@@ -71,5 +72,5 @@
     "configureM5() has no application publication call site; T7.3 owns wiring",
     "Aggregate memory and Android hardware evidence remain pending"
   ],
-  "next_action": "T7.3a is not started. Start only from the accepted integration documentation commit; preserve all pending limitations."
+  "next_action": "Await CI for the T7.3a submitted commit; do not merge to integration or start T7.3b before architect acceptance."
 }

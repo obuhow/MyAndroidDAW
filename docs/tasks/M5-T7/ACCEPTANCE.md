@@ -153,4 +153,47 @@ Remaining UNVERIFIED criteria: complete production Live/Export parity, aggregate
 memory compliance, production quota admission, nonzero stopped-seek state
 reconstruction, Android/HIL acceptance, and T7.3/T7.4 criteria. Do not claim
 complete production parity, aggregate memory compliance, or HIL acceptance.
-T7.3a has not started.
+The preceding T7.2 acceptance record predates T7.3a and is retained as
+historical evidence; the current T7.3a submission record follows below.
+
+## T7.3a submission record
+
+Status: `T7_3A_SUBMITTED_FOR_CI`.
+
+Base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`.
+
+The candidate implements the immutable render-bundle coordinator and its
+preparation lifecycle. The contract includes monotonically advancing bundle
+generations, current-identity validation for worker completion, latest-request
+wins coalescing, bounded resident capacity, quota admission without partial
+reservation, terminal cancellation/failure release, stopped-boundary
+activation, acknowledged retirement, and copied active configuration.
+
+The coordinator deliberately remains non-atomic and non-RT: M5Quota and the
+coordinator are used only by control/worker code, while the callback consumes
+published immutable data through the existing boundary contract. Active
+configuration copies are valid only for the active identity; the caller keeps
+borrowed PCM/provider storage alive until the next stopped-boundary replacement.
+
+Local evidence (scope-limited by the CI-first policy):
+
+- Incremental Release `core_dsp_tests` build passed with `-j2` and
+  `-Wall -Wextra -Wpedantic -Werror`.
+- Targeted `ctest --test-dir build -R '^M5RenderCoordinatorTest\\.'
+  --output-on-failure -j1` passed 10/10.
+- `git diff --check` passed and all new C++ files were clang-formatted.
+
+Not claimed locally: full Release CTest, ASan+UBSan, TSan, Android, storage
+witnesses, aggregate memory accounting, production quota admission, or
+`verification-report.json`. Those are required from CI on the submitted SHA.
+
+### Explicit T7.3 deferrals
+
+No production `configureM5()` publication call site is claimed by T7.3a.
+The `AudioEngine` stopped-boundary seam (`prepareTransportOutputLocked`,
+transport start/stop, and `signalPath_`) remains T7.3 work. `OfflineMixdown`
+also remains on its current `SignalPath` export path; T7.3 must connect export
+readiness to the requested bundle or explicitly report a coherent fallback and
+effective bundle identity. Existing T7.2 limitations, aggregate memory
+obligations, nonzero stopped-seek reconstruction, and Android/HIL acceptance
+remain unverified.

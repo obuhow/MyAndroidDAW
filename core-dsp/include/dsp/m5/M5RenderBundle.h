@@ -76,7 +76,7 @@ class M5MemoryResource final : public M5FinalizedResource {
     std::vector<std::byte> bytes_;
 };
 
-class M5PcmResource final : public M5FinalizedResource {
+class M5PcmResource : public M5FinalizedResource {
   public:
     M5PcmResource(Metadata metadata, M5PcmStore store, std::unique_ptr<M5PagePool> pool,
                   std::unique_ptr<M5Prefetch> prefetch,
@@ -91,6 +91,9 @@ class M5PcmResource final : public M5FinalizedResource {
     M5PagePool *pagePool() const noexcept { return pool_.get(); }
     M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
     std::uint64_t residentGeneration() const noexcept { return generation_; }
+    bool initialWindowResident() const noexcept { return initialWindowResident_; }
+    M5PrefetchStatus servicePlaybackWindow(std::int64_t startSample,
+                                           std::uint32_t frames) const noexcept;
 
   private:
     M5PcmStore store_;
@@ -98,6 +101,7 @@ class M5PcmResource final : public M5FinalizedResource {
     std::unique_ptr<M5Prefetch> prefetch_;
     std::shared_ptr<M5CacheDirectory> directory_;
     std::uint64_t generation_ = 0;
+    mutable bool initialWindowResident_ = false;
 };
 
 class M5TimelineResource final : public M5FinalizedResource {
@@ -115,13 +119,16 @@ class M5TimelineResource final : public M5FinalizedResource {
     bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
     const M5TimelineStore &store() const noexcept { return store_; }
     M5TimelineStore &store() noexcept { return store_; }
-    M5PagePool *pagePool() noexcept { return pool_.get(); }
+    M5PagePool *pagePool() const noexcept { return pool_.get(); }
     M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
     const ModulationControlProvider *modulationProvider() const noexcept {
         return modulation_.get();
     }
     const HarmonicControlProvider *harmonicProvider() const noexcept { return harmonic_.get(); }
     std::uint64_t residentGeneration() const noexcept { return generation_; }
+    bool initialWindowResident() const noexcept { return initialWindowResident_; }
+    M5PrefetchStatus servicePlaybackWindow(std::int64_t startSample,
+                                           std::uint32_t frames) const noexcept;
 
   private:
     M5TimelineStore store_;
@@ -131,20 +138,21 @@ class M5TimelineResource final : public M5FinalizedResource {
     std::unique_ptr<ModulationControlProvider> modulation_;
     std::unique_ptr<HarmonicControlProvider> harmonic_;
     std::uint64_t generation_ = 0;
+    mutable bool initialWindowResident_ = false;
 };
 
-class M5WetResource final : public M5FinalizedResource {
+class M5WetResource final : public M5PcmResource {
   public:
-    M5WetResource(Metadata metadata, std::unique_ptr<const RenderedWetTimeline> timeline,
-                  std::shared_ptr<M5CacheDirectory> directory = {}) noexcept
-        : M5FinalizedResource(metadata), timeline_(std::move(timeline)),
-          directory_(std::move(directory)) {}
-    bool finalized() const noexcept override { return timeline_ != nullptr; }
-    const RenderedWetTimeline *timeline() const noexcept { return timeline_.get(); }
+    M5WetResource(Metadata metadata, RenderedWetIdentity identity, M5PcmStore store,
+                  std::unique_ptr<M5PagePool> pool, std::unique_ptr<M5Prefetch> prefetch,
+                  std::shared_ptr<M5CacheDirectory> directory, std::uint64_t generation) noexcept
+        : M5PcmResource(metadata, std::move(store), std::move(pool), std::move(prefetch),
+                        std::move(directory), generation),
+          identity_(identity) {}
+    const RenderedWetIdentity &identity() const noexcept { return identity_; }
 
   private:
-    std::unique_ptr<const RenderedWetTimeline> timeline_;
-    std::shared_ptr<M5CacheDirectory> directory_;
+    RenderedWetIdentity identity_;
 };
 
 struct M5StreamCompletion {
@@ -208,6 +216,12 @@ class M5RenderBundle {
     const M5TimelineResource *timelineResource() const noexcept;
     const M5TimelineResource *timelineResource(M5RenderStream stream) const noexcept;
     const M5WetResource *wetResource() const noexcept;
+    // Non-RT, serialized producer. The caller keeps the bundle alive and
+    // includes the current read range in the window while playback is active.
+    // Retry QueueFull after outstanding reads finish. A window spanning more
+    // pages than a pool can hold must be split by the caller.
+    M5PrefetchStatus servicePlaybackWindow(std::int64_t startSample,
+                                           std::uint32_t frames) const noexcept;
 
   private:
     static std::uint32_t bit(M5RenderStream stream) noexcept;

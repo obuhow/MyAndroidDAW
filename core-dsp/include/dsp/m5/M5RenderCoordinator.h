@@ -46,10 +46,10 @@ class M5RenderCoordinator {
         // Optional immutable input for the real non-RT preparation path.  A
         // request without this snapshot keeps the deterministic manual
         // completion seam used by the coordinator tests.
-        std::shared_ptr<const std::vector<float>> sourcePcm;
+        std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
         M5RenderWorker::RenderFunction renderFunction;
-        std::shared_ptr<const std::vector<float>> vocalPcm{};
-        std::shared_ptr<const std::vector<float>> keysPcm{};
+        std::shared_ptr<const M5PreparationPcmSource> vocalPcm{};
+        std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
     };
 
     struct PublishedBundle {
@@ -123,9 +123,9 @@ class M5RenderCoordinator {
         bool workerStopped = true;
         bool submitted = false;
         M5RenderWorker::RenderFunction renderFunction;
-        std::shared_ptr<const std::vector<float>> sourcePcm;
-        std::shared_ptr<const std::vector<float>> vocalPcm;
-        std::shared_ptr<const std::vector<float>> keysPcm;
+        std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
+        std::shared_ptr<const M5PreparationPcmSource> vocalPcm;
+        std::shared_ptr<const M5PreparationPcmSource> keysPcm;
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;

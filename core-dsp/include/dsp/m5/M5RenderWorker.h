@@ -26,6 +26,16 @@ struct M5RenderBudget {
     std::uint64_t diskCache = kDiskCache;
 };
 
+// An immutable, non-RT stereo source snapshot. Implementations fill bounded
+// blocks in absolute project coordinates without loading or pinning a whole
+// project in memory (for example, a file-backed clip reader).
+class M5PreparationPcmSource {
+  public:
+    virtual ~M5PreparationPcmSource() = default;
+    virtual bool covers(std::int64_t start, std::int64_t end, std::int32_t rate) const noexcept = 0;
+    virtual bool read(std::int64_t start, std::span<float> interleaved) const = 0;
+};
+
 struct M5RenderWorkRequest {
     M5RenderIdentity identity{};
     std::uint64_t requestGeneration = 0;
@@ -33,13 +43,11 @@ struct M5RenderWorkRequest {
     std::int64_t startSample = 0;
     std::int64_t endSample = 0;
     std::int32_t sampleRate = 0;
-    // The snapshot pins source PCM until the worker has stopped and the
-    // coordinator has released the request.
-    std::shared_ptr<const std::vector<float>> sourcePcm;
+    std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
     M5RenderBudget budget{};
     // Optional aligned stereo roles. sourcePcm is Bass and supplies omitted roles.
-    std::shared_ptr<const std::vector<float>> vocalPcm{};
-    std::shared_ptr<const std::vector<float>> keysPcm{};
+    std::shared_ptr<const M5PreparationPcmSource> vocalPcm{};
+    std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
 };
 
 class M5RenderWorker {
@@ -72,15 +80,18 @@ class M5RenderWorker {
         RenderFunction render;
     };
     void run();
-    void pushStopped(const M5RenderWorkRequest &request);
+    void pushStopped(StoppedWork stopped) noexcept;
 
+    static constexpr std::size_t kStoppedCapacity = 32;
     const std::size_t completionCapacity_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     std::condition_variable startedCondition_;
     std::deque<WorkItem> pending_;
     std::deque<M5StreamCompletion> completions_;
-    std::deque<StoppedWork> stopped_;
+    std::array<StoppedWork, kStoppedCapacity> stopped_{};
+    std::size_t stoppedHead_ = 0;
+    std::size_t stoppedCount_ = 0;
     std::atomic_bool cancelActive_{false};
     bool stopping_ = false;
     bool active_ = false;

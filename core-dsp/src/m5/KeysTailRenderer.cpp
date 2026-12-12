@@ -62,7 +62,7 @@ std::int64_t nextHarmonicFrame(const HarmonicContextTimeline *timeline,
         (provider && !provider->frameCount()))
         return end;
     const auto analysis = KeysTailControl::analysisSample(sample, rate);
-    const auto first = provider ? provider->windowSize()
+    const auto first = provider ? provider->firstFrameSample()
                                 : timeline->config().sourceStart + HarmonicContextTimeline::kWindow;
     const auto count = provider ? provider->frameCount() : timeline->frameCount();
     const auto index =

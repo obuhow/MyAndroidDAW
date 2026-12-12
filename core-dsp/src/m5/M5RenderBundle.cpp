@@ -1,12 +1,49 @@
 #include "dsp/m5/M5RenderBundle.h"
 
+#include <algorithm>
 #include <filesystem>
 
 namespace dsp::m5 {
 
+namespace {
+bool coversWindow(std::int64_t start, std::int64_t end, std::int64_t sample,
+                  std::uint32_t frames) noexcept {
+    return sample >= start && sample < end && frames != 0 && frames <= end - sample;
+}
+} // namespace
+
 M5CacheDirectory::~M5CacheDirectory() {
     std::error_code error;
     std::filesystem::remove_all(path_, error);
+}
+
+M5PrefetchStatus M5PcmResource::servicePlaybackWindow(std::int64_t startSample,
+                                                      std::uint32_t frames) const noexcept {
+    if (!pool_ || !prefetch_)
+        return M5PrefetchStatus::Missing;
+    const auto status = prefetch_->serviceWindow(store_, *pool_, generation_, startSample, frames);
+    initialWindowResident_ =
+        startSample == metadata().startSample && status == M5PrefetchStatus::Ready;
+    return status;
+}
+
+M5PrefetchStatus M5TimelineResource::servicePlaybackWindow(std::int64_t startSample,
+                                                           std::uint32_t frames) const noexcept {
+    if (!pool_ || !prefetch_ || !finalized() || store_.frameCount() == 0 ||
+        !coversWindow(metadata().startSample, metadata().endSample, startSample, frames))
+        return M5PrefetchStatus::Missing;
+    const auto &config = store_.config();
+    const auto frameAt = [&](std::int64_t sample) {
+        const auto localSample = sample - metadata().startSample;
+        const auto index =
+            std::max<std::int64_t>(0, localSample - config.windowSize) / config.hopSize;
+        return std::min<std::uint64_t>(index, store_.frameCount() - 1);
+    };
+    const auto status = prefetch_->serviceWindow(store_, *pool_, generation_, frameAt(startSample),
+                                                 frameAt(startSample + frames - 1));
+    initialWindowResident_ =
+        startSample == metadata().startSample && status == M5PrefetchStatus::Ready;
+    return status;
 }
 
 std::uint32_t M5RenderBundle::bit(M5RenderStream stream) noexcept {
@@ -39,6 +76,53 @@ bool M5RenderBundle::accept(M5StreamCompletion completion) noexcept {
         metadata.sampleRate != completion.sampleRate || metadata.startSample != start_ ||
         metadata.endSample != end_)
         return false;
+    switch (completion.stream) {
+    case M5RenderStream::Pcm:
+        if (identity_.sourcePcm != 0 && metadata.dependencyIdentity != identity_.sourcePcm)
+            return false;
+        break;
+    case M5RenderStream::Modulation:
+        if (metadata.dependencyIdentity != identity_.modulation)
+            return false;
+        break;
+    case M5RenderStream::Harmonic:
+        if (metadata.dependencyIdentity != identity_.harmonic)
+            return false;
+        break;
+    case M5RenderStream::KeysWet:
+        if (const auto *wet = dynamic_cast<const M5WetResource *>(completion.resource.get())) {
+            const auto &id = wet->identity();
+            if (id.keysRevision != metadata.dependencyIdentity ||
+                id.modulationRevision != identity_.modulation ||
+                id.harmonicRevision != identity_.harmonic ||
+                id.settingsRevision != identity_.settingsRevision || id.startSample != start_ ||
+                id.endSample != end_ || id.sampleRate != identity_.sampleRate)
+                return false;
+        }
+        break;
+    }
+    if (const auto *pcm = dynamic_cast<const M5PcmResource *>(completion.resource.get())) {
+        const auto &config = pcm->store().config();
+        if (!pcm->initialWindowResident() || config.identity != identity_ ||
+            config.startSample != start_ || config.endSample != end_ || config.channels != 2 ||
+            (completion.stream == M5RenderStream::KeysWet) !=
+                (dynamic_cast<const M5WetResource *>(pcm) != nullptr) ||
+            (completion.stream != M5RenderStream::Pcm &&
+             completion.stream != M5RenderStream::KeysWet))
+            return false;
+    }
+    if (const auto *timeline =
+            dynamic_cast<const M5TimelineResource *>(completion.resource.get())) {
+        const auto &config = timeline->store().config();
+        const auto stream = timeline->store().isModulation() ? M5RenderStream::Modulation
+                                                             : M5RenderStream::Harmonic;
+        if (!timeline->initialWindowResident() || completion.stream != stream ||
+            (stream == M5RenderStream::Modulation && !timeline->modulationProvider()) ||
+            (stream == M5RenderStream::Harmonic && !timeline->harmonicProvider()) ||
+            config.revision != metadata.dependencyIdentity ||
+            config.sampleRate != identity_.sampleRate || config.sourceLength != end_ - start_)
+            return false;
+    }
     completedMask_ |= streamBit;
     ++completedCount_;
     resources_[resourceIndex(completion.stream)] = std::move(completion.resource);
@@ -105,6 +189,24 @@ const M5WetResource *M5RenderBundle::wetResource() const noexcept {
     return resource(M5RenderStream::KeysWet) == nullptr
                ? nullptr
                : dynamic_cast<const M5WetResource *>(resource(M5RenderStream::KeysWet));
+}
+
+M5PrefetchStatus M5RenderBundle::servicePlaybackWindow(std::int64_t startSample,
+                                                       std::uint32_t frames) const noexcept {
+    if (readiness_ != Readiness::Ready || !coversWindow(start_, end_, startSample, frames))
+        return M5PrefetchStatus::Missing;
+    for (const auto &resource : resources_) {
+        if (!resource)
+            continue;
+        auto status = M5PrefetchStatus::Missing;
+        if (const auto *pcm = dynamic_cast<const M5PcmResource *>(resource.get()))
+            status = pcm->servicePlaybackWindow(startSample, frames);
+        else if (const auto *timeline = dynamic_cast<const M5TimelineResource *>(resource.get()))
+            status = timeline->servicePlaybackWindow(startSample, frames);
+        if (status != M5PrefetchStatus::Ready)
+            return status;
+    }
+    return M5PrefetchStatus::Ready;
 }
 
 } // namespace dsp::m5

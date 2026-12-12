@@ -45,6 +45,7 @@ class M5ResidentTimelineReader {
     std::int64_t sourceRange() const noexcept { return sourceStart_ + config_.sourceLength; }
     std::int32_t sampleRate() const noexcept { return config_.sampleRate; }
     std::int32_t windowSize() const noexcept { return config_.windowSize; }
+    std::int64_t firstFrameSample() const noexcept { return sourceStart_ + windowSize(); }
     std::int32_t hopSize() const noexcept { return config_.hopSize; }
     std::uint64_t frameCount() const noexcept { return frameCount_; }
 

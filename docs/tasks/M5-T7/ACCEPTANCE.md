@@ -197,3 +197,57 @@ readiness to the requested bundle or explicitly report a coherent fallback and
 effective bundle identity. Existing T7.2 limitations, aggregate memory
 obligations, nonzero stopped-seek reconstruction, and Android/HIL acceptance
 remain unverified.
+
+## T7.3a R2 submission record
+
+Status: `T7_3A_R2_SUBMITTED_FOR_VERIFICATION`; architect acceptance pending.
+The candidate is the checkpoint commit containing this record, based on
+R1-B `fb3bdf68b042536949c03485768313baf05dd603`.
+
+- R1-B pinned whole-range source vectors, populated full-range resident
+  pools, and rendered the Keys tail into whole-range PCM and pitch scratch.
+  R2 uses absolute-coordinate block reads and fixed renderer workspaces.
+  Preparation-owned RAM is independent of project duration; finalized disk
+  payloads grow with the covered range.
+- `M5RenderPreparation.cpp` feeds block reads to the incremental analysis
+  builders. `renderDry` uses `VoiceMasterMicroTuner::renderContinuous`
+  with a PCM append sink, or copies blocks directly when modulation is absent.
+  The wet path uses `KeysTailRenderer::renderContinuous` with block reads
+  and a block read-modify-write sink on the Keys wet PCM store.
+- Each dry/wet resource owns 64 PCM slots of at most 4096 stereo Float32 frames
+  (2 MiB of payload per pool). Each modulation/harmonic resource owns 16
+  slots of at most 256 analysis frames. Preparation reserves a fixed 4 MiB
+  worker workspace and prechecks the disk reservation before creating stores.
+- Typed completions publish only after the required stores are finalized and
+  compatible and every initial window has been serviced. The bundle owns the
+  stores, providers, pools, and prefetch queues; the last resource owner
+  removes the shared cache directory. Non-RT `servicePlaybackWindow` keeps
+  overlapping pages, retires pages outside the window after reads release them,
+  and fills missing pages in place. Reads use resident pages only.
+- Admission checks 128 MiB worker/temp, 64 MiB resident PCM, 32 MiB resident
+  timelines, 224 MiB aggregate, and 1 GiB disk across pending, active, retiring,
+  and cancelled-but-running entries. The coordinator retains reservations
+  until the generation-specific worker stop and any outstanding callback-read
+  acknowledgement. Shutdown joins the worker before entries are destroyed.
+  The worker has one pending slot and a 32-entry stopped queue.
+- `windowSize()` remains the analysis length; `firstFrameSample()` gives the
+  absolute causal timestamp. Paged and resident modulation/harmonic tests at
+  48 and 44.1 kHz cover before the first frame, exact first frame, hop and page
+  transitions, end of range, and resident revision mismatch. Full preparation
+  remains at 48 kHz.
+
+Local evidence: incremental Release `core_dsp_tests` with `-j2` and
+`-Wall -Wextra -Wpedantic -Werror`; targeted CTest `-j1`, 59/59 passed across
+coordinator, preparation, infrastructure, bounded analysis and signal path.
+The 49,157-frame worker-to-`M5SignalPath` witness services windows as playback
+advances, including the last partial block.
+
+Push triggers `core-dsp Linux CI`, `DSP Extended Verification`, and
+`Storage Witness Fast Feedback`. The markerless branch push runs formatting
+and fast-feedback smoke. Standard Release/sanitizer/Android and Extended
+verification jobs gated on the push require dispatch for R2. Full Release,
+ASan+UBSan, TSan, long storage witnesses, aggregate measured memory evidence,
+and Android/HIL are not established on this SHA. R1-B Android job
+`150468644890` exited 1 at `Build debug APK`; compiler output is unavailable.
+AudioEngine wiring remains T7.3b. Do not merge or start T7.3b before architect
+acceptance.

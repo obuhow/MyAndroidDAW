@@ -82,6 +82,26 @@ bool M5PagePool::isPublishedPage(std::uint64_t pageIndex, std::uint64_t generati
     }
     return false;
 }
+bool M5PagePool::isResidentPage(std::uint64_t pageIndex, std::uint64_t generation) const noexcept {
+    for (const auto &slot : slots_) {
+        const auto state = slot->state.load(std::memory_order_acquire);
+        if ((state == M5PageState::Published || state == M5PageState::Reading) &&
+            slot->generation.load(std::memory_order_relaxed) == generation &&
+            slot->pageIndex.load(std::memory_order_relaxed) == pageIndex)
+            return true;
+    }
+    return false;
+}
+void M5PagePool::retireOutside(std::uint64_t firstPage, std::uint64_t lastPage,
+                               std::uint64_t generation) noexcept {
+    for (const auto &slot : slots_) {
+        const auto page = slot->pageIndex.load(std::memory_order_relaxed);
+        if (slot->generation.load(std::memory_order_relaxed) != generation || page < firstPage ||
+            page > lastPage)
+            retirePublished(*slot);
+        retire(*slot);
+    }
+}
 bool M5PagePool::acknowledgeReadingPage(std::uint64_t pageIndex,
                                         std::uint64_t generation) noexcept {
     for (auto &slot : slots_) {

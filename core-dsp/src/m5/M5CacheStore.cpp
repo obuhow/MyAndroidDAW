@@ -2,6 +2,7 @@
 #include "dsp/m5/M5TimelineStore.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -188,6 +189,7 @@ bool M5PcmStore::append(std::span<const float> data, std::string *error) {
     f.seekp(0, std::ios::end);
     f.write(reinterpret_cast<const char *>(data.data()),
             static_cast<std::streamsize>(data.size_bytes()));
+    f.close();
     if (!f) {
         if (error)
             *error = "PCM write failed";
@@ -196,6 +198,45 @@ bool M5PcmStore::append(std::span<const float> data, std::string *error) {
     frameCount_ += newFrames;
     return true;
 }
+bool M5PcmStore::beginAccumulation() {
+    if (!valid_ || finalized_ || frameCount_ != 0 || config_.endSample == config_.startSample)
+        return false;
+    const auto frames = static_cast<std::uint64_t>(config_.endSample - config_.startSample);
+    std::uint64_t payload = 0, bytes = 0;
+    if (!multiply(frames, config_.channels * std::uint64_t{sizeof(float)}, payload) ||
+        !add(kHeader, payload, bytes))
+        return false;
+    std::error_code error;
+    std::filesystem::resize_file(impl_->path, bytes, error);
+    if (error)
+        return false;
+    frameCount_ = frames;
+    return true;
+}
+
+bool M5PcmStore::accumulate(std::int64_t start, std::span<const float> data,
+                            std::span<float> scratch) {
+    if (!valid_ || finalized_ || start < config_.startSample || start >= config_.endSample ||
+        data.empty() || data.size() % config_.channels != 0 || scratch.size() < data.size())
+        return false;
+    const auto first = static_cast<std::uint64_t>(start - config_.startSample);
+    if (first >= frameCount_ || data.size() / config_.channels > frameCount_ - first)
+        return false;
+    const auto offset = kHeader + first * config_.channels * sizeof(float);
+    const auto bytes = static_cast<std::streamsize>(data.size_bytes());
+    std::fstream file(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    if (!file.seekg(offset).read(reinterpret_cast<char *>(scratch.data()), bytes))
+        return false;
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        scratch[i] += data[i];
+        if (!std::isfinite(scratch[i]))
+            return false;
+    }
+    file.seekp(offset).write(reinterpret_cast<const char *>(scratch.data()), bytes);
+    file.close();
+    return static_cast<bool>(file);
+}
+
 bool M5PcmStore::finalize(std::string *error) {
     if (!valid_ || finalized_) {
         if (error)
@@ -205,7 +246,10 @@ bool M5PcmStore::finalize(std::string *error) {
     std::fstream f(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
     f.seekp(155);
     f.write(reinterpret_cast<const char *>(&frameCount_), sizeof(frameCount_));
-    if (!f) {
+    f.close();
+    std::error_code sizeError;
+    if (!f || std::filesystem::file_size(impl_->path, sizeError) != serializedBytes() ||
+        sizeError) {
         if (error)
             *error = "PCM finalize failed";
         return false;

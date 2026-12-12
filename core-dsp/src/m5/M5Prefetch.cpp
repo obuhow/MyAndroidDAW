@@ -5,6 +5,40 @@
 #include <span>
 
 namespace dsp::m5 {
+namespace {
+template <typename Service>
+M5PrefetchStatus
+serviceWindowPages(M5Prefetch &prefetch, M5PagePool &pool, std::uint64_t generation,
+                   std::uint64_t first, std::uint64_t last, std::uint64_t total,
+                   std::uint32_t pageFrames, std::int64_t origin, Service service) noexcept {
+    if (prefetch.cancelled())
+        return M5PrefetchStatus::Cancelled;
+    if (generation == 0)
+        return M5PrefetchStatus::Stale;
+    if (pageFrames == 0 || first > last || last >= total)
+        return M5PrefetchStatus::Missing;
+    const auto firstPage = first / pageFrames;
+    const auto lastPage = last / pageFrames;
+    if (lastPage - firstPage >= pool.size() || prefetch.pending())
+        return M5PrefetchStatus::QueueFull;
+    pool.retireOutside(firstPage, lastPage, generation);
+    for (auto page = firstPage; page <= lastPage; ++page) {
+        if (pool.isResidentPage(page, generation))
+            continue;
+        const auto offset = page * pageFrames;
+        const auto count = std::min<std::uint64_t>(pageFrames, total - offset);
+        if (!prefetch.requestPage(page, origin + static_cast<std::int64_t>(offset), count))
+            return M5PrefetchStatus::QueueFull;
+        const auto status = service();
+        if (status != M5PrefetchStatus::Ready) {
+            prefetch.replace();
+            return status;
+        }
+    }
+    return M5PrefetchStatus::Ready;
+}
+} // namespace
+
 M5Prefetch::M5Prefetch(std::size_t capacity) : capacity_(capacity), requests_(capacity) {}
 bool M5Prefetch::request(std::int64_t start, std::uint32_t frames) noexcept {
     return requestPage(0, start, frames);
@@ -22,7 +56,7 @@ bool M5Prefetch::requestPage(std::uint64_t pageIndex, std::int64_t start,
     cancelled_ = false;
     return true;
 }
-M5PrefetchStatus M5Prefetch::service(M5PcmStore &store, M5PagePool &pool,
+M5PrefetchStatus M5Prefetch::service(const M5PcmStore &store, M5PagePool &pool,
                                      const M5RenderIdentity &identity,
                                      std::uint64_t generation) noexcept {
     if (cancelled_)
@@ -54,7 +88,7 @@ M5PrefetchStatus M5Prefetch::service(M5PcmStore &store, M5PagePool &pool,
     ++head_;
     return M5PrefetchStatus::Ready;
 }
-M5PrefetchStatus M5Prefetch::service(M5TimelineStore &store, M5PagePool &pool,
+M5PrefetchStatus M5Prefetch::service(const M5TimelineStore &store, M5PagePool &pool,
                                      std::uint64_t revision, bool modulation,
                                      std::uint64_t generation) noexcept {
     if (cancelled_)
@@ -101,5 +135,28 @@ M5PrefetchStatus M5Prefetch::service(M5TimelineStore &store, M5PagePool &pool,
     }
     ++head_;
     return M5PrefetchStatus::Ready;
+}
+
+M5PrefetchStatus M5Prefetch::serviceWindow(const M5PcmStore &store, M5PagePool &pool,
+                                           std::uint64_t generation, std::int64_t start,
+                                           std::uint32_t frames) noexcept {
+    const auto &config = store.config();
+    if (!store.finalized() || start < config.startSample || start >= config.endSample ||
+        frames == 0 || frames > static_cast<std::uint64_t>(config.endSample - start))
+        return M5PrefetchStatus::Missing;
+    const auto first = static_cast<std::uint64_t>(start - config.startSample);
+    return serviceWindowPages(*this, pool, generation, first, first + frames - 1,
+                              store.frameCount(), config.pageFrames, config.startSample,
+                              [&] { return service(store, pool, config.identity, generation); });
+}
+
+M5PrefetchStatus M5Prefetch::serviceWindow(const M5TimelineStore &store, M5PagePool &pool,
+                                           std::uint64_t generation, std::uint64_t first,
+                                           std::uint64_t last) noexcept {
+    if (!store.finalized())
+        return M5PrefetchStatus::Missing;
+    return serviceWindowPages(
+        *this, pool, generation, first, last, store.frameCount(), store.config().pageFrames, 0,
+        [&] { return service(store, pool, store.revision(), store.isModulation(), generation); });
 }
 } // namespace dsp::m5

@@ -35,8 +35,7 @@ M5RenderCoordinator::~M5RenderCoordinator() {
     // callback.  Stop and join it before releasing entries or their backing
     // resources.  Destruction is the final ownership boundary, so there is no
     // callback reader left that can observe the entries afterwards.
-    if (worker_ != nullptr)
-        worker_->stop();
+    worker_.reset();
     for (std::size_t i = 0; i < capacity_; ++i) {
         entries_[i].workerStopped = true;
         entries_[i].callbackReadOutstanding = false;
@@ -70,8 +69,7 @@ M5RenderCoordinator::Entry *M5RenderCoordinator::findFree() noexcept {
 bool M5RenderCoordinator::releaseEntry(Entry &entry) noexcept {
     if (entry.bundle == nullptr || entry.callbackReadOutstanding || !entry.workerStopped)
         return false;
-    if (quota_ != nullptr && entry.workerTempBytes != 0)
-        quota_->release(entry.workerTempBytes);
+    const auto workerBytes = entry.workerTempBytes;
     reservedBytes_ =
         entry.workerTempBytes > reservedBytes_ ? 0 : reservedBytes_ - entry.workerTempBytes;
     workerTempBytes_ =
@@ -86,6 +84,10 @@ bool M5RenderCoordinator::releaseEntry(Entry &entry) noexcept {
     diskCacheBytes_ =
         entry.diskCacheBytes > diskCacheBytes_ ? 0 : diskCacheBytes_ - entry.diskCacheBytes;
     entry = Entry{};
+    if (retiringIndex_ == static_cast<std::size_t>(&entry - entries_.data()))
+        retiringIndex_ = kNoIndex;
+    if (quota_ != nullptr && workerBytes != 0)
+        quota_->release(workerBytes);
     if (residentCount_ != 0)
         --residentCount_;
     return true;
@@ -281,9 +283,9 @@ std::size_t M5RenderCoordinator::advance() noexcept {
         drainCompletions();
         if (auto *entry = find(stopped.identity);
             entry != nullptr && entry->generation == stopped.requestGeneration) {
-            entry->submitted = false;
             if (entry->state == State::Rendering)
                 static_cast<void>(fail(stopped.identity));
+            entry->submitted = false;
         }
         static_cast<void>(acknowledgeWorkerStopped(stopped.identity, stopped.requestGeneration));
         ++processed;
@@ -351,6 +353,9 @@ bool M5RenderCoordinator::acceptCompletion(M5StreamCompletion completion) noexce
             state_ = entry->state;
         return true;
     }
+    if (entry->renderFunction && !dynamic_cast<const M5PcmResource *>(completion.resource.get()) &&
+        !dynamic_cast<const M5TimelineResource *>(completion.resource.get()))
+        return false;
     if (!entry->bundle->accept(std::move(completion)))
         return false;
     entry->published.completedStreams = entry->bundle->completedStreams();
@@ -377,6 +382,7 @@ bool M5RenderCoordinator::fail(const M5RenderIdentity &identity) noexcept {
     entry->state = State::Failed;
     if (identity == requested_)
         state_ = State::Failed;
+    static_cast<void>(releaseEntry(*entry));
     return true;
 }
 
@@ -389,16 +395,21 @@ bool M5RenderCoordinator::cancel(const M5RenderIdentity &identity) noexcept {
     entry->state = State::Cancelled;
     if (identity == requested_)
         state_ = State::Cancelled;
+    static_cast<void>(releaseEntry(*entry));
     return true;
 }
 
 bool M5RenderCoordinator::acknowledgeWorkerStopped(const M5RenderIdentity &identity,
                                                    std::uint64_t requestGeneration) noexcept {
     auto *entry = find(identity);
-    if (entry == nullptr || entry->generation != requestGeneration || entry->submitted)
+    if (entry == nullptr || entry->generation != requestGeneration || entry->submitted ||
+        entry->workerStopped)
         return false;
     entry->workerStopped = true;
-    entry->submitted = false;
+    entry->sourcePcm.reset();
+    entry->vocalPcm.reset();
+    entry->keysPcm.reset();
+    entry->renderFunction = {};
     if (entry->state == State::Cancelled || entry->state == State::Failed ||
         entry->state == State::ResourceLimited ||
         entry->bundle->readiness() == M5RenderBundle::Readiness::Stale)
@@ -453,10 +464,7 @@ bool M5RenderCoordinator::acknowledgeActiveRead() noexcept {
 }
 
 bool M5RenderCoordinator::reclaimRetired() noexcept {
-    if (retiringIndex_ == kNoIndex || !releaseEntry(entries_[retiringIndex_]))
-        return false;
-    retiringIndex_ = kNoIndex;
-    return true;
+    return retiringIndex_ != kNoIndex && releaseEntry(entries_[retiringIndex_]);
 }
 
 bool M5RenderCoordinator::activateConfiguration(const M5RenderIdentity &identity,

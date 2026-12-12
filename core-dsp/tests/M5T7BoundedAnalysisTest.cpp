@@ -1,6 +1,8 @@
+#include "TemporaryPath.h"
 #include "dsp/m5/HarmonicContextAnalyzer.h"
 #include "dsp/m5/M5ControlProvider.h"
 #include "dsp/m5/M5FeatureExtractor.h"
+#include "dsp/m5/M5Prefetch.h"
 
 #include <gtest/gtest.h>
 
@@ -121,6 +123,86 @@ TEST(M5T7BoundedAnalysis, PageProviderReadsSerializedFrames) {
         EXPECT_EQ(frame.validFlags, timeline.frame(i).validFlags);
     }
     std::filesystem::remove(path);
+}
+
+template <typename Frame, typename PagedProvider, typename ResidentProvider>
+void expectNonzeroStartLookup(int sampleRate, int window, bool modulation) {
+    constexpr std::int64_t start = 12345;
+    constexpr int hop = 512;
+    constexpr std::uint64_t revision = 47;
+    constexpr std::uint64_t generation = 3;
+    constexpr std::uint64_t frameCount = 4;
+    constexpr std::uint32_t pageFrames = 2;
+    const auto first = start + window;
+    const auto end = first + 3 * hop + 29;
+    const M5TimelineStoreConfig config{revision,    sampleRate, window,    hop,
+                                       end - start, 1,          pageFrames};
+    dsp::test::UniqueTempDirectory temp("m5-provider-nonzero-start");
+    auto store = M5TimelineStore::create(temp.path() / "timeline.bin", config);
+    ASSERT_TRUE(store.valid());
+    for (std::uint64_t index = 0; index < frameCount; ++index) {
+        Frame frame{};
+        frame.frameIndex = first + static_cast<std::int64_t>(index) * hop;
+        frame.revision = revision;
+        ASSERT_TRUE(store.append(frame));
+    }
+    ASSERT_TRUE(store.finalize());
+
+    const PagedProvider paged(store, start);
+    M5PagePool pool(2, pageFrames * sizeof(Frame));
+    M5Prefetch prefetch(1);
+    ASSERT_EQ(prefetch.serviceWindow(store, pool, generation, 0, frameCount - 1),
+              M5PrefetchStatus::Ready);
+    const M5ResidentTimelineReader reader(&pool, config, frameCount, modulation, generation, start);
+    const ResidentProvider resident(reader, revision);
+    const auto expectAddressing = [&](const auto &provider) {
+        EXPECT_EQ(provider.sampleRate(), sampleRate);
+        EXPECT_EQ(provider.windowSize(), window);
+        EXPECT_EQ(provider.firstFrameSample(), first);
+        EXPECT_EQ(provider.sourceRange(), end);
+        Frame frame{};
+        EXPECT_EQ(provider.lookupAtSample(start - 1, frame), M5ControlStatus::Neutral);
+        EXPECT_EQ(provider.lookupAtSample(first - 1, frame), M5ControlStatus::Neutral);
+        const auto expectFrame = [&](std::int64_t sample, std::int64_t timestamp) {
+            SCOPED_TRACE(sample);
+            ASSERT_EQ(provider.lookupAtSample(sample, frame), M5ControlStatus::Valid);
+            EXPECT_EQ(frame.frameIndex, timestamp);
+            EXPECT_EQ(frame.revision, revision);
+        };
+        expectFrame(first, first);
+        expectFrame(first + hop - 1, first);
+        expectFrame(first + hop, first + hop);
+        expectFrame(first + 2 * hop - 1, first + hop);
+        expectFrame(first + 2 * hop, first + 2 * hop);
+        expectFrame(end - 1, first + 3 * hop);
+        EXPECT_EQ(provider.lookupAtSample(end, frame), M5ControlStatus::Neutral);
+    };
+    expectAddressing(paged);
+    expectAddressing(resident);
+
+    const ResidentProvider stale(reader, revision + 1);
+    Frame frame{};
+    EXPECT_EQ(stale.lookupAtSample(first + 2 * hop, frame), M5ControlStatus::Stale);
+}
+
+TEST(M5T7BoundedAnalysis, NonzeroStartModulationAt48000) {
+    expectNonzeroStartLookup<ModulationFrame, PagedModulationProvider,
+                             M5ResidentModulationProvider>(48000, 2048, true);
+}
+
+TEST(M5T7BoundedAnalysis, NonzeroStartModulationAt44100) {
+    expectNonzeroStartLookup<ModulationFrame, PagedModulationProvider,
+                             M5ResidentModulationProvider>(44100, 2048, true);
+}
+
+TEST(M5T7BoundedAnalysis, NonzeroStartHarmonicAt48000) {
+    expectNonzeroStartLookup<HarmonicContextFrame, PagedHarmonicProvider,
+                             M5ResidentHarmonicProvider>(48000, 8192, false);
+}
+
+TEST(M5T7BoundedAnalysis, NonzeroStartHarmonicAt44100) {
+    expectNonzeroStartLookup<HarmonicContextFrame, PagedHarmonicProvider,
+                             M5ResidentHarmonicProvider>(44100, 8192, false);
 }
 
 TEST(M5T7BoundedAnalysis, ProviderStatusesPreserveNeutralMissingAndStale) {

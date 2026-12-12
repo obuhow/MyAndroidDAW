@@ -51,16 +51,34 @@ M5RenderCoordinator::Request request() {
             .renderFunction = {}};
 }
 
-std::shared_ptr<const std::vector<float>> stereoTones(std::initializer_list<double> frequencies) {
-    auto pcm = std::make_shared<std::vector<float>>(2 * kFrames);
-    for (std::size_t i = 0; i < kFrames; ++i) {
-        double sample = 0;
-        for (const auto hz : frequencies)
-            sample += 0.15 * std::sin(2 * std::numbers::pi * hz * i / kRate);
-        (*pcm)[2 * i] = static_cast<float>(sample);
-        (*pcm)[2 * i + 1] = static_cast<float>(0.75 * sample);
+class StereoTones final : public M5PreparationPcmSource {
+  public:
+    explicit StereoTones(std::initializer_list<double> frequencies) : frequencies_(frequencies) {}
+
+    bool covers(std::int64_t start, std::int64_t end, std::int32_t rate) const noexcept override {
+        return start >= kStart && start <= end && end <= kEnd && rate == kRate;
     }
-    return pcm;
+
+    bool read(std::int64_t start, std::span<float> out) const override {
+        const auto frames = static_cast<std::int64_t>(out.size() / 2);
+        if (out.size() % 2 != 0 || frames > 1024 || !covers(start, start + frames, kRate))
+            return false;
+        for (std::int64_t i = 0; i < frames; ++i) {
+            double sample = 0;
+            for (const auto hz : frequencies_)
+                sample += 0.15 * std::sin(2 * std::numbers::pi * hz * (start - kStart + i) / kRate);
+            out[2 * i] = static_cast<float>(sample);
+            out[2 * i + 1] = static_cast<float>(0.75 * sample);
+        }
+        return true;
+    }
+
+  private:
+    std::vector<double> frequencies_;
+};
+
+auto stereoTones(std::initializer_list<double> frequencies) {
+    return std::make_shared<const StereoTones>(frequencies);
 }
 
 bool finite(std::span<const float> pcm) {
@@ -132,47 +150,33 @@ void expectCompletion(const CompletionEvidence &event, const M5RenderIdentity &i
     EXPECT_EQ(event.status, status);
 }
 
-struct DryPcm {
+struct ResidentPcm {
     M5ResidentPcmReader reader;
     M5RenderIdentity identity;
 
     static M5PcmStatus read(void *context, std::int64_t sample, std::span<float> out) noexcept {
-        const auto &dry = *static_cast<DryPcm *>(context);
-        return dry.reader.read(sample, out, dry.identity) == M5CacheStatus::Ready
-                   ? M5PcmStatus::Ready
-                   : M5PcmStatus::Unavailable;
-    }
-};
-
-struct WetPcm {
-    RenderedWetReader reader;
-    RenderedWetIdentity identity;
-
-    static M5PcmStatus read(void *context, std::int64_t sample, std::span<float> out) noexcept {
-        const auto &wet = *static_cast<WetPcm *>(context);
-        return wet.reader.read(wet.identity, sample, out) == RenderedWetStatus::Ready
+        const auto &pcm = *static_cast<ResidentPcm *>(context);
+        return pcm.reader.read(sample, out, pcm.identity) == M5CacheStatus::Ready
                    ? M5PcmStatus::Ready
                    : M5PcmStatus::Unavailable;
     }
 };
 
 TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame) {
+    constexpr std::size_t kBlock = 1024;
+    constexpr std::uint32_t kPageFrames = 509;
     dsp::test::UniqueTempDirectory cache("m5-render-preparation");
     auto work = request();
     work.vocalPcm = stereoTones({226.0, 452.0});
     work.keysPcm = stereoTones({261.626, 329.628, 391.995});
     work.sourcePcm = stereoTones({65.406, 130.812});
-    for (const auto &role : {work.vocalPcm, work.keysPcm, work.sourcePcm}) {
-        ASSERT_EQ(role->size(), 2 * kFrames);
-        ASSERT_TRUE(finite(*role));
-    }
 
     CompletionProbe probe;
     work.renderFunction =
         probe.wrap(M5RenderPreparation::callback({.cacheRoot = cache.path(),
-                                                  .pcmPageFrames = 997,
-                                                  .timelinePageFrames = 16,
-                                                  .partition = 1024,
+                                                  .pcmPageFrames = kPageFrames,
+                                                  .timelinePageFrames = 1,
+                                                  .partition = kBlock,
                                                   .keysRevision = kKeysRevision}));
     M5Quota quota(M5RenderBudget::kDiskCache);
     M5RenderCoordinator coordinator(&quota, 2, kGeneration);
@@ -211,11 +215,12 @@ TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame)
     ASSERT_NE(modulation, nullptr);
     ASSERT_NE(harmonic, nullptr);
     ASSERT_NE(wet, nullptr);
-    ASSERT_NE(wet->timeline(), nullptr);
     EXPECT_EQ(pcm->residentGeneration(), kGeneration);
+    EXPECT_EQ(wet->residentGeneration(), kGeneration);
     EXPECT_EQ(modulation->residentGeneration(), pcm->residentGeneration());
     EXPECT_EQ(harmonic->residentGeneration(), pcm->residentGeneration());
     ASSERT_EQ(pcm->store().frameCount(), kFrames);
+    ASSERT_EQ(wet->store().frameCount(), kFrames);
     ASSERT_EQ(modulation->store().frameCount(), 1 + (kFrames - 2048) / 512);
     ASSERT_EQ(harmonic->store().frameCount(), 1 + (kFrames - 8192 - 1) / 512);
 
@@ -225,34 +230,41 @@ TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame)
     ASSERT_NE(harm, nullptr);
     EXPECT_EQ(mod->sourceRange(), kEnd);
     EXPECT_EQ(harm->sourceRange(), kEnd);
-    bool detunedVocal = false;
-    for (std::uint64_t i = 0; i < modulation->store().frameCount(); ++i) {
-        ModulationFrame disk{}, resident{};
-        ASSERT_EQ(modulation->store().read(i, id.modulation, &disk), M5ReadStatus::Ready);
-        ASSERT_EQ(mod->readFrameByIndex(i, resident), M5ControlStatus::Valid);
-        EXPECT_EQ(resident.frameIndex, disk.frameIndex);
-        EXPECT_EQ(resident.freqHz, disk.freqHz);
-        if ((resident.validFlags & ModulationFrame::ValidPitch) && resident.freqHz > 220 &&
-            resident.freqHz < 232 && std::abs(resident.centsDeviation) > 5)
-            detunedVocal = true;
+    EXPECT_EQ(mod->windowSize(), 2048);
+    EXPECT_EQ(harm->windowSize(), 8192);
+    EXPECT_EQ(mod->firstFrameSample(), kStart + 2048);
+    EXPECT_EQ(harm->firstFrameSample(), kStart + 8192);
+    const auto pcmSlots = M5RenderPreparation::kPcmSlots;
+    const auto timelineSlots = M5RenderPreparation::kTimelineSlots;
+    ASSERT_LT(pcmSlots * kPageFrames, kFrames);
+    for (const auto *resource : {pcm, static_cast<const M5PcmResource *>(wet)}) {
+        EXPECT_EQ(resource->pagePool()->size(), pcmSlots);
+        EXPECT_TRUE(resource->pagePool()->isResidentPage(0, kGeneration));
+        EXPECT_FALSE(resource->pagePool()->isResidentPage(3, kGeneration));
     }
-    EXPECT_TRUE(detunedVocal);
-    for (std::uint64_t i = 0; i < harmonic->store().frameCount(); ++i) {
-        HarmonicContextFrame disk{}, resident{};
-        ASSERT_EQ(harmonic->store().read(i, id.harmonic, &disk), M5ReadStatus::Ready);
-        ASSERT_EQ(harm->readFrameByIndex(i, resident), M5ControlStatus::Valid);
-        EXPECT_EQ(resident.frameIndex, disk.frameIndex);
-        EXPECT_EQ(resident.bassMidiNote, disk.bassMidiNote);
+    for (const auto *resource : {modulation, harmonic}) {
+        EXPECT_LT(timelineSlots, resource->store().frameCount());
+        EXPECT_EQ(resource->pagePool()->size(), timelineSlots);
+        EXPECT_TRUE(resource->pagePool()->isResidentPage(0, kGeneration));
+        EXPECT_FALSE(resource->pagePool()->isResidentPage(1, kGeneration));
     }
+    EXPECT_EQ(bundle->servicePlaybackWindow(kStart, kFrames), M5PrefetchStatus::QueueFull);
+    EXPECT_EQ(bundle->servicePlaybackWindow(kEnd, 1), M5PrefetchStatus::Missing);
 
-    const auto &pcmConfig = pcm->store().config();
-    DryPcm dry{{pcm->pagePool(), id, pcmConfig.channels, pcmConfig.pageFrames, kStart, kEnd,
-                pcm->residentGeneration()},
-               id};
-    WetPcm tail{RenderedWetReader(wet->timeline()), wet->timeline()->identity()};
-    EXPECT_EQ(tail.identity.startSample, kStart);
-    EXPECT_EQ(tail.identity.endSample, kEnd);
-    EXPECT_EQ(tail.identity.keysRevision, kKeysRevision);
+    const auto reader = [&](const M5PcmResource &resource) {
+        const auto &config = resource.store().config();
+        return ResidentPcm{{resource.pagePool(), id, config.channels, config.pageFrames, kStart,
+                            kEnd, resource.residentGeneration()},
+                           id};
+    };
+    auto dry = reader(*pcm);
+    auto tail = reader(*wet);
+    EXPECT_EQ(wet->identity().startSample, kStart);
+    EXPECT_EQ(wet->identity().endSample, kEnd);
+    EXPECT_EQ(wet->identity().keysRevision, kKeysRevision);
+    std::array<float, 2> absent{};
+    EXPECT_EQ(dry.reader.read(kEnd - 1, absent, id), M5CacheStatus::Missing);
+    EXPECT_EQ(tail.reader.read(kEnd - 1, absent, id), M5CacheStatus::Missing);
     M5SignalPathConfig config{};
     config.enabled = true;
     config.keysTailEnabled = true;
@@ -262,9 +274,10 @@ TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame)
     config.modulationRevision = id.modulation;
     config.harmonic = harm;
     config.harmonicRevision = id.harmonic;
-    config.tunedBass = {&dry, DryPcm::read, id.sourcePcm, id.sourcePcm, kRate, kStart, kEnd, true};
-    config.keysTail = {&tail, WetPcm::read, kKeysRevision, kKeysRevision,
-                       kRate, kStart,       kEnd,          true};
+    config.tunedBass = {&dry, ResidentPcm::read, id.sourcePcm, id.sourcePcm, kRate, kStart, kEnd,
+                        true};
+    config.keysTail = {&tail, ResidentPcm::read, kKeysRevision, kKeysRevision, kRate, kStart, kEnd,
+                       true};
     ASSERT_TRUE(coordinator.activateConfiguration(id, config));
     auto path = std::make_unique<M5SignalPath>();
     ASSERT_TRUE(path->prepare(*coordinator.activeConfiguration()));
@@ -272,45 +285,78 @@ TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame)
     ASSERT_TRUE(path->keysTailEnabled());
     ASSERT_EQ(path->latencySamples(), 0);
 
-    constexpr std::size_t kBlock = 1024;
     std::array<float, 2 * kBlock> tuned{}, disk{}, renderedWet{}, bass{}, riff{}, keys{}, wetOut{},
-        master{};
+        vocal{}, master{};
     double dryEnergy = 0, wetEnergy = 0, pitchDifference = 0, mixDifference = 0;
+    std::uint64_t modIndex = 0, harmIndex = 0;
+    bool detunedVocal = false;
     for (std::size_t first = 0; first < kFrames; first += kBlock) {
         const auto frames = std::min(kBlock, kFrames - first);
         const auto sample = kStart + static_cast<std::int64_t>(first);
         const auto samples = 2 * frames;
+        const auto blockEnd = sample + static_cast<std::int64_t>(frames);
+        ASSERT_EQ(bundle->servicePlaybackWindow(sample, frames), M5PrefetchStatus::Ready);
+        while (modIndex < mod->frameCount() &&
+               mod->firstFrameSample() + static_cast<std::int64_t>(modIndex) * mod->hopSize() <
+                   blockEnd) {
+            ModulationFrame onDisk{}, resident{};
+            ASSERT_EQ(modulation->store().read(modIndex, id.modulation, &onDisk),
+                      M5ReadStatus::Ready);
+            ASSERT_EQ(mod->readFrameByIndex(modIndex++, resident), M5ControlStatus::Valid);
+            EXPECT_EQ(resident.frameIndex, onDisk.frameIndex);
+            EXPECT_EQ(resident.freqHz, onDisk.freqHz);
+            if ((resident.validFlags & ModulationFrame::ValidPitch) && resident.freqHz > 220 &&
+                resident.freqHz < 232 && std::abs(resident.centsDeviation) > 5)
+                detunedVocal = true;
+        }
+        while (harmIndex < harm->frameCount() &&
+               harm->firstFrameSample() + static_cast<std::int64_t>(harmIndex) * harm->hopSize() <
+                   blockEnd) {
+            HarmonicContextFrame onDisk{}, resident{};
+            ASSERT_EQ(harmonic->store().read(harmIndex, id.harmonic, &onDisk), M5ReadStatus::Ready);
+            ASSERT_EQ(harm->readFrameByIndex(harmIndex++, resident), M5ControlStatus::Valid);
+            EXPECT_EQ(resident.frameIndex, onDisk.frameIndex);
+            EXPECT_EQ(resident.bassMidiNote, onDisk.bassMidiNote);
+        }
         const auto tunedBlock = std::span(tuned).first(samples);
         const auto wetBlock = std::span(renderedWet).first(samples);
         ASSERT_EQ(dry.reader.read(sample, tunedBlock, id), M5CacheStatus::Ready);
         ASSERT_EQ(pcm->store().read(sample, std::span(disk).first(samples), id),
                   M5CacheStatus::Ready);
         ASSERT_TRUE(std::equal(tunedBlock.begin(), tunedBlock.end(), disk.begin()));
-        ASSERT_EQ(tail.reader.read(tail.identity, sample, wetBlock), RenderedWetStatus::Ready);
+        ASSERT_EQ(tail.reader.read(sample, wetBlock, id), M5CacheStatus::Ready);
+        ASSERT_EQ(wet->store().read(sample, std::span(disk).first(samples), id),
+                  M5CacheStatus::Ready);
+        ASSERT_TRUE(std::equal(wetBlock.begin(), wetBlock.end(), disk.begin()));
         ASSERT_TRUE(finite(tunedBlock));
         ASSERT_TRUE(finite(wetBlock));
         dryEnergy += energy(tunedBlock);
         wetEnergy += energy(wetBlock);
 
-        const auto *bassInput = work.sourcePcm->data() + 2 * first;
-        const auto *keysInput = work.keysPcm->data() + 2 * first;
-        const auto *vocal = work.vocalPcm->data() + 2 * first;
-        std::copy_n(bassInput, samples, bass.begin());
-        std::copy_n(keysInput, samples, keys.begin());
-        ASSERT_EQ(path->processInterleaved(bass.data(), riff.data(), vocal, vocal, keys.data(),
-                                           wetOut.data(), master.data(), frames),
+        ASSERT_TRUE(work.sourcePcm->read(sample, std::span(bass).first(samples)));
+        ASSERT_TRUE(work.keysPcm->read(sample, std::span(keys).first(samples)));
+        ASSERT_TRUE(work.vocalPcm->read(sample, std::span(vocal).first(samples)));
+        ASSERT_EQ(path->processInterleaved(bass.data(), riff.data(), vocal.data(), vocal.data(),
+                                           keys.data(), wetOut.data(), master.data(), frames),
                   M5PathStatus::Ready);
         ASSERT_TRUE(finite(std::span(master).first(samples)));
         ASSERT_TRUE(std::equal(wetBlock.begin(), wetBlock.end(), wetOut.begin()));
         for (std::size_t i = 0; i < samples; ++i) {
             // The only transform in the dry worker path is the MicroTuner.
-            pitchDifference += std::abs(tuned[i] - bassInput[i]);
-            const float unprocessed = bassInput[i] + keysInput[i] + vocal[i];
-            const float processed = tuned[i] + keysInput[i] + vocal[i] + renderedWet[i];
+            pitchDifference += std::abs(tuned[i] - bass[i]);
+            const float unprocessed = bass[i] + keys[i] + vocal[i];
+            const float processed = tuned[i] + keys[i] + vocal[i] + renderedWet[i];
             EXPECT_NEAR(master[i], processed, 1e-6f);
             mixDifference += std::abs(master[i] - unprocessed);
         }
     }
+    EXPECT_EQ(modIndex, mod->frameCount());
+    EXPECT_EQ(harmIndex, harm->frameCount());
+    EXPECT_TRUE(detunedVocal);
+    EXPECT_EQ(dry.reader.read(kStart, absent, id), M5CacheStatus::Missing);
+    ASSERT_EQ(bundle->servicePlaybackWindow(kStart, kBlock), M5PrefetchStatus::Ready);
+    EXPECT_EQ(dry.reader.read(kStart, absent, id), M5CacheStatus::Ready);
+    EXPECT_EQ(tail.reader.read(kStart, absent, id), M5CacheStatus::Ready);
     EXPECT_GT(dryEnergy, 1.0);
     EXPECT_GT(wetEnergy, 1e-4);
     EXPECT_GT(pitchDifference, 1.0);

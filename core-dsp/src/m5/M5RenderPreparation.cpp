@@ -36,14 +36,9 @@ struct Layout {
     std::uint64_t wetBytes = 0;
 };
 
-std::uint64_t pages(std::uint64_t frames, std::uint32_t pageFrames) noexcept {
-    return frames / pageFrames + (frames % pageFrames != 0);
-}
-
-std::uint64_t poolBytes(std::uint64_t frames, std::uint32_t pageFrames,
+std::uint64_t poolBytes(std::size_t slots, std::uint32_t pageFrames,
                         std::uint64_t frameBytes) noexcept {
-    return pages(frames, pageFrames) *
-           (pageFrames * frameBytes + sizeof(M5PagePool::Slot) + sizeof(void *));
+    return slots * (pageFrames * frameBytes + sizeof(M5PagePool::Slot) + sizeof(void *));
 }
 
 Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
@@ -55,13 +50,16 @@ Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRe
         id.endSample <= id.startSample || id.endSample > KeysTailControl::kMaxProjectSample ||
         work.sampleRate != 48000 || !work.sourcePcm || streams == 0 ||
         (streams & ~kAllStreams) != 0 || config.cacheRoot.empty() || config.pcmPageFrames == 0 ||
+        config.pcmPageFrames > M5RenderPreparation::kMaxPcmPageFrames ||
         config.timelinePageFrames == 0 ||
         config.timelinePageFrames > M5TimelineStore::kPageFrames || config.partition == 0 ||
         config.partition > M5RenderSession::kMaxPartition)
         return Status::Failed;
 
     const auto frames = static_cast<std::uint64_t>(id.endSample - id.startSample);
-    const auto hasStereoRange = [frames](const auto &pcm) { return pcm->size() == 2 * frames; };
+    const auto hasStereoRange = [&id](const auto &pcm) {
+        return pcm->covers(id.startSample, id.endSample, id.sampleRate);
+    };
     if (!hasStereoRange(work.sourcePcm) || (work.vocalPcm && !hasStereoRange(work.vocalPcm)) ||
         (work.keysPcm && !hasStereoRange(work.keysPcm)))
         return Status::Failed;
@@ -83,45 +81,38 @@ Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRe
               modulation ? 1 + (frames - kModulationWindow) / kHop : 0,
               harmonic ? 1 + (frames - kHarmonicWindow - 1) / kHop : 0};
 
-    // The range is bounded above by INT32_MAX, pageFrames by UINT32_MAX,
-    // and frame sizes are fixed. All products and sums below fit uint64_t.
+    // Memory is bounded by the fixed renderer workspaces and page capacities.
+    // Only the serialized store payloads grow with the covered range.
+    const auto pcmPoolBytes =
+        poolBytes(M5RenderPreparation::kPcmSlots, config.pcmPageFrames, kStereoBytes);
     if (pcm)
-        layout.pcmBytes = poolBytes(frames, config.pcmPageFrames, kStereoBytes);
+        layout.pcmBytes = pcmPoolBytes;
+    if (wet)
+        layout.wetBytes = pcmPoolBytes;
     if ((streams & M5ModulationStream) != 0)
-        layout.modulationBytes =
-            poolBytes(layout.modulationFrames, config.timelinePageFrames, sizeof(ModulationFrame));
+        layout.modulationBytes = poolBytes(M5RenderPreparation::kTimelineSlots,
+                                           config.timelinePageFrames, sizeof(ModulationFrame));
     if ((streams & M5HarmonicStream) != 0)
-        layout.harmonicBytes = poolBytes(layout.harmonicFrames, config.timelinePageFrames,
-                                         sizeof(HarmonicContextFrame));
+        layout.harmonicBytes = poolBytes(M5RenderPreparation::kTimelineSlots,
+                                         config.timelinePageFrames, sizeof(HarmonicContextFrame));
     const auto sourceBytes = frames * kStereoBytes;
-    layout.wetBytes = wet ? sourceBytes : 0;
-    const bool wetMayShift = wet && modulation && config.wet.tailEnabled &&
-                             !config.wet.styleBypass && config.wet.tail.followAmount01 != 0 &&
-                             config.wet.tail.maxShiftCents != 0;
-    const auto wetScratch = wetMayShift ? 4 * frames * sizeof(float) : 0;
-    const auto sourceCount =
-        1 + (work.vocalPcm && work.vocalPcm != work.sourcePcm) +
-        (work.keysPcm && work.keysPcm != work.sourcePcm && work.keysPcm != work.vocalPcm);
-    const auto worker = sourceCount * sourceBytes + kFixedWorkspace + wetScratch;
     const auto residentPcm = layout.pcmBytes + layout.wetBytes;
     const auto residentTimeline = layout.modulationBytes + layout.harmonicBytes;
     // Include a conservative header allowance for each backing store.
-    const auto disk = (pcm ? sourceBytes + 192 : 0) +
+    const auto disk = (pcm + wet) * (sourceBytes + 192) +
                       (modulation ? layout.modulationFrames * sizeof(ModulationFrame) + 64 : 0) +
                       (harmonic ? layout.harmonicFrames * sizeof(HarmonicContextFrame) + 64 : 0);
     const auto &limit = config.budget;
     const auto &reserved = work.budget;
-    if (worker > std::min({limit.workerTemp, reserved.workerTemp, M5RenderBudget::kWorkerTemp}) ||
+    if (kFixedWorkspace >
+            std::min({limit.workerTemp, reserved.workerTemp, M5RenderBudget::kWorkerTemp}) ||
         residentPcm >
             std::min({limit.residentPcm, reserved.residentPcm, M5RenderBudget::kResidentPcm}) ||
         residentTimeline > std::min({limit.residentTimeline, reserved.residentTimeline,
                                      M5RenderBudget::kResidentTimeline}) ||
-        worker + residentPcm + residentTimeline >
+        kFixedWorkspace + residentPcm + residentTimeline >
             std::min({limit.aggregate, reserved.aggregate, M5RenderBudget::kAggregate}) ||
-        disk > std::min({limit.diskCache, reserved.diskCache, M5RenderBudget::kDiskCache}) ||
-        layout.wetBytes > RenderedWetTimeline::kMaxPcmBytes ||
-        (wet &&
-         kFixedWorkspace + wetScratch + layout.wetBytes > KeysTailRenderer::kMaxWorkingBytes))
+        disk > std::min({limit.diskCache, reserved.diskCache, M5RenderBudget::kDiskCache}))
         return Status::ResourceLimited;
     return Status::Ready;
 }
@@ -167,6 +158,8 @@ struct TimelineSink {
 Status analyze(const M5RenderWorkRequest &work, const Layout &layout, std::size_t partition,
                M5TimelineStore *modulationStore, M5TimelineStore *harmonicStore,
                PitchRenderCancellation stop) {
+    if (!modulationStore && !harmonicStore)
+        return Status::Ready;
     std::optional<M5FeatureExtractor::IncrementalSession> modulation;
     std::optional<HarmonicContextAnalyzer::IncrementalSession> harmonic;
     std::optional<TimelineSink> modulationSink, harmonicSink;
@@ -186,27 +179,28 @@ Status analyze(const M5RenderWorkRequest &work, const Layout &layout, std::size_
     }
 
     std::array<float, M5RenderSession::kMaxPartition> bass{}, vocal{}, keys{};
-    const auto mix = [](std::span<const float> stereo, std::span<float> mono) {
-        if (!std::all_of(stereo.begin(), stereo.end(), [](float x) { return std::isfinite(x); }))
-            return false;
-        for (std::size_t i = 0; i < mono.size(); ++i)
-            mono[i] = 0.5f * stereo[2 * i] + 0.5f * stereo[2 * i + 1];
-        return true;
-    };
+    std::array<float, 2 * M5RenderSession::kMaxPartition> interleaved{};
     for (std::uint64_t first = 0; first < layout.frames;) {
         if (stop.requested())
             return Status::Cancelled;
         const auto count = std::min<std::uint64_t>(partition, layout.frames - first);
         const auto sample = id.startSample + static_cast<std::int64_t>(first);
-        const auto block = [first, count](const auto &pcm) {
-            return std::span(*pcm).subspan(2 * first, 2 * count);
+        const auto mix = [&](const M5PreparationPcmSource &source, std::span<float> mono) {
+            const auto stereo = std::span(interleaved).first(2 * count);
+            if (!source.read(sample, stereo) ||
+                !std::all_of(stereo.begin(), stereo.end(),
+                             [](float x) { return std::isfinite(x); }))
+                return false;
+            for (std::size_t i = 0; i < mono.size(); ++i)
+                mono[i] = 0.5f * stereo[2 * i] + 0.5f * stereo[2 * i + 1];
+            return true;
         };
         const auto bassBlock = std::span(bass).first(count);
         const auto vocalBlock = std::span(vocal).first(count);
         const auto keysBlock = std::span(keys).first(count);
-        if (!mix(block(work.sourcePcm), bassBlock) ||
-            (work.vocalPcm && !mix(block(work.vocalPcm), vocalBlock)) ||
-            (work.keysPcm && !mix(block(work.keysPcm), keysBlock)))
+        if (!mix(*work.sourcePcm, bassBlock) ||
+            (work.vocalPcm && !mix(*work.vocalPcm, vocalBlock)) ||
+            (work.keysPcm && !mix(*work.keysPcm, keysBlock)))
             return Status::Failed;
         const auto lead = work.vocalPcm ? vocalBlock : bassBlock;
         if (modulation && !modulation->consume(sample, lead, lead, &*modulationSink,
@@ -248,19 +242,25 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
                  M5PcmStore &store, const ModulationControlProvider *modulation,
                  PitchRenderCancellation stop) {
     const auto frames = work.endSample - work.startSample;
+    std::array<float, 2 * M5RenderSession::kMaxPartition> interleaved{};
     if (modulation) {
-        auto pcm = std::span(*work.sourcePcm);
-        RenderStereoSource source{
-            &pcm,
-            [](void *context, std::int64_t first, std::span<float> left, std::span<float> right) {
-                const auto samples = *static_cast<std::span<const float> *>(context);
-                const auto block = samples.subspan(2 * first, 2 * left.size());
-                for (std::size_t i = 0; i < left.size(); ++i) {
-                    left[i] = block[2 * i];
-                    right[i] = block[2 * i + 1];
-                }
-                return true;
-            }};
+        struct Input {
+            const M5PreparationPcmSource &pcm;
+            std::int64_t start;
+            std::span<float> scratch;
+        } input{*work.sourcePcm, work.startSample, interleaved};
+        RenderStereoSource source{&input, [](void *context, std::int64_t first,
+                                             std::span<float> left, std::span<float> right) {
+                                      auto &input = *static_cast<Input *>(context);
+                                      const auto block = input.scratch.first(2 * left.size());
+                                      if (!input.pcm.read(input.start + first, block))
+                                          return false;
+                                      for (std::size_t i = 0; i < left.size(); ++i) {
+                                          left[i] = block[2 * i];
+                                          right[i] = block[2 * i + 1];
+                                      }
+                                      return true;
+                                  }};
         DrySink sink{store};
         auto tuner = config.tuner;
         tuner.sampleRate = work.sampleRate;
@@ -269,12 +269,15 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
                 work.startSample, config.partition, stop) != PitchRenderStatus::Complete)
             return stop.requested() ? Status::Cancelled : Status::Failed;
     } else {
-        const auto pcm = std::span(*work.sourcePcm);
-        for (std::size_t first = 0; first < pcm.size();) {
+        for (std::int64_t first = 0; first < frames;) {
             if (stop.requested())
                 return Status::Cancelled;
-            const auto count = std::min(2 * config.partition, pcm.size() - first);
-            if (!store.append(pcm.subspan(first, count)))
+            const auto count = std::min<std::int64_t>(config.partition, frames - first);
+            const auto block = std::span(interleaved).first(2 * count);
+            if (!work.sourcePcm->read(work.startSample + first, block) ||
+                !std::all_of(block.begin(), block.end(),
+                             [](float x) { return std::isfinite(x); }) ||
+                !store.append(block))
                 return Status::Failed;
             first += count;
         }
@@ -282,19 +285,6 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
     return store.frameCount() == static_cast<std::uint64_t>(frames) && store.finalize()
                ? Status::Ready
                : Status::Failed;
-}
-
-template <typename Service>
-bool publish(M5Prefetch &prefetch, std::uint64_t frames, std::uint32_t pageFrames,
-             std::int64_t start, PitchRenderCancellation stop, Service service) {
-    for (std::uint64_t page = 0, first = 0; first < frames; ++page, first += pageFrames) {
-        const auto count = std::min<std::uint64_t>(pageFrames, frames - first);
-        if (stop.requested() ||
-            !prefetch.requestPage(page, start + static_cast<std::int64_t>(first), count) ||
-            service() != M5PrefetchStatus::Ready)
-            return false;
-    }
-    return true;
 }
 
 using Resources = std::array<std::unique_ptr<M5FinalizedResource>, 4>;
@@ -315,6 +305,9 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         return Status::Failed;
     const auto generation =
         config.residentGeneration != 0 ? config.residentGeneration : work.requestGeneration;
+    const auto pcmPageFrames = config.pcmPageFrames;
+    const auto initialFrames = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        {layout.frames, config.partition, M5RenderPreparation::kPcmSlots * pcmPageFrames}));
     std::optional<M5TimelineStore> modulation, harmonic;
     const auto timelinePageFrames = config.timelinePageFrames;
     if (layout.modulation)
@@ -336,7 +329,6 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         return status;
 
     std::optional<M5PcmStore> pcm;
-    const auto pcmPageFrames = config.pcmPageFrames;
     const auto keysRevision = config.keysRevision != 0 ? config.keysRevision : id.sourceRevision;
     // These disk-backed providers are used only by the offline renderers.
     std::optional<PagedModulationProvider> pagedModulation;
@@ -355,53 +347,64 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
             status != Status::Ready)
             return status;
     }
+    const auto makePcmPool = [pcmPageFrames] {
+        return std::make_unique<M5PagePool>(M5RenderPreparation::kPcmSlots,
+                                            pcmPageFrames * kStereoBytes);
+    };
     if (layout.wet) {
-        auto wet = KeysTailRenderer::render(
-            {.identity = {.keysRevision = keysRevision,
-                          .modulationRevision = id.modulation,
-                          .harmonicRevision = id.harmonic,
-                          .settingsRevision = id.settingsRevision,
-                          .startSample = id.startSample,
-                          .endSample = id.endSample,
-                          .sampleRate = work.sampleRate},
-             .keysSend = *(work.keysPcm ? work.keysPcm : work.sourcePcm),
-             .duckKey = {},
+        auto wet = M5PcmStore::create(directory->path() / "keys-wet.pcm",
+                                      {id, 7, 2, pcmPageFrames, id.startSample, id.endSample});
+        if (!wet.beginAccumulation())
+            return Status::Failed;
+        const RenderedWetIdentity wetIdentity{.keysRevision = keysRevision,
+                                              .modulationRevision = id.modulation,
+                                              .harmonicRevision = id.harmonic,
+                                              .settingsRevision = id.settingsRevision,
+                                              .startSample = id.startSample,
+                                              .endSample = id.endSample,
+                                              .sampleRate = work.sampleRate};
+        struct WetIo {
+            const M5PreparationPcmSource &keys;
+            M5PcmStore &output;
+            std::array<float, 2 * M5RenderSession::kMaxPartition> scratch;
+        } io{*(work.keysPcm ? work.keysPcm : work.sourcePcm), wet, {}};
+        const auto result = KeysTailRenderer::renderContinuous(
+            {.identity = wetIdentity,
              .initial = config.wet,
              .changes = {},
+             .context = &io,
+             .readSend =
+                 [](void *context, std::int64_t sample, std::span<float> output) {
+                     return static_cast<WetIo *>(context)->keys.read(sample, output);
+                 },
+             .accumulate =
+                 [](void *context, std::int64_t sample, std::span<const float> pcm) {
+                     auto &io = *static_cast<WetIo *>(context);
+                     return io.output.accumulate(sample, pcm, io.scratch);
+                 },
              .modulationProvider = pagedModulation ? &*pagedModulation : nullptr,
              .harmonicProvider = pagedHarmonic ? &*pagedHarmonic : nullptr},
-            stop);
-        if (wet.status != RenderedWetStatus::Ready || !wet.timeline)
-            return wet.status == RenderedWetStatus::Cancelled ? Status::Cancelled : Status::Failed;
+            config.partition, stop);
+        if (result != RenderedWetStatus::Ready || !wet.finalize())
+            return result == RenderedWetStatus::Cancelled ? Status::Cancelled : Status::Failed;
         resources[3] = std::make_unique<M5WetResource>(
-            metadata(work, Stream::KeysWet, keysRevision, layout.wetBytes), std::move(wet.timeline),
-            directory);
+            metadata(work, Stream::KeysWet, keysRevision, layout.wetBytes), wetIdentity,
+            std::move(wet), makePcmPool(), std::make_unique<M5Prefetch>(1), directory, generation);
     }
     if (pcm) {
-        auto pool = std::make_unique<M5PagePool>(pages(layout.frames, pcmPageFrames),
-                                                 pcmPageFrames * kStereoBytes);
-        auto prefetch = std::make_unique<M5Prefetch>(1);
-        if (!publish(*prefetch, layout.frames, pcmPageFrames, id.startSample, stop,
-                     [&] { return prefetch->service(*pcm, *pool, id, generation); }))
-            return Status::Failed;
         resources[0] = std::make_unique<M5PcmResource>(
             metadata(work, Stream::Pcm, id.sourcePcm != 0 ? id.sourcePcm : id.sourceRevision,
                      layout.pcmBytes),
-            std::move(*pcm), std::move(pool), std::move(prefetch), directory, generation);
+            std::move(*pcm), makePcmPool(), std::make_unique<M5Prefetch>(1), directory, generation);
     }
-    const auto publishTimeline = [&](M5TimelineStore &store, Stream stream, std::uint64_t bytes) {
+    const auto ownTimeline = [&](M5TimelineStore &store, Stream stream, std::uint64_t bytes) {
         const bool isModulation = stream == Stream::Modulation;
         const auto count = store.frameCount();
         const auto revision = store.revision();
         auto pool = std::make_unique<M5PagePool>(
-            pages(count, timelinePageFrames),
+            M5RenderPreparation::kTimelineSlots,
             timelinePageFrames *
                 (isModulation ? sizeof(ModulationFrame) : sizeof(HarmonicContextFrame)));
-        auto prefetch = std::make_unique<M5Prefetch>(1);
-        if (!publish(*prefetch, count, timelinePageFrames, 0, stop, [&] {
-                return prefetch->service(store, *pool, revision, isModulation, generation);
-            }))
-            return false;
         M5ResidentTimelineReader reader(pool.get(), store.config(), count, isModulation, generation,
                                         id.startSample);
         std::unique_ptr<ModulationControlProvider> modulationProvider;
@@ -412,15 +415,24 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
             harmonicProvider = std::make_unique<M5ResidentHarmonicProvider>(reader, revision);
         resources[static_cast<std::size_t>(stream)] = std::make_unique<M5TimelineResource>(
             metadata(work, stream, revision, bytes), std::move(store), std::move(pool),
-            std::move(prefetch), directory, std::move(modulationProvider),
+            std::make_unique<M5Prefetch>(1), directory, std::move(modulationProvider),
             std::move(harmonicProvider), generation);
-        return true;
     };
-    if ((layout.modulationBytes &&
-         !publishTimeline(*modulation, Stream::Modulation, layout.modulationBytes)) ||
-        (layout.harmonicBytes &&
-         !publishTimeline(*harmonic, Stream::Harmonic, layout.harmonicBytes)))
-        return Status::Failed;
+    if (layout.modulationBytes)
+        ownTimeline(*modulation, Stream::Modulation, layout.modulationBytes);
+    if (layout.harmonicBytes)
+        ownTimeline(*harmonic, Stream::Harmonic, layout.harmonicBytes);
+    for (const auto &resource : resources) {
+        if (stop.requested())
+            return Status::Cancelled;
+        const auto *pcmResource = dynamic_cast<const M5PcmResource *>(resource.get());
+        const auto *timeline = dynamic_cast<const M5TimelineResource *>(resource.get());
+        if ((pcmResource && pcmResource->servicePlaybackWindow(id.startSample, initialFrames) !=
+                                M5PrefetchStatus::Ready) ||
+            (timeline && timeline->servicePlaybackWindow(id.startSample, initialFrames) !=
+                             M5PrefetchStatus::Ready))
+            return Status::Failed;
+    }
     return Status::Ready;
 }
 

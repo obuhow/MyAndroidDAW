@@ -33,10 +33,17 @@ class M5Prefetch {
     std::size_t capacity() const noexcept { return capacity_; }
     std::int64_t startSample() const noexcept { return start_; }
     std::uint32_t frames() const noexcept { return frames_; }
-    M5PrefetchStatus service(M5PcmStore &store, M5PagePool &pool, const M5RenderIdentity &identity,
-                             std::uint64_t generation) noexcept;
-    M5PrefetchStatus service(M5TimelineStore &store, M5PagePool &pool, std::uint64_t revision,
+    M5PrefetchStatus service(const M5PcmStore &store, M5PagePool &pool,
+                             const M5RenderIdentity &identity, std::uint64_t generation) noexcept;
+    M5PrefetchStatus service(const M5TimelineStore &store, M5PagePool &pool, std::uint64_t revision,
                              bool modulation, std::uint64_t generation) noexcept;
+    // Single non-RT producer, with an empty request queue. Keeps overlapping
+    // pages and reclaims pages outside the new window. QueueFull is retryable
+    // after the reader releases an out-of-window page.
+    M5PrefetchStatus serviceWindow(const M5PcmStore &, M5PagePool &, std::uint64_t generation,
+                                   std::int64_t startSample, std::uint32_t frames) noexcept;
+    M5PrefetchStatus serviceWindow(const M5TimelineStore &, M5PagePool &, std::uint64_t generation,
+                                   std::uint64_t firstFrame, std::uint64_t lastFrame) noexcept;
 
   private:
     std::size_t capacity_;

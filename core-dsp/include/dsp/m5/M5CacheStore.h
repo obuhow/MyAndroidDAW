@@ -43,6 +43,11 @@ class M5PcmStore {
                              std::string *error = nullptr);
     static M5PcmStore open(const std::filesystem::path &, std::string *error = nullptr);
     bool append(std::span<const float> interleaved, std::string *error = nullptr);
+    // Non-RT builder for overlapping contributions. A sized, zero-filled payload
+    // is written in place, then published with the same finalize() as append.
+    bool beginAccumulation();
+    bool accumulate(std::int64_t startSample, std::span<const float> interleaved,
+                    std::span<float> scratch);
     bool finalize(std::string *error = nullptr);
     M5CacheStatus read(std::int64_t startSample, std::span<float> output,
                        const M5RenderIdentity &expected) const noexcept;

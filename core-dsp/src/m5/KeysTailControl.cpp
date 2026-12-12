@@ -89,7 +89,7 @@ bool KeysTailControl::prepare(const KeysTailReturnConfig &cfg, int rate,
         provider->frameCount() != 0 && cfg.followAmount01 != 0 && cfg.maxShiftCents != 0) {
         provider_ = provider;
         analysisEnd_ = projectSample(provider->sourceRange(), rate);
-        nextEvent_ = projectSample(provider->windowSize(), rate);
+        nextEvent_ = projectSample(provider->firstFrameSample(), rate);
         if (analysisEnd_ < 0 || nextEvent_ < 0)
             provider_ = nullptr;
     }

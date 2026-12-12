@@ -34,6 +34,11 @@ class M5PagePool {
     Slot *acquirePublished(std::uint64_t generation) noexcept;
     Slot *acquirePublishedPage(std::uint64_t pageIndex, std::uint64_t generation) noexcept;
     bool isPublishedPage(std::uint64_t pageIndex, std::uint64_t generation) const noexcept;
+    // Single producer only. A page currently pinned by the reader is resident
+    // and cannot be reclaimed until that read completes.
+    bool isResidentPage(std::uint64_t pageIndex, std::uint64_t generation) const noexcept;
+    void retireOutside(std::uint64_t firstPage, std::uint64_t lastPage,
+                       std::uint64_t generation) noexcept;
     bool acknowledgeReadingPage(std::uint64_t pageIndex, std::uint64_t generation) noexcept;
     bool acknowledge(Slot &) noexcept;
     // Completes a bounded resident read without making the immutable page

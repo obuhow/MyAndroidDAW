@@ -146,10 +146,11 @@ M5ControlStatus PagedModulationProvider::lookupAtSample(std::int64_t sample,
     if (store_ == nullptr || !validStore<ModulationFrame>(*store_))
         return M5ControlStatus::Missing;
     const auto &cfg = store_->config();
-    if (sample < windowSize() || sample >= sourceRange())
+    const auto first = firstFrameSample();
+    if (sample < first || sample >= sourceRange())
         return M5ControlStatus::Neutral;
     const auto index =
-        static_cast<std::uint64_t>(sample - windowSize()) / static_cast<std::uint64_t>(cfg.hopSize);
+        static_cast<std::uint64_t>(sample - first) / static_cast<std::uint64_t>(cfg.hopSize);
     return readFrameByIndex(index, out);
 }
 
@@ -209,10 +210,11 @@ M5ControlStatus PagedHarmonicProvider::lookupAtSample(std::int64_t sample,
     if (store_ == nullptr || !validStore<HarmonicContextFrame>(*store_))
         return M5ControlStatus::Missing;
     const auto &cfg = store_->config();
-    if (sample < windowSize() || sample >= sourceRange())
+    const auto first = firstFrameSample();
+    if (sample < first || sample >= sourceRange())
         return M5ControlStatus::Neutral;
     const auto index =
-        static_cast<std::uint64_t>(sample - windowSize()) / static_cast<std::uint64_t>(cfg.hopSize);
+        static_cast<std::uint64_t>(sample - first) / static_cast<std::uint64_t>(cfg.hopSize);
     return readFrameByIndex(index, out);
 }
 

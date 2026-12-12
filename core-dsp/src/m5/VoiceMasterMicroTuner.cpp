@@ -254,8 +254,10 @@ PitchRenderStatus VoiceMasterMicroTuner::renderWithProvider(
     config.hopSize = provider.hopSize();
     config.confidenceThreshold = cfg_.confidenceThreshold;
     config.follow = cfg_.followAmount01;
-    ProviderCursor cursor{MicroTunerControl(config), &provider, 0, provider.windowSize(), false};
-    for (std::int64_t i = 0; i < projectStart; ++i) {
+    ProviderCursor cursor{MicroTunerControl(config), &provider,
+                          std::min(projectStart, provider.firstFrameSample()),
+                          provider.firstFrameSample(), false};
+    for (auto i = cursor.sample; i < projectStart; ++i) {
         if (i % kCancelInterval == 0 && cancellation.requested())
             return PitchRenderStatus::Cancelled;
         cursor.next();

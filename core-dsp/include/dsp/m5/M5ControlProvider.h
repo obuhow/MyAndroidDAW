@@ -27,6 +27,7 @@ class ModulationControlProvider {
     virtual std::int64_t sourceRange() const noexcept = 0;
     virtual std::int32_t sampleRate() const noexcept = 0;
     virtual std::int32_t windowSize() const noexcept = 0;
+    virtual std::int64_t firstFrameSample() const noexcept { return windowSize(); }
     virtual std::int32_t hopSize() const noexcept = 0;
     virtual std::uint64_t frameCount() const noexcept = 0;
     virtual M5ControlStatus lookupAtSample(std::int64_t sample,
@@ -42,6 +43,7 @@ class HarmonicControlProvider {
     virtual std::int64_t sourceRange() const noexcept = 0;
     virtual std::int32_t sampleRate() const noexcept = 0;
     virtual std::int32_t windowSize() const noexcept = 0;
+    virtual std::int64_t firstFrameSample() const noexcept { return windowSize(); }
     virtual std::int32_t hopSize() const noexcept = 0;
     virtual std::uint64_t frameCount() const noexcept = 0;
     virtual M5ControlStatus lookupAtSample(std::int64_t sample,
@@ -99,6 +101,9 @@ class InMemoryHarmonicProvider final : public HarmonicControlProvider {
     std::int32_t windowSize() const noexcept override {
         return timeline_ ? HarmonicContextTimeline::kWindow : 0;
     }
+    std::int64_t firstFrameSample() const noexcept override {
+        return timeline_ ? timeline_->config().sourceStart + windowSize() : 0;
+    }
     std::int32_t hopSize() const noexcept override {
         return timeline_ ? HarmonicContextTimeline::kHop : 0;
     }
@@ -128,8 +133,9 @@ class PagedModulationProvider final : public ModulationControlProvider {
         return store_ ? store_->config().sampleRate : 0;
     }
     std::int32_t windowSize() const noexcept override {
-        return store_ ? sourceStart_ + store_->config().windowSize : 0;
+        return store_ ? store_->config().windowSize : 0;
     }
+    std::int64_t firstFrameSample() const noexcept override { return sourceStart_ + windowSize(); }
     std::int32_t hopSize() const noexcept override { return store_ ? store_->config().hopSize : 0; }
     std::uint64_t frameCount() const noexcept override { return store_ ? store_->frameCount() : 0; }
     M5ControlStatus lookupAtSample(std::int64_t sample,
@@ -162,8 +168,9 @@ class PagedHarmonicProvider final : public HarmonicControlProvider {
         return store_ ? store_->config().sampleRate : 0;
     }
     std::int32_t windowSize() const noexcept override {
-        return store_ ? sourceStart_ + store_->config().windowSize : 0;
+        return store_ ? store_->config().windowSize : 0;
     }
+    std::int64_t firstFrameSample() const noexcept override { return sourceStart_ + windowSize(); }
     std::int32_t hopSize() const noexcept override { return store_ ? store_->config().hopSize : 0; }
     std::uint64_t frameCount() const noexcept override { return store_ ? store_->frameCount() : 0; }
     M5ControlStatus lookupAtSample(std::int64_t sample,
@@ -193,6 +200,7 @@ class M5ResidentModulationProvider final : public ModulationControlProvider {
     std::int64_t sourceRange() const noexcept override { return reader_.sourceRange(); }
     std::int32_t sampleRate() const noexcept override { return reader_.sampleRate(); }
     std::int32_t windowSize() const noexcept override { return reader_.windowSize(); }
+    std::int64_t firstFrameSample() const noexcept override { return reader_.firstFrameSample(); }
     std::int32_t hopSize() const noexcept override { return reader_.hopSize(); }
     std::uint64_t frameCount() const noexcept override { return reader_.frameCount(); }
     M5ControlStatus lookupAtSample(std::int64_t sample,
@@ -213,6 +221,7 @@ class M5ResidentHarmonicProvider final : public HarmonicControlProvider {
     std::int64_t sourceRange() const noexcept override { return reader_.sourceRange(); }
     std::int32_t sampleRate() const noexcept override { return reader_.sampleRate(); }
     std::int32_t windowSize() const noexcept override { return reader_.windowSize(); }
+    std::int64_t firstFrameSample() const noexcept override { return reader_.firstFrameSample(); }
     std::int32_t hopSize() const noexcept override { return reader_.hopSize(); }
     std::uint64_t frameCount() const noexcept override { return reader_.frameCount(); }
     M5ControlStatus lookupAtSample(std::int64_t sample,

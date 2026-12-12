@@ -171,7 +171,6 @@ TEST(M5RenderCoordinatorTest, G_ActivationRetiresOnlyAfterGenerationSpecificAckn
 }
 
 TEST(M5RenderCoordinatorTest, H_WorkerHasOnePendingSlotAndCooperativeStopBarrier) {
-    M5RenderWorker worker(4);
     M5RenderWorkRequest first{};
     first.identity = identity(1);
     first.requestGeneration = 1;
@@ -180,6 +179,7 @@ TEST(M5RenderCoordinatorTest, H_WorkerHasOnePendingSlotAndCooperativeStopBarrier
     std::condition_variable condition;
     bool entered = false;
     bool release = false;
+    M5RenderWorker worker(4);
     ASSERT_TRUE(
         worker.submit(first, [&](const M5RenderWorkRequest &, const std::atomic_bool &cancel,
                                  M5RenderWorker::CompletionSink) {
@@ -195,23 +195,73 @@ TEST(M5RenderCoordinatorTest, H_WorkerHasOnePendingSlotAndCooperativeStopBarrier
     M5RenderWorkRequest second = first;
     second.identity = identity(2);
     second.requestGeneration = 2;
-    ASSERT_TRUE(worker.submit(second, [](const M5RenderWorkRequest &, const std::atomic_bool &,
-                                         M5RenderWorker::CompletionSink) {}));
+    const auto render = [](const M5RenderWorkRequest &, const std::atomic_bool &,
+                           M5RenderWorker::CompletionSink) {};
+    EXPECT_TRUE(worker.submit(second, render));
     M5RenderWorkRequest third = second;
     third.identity = identity(3);
     third.requestGeneration = 3;
-    EXPECT_FALSE(worker.submit(third, [](const M5RenderWorkRequest &, const std::atomic_bool &,
-                                         M5RenderWorker::CompletionSink) {}));
+    EXPECT_FALSE(worker.submit(third, render));
     EXPECT_TRUE(worker.cancel(second.identity, second.requestGeneration));
+
+    // The active render needs one of the 32 stopped slots. Fill the other
+    // slots with pending cancellations while the worker is still held.
+    for (std::uint64_t generation = 3; generation <= 32; ++generation) {
+        second.identity = identity(generation);
+        second.requestGeneration = generation;
+        EXPECT_TRUE(worker.submit(second, render));
+        EXPECT_TRUE(worker.cancel(second.identity, generation));
+    }
+    EXPECT_FALSE(worker.submit(third, render));
     M5RenderWorker::StoppedWork stopped{};
     EXPECT_TRUE(worker.pollStopped(stopped));
     EXPECT_EQ(stopped.requestGeneration, 2u);
+    EXPECT_TRUE(worker.submit(third, render));
+    EXPECT_TRUE(worker.cancel(third.identity, third.requestGeneration));
     {
         std::lock_guard lock(mutex);
         release = true;
     }
     condition.notify_one();
     worker.stop();
+    for (std::uint64_t generation = 3; generation <= 32; ++generation) {
+        ASSERT_TRUE(worker.pollStopped(stopped));
+        EXPECT_EQ(stopped.requestGeneration, generation);
+    }
+    ASSERT_TRUE(worker.pollStopped(stopped));
+    EXPECT_EQ(stopped.requestGeneration, 3u);
+    ASSERT_TRUE(worker.pollStopped(stopped));
+    EXPECT_EQ(stopped.requestGeneration, 1u);
+    EXPECT_FALSE(worker.pollStopped(stopped));
+}
+
+TEST(M5RenderCoordinatorTest, LateWorkerStopReleasesRetiringSlotForReuse) {
+    M5Quota quota(200);
+    M5RenderCoordinator coordinator(&quota, 2);
+    const auto first = identity(1);
+    const auto second = identity(2);
+    const auto third = identity(3);
+    for (const auto &id : {first, second}) {
+        ASSERT_EQ(coordinator.request(request(id.request)),
+                  M5RenderCoordinator::RequestResult::Accepted);
+        start(coordinator, id);
+        ASSERT_TRUE(coordinator.acceptCompletion(completion(id, id.request, M5RenderStream::Pcm)));
+        ASSERT_TRUE(coordinator.activateAtStoppedBoundary(id));
+    }
+    ASSERT_TRUE(coordinator.acknowledgeActiveRead(first, 1));
+    EXPECT_FALSE(coordinator.reclaimRetired());
+    EXPECT_EQ(coordinator.request(request(3)), M5RenderCoordinator::RequestResult::ResourceLimited);
+    EXPECT_EQ(quota.used(), 200u);
+    EXPECT_FALSE(coordinator.acknowledgeWorkerStopped(first, 2));
+    ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(first, 1));
+    EXPECT_EQ(quota.used(), 100u);
+    ASSERT_EQ(coordinator.request(request(3)), M5RenderCoordinator::RequestResult::Accepted);
+    start(coordinator, third);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(third, 3, M5RenderStream::Pcm)));
+    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(third));
+    ASSERT_NE(coordinator.activeBundle(), nullptr);
+    EXPECT_EQ(coordinator.activeBundle()->identity, third);
+    EXPECT_EQ(quota.used(), 200u);
 }
 
 TEST(M5RenderCoordinatorTest, ConfigurationIsStillCopiedOnlyForActiveCurrentBundle) {

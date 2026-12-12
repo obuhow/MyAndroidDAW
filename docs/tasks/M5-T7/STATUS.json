@@ -1,24 +1,27 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_2_LOCAL_QA_CHECKPOINT_CI_UNVERIFIED",
+  "current_stage": "T7_2_INTEGRATED_WITH_LIMITATIONS",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
-  "checkpoint_sha": "fb706b4ce559ed4682f8ca1ce172db2fd88b0de0",
-  "candidate_sha": "fb706b4ce559ed4682f8ca1ce172db2fd88b0de0",
+  "checkpoint_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
+  "candidate_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
   "t7_2_production_fix_sha": "1c9d799fb16b48036f3ddc375edf0bb10504ff1e",
-  "accepted_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
+  "accepted_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
   "t7_2_base_sha": "73bf4c1a9f4d067974eee29b74714bf7fdae1a54",
   "t7_1_status": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
   "integration_branch": "feat/m5-adaptive-acoustics",
-  "integration_before_sha": "e3b3b1e7403c73753e4da68c520d8bd7e888bc2f",
-  "integration_after_sha": "bb647ea1ec0820b6859197cea93287a7af047697",
+  "integration_before_sha": "73bf4c1a9f4d067974eee29b74714bf7fdae1a54",
+  "integration_after_sha": "PENDING_DOCUMENTATION_COMMIT_SHA",
   "workflow_run_reference": {
     "smoke_r7": "48726678342",
     "storage_5min_r8": "48734619593",
     "storage_30min_r8": "48738155079",
     "final_linux_ci": "48744234856",
     "final_extended_ci": "48744234765",
-    "final_fast_feedback_ci": "48744234975"
+    "final_fast_feedback_ci": "48744234975",
+    "t7_2_standard_ci": "48908152978",
+    "t7_2_extended_ci": "48908152957",
+    "t7_2_fast_feedback": "48908153015"
   },
   "completed_criteria": [
     "checkpoint_commit",
@@ -39,10 +42,20 @@
     "t7_2_local_active_resonator_ghost_routing_and_pdc",
     "t7_2_local_stopped_reset_pdc_clear_and_pcm_offset",
     "t7_2_local_targeted_release_27_of_27",
-    "t7_2_local_m4_regression_56_of_56"
+    "t7_2_local_m4_regression_56_of_56",
+    "t7_2_r1_asan_stack_buffer_overflow_resolved",
+    "t7_2_stereo_buffer_contract_documented",
+    "t7_2_non_ready_preflight_before_pcm_reads",
+    "t7_2_historical_active_partition_witness_zero",
+    "t7_2_physical_pdc_and_routing_evidence",
+    "t7_2_standard_ci_5_of_5",
+    "t7_2_extended_ci_release_asan_ubsan_tsan_storage_pass",
+    "t7_2_fast_feedback_3_of_3",
+    "t7_2_acceptance_with_documented_limitations",
+    "integration_fast_forward"
   ],
   "pending_criteria": [
-    "T7.2 CI verification: UNVERIFIED",
+    "T7.2 Extended CI aggregate report: FAIL",
     "T7.2 production Live/Export M5 parity: UNVERIFIED",
     "T7.2 nonzero stopped-seek state reconstruction: UNVERIFIED",
     "final_extended_ci aggregate report correction",
@@ -54,9 +67,9 @@
     "T9 Android/HIL: UNVERIFIED"
   ],
   "blockers": [
-    "Offline session: GitHub/CI unavailable; no CI PASS is claimed",
+    "Aggregate memory compliance is not claimed",
     "configureM5() has no application publication call site; T7.3 owns wiring",
     "Aggregate memory and Android hardware evidence remain pending"
   ],
-  "next_action": "When connectivity is restored, submit the candidate for required CI on its exact SHA. Architect acceptance is pending; do not advance integration."
+  "next_action": "T7.3a is not started. Start only from the accepted integration documentation commit; preserve all pending limitations."
 }

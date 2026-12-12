@@ -1,22 +1,21 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_2_LOCAL_QA_CHECKPOINT_CI_UNVERIFIED`.
+Status: `T7_2_INTEGRATED_WITH_LIMITATIONS`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `e3b3b1e7403c73753e4da68c520d8bd7e888bc2f`
-Checkpoint SHA: `fb706b4ce559ed4682f8ca1ce172db2fd88b0de0`
+Checkpoint SHA: `6d63a14b8fb3056cf2516a71fc6afc18e78466c9`
 Historical accepted/integration SHA: `bb647ea1ec0820b6859197cea93287a7af047697`
 
-Current code/QA candidate: `fb706b4ce559ed4682f8ca1ce172db2fd88b0de0`.
-This handoff is recorded in a separate documentation commit.
+Accepted code SHA: `6d63a14b8fb3056cf2516a71fc6afc18e78466c9`.
 
 T7.1 status: `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
 
 T7.1 checkpoint preserved. Do not start T7.2 until integrated base confirmed (done).
 
 Integration branch: `feat/m5-adaptive-acoustics`
-Integration before SHA: `e3b3b1e7403c73753e4da68c520d8bd7e888bc2f`
-Integration after SHA: `bb647ea1ec0820b6859197cea93287a7af047697` (fast-forward)
+Integration before SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`
+Integration after SHA: pending documentation commit (fast-forward)
 
 CI-01 adds async verification workflow `dsp-extended.yml`, scripts under `scripts/qa/`,
 version-controlled witness `core-dsp/tests/witnesses/M5StorageWitness.cpp`, task state
@@ -30,19 +29,34 @@ Evidence:
 - Final Extended CI: #48744234765 (storage witness PASS; aggregate report FAIL, SHA bb647ea1ec0820b6859197cea93287a7af047697).
 - Final Fast Feedback CI: #48744234975 (PASS, SHA bb647ea1ec0820b6859197cea93287a7af047697).
 
+## T7.2 acceptance record
+
+- Standard CI #48908152978: 5/5 PASS.
+- Extended CI #48908152957: Release, ASan+UBSan, TSan and Storage Witness PASS;
+  Aggregate report FAIL.
+- Fast Feedback #48908153015: 3/3 PASS.
+- T7.2-R1 ASan stack-buffer-overflow resolved.
+- Stereo buffer contract documented.
+- Non-Ready preflight performed before PCM reads.
+- Historical active M5 partition witness: `maxAbs=0`, `RMS=0`, non-finite=0.
+- Physical PDC and routing evidence recorded by T7.2-QA.
+
+T7.2 is accepted as `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
+
 Dry/wet bitwise equality verified. Actual bass transitions: 79 / 479.
 Actual wet-generation lifecycle verified. Peak RSS: 14608 / 15712 KiB.
 Production disk quota: 1 GiB. Test-only long witness quota: 32 GiB.
 
 Open obligations:
-- T7.2: SignalPath DSP state and PDC memory accounting.
+- T7.2: production Live/Export M5 parity, nonzero stopped-seek reconstruction,
+  production quota admission, and complete memory accounting remain unverified.
 - T7.3: worker, resident PCM, timeline/index and active/pending/retiring bundle memory accounting.
 - T7.4: aggregate 224 MiB verification and final complete CI.
 - T9: Android hardware performance and HIL.
 
 ## T7.2 implementation and local verification checkpoint
 
-Status: `LOCAL_QA_CHECKPOINT_CI_UNVERIFIED`.
+Status: `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
 
 Base SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`.
 
@@ -139,12 +153,10 @@ Numerical/RT evidence:
 
 ## Remaining verification
 
-CI, production Live/Export M5 parity, aggregate memory, Android/HIL and nonzero
+Production Live/Export M5 parity, aggregate memory, Android/HIL and nonzero
 stopped-seek state reconstruction remain `UNVERIFIED`.
 
-When connectivity returns, run the required standard `core-dsp Linux CI` jobs
-for clang-format, Release, ASan+UBSan, TSan and Android debug APK on the exact
-submitted candidate SHA. No storage profile marker is used. T7.2 has no
-architect acceptance; integration was not advanced.
+Do not claim complete production Live/Export parity, aggregate memory compliance
+or HIL acceptance. T7.3a has not started.
 
 Task state: `docs/tasks/M5-T7/STATUS.json`.

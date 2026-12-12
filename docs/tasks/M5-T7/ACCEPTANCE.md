@@ -133,4 +133,24 @@ report FAIL. Aggregate report correction remains a T7.4 obligation.
 
 `UNVERIFIED`: nonzero stopped-seek state reconstruction, production Live/Export
 M5 parity, aggregate memory, Android/HIL and required CI on the new candidate.
-Architect acceptance remains pending.
+Architect verdict: `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
+
+## T7.2 Acceptance Record
+
+Accepted code SHA: `6d63a14b8fb3056cf2516a71fc6afc18e78466c9`.
+
+- Standard CI #48908152978: 5/5 PASS.
+- Extended CI #48908152957: Release, ASan+UBSan, TSan and Storage Witness PASS;
+  Aggregate report FAIL.
+- Fast Feedback #48908153015: 3/3 PASS.
+- T7.2-R1 ASan stack-buffer-overflow resolved.
+- Stereo buffer contract documented.
+- Non-Ready preflight occurs before PCM reads.
+- Historical active M5 partition witness: `maxAbs=0`, `RMS=0`, non-finite=0.
+- Physical PDC and routing evidence recorded by T7.2-QA.
+
+Remaining UNVERIFIED criteria: complete production Live/Export parity, aggregate
+memory compliance, production quota admission, nonzero stopped-seek state
+reconstruction, Android/HIL acceptance, and T7.3/T7.4 criteria. Do not claim
+complete production parity, aggregate memory compliance, or HIL acceptance.
+T7.3a has not started.

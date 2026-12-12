@@ -1,15 +1,19 @@
 #pragma once
 
 #include "dsp/m5/M5CacheStore.h"
+#include "dsp/m5/M5ControlProvider.h"
 #include "dsp/m5/M5PagePool.h"
 #include "dsp/m5/M5Prefetch.h"
 #include "dsp/m5/M5RenderIdentity.h"
 #include "dsp/m5/M5TimelineStore.h"
 #include "dsp/m5/RenderedWetTimeline.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace dsp::m5 {
@@ -44,10 +48,25 @@ class M5FinalizedResource {
     Metadata metadata_;
 };
 
+// Owns the request-scoped cache directory.  Finalized resources keep this
+// object alive so that a published bundle cannot outlive its backing files.
+class M5CacheDirectory final {
+  public:
+    explicit M5CacheDirectory(std::filesystem::path path) noexcept : path_(std::move(path)) {}
+    ~M5CacheDirectory();
+    M5CacheDirectory(const M5CacheDirectory &) = delete;
+    M5CacheDirectory &operator=(const M5CacheDirectory &) = delete;
+    const std::filesystem::path &path() const noexcept { return path_; }
+
+  private:
+    std::filesystem::path path_;
+};
+
 // Small in-memory resource used by control-plane callers and deterministic
 // tests. Production workers use the typed store resources below.
 class M5MemoryResource final : public M5FinalizedResource {
   public:
+    explicit M5MemoryResource(Metadata metadata) : M5FinalizedResource(metadata) {}
     M5MemoryResource(Metadata metadata, std::vector<std::byte> bytes)
         : M5FinalizedResource(metadata), bytes_(std::move(bytes)) {}
     bool finalized() const noexcept override { return true; }
@@ -60,48 +79,72 @@ class M5MemoryResource final : public M5FinalizedResource {
 class M5PcmResource final : public M5FinalizedResource {
   public:
     M5PcmResource(Metadata metadata, M5PcmStore store, std::unique_ptr<M5PagePool> pool,
-                  std::unique_ptr<M5Prefetch> prefetch) noexcept
+                  std::unique_ptr<M5Prefetch> prefetch,
+                  std::shared_ptr<M5CacheDirectory> directory = {},
+                  std::uint64_t generation = 0) noexcept
         : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
-          prefetch_(std::move(prefetch)) {}
+          prefetch_(std::move(prefetch)), directory_(std::move(directory)),
+          generation_(generation) {}
     bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
     const M5PcmStore &store() const noexcept { return store_; }
     M5PcmStore &store() noexcept { return store_; }
-    M5PagePool *pagePool() noexcept { return pool_.get(); }
+    M5PagePool *pagePool() const noexcept { return pool_.get(); }
     M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
+    std::uint64_t residentGeneration() const noexcept { return generation_; }
 
   private:
     M5PcmStore store_;
     std::unique_ptr<M5PagePool> pool_;
     std::unique_ptr<M5Prefetch> prefetch_;
+    std::shared_ptr<M5CacheDirectory> directory_;
+    std::uint64_t generation_ = 0;
 };
 
 class M5TimelineResource final : public M5FinalizedResource {
   public:
     M5TimelineResource(Metadata metadata, M5TimelineStore store, std::unique_ptr<M5PagePool> pool,
-                       std::unique_ptr<M5Prefetch> prefetch) noexcept
+                       std::unique_ptr<M5Prefetch> prefetch,
+                       std::shared_ptr<M5CacheDirectory> directory = {},
+                       std::unique_ptr<ModulationControlProvider> modulation = {},
+                       std::unique_ptr<HarmonicControlProvider> harmonic = {},
+                       std::uint64_t generation = 0) noexcept
         : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
-          prefetch_(std::move(prefetch)) {}
+          prefetch_(std::move(prefetch)), directory_(std::move(directory)),
+          modulation_(std::move(modulation)), harmonic_(std::move(harmonic)),
+          generation_(generation) {}
     bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
     const M5TimelineStore &store() const noexcept { return store_; }
     M5TimelineStore &store() noexcept { return store_; }
     M5PagePool *pagePool() noexcept { return pool_.get(); }
     M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
+    const ModulationControlProvider *modulationProvider() const noexcept {
+        return modulation_.get();
+    }
+    const HarmonicControlProvider *harmonicProvider() const noexcept { return harmonic_.get(); }
+    std::uint64_t residentGeneration() const noexcept { return generation_; }
 
   private:
     M5TimelineStore store_;
     std::unique_ptr<M5PagePool> pool_;
     std::unique_ptr<M5Prefetch> prefetch_;
+    std::shared_ptr<M5CacheDirectory> directory_;
+    std::unique_ptr<ModulationControlProvider> modulation_;
+    std::unique_ptr<HarmonicControlProvider> harmonic_;
+    std::uint64_t generation_ = 0;
 };
 
 class M5WetResource final : public M5FinalizedResource {
   public:
-    M5WetResource(Metadata metadata, std::unique_ptr<const RenderedWetTimeline> timeline) noexcept
-        : M5FinalizedResource(metadata), timeline_(std::move(timeline)) {}
+    M5WetResource(Metadata metadata, std::unique_ptr<const RenderedWetTimeline> timeline,
+                  std::shared_ptr<M5CacheDirectory> directory = {}) noexcept
+        : M5FinalizedResource(metadata), timeline_(std::move(timeline)),
+          directory_(std::move(directory)) {}
     bool finalized() const noexcept override { return timeline_ != nullptr; }
     const RenderedWetTimeline *timeline() const noexcept { return timeline_.get(); }
 
   private:
     std::unique_ptr<const RenderedWetTimeline> timeline_;
+    std::shared_ptr<M5CacheDirectory> directory_;
 };
 
 struct M5StreamCompletion {
@@ -161,6 +204,10 @@ class M5RenderBundle {
     std::int64_t startSample() const noexcept { return start_; }
     std::int64_t endSample() const noexcept { return end_; }
     const M5FinalizedResource *resource(M5RenderStream stream) const noexcept;
+    const M5PcmResource *pcmResource() const noexcept;
+    const M5TimelineResource *timelineResource() const noexcept;
+    const M5TimelineResource *timelineResource(M5RenderStream stream) const noexcept;
+    const M5WetResource *wetResource() const noexcept;
 
   private:
     static std::uint32_t bit(M5RenderStream stream) noexcept;
@@ -172,7 +219,12 @@ class M5RenderBundle {
     std::int64_t start_;
     std::int64_t end_;
     Readiness readiness_ = Readiness::Pending;
-    std::vector<std::unique_ptr<M5FinalizedResource>> resources_;
+    static constexpr std::size_t kResourceSlots = 4;
+    static constexpr std::size_t resourceIndex(M5RenderStream stream) noexcept {
+        return static_cast<std::size_t>(stream);
+    }
+    std::array<std::unique_ptr<M5FinalizedResource>, kResourceSlots> resources_{};
+    std::array<std::optional<M5MemoryResource>, kResourceSlots> compatibilityResources_{};
 };
 
 } // namespace dsp::m5

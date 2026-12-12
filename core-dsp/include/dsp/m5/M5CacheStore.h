@@ -78,7 +78,8 @@ class M5Quota {
 enum M5BundleStream : std::uint32_t {
     M5PcmStream = 1u << 0,
     M5ModulationStream = 1u << 1,
-    M5HarmonicStream = 1u << 2
+    M5HarmonicStream = 1u << 2,
+    M5KeysWetStream = 1u << 3
 };
 
 struct M5CacheManifest {

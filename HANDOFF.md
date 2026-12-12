@@ -1,6 +1,6 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_3A_SUBMITTED_FOR_CI`.
+Status: `T7_3A_R1_SUBMITTED_FOR_CI`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`
@@ -16,6 +16,20 @@ T7.1 checkpoint preserved. Do not start T7.2 until integrated base confirmed (do
 Integration branch: `feat/m5-adaptive-acoustics`
 Integration before SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`
 Integration after SHA: pending documentation commit (fast-forward)
+
+## T7.3a R1 checkpoint (current)
+
+- R1-A (`888bca2402f03631b2a2c7d676e82e2c639f810f`) is an ancestor of
+  the submitted R1-B candidate.
+- R1-B adds background render preparation and an end-to-end witness through the
+  worker, resident resources, stopped-boundary activation, and `M5SignalPath`.
+- Local Release `-Werror`: 13/13 coordinator and preparation tests and 36/36
+  infrastructure, bounded analysis, and signal path regression tests passed.
+- Verification handoff: `docs/tasks/M5-T7/HANDOFF-T7.3A-R1B.md`.
+- R1-B candidate commit:
+  `feat(m5): complete owning render bundle and background preparation (#T7.3a-R1) [FULL-CI]`.
+- Do not merge to the integration branch and do not start T7.3b before architect
+  acceptance.
 
 CI-01 adds async verification workflow `dsp-extended.yml`, scripts under `scripts/qa/`,
 version-controlled witness `core-dsp/tests/witnesses/M5StorageWitness.cpp`, task state
@@ -43,7 +57,7 @@ Evidence:
 
 T7.2 is accepted as `ACCEPTED_WITH_DOCUMENTED_LIMITATIONS`.
 
-## T7.3a submission
+## Initial T7.3a submission (historical)
 
 Candidate status: `T7_3A_SUBMITTED_FOR_CI`.
 

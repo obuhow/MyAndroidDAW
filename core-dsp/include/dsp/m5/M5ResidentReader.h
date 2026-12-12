@@ -37,10 +37,16 @@ class M5ResidentPcmReader {
 class M5ResidentTimelineReader {
   public:
     M5ResidentTimelineReader(M5PagePool *pool, M5TimelineStoreConfig config,
-                             std::uint64_t frameCount, bool modulation,
-                             std::uint64_t generation) noexcept
+                             std::uint64_t frameCount, bool modulation, std::uint64_t generation,
+                             std::int64_t sourceStart = 0) noexcept
         : pool_(pool), config_(config), frameCount_(frameCount), modulation_(modulation),
-          generation_(generation) {}
+          generation_(generation), sourceStart_(sourceStart) {}
+
+    std::int64_t sourceRange() const noexcept { return sourceStart_ + config_.sourceLength; }
+    std::int32_t sampleRate() const noexcept { return config_.sampleRate; }
+    std::int32_t windowSize() const noexcept { return config_.windowSize; }
+    std::int32_t hopSize() const noexcept { return config_.hopSize; }
+    std::uint64_t frameCount() const noexcept { return frameCount_; }
 
     M5ReadStatus read(std::uint64_t index, std::uint64_t expectedRevision,
                       ModulationFrame *out) const noexcept;
@@ -57,6 +63,7 @@ class M5ResidentTimelineReader {
     std::uint64_t frameCount_;
     bool modulation_;
     std::uint64_t generation_;
+    std::int64_t sourceStart_;
 };
 
 } // namespace dsp::m5

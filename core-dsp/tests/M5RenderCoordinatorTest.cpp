@@ -36,7 +36,9 @@ M5RenderCoordinator::Request request(std::uint64_t requestNumber,
             .workerTempBytes = 0,
             .residentPcmBytes = 0,
             .residentTimelineBytes = 0,
-            .diskCacheBytes = 0};
+            .diskCacheBytes = 0,
+            .sourcePcm = nullptr,
+            .renderFunction = {}};
 }
 
 std::unique_ptr<M5FinalizedResource> resource(M5RenderStream stream, std::uint64_t dependency = 0) {

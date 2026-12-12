@@ -13,6 +13,19 @@
 
 namespace dsp::m5 {
 
+struct M5RenderBudget {
+    static constexpr std::uint64_t kWorkerTemp = 128ull * 1024 * 1024;
+    static constexpr std::uint64_t kResidentPcm = 64ull * 1024 * 1024;
+    static constexpr std::uint64_t kResidentTimeline = 32ull * 1024 * 1024;
+    static constexpr std::uint64_t kAggregate = 224ull * 1024 * 1024;
+    static constexpr std::uint64_t kDiskCache = 1024ull * 1024 * 1024;
+    std::uint64_t workerTemp = kWorkerTemp;
+    std::uint64_t residentPcm = kResidentPcm;
+    std::uint64_t residentTimeline = kResidentTimeline;
+    std::uint64_t aggregate = kAggregate;
+    std::uint64_t diskCache = kDiskCache;
+};
+
 struct M5RenderWorkRequest {
     M5RenderIdentity identity{};
     std::uint64_t requestGeneration = 0;
@@ -23,6 +36,10 @@ struct M5RenderWorkRequest {
     // The snapshot pins source PCM until the worker has stopped and the
     // coordinator has released the request.
     std::shared_ptr<const std::vector<float>> sourcePcm;
+    M5RenderBudget budget{};
+    // Optional aligned stereo roles. sourcePcm is Bass and supplies omitted roles.
+    std::shared_ptr<const std::vector<float>> vocalPcm{};
+    std::shared_ptr<const std::vector<float>> keysPcm{};
 };
 
 class M5RenderWorker {
@@ -64,12 +81,12 @@ class M5RenderWorker {
     std::deque<WorkItem> pending_;
     std::deque<M5StreamCompletion> completions_;
     std::deque<StoppedWork> stopped_;
-    std::thread thread_;
     std::atomic_bool cancelActive_{false};
     bool stopping_ = false;
     bool active_ = false;
     M5RenderIdentity activeIdentity_{};
     std::uint64_t activeGeneration_ = 0;
+    std::thread thread_;
 };
 
 } // namespace dsp::m5

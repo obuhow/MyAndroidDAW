@@ -1,0 +1,41 @@
+#pragma once
+
+#include "dsp/m5/KeysTailRenderer.h"
+#include "dsp/m5/M5RenderWorker.h"
+#include "dsp/m5/VoiceMasterMicroTuner.h"
+
+namespace dsp::m5 {
+
+// Offline preparation. The callback owns its configuration and can outlive
+// the object used to construct it.
+class M5RenderPreparation {
+  public:
+    struct Config {
+        std::filesystem::path cacheRoot;
+        M5RenderBudget budget{};
+        std::uint32_t pcmPageFrames = 4096;
+        std::uint32_t timelinePageFrames = M5TimelineStore::kPageFrames;
+        std::size_t partition = M5RenderSession::kMaxPartition;
+        // Zero uses the worker request generation.
+        std::uint64_t residentGeneration = 0;
+        // Zero uses identity.sourceRevision for the Keys send.
+        std::uint64_t keysRevision = 0;
+        MicroTunerConfig tuner{};
+        KeysWetConfig wet = [] {
+            KeysWetConfig config{};
+            config.reverb.masterReverb.enabled = true;
+            config.tailEnabled = true;
+            return config;
+        }();
+    };
+
+    explicit M5RenderPreparation(Config config) : config_(std::move(config)) {}
+    void prepare(const M5RenderWorkRequest &, const std::atomic_bool &,
+                 M5RenderWorker::CompletionSink) const noexcept;
+    static M5RenderWorker::RenderFunction callback(Config);
+
+  private:
+    Config config_;
+};
+
+} // namespace dsp::m5

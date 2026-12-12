@@ -118,13 +118,17 @@ M5ReadStatus M5ResidentTimelineReader::read(std::uint64_t index, std::uint64_t r
 }
 M5ReadStatus M5ResidentTimelineReader::readAtSample(std::int64_t sample, std::uint64_t revision,
                                                     ModulationFrame *out) const noexcept {
-    const auto index = frameForSample(sample, config_, frameCount_);
+    if (sample < sourceStart_)
+        return M5ReadStatus::Neutral;
+    const auto index = frameForSample(sample - sourceStart_, config_, frameCount_);
     return index == std::numeric_limits<std::uint64_t>::max() ? M5ReadStatus::Neutral
                                                               : read(index, revision, out);
 }
 M5ReadStatus M5ResidentTimelineReader::readAtSample(std::int64_t sample, std::uint64_t revision,
                                                     HarmonicContextFrame *out) const noexcept {
-    const auto index = frameForSample(sample, config_, frameCount_);
+    if (sample < sourceStart_)
+        return M5ReadStatus::Neutral;
+    const auto index = frameForSample(sample - sourceStart_, config_, frameCount_);
     return index == std::numeric_limits<std::uint64_t>::max() ? M5ReadStatus::Neutral
                                                               : read(index, revision, out);
 }

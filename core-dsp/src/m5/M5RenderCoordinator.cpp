@@ -22,10 +22,25 @@ M5RenderCoordinator::M5RenderCoordinator(M5Quota *quota, std::size_t capacity,
 M5RenderCoordinator::M5RenderCoordinator(M5Quota *quota, std::size_t capacity,
                                          std::uint64_t initialGeneration,
                                          const ResourceBudget &budget) noexcept
-    : quota_(quota), capacity_(std::min(capacity, entries_.size())), budget_(budget),
+    : quota_(quota), capacity_(std::min(capacity, entries_.size())),
+      budget_{std::min(budget.workerTemp, ResourceBudget::kWorkerTemp),
+              std::min(budget.residentPcm, ResourceBudget::kResidentPcm),
+              std::min(budget.residentTimeline, ResourceBudget::kResidentTimeline),
+              std::min(budget.aggregate, ResourceBudget::kAggregate),
+              std::min(budget.diskCache, ResourceBudget::kDiskCache)},
       nextGeneration_(initialGeneration == 0 ? 1 : initialGeneration) {}
 
 M5RenderCoordinator::~M5RenderCoordinator() {
+    // The worker owns request snapshots and may still be executing a render
+    // callback.  Stop and join it before releasing entries or their backing
+    // resources.  Destruction is the final ownership boundary, so there is no
+    // callback reader left that can observe the entries afterwards.
+    if (worker_ != nullptr)
+        worker_->stop();
+    for (std::size_t i = 0; i < capacity_; ++i) {
+        entries_[i].workerStopped = true;
+        entries_[i].callbackReadOutstanding = false;
+    }
     for (std::size_t i = 0; i < capacity_; ++i)
         static_cast<void>(releaseEntry(entries_[i]));
 }
@@ -66,6 +81,8 @@ bool M5RenderCoordinator::releaseEntry(Entry &entry) noexcept {
     residentTimelineBytes_ = entry.residentTimelineBytes > residentTimelineBytes_
                                  ? 0
                                  : residentTimelineBytes_ - entry.residentTimelineBytes;
+    aggregateBytes_ =
+        entry.aggregateBytes > aggregateBytes_ ? 0 : aggregateBytes_ - entry.aggregateBytes;
     diskCacheBytes_ =
         entry.diskCacheBytes > diskCacheBytes_ ? 0 : diskCacheBytes_ - entry.diskCacheBytes;
     entry = Entry{};
@@ -78,6 +95,7 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
     const auto worker =
         request.workerTempBytes == 0 ? request.reservationBytes : request.workerTempBytes;
     std::uint64_t aggregate = 0;
+    std::uint64_t requestAggregate = 0;
     if (addOverflow(worker, request.residentPcmBytes, aggregate) ||
         addOverflow(aggregate, request.residentTimelineBytes, aggregate) ||
         aggregate > budget_.aggregate || worker > budget_.workerTemp ||
@@ -90,18 +108,23 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
         addOverflow(residentTimelineBytes_, request.residentTimelineBytes, aggregate) ||
         aggregate > budget_.residentTimeline ||
         addOverflow(diskCacheBytes_, request.diskCacheBytes, aggregate) ||
-        aggregate > budget_.diskCache)
+        aggregate > budget_.diskCache ||
+        addOverflow(worker, request.residentPcmBytes, requestAggregate) ||
+        addOverflow(requestAggregate, request.residentTimelineBytes, requestAggregate) ||
+        addOverflow(aggregateBytes_, requestAggregate, aggregate) || aggregate > budget_.aggregate)
         return false;
     if (quota_ != nullptr && !quota_->reserve(worker))
         return false;
     entry.workerTempBytes = worker;
     entry.residentPcmBytes = request.residentPcmBytes;
     entry.residentTimelineBytes = request.residentTimelineBytes;
+    entry.aggregateBytes = requestAggregate;
     entry.diskCacheBytes = request.diskCacheBytes;
     reservedBytes_ += worker;
     workerTempBytes_ += worker;
     residentPcmBytes_ += request.residentPcmBytes;
     residentTimelineBytes_ += request.residentTimelineBytes;
+    aggregateBytes_ += entry.aggregateBytes;
     diskCacheBytes_ += request.diskCacheBytes;
     return true;
 }
@@ -122,10 +145,21 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
         return RequestResult::Coalesced;
     if (const auto *existing = find(identity);
         existing != nullptr &&
-        (existing->state == State::Ready || existing->state == State::Active)) {
+        (existing->state == State::Ready || existing->state == State::Active ||
+         existing->state == State::Pending || existing->state == State::Rendering)) {
         requested_ = identity;
         state_ = existing->state;
         return RequestResult::Coalesced;
+    }
+    if (const auto *existing = find(identity);
+        existing != nullptr && (!existing->workerStopped || existing->callbackReadOutstanding))
+        return RequestResult::Coalesced;
+
+    M5RenderWorker::RenderFunction renderFunction;
+    try {
+        renderFunction = requestValue.renderFunction;
+    } catch (...) {
+        return RequestResult::ResourceLimited;
     }
 
     // A superseded request remains resident until its worker has stopped.
@@ -137,13 +171,54 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
             !entry.callbackReadOutstanding && entry.workerStopped)
             static_cast<void>(releaseEntry(entry));
     }
+
+    // A newer request supersedes every non-active older entry.  Cancellation
+    // is cooperative: releaseEntry below can run only after the worker has
+    // emitted its generation-specific stopped barrier.
+    for (std::size_t i = 0; i < capacity_; ++i) {
+        auto &entry = entries_[i];
+        if (entry.bundle == nullptr || entry.state == State::Active ||
+            entry.published.identity == identity)
+            continue;
+        if (entry.published.identity.request < identity.request) {
+            cancelWorker(entry);
+            entry.bundle->cancel();
+            entry.state = State::Cancelled;
+        }
+    }
+
+    // A cancellation of a pending worker item produces a stopped barrier
+    // synchronously in M5RenderWorker::cancel().  It is still consumed by
+    // advance(), which keeps all entry transitions on this control thread.
+    for (std::size_t i = 0; i < capacity_; ++i) {
+        auto &entry = entries_[i];
+        if (entry.bundle != nullptr && entry.state == State::Cancelled &&
+            !entry.callbackReadOutstanding && entry.workerStopped)
+            static_cast<void>(releaseEntry(entry));
+    }
     auto *entry = findFree();
     if (entry == nullptr || !reserve(requestValue, *entry)) {
         state_ = State::ResourceLimited;
         return RequestResult::ResourceLimited;
     }
-    entry->bundle = std::make_unique<M5RenderBundle>(
-        identity, requestValue.requiredStreams, requestValue.startSample, requestValue.endSample);
+    std::unique_ptr<M5RenderBundle> bundle;
+    try {
+        bundle = std::make_unique<M5RenderBundle>(identity, requestValue.requiredStreams,
+                                                  requestValue.startSample, requestValue.endSample);
+    } catch (...) {
+        if (quota_ != nullptr && entry->workerTempBytes != 0)
+            quota_->release(entry->workerTempBytes);
+        reservedBytes_ -= entry->workerTempBytes;
+        workerTempBytes_ -= entry->workerTempBytes;
+        residentPcmBytes_ -= entry->residentPcmBytes;
+        residentTimelineBytes_ -= entry->residentTimelineBytes;
+        aggregateBytes_ -= entry->aggregateBytes;
+        diskCacheBytes_ -= entry->diskCacheBytes;
+        *entry = Entry{};
+        state_ = State::ResourceLimited;
+        return RequestResult::ResourceLimited;
+    }
+    entry->bundle = std::move(bundle);
     entry->published.identity = identity;
     entry->published.requiredStreams = requestValue.requiredStreams;
     entry->published.startSample = requestValue.startSample;
@@ -153,6 +228,10 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->generation = entry->published.generation;
     entry->state = State::Pending;
     entry->workerStopped = false;
+    entry->renderFunction = std::move(renderFunction);
+    entry->sourcePcm = requestValue.sourcePcm;
+    entry->vocalPcm = requestValue.vocalPcm;
+    entry->keysPcm = requestValue.keysPcm;
     ++residentCount_;
     setRequested(requestValue);
     return RequestResult::Accepted;
@@ -164,7 +243,90 @@ bool M5RenderCoordinator::beginRendering(const M5RenderIdentity &identity) noexc
         return false;
     entry->state = State::Rendering;
     state_ = State::Rendering;
+
+    if (entry->renderFunction) {
+        try {
+            if (worker_ == nullptr)
+                worker_ = std::make_unique<M5RenderWorker>();
+        } catch (...) {
+            entry->state = state_ = State::ResourceLimited;
+            entry->workerStopped = true;
+            static_cast<void>(releaseEntry(*entry));
+            return false;
+        }
+        static_cast<void>(submit(*entry));
+        return state_ == State::Rendering;
+    }
     return true;
+}
+
+std::size_t M5RenderCoordinator::advance() noexcept {
+    if (worker_ == nullptr)
+        return 0;
+
+    std::size_t processed = 0;
+    const auto drainCompletions = [&] {
+        M5StreamCompletion completion{};
+        while (worker_->pollCompletion(completion)) {
+            static_cast<void>(acceptCompletion(std::move(completion)));
+            ++processed;
+        }
+    };
+    drainCompletions();
+
+    M5RenderWorker::StoppedWork stopped{};
+    while (worker_->pollStopped(stopped)) {
+        // The worker may have enqueued completions since the previous drain.
+        // A stop barrier guarantees that all its completions are now visible.
+        drainCompletions();
+        if (auto *entry = find(stopped.identity);
+            entry != nullptr && entry->generation == stopped.requestGeneration) {
+            entry->submitted = false;
+            if (entry->state == State::Rendering)
+                static_cast<void>(fail(stopped.identity));
+        }
+        static_cast<void>(acknowledgeWorkerStopped(stopped.identity, stopped.requestGeneration));
+        ++processed;
+    }
+
+    // A latest-wins request can be admitted while the cancelled predecessor
+    // is still unwinding.  Retry the one bounded submission slot after all
+    // available stop barriers have been consumed.
+    for (std::size_t i = 0; i < capacity_; ++i) {
+        auto &entry = entries_[i];
+        if (entry.bundle == nullptr || entry.state != State::Rendering || entry.submitted ||
+            !entry.renderFunction)
+            continue;
+        if (submit(entry))
+            ++processed;
+    }
+    return processed;
+}
+
+bool M5RenderCoordinator::submit(Entry &entry) noexcept {
+    const auto &published = entry.published;
+    M5RenderWorkRequest work{published.identity,
+                             entry.generation,
+                             published.requiredStreams,
+                             published.startSample,
+                             published.endSample,
+                             published.identity.sampleRate,
+                             entry.sourcePcm,
+                             {entry.workerTempBytes, entry.residentPcmBytes,
+                              entry.residentTimelineBytes, entry.aggregateBytes,
+                              entry.diskCacheBytes},
+                             entry.vocalPcm,
+                             entry.keysPcm};
+    try {
+        entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
+        return entry.submitted;
+    } catch (...) {
+        if (published.identity == requested_)
+            state_ = State::ResourceLimited;
+        entry.workerStopped = true;
+        static_cast<void>(releaseEntry(entry));
+        return true;
+    }
 }
 
 bool M5RenderCoordinator::acceptCompletion(M5StreamCompletion completion) noexcept {
@@ -172,6 +334,23 @@ bool M5RenderCoordinator::acceptCompletion(M5StreamCompletion completion) noexce
     if (entry == nullptr || entry->state != State::Rendering || completion.identity != requested_ ||
         completion.requestGeneration != entry->generation)
         return false;
+    if (completion.status == M5CompletionStatus::Cancelled) {
+        entry->bundle->cancel();
+        entry->state = State::Cancelled;
+        if (completion.identity == requested_)
+            state_ = State::Cancelled;
+        return true;
+    }
+    if (completion.status == M5CompletionStatus::Failed ||
+        completion.status == M5CompletionStatus::ResourceLimited) {
+        entry->bundle->fail();
+        entry->state = completion.status == M5CompletionStatus::ResourceLimited
+                           ? State::ResourceLimited
+                           : State::Failed;
+        if (completion.identity == requested_)
+            state_ = entry->state;
+        return true;
+    }
     if (!entry->bundle->accept(std::move(completion)))
         return false;
     entry->published.completedStreams = entry->bundle->completedStreams();
@@ -193,6 +372,7 @@ bool M5RenderCoordinator::fail(const M5RenderIdentity &identity) noexcept {
     auto *entry = find(identity);
     if (entry == nullptr || entry->state == State::Active)
         return false;
+    cancelWorker(*entry);
     entry->bundle->fail();
     entry->state = State::Failed;
     if (identity == requested_)
@@ -204,6 +384,7 @@ bool M5RenderCoordinator::cancel(const M5RenderIdentity &identity) noexcept {
     auto *entry = find(identity);
     if (entry == nullptr || entry->state == State::Active)
         return false;
+    cancelWorker(*entry);
     entry->bundle->cancel();
     entry->state = State::Cancelled;
     if (identity == requested_)
@@ -214,13 +395,22 @@ bool M5RenderCoordinator::cancel(const M5RenderIdentity &identity) noexcept {
 bool M5RenderCoordinator::acknowledgeWorkerStopped(const M5RenderIdentity &identity,
                                                    std::uint64_t requestGeneration) noexcept {
     auto *entry = find(identity);
-    if (entry == nullptr || entry->generation != requestGeneration)
+    if (entry == nullptr || entry->generation != requestGeneration || entry->submitted)
         return false;
     entry->workerStopped = true;
+    entry->submitted = false;
     if (entry->state == State::Cancelled || entry->state == State::Failed ||
+        entry->state == State::ResourceLimited ||
         entry->bundle->readiness() == M5RenderBundle::Readiness::Stale)
         static_cast<void>(releaseEntry(*entry));
     return true;
+}
+
+void M5RenderCoordinator::cancelWorker(Entry &entry) noexcept {
+    if (entry.submitted)
+        static_cast<void>(worker_->cancel(entry.published.identity, entry.generation));
+    else if (entry.renderFunction)
+        entry.workerStopped = true;
 }
 
 bool M5RenderCoordinator::activateAtStoppedBoundary(const M5RenderIdentity &identity) noexcept {

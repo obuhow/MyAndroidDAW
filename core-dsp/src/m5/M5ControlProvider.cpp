@@ -146,10 +146,10 @@ M5ControlStatus PagedModulationProvider::lookupAtSample(std::int64_t sample,
     if (store_ == nullptr || !validStore<ModulationFrame>(*store_))
         return M5ControlStatus::Missing;
     const auto &cfg = store_->config();
-    if (sample < cfg.windowSize || sample >= cfg.sourceLength)
+    if (sample < windowSize() || sample >= sourceRange())
         return M5ControlStatus::Neutral;
-    const auto index = static_cast<std::uint64_t>(sample - cfg.windowSize) /
-                       static_cast<std::uint64_t>(cfg.hopSize);
+    const auto index =
+        static_cast<std::uint64_t>(sample - windowSize()) / static_cast<std::uint64_t>(cfg.hopSize);
     return readFrameByIndex(index, out);
 }
 
@@ -209,11 +209,52 @@ M5ControlStatus PagedHarmonicProvider::lookupAtSample(std::int64_t sample,
     if (store_ == nullptr || !validStore<HarmonicContextFrame>(*store_))
         return M5ControlStatus::Missing;
     const auto &cfg = store_->config();
-    if (sample < cfg.windowSize || sample >= cfg.sourceLength)
+    if (sample < windowSize() || sample >= sourceRange())
         return M5ControlStatus::Neutral;
-    const auto index = static_cast<std::uint64_t>(sample - cfg.windowSize) /
-                       static_cast<std::uint64_t>(cfg.hopSize);
+    const auto index =
+        static_cast<std::uint64_t>(sample - windowSize()) / static_cast<std::uint64_t>(cfg.hopSize);
     return readFrameByIndex(index, out);
+}
+
+namespace {
+M5ControlStatus residentStatus(M5ReadStatus status) noexcept {
+    switch (status) {
+    case M5ReadStatus::Ready:
+        return M5ControlStatus::Valid;
+    case M5ReadStatus::Neutral:
+        return M5ControlStatus::Neutral;
+    case M5ReadStatus::Stale:
+        return M5ControlStatus::Stale;
+    case M5ReadStatus::Missing:
+        return M5ControlStatus::Missing;
+    case M5ReadStatus::Invalid:
+        return M5ControlStatus::Corrupt;
+    }
+    return M5ControlStatus::Corrupt;
+}
+} // namespace
+
+M5ControlStatus M5ResidentModulationProvider::lookupAtSample(std::int64_t sample,
+                                                             ModulationFrame &out) const noexcept {
+    return residentStatus(reader_.readAtSample(sample, revision_, &out));
+}
+
+M5ControlStatus
+M5ResidentModulationProvider::readFrameByIndex(std::uint64_t index,
+                                               ModulationFrame &out) const noexcept {
+    return residentStatus(reader_.read(index, revision_, &out));
+}
+
+M5ControlStatus
+M5ResidentHarmonicProvider::lookupAtSample(std::int64_t sample,
+                                           HarmonicContextFrame &out) const noexcept {
+    return residentStatus(reader_.readAtSample(sample, revision_, &out));
+}
+
+M5ControlStatus
+M5ResidentHarmonicProvider::readFrameByIndex(std::uint64_t index,
+                                             HarmonicContextFrame &out) const noexcept {
+    return residentStatus(reader_.read(index, revision_, &out));
 }
 
 } // namespace dsp::m5

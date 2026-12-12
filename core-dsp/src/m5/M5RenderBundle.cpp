@@ -1,6 +1,13 @@
 #include "dsp/m5/M5RenderBundle.h"
 
+#include <filesystem>
+
 namespace dsp::m5 {
+
+M5CacheDirectory::~M5CacheDirectory() {
+    std::error_code error;
+    std::filesystem::remove_all(path_, error);
+}
 
 std::uint32_t M5RenderBundle::bit(M5RenderStream stream) noexcept {
     switch (stream) {
@@ -11,7 +18,7 @@ std::uint32_t M5RenderBundle::bit(M5RenderStream stream) noexcept {
     case M5RenderStream::Harmonic:
         return M5HarmonicStream;
     case M5RenderStream::KeysWet:
-        return 1u << 3;
+        return M5KeysWetStream;
     }
     return 0;
 }
@@ -34,7 +41,7 @@ bool M5RenderBundle::accept(M5StreamCompletion completion) noexcept {
         return false;
     completedMask_ |= streamBit;
     ++completedCount_;
-    resources_.push_back(std::move(completion.resource));
+    resources_[resourceIndex(completion.stream)] = std::move(completion.resource);
     if ((completedMask_ & requiredStreams_) == requiredStreams_)
         readiness_ = Readiness::Ready;
     return true;
@@ -56,26 +63,48 @@ bool M5RenderBundle::markStreamComplete() noexcept {
         metadata.endSample = end_;
         metadata.dependencyIdentity = 0;
         metadata.residentBytes = 1;
-        std::vector<std::byte> bytes(1);
-        M5StreamCompletion completion{};
-        completion.identity = identity_;
-        completion.stream = stream;
-        completion.sampleRate = identity_.sampleRate;
-        completion.startSample = start_;
-        completion.endSample = end_;
-        completion.status = M5CompletionStatus::Ready;
-        completion.resource = std::make_unique<M5MemoryResource>(metadata, std::move(bytes));
-        return accept(std::move(completion));
+        const auto index = resourceIndex(stream);
+        compatibilityResources_[index].emplace(metadata);
+        completedMask_ |= streamBit;
+        ++completedCount_;
+        resources_[index].reset();
+        if ((completedMask_ & requiredStreams_) == requiredStreams_)
+            readiness_ = Readiness::Ready;
+        return true;
     }
     return false;
 }
 
 const M5FinalizedResource *M5RenderBundle::resource(M5RenderStream stream) const noexcept {
-    for (const auto &resource : resources_) {
-        if (resource != nullptr && resource->metadata().stream == stream)
-            return resource.get();
-    }
-    return nullptr;
+    const auto index = resourceIndex(stream);
+    if (index >= resources_.size())
+        return nullptr;
+    if (resources_[index] != nullptr)
+        return resources_[index].get();
+    return compatibilityResources_[index].has_value() ? &*compatibilityResources_[index] : nullptr;
+}
+
+const M5PcmResource *M5RenderBundle::pcmResource() const noexcept {
+    return resource(M5RenderStream::Pcm) == nullptr
+               ? nullptr
+               : dynamic_cast<const M5PcmResource *>(resource(M5RenderStream::Pcm));
+}
+
+const M5TimelineResource *M5RenderBundle::timelineResource() const noexcept {
+    const auto *modulation = timelineResource(M5RenderStream::Modulation);
+    return modulation != nullptr ? modulation : timelineResource(M5RenderStream::Harmonic);
+}
+
+const M5TimelineResource *M5RenderBundle::timelineResource(M5RenderStream stream) const noexcept {
+    if (stream != M5RenderStream::Modulation && stream != M5RenderStream::Harmonic)
+        return nullptr;
+    return dynamic_cast<const M5TimelineResource *>(resource(stream));
+}
+
+const M5WetResource *M5RenderBundle::wetResource() const noexcept {
+    return resource(M5RenderStream::KeysWet) == nullptr
+               ? nullptr
+               : dynamic_cast<const M5WetResource *>(resource(M5RenderStream::KeysWet));
 }
 
 } // namespace dsp::m5

@@ -1,10 +1,15 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3A_SUBMITTED_FOR_CI",
+  "current_stage": "T7_3A_R1_SUBMITTED_FOR_CI",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
-  "candidate_sha": "submitted commit (resolve with git rev-parse HEAD)",
+  "t7_3a_r1_checkpoint_a_sha": "888bca2402f03631b2a2c7d676e82e2c639f810f",
+  "t7_3a_r1_checkpoint_a_pushed": true,
+  "t7_3a_r1_checkpoint_b_status": "SUBMITTED_FOR_CI",
+  "t7_3a_r1_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3A-R1B.md",
+  "t7_3a_r1_prompt": "docs/tasks/M5-T7/PROMPT-T7.3A-R1B.md",
+  "candidate_sha": "R1-B checkpoint commit (resolve from the commit containing this status update)",
   "t7_3a_base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "t7_2_production_fix_sha": "1c9d799fb16b48036f3ddc375edf0bb10504ff1e",
   "accepted_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
@@ -53,7 +58,10 @@
     "t7_2_extended_ci_release_asan_ubsan_tsan_storage_pass",
     "t7_2_fast_feedback_3_of_3",
     "t7_2_acceptance_with_documented_limitations",
-    "integration_fast_forward"
+    "integration_fast_forward",
+    "t7_3a_r1_local_release_werror",
+    "t7_3a_r1_local_targeted_13_of_13",
+    "t7_3a_r1_local_regressions_36_of_36"
   ],
   "pending_criteria": [
     "T7.2 Extended CI aggregate report: FAIL",
@@ -72,5 +80,5 @@
     "configureM5() has no application publication call site; T7.3 owns wiring",
     "Aggregate memory and Android hardware evidence remain pending"
   ],
-  "next_action": "Await CI for the T7.3a submitted commit; do not merge to integration or start T7.3b before architect acceptance."
+  "next_action": "Verify standard, extended, and fast-feedback CI on the exact R1-B checkpoint SHA; do not merge to integration or start T7.3b before architect acceptance."
 }

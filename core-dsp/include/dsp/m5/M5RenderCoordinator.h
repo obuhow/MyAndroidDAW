@@ -2,16 +2,17 @@
 
 #include "dsp/m5/M5CacheStore.h"
 #include "dsp/m5/M5RenderBundle.h"
+#include "dsp/m5/M5RenderWorker.h"
 #include "dsp/m5/M5SignalPath.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace dsp::m5 {
-
-class M5RenderWorker;
 
 class M5RenderCoordinator {
   public:
@@ -28,18 +29,7 @@ class M5RenderCoordinator {
     };
     enum class RequestResult : std::uint8_t { Accepted, Coalesced, ResourceLimited, Invalid };
 
-    struct ResourceBudget {
-        static constexpr std::uint64_t kWorkerTemp = 128ull * 1024ull * 1024ull;
-        static constexpr std::uint64_t kResidentPcm = 64ull * 1024ull * 1024ull;
-        static constexpr std::uint64_t kResidentTimeline = 32ull * 1024ull * 1024ull;
-        static constexpr std::uint64_t kAggregate = 224ull * 1024ull * 1024ull;
-        static constexpr std::uint64_t kDiskCache = 1024ull * 1024ull * 1024ull;
-        std::uint64_t workerTemp = kWorkerTemp;
-        std::uint64_t residentPcm = kResidentPcm;
-        std::uint64_t residentTimeline = kResidentTimeline;
-        std::uint64_t aggregate = kAggregate;
-        std::uint64_t diskCache = kDiskCache;
-    };
+    using ResourceBudget = M5RenderBudget;
 
     struct Request {
         M5RenderIdentity identity{};
@@ -51,7 +41,15 @@ class M5RenderCoordinator {
         std::uint64_t workerTempBytes = 0;
         std::uint64_t residentPcmBytes = 0;
         std::uint64_t residentTimelineBytes = 0;
+        std::uint64_t aggregateBytes = 0;
         std::uint64_t diskCacheBytes = 0;
+        // Optional immutable input for the real non-RT preparation path.  A
+        // request without this snapshot keeps the deterministic manual
+        // completion seam used by the coordinator tests.
+        std::shared_ptr<const std::vector<float>> sourcePcm;
+        M5RenderWorker::RenderFunction renderFunction;
+        std::shared_ptr<const std::vector<float>> vocalPcm{};
+        std::shared_ptr<const std::vector<float>> keysPcm{};
     };
 
     struct PublishedBundle {
@@ -74,6 +72,9 @@ class M5RenderCoordinator {
 
     RequestResult request(const Request &request) noexcept;
     bool beginRendering(const M5RenderIdentity &identity) noexcept;
+    // Control-thread pump.  It transfers worker completions and stop barriers
+    // into the coordinator; it is never called from the audio callback.
+    std::size_t advance() noexcept;
     bool completeStream(const M5RenderIdentity &identity) noexcept;
     bool acceptCompletion(M5StreamCompletion completion) noexcept;
     bool fail(const M5RenderIdentity &identity) noexcept;
@@ -116,9 +117,15 @@ class M5RenderCoordinator {
         std::uint64_t workerTempBytes = 0;
         std::uint64_t residentPcmBytes = 0;
         std::uint64_t residentTimelineBytes = 0;
+        std::uint64_t aggregateBytes = 0;
         std::uint64_t diskCacheBytes = 0;
         bool callbackReadOutstanding = false;
         bool workerStopped = true;
+        bool submitted = false;
+        M5RenderWorker::RenderFunction renderFunction;
+        std::shared_ptr<const std::vector<float>> sourcePcm;
+        std::shared_ptr<const std::vector<float>> vocalPcm;
+        std::shared_ptr<const std::vector<float>> keysPcm;
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;
@@ -127,6 +134,8 @@ class M5RenderCoordinator {
     bool releaseEntry(Entry &) noexcept;
     bool reserve(const Request &, Entry &) noexcept;
     void setRequested(const Request &) noexcept;
+    void cancelWorker(Entry &) noexcept;
+    bool submit(Entry &) noexcept;
 
     M5Quota *quota_ = nullptr;
     std::size_t capacity_ = 0;
@@ -137,6 +146,7 @@ class M5RenderCoordinator {
     std::uint64_t workerTempBytes_ = 0;
     std::uint64_t residentPcmBytes_ = 0;
     std::uint64_t residentTimelineBytes_ = 0;
+    std::uint64_t aggregateBytes_ = 0;
     std::uint64_t diskCacheBytes_ = 0;
     std::size_t residentCount_ = 0;
     std::size_t activeIndex_ = static_cast<std::size_t>(-1);
@@ -146,6 +156,7 @@ class M5RenderCoordinator {
     M5RenderIdentity active_{};
     M5SignalPathConfig activeConfig_{};
     bool activeConfigValid_ = false;
+    std::unique_ptr<M5RenderWorker> worker_;
 };
 
 } // namespace dsp::m5

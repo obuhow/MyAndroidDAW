@@ -64,6 +64,7 @@ add_library(core_dsp STATIC
     src/m5/M5RenderBundle.cpp
     src/m5/M5RenderWorker.cpp
     src/m5/M5RenderCoordinator.cpp
+    src/m5/M5RenderPreparation.cpp
 )
 add_library(android_daw::core_dsp ALIAS core_dsp)
 
@@ -143,6 +144,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/M5T7BoundedAnalysisTest.cpp
         tests/M5SignalPathTest.cpp
         tests/M5RenderCoordinatorTest.cpp
+        tests/M5RenderPreparationTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

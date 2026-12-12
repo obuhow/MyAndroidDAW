@@ -92,6 +92,8 @@ TEST(M5SignalPathTest, DisabledTopologyHasNoLatencyAndDoesNotReadSources) {
 }
 
 TEST(M5SignalPathTest, MissingRequiredStreamsNeverProcessesPartialOutput) {
+    constexpr std::size_t frames = 8;
+    constexpr std::size_t channels = 2;
     M5SignalPath path;
     M5SignalPathConfig config{};
     config.enabled = true;
@@ -100,13 +102,21 @@ TEST(M5SignalPathTest, MissingRequiredStreamsNeverProcessesPartialOutput) {
     config.requireTunedBass = true;
     ASSERT_TRUE(path.prepare(config));
     EXPECT_EQ(path.status(), M5PathStatus::Missing);
-    std::array<float, 32> output{};
-    output.fill(7.0F);
-    std::array<float, 8> input{};
-    EXPECT_NE(path.processInterleaved(input.data(), input.data(), input.data(), input.data(),
-                                      input.data(), output.data(), output.data(), 8),
+    std::array<float, frames * channels> bass{};
+    std::array<float, frames * channels> riff{};
+    std::array<float, frames * channels> vocal{};
+    std::array<float, frames * channels> vocalKey{};
+    std::array<float, frames * channels> other{};
+    std::array<float, frames * channels> wet;
+    std::array<float, frames * channels> master;
+    wet.fill(7.0F);
+    master.fill(7.0F);
+    EXPECT_NE(path.processInterleaved(bass.data(), riff.data(), vocal.data(), vocalKey.data(),
+                                      other.data(), wet.data(), master.data(), frames),
               M5PathStatus::Ready);
-    for (const auto value : output)
+    for (const auto value : wet)
+        EXPECT_EQ(value, 7.0F);
+    for (const auto value : master)
         EXPECT_EQ(value, 7.0F);
 }
 

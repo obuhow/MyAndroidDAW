@@ -84,6 +84,8 @@ class M5SignalPath {
                          const float *vocalL, const float *vocalR, const float *vocalKeyL,
                          const float *vocalKeyR, float *otherL, float *otherR, float *wetL,
                          float *wetR, float *masterL, float *masterR, std::size_t frames) noexcept;
+    // Interleaved stereo buffers contain at least 2 * frames floats. Input and
+    // output buffers may alias where the corresponding planar contract allows it.
     M5PathStatus processInterleaved(float *bass, float *riff, const float *vocal,
                                     const float *vocalKey, float *other, float *wet, float *master,
                                     std::size_t frames) noexcept;

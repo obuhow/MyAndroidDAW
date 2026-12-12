@@ -390,6 +390,9 @@ M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const fl
     if (frames > kMaxFrames || bass == nullptr || riff == nullptr || vocal == nullptr ||
         vocalKey == nullptr || other == nullptr || wet == nullptr || master == nullptr)
         return M5PathStatus::Invalid;
+    const auto initial = preflight(projectSample_, frames);
+    if (initial != M5PathStatus::Ready)
+        return initial;
     for (std::size_t i = 0; i < frames; ++i) {
         bassL_[i] = bass[2 * i];
         bassR_[i] = bass[2 * i + 1];

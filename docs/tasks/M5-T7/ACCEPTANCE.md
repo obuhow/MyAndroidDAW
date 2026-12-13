@@ -355,3 +355,41 @@ and [Storage Witness Fast Feedback](https://github.com/obuhow/MyAndroidDAW/actio
 profile; Release, sanitizer and witness CI results and architect acceptance
 remain pending. Do not advance integration or start T7.3b before acceptance.
 Detailed local evidence: `build/m5-t7.3a-r3-vf1/report.md`.
+
+## T7.3a acceptance record
+
+Status: `T7_3A_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS`.
+
+Accepted code SHA: `0f7638dea2bb29e933547f0e94000b4b5a7f2005`.
+
+Integration branch: `feat/m5-adaptive-acoustics`.
+Integration base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`.
+
+CI evidence on the accepted code SHA:
+- Linux CI `49071775140`: 5/5 PASS.
+- DSP Extended Verification `49071775135`: 5/6 PASS.
+- Storage Witness Fast Feedback `49071775154`: 3/3 PASS.
+- Release CTest: 649/649 PASS.
+- Release manifest artifact: `16657949704`.
+- Preparation memory witness: PASS.
+
+CI memory evidence:
+- M5 simultaneous payload peak: 6247954 bytes.
+- M5 simultaneous owned peak: 6280514 bytes.
+- Category peak sum: 8903783 bytes.
+- Non-pool owned peak: 1377684 bytes.
+- Worker workspace reservation: 4194304 bytes.
+- Total reservation: 10429184 bytes.
+- Scaling 2/15/60 seconds: 4146109/4146117/4146117 bytes.
+
+Deferred limitations (not converted to PASS):
+- Aggregate job fails because the `witness-metrics` artifact is missing. Fix in T7.4.
+- Historical 634/635 manifest discrepancy remains UNVERIFIED.
+- Historical 40-byte discrepancy remains UNVERIFIED.
+- Production sample-rate compatibility belongs to T7.3b.
+- Production quota integration belongs to T7.3b.
+- Full Ghost/Breath production output semantics remain unverified.
+- Complete aggregate memory compliance belongs to T7.4.
+- Android runtime/HIL belongs to later acceptance.
+
+No main merge, release tag, or T7.3b work is authorized by this acceptance.

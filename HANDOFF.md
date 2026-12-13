@@ -1,6 +1,6 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_3A_R3_VF1_SUBMITTED_FOR_CI`.
+Status: `T7_3A_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`
@@ -261,3 +261,32 @@ or HIL acceptance. The preceding T7.2 section is historical; the current task
 state and T7.3a submission are recorded above.
 
 Task state: `docs/tasks/M5-T7/STATUS.json`.
+
+
+## T7.3a acceptance and integration record
+
+Status: `T7_3A_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS`.
+
+Accepted code SHA: `0f7638dea2bb29e933547f0e94000b4b5a7f2005`.
+Integration base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`.
+Integration final SHA: acceptance documentation commit on `feat/m5-spec021-signal-path-integration`,
+fast-forwarded into `feat/m5-adaptive-acoustics`.
+
+CI evidence:
+- Linux `49071775140`: 5/5 PASS.
+- Extended `49071775135`: 5/6 PASS.
+- Fast Feedback `49071775154`: 3/3 PASS.
+- Release: 649/649 PASS.
+- Release manifest artifact: `16657949704`.
+- Preparation memory witness: PASS.
+
+CI memory evidence:
+- M5 simultaneous payload peak: 6247954 bytes.
+- M5 simultaneous owned peak: 6280514 bytes.
+- Category peak sum: 8903783 bytes.
+- Non-pool owned peak: 1377684 bytes.
+- Worker workspace reservation: 4194304 bytes.
+- Total reservation: 10429184 bytes.
+- Scaling 2/15/60 seconds: 4146109/4146117/4146117 bytes.
+
+Deferred limitations are recorded in `docs/tasks/M5-T7/ACCEPTANCE.md`.

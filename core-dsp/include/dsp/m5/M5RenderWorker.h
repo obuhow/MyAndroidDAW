@@ -26,14 +26,19 @@ struct M5RenderBudget {
     std::uint64_t diskCache = kDiskCache;
 };
 
-// An immutable, non-RT stereo source snapshot. Implementations fill bounded
-// blocks in absolute project coordinates without loading or pinning a whole
-// project in memory (for example, a file-backed clip reader).
+struct M5RenderWorkRequest;
+
+// An immutable, non-RT stereo source. Implementations fill bounded blocks in
+// absolute project coordinates without copying the project's PCM into the request.
 class M5PreparationPcmSource {
   public:
     virtual ~M5PreparationPcmSource() = default;
     virtual bool covers(std::int64_t start, std::int64_t end, std::int32_t rate) const noexcept = 0;
     virtual bool read(std::int64_t start, std::span<float> interleaved) const = 0;
+    // Project-backed sources can bind the complete role set to one request.
+    virtual bool matchesRequest(const M5RenderWorkRequest &, std::uint64_t) const noexcept {
+        return true;
+    }
 };
 
 struct M5RenderWorkRequest {

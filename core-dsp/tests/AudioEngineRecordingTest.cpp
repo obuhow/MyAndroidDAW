@@ -3,6 +3,7 @@
 #include "TemporaryPath.h"
 #include "dsp/OfflineMixdown.h"
 #include "dsp/WavFile.h"
+#include "dsp/m5/M5RenderPreparation.h"
 
 #include <oboe/AudioStreamBuilder.h>
 
@@ -257,6 +258,156 @@ TEST_F(AudioEngineRecording, ReorderedTrimmedClipsMatchFloatExport) {
     ASSERT_EQ(wav.readFrames(offline.data(), 64), 40U);
     for (std::size_t i = 0; i < live.size(); ++i)
         EXPECT_NEAR(live[i], offline[i], 2e-6F) << i;
+}
+
+const dsp::m5::M5RenderIdentity kSnapshotIdentity{.project = 1,
+                                                  .sourceRevision = 2,
+                                                  .settingsRevision = 3,
+                                                  .request = 4,
+                                                  .startSample = 10,
+                                                  .endSample = 14,
+                                                  .leadVocal = 5};
+
+TEST_F(AudioEngineRecording, M5CapturePinsDecodedPcmAcrossReplacement) {
+    using namespace dsp::m5;
+    auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
+    ASSERT_TRUE(payload);
+    const auto *samples = payload->samples.data();
+    const std::weak_ptr original(payload);
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    engine->setTrackMixParams(0, 1.0F, -1.0F, false, false);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, 4));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 11, 1584, 3));
+    M5RenderBudget budget;
+    budget.residentPcm = payload->byteSize(); // One pin, despite two independent clip slots.
+    auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1, budget);
+    ASSERT_TRUE(work);
+    ASSERT_TRUE(engine->updateTrackClip(0, 1, 10, 1584, 4));
+    const auto replacement = daw::AudioEngine::decodeClip(makeClip(48000));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, replacement, 10, 0, 4));
+    engine->clearTrackClips(0);
+    payload.reset();
+    engine.reset();
+    ASSERT_FALSE(original.expired());
+    EXPECT_EQ(original.lock()->samples.data(), samples);
+    std::array<float, 8> block{};
+    ASSERT_TRUE(work->sourcePcm->read(10, block));
+    EXPECT_EQ(block, (std::array{0.125F, 0.0F, 0.125F, 0.0F, 0.125F, 0.0F, 0.125F, 0.0F}));
+    ASSERT_TRUE(work->vocalPcm->read(10, block));
+    EXPECT_EQ(block, (std::array{0.0F, 0.0F, 0.375F, 0.375F, 0.375F, 0.375F, 0.375F, 0.375F}));
+    EXPECT_FALSE(work->vocalPcm->read(9, block));
+    EXPECT_FALSE(work->vocalPcm->read(11, block));
+    EXPECT_FALSE(work->vocalPcm->read(10, std::span(block).first(3)));
+    work.reset();
+    EXPECT_TRUE(original.expired());
+}
+
+TEST_F(AudioEngineRecording, M5CaptureRejectsMissingAndAmbiguousVocalMapping) {
+    using namespace dsp::m5;
+    const auto pcm = daw::AudioEngine::decodeClip(makeClip(48000));
+    ASSERT_TRUE(pcm);
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    engine->setTrackRole(2, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, pcm, 10, 0, 4));
+    auto capture = [&](std::optional<std::size_t> track, std::uint32_t streams = M5PcmStream) {
+        return engine->captureM5PreparationRequest(kSnapshotIdentity, 7, streams, track);
+    };
+    EXPECT_FALSE(capture(1)); // No Bass source.
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, pcm, 10, 0, 4));
+    EXPECT_FALSE(capture(std::nullopt));
+    EXPECT_FALSE(capture(0));                     // Bass cannot be selected as Vocal.
+    EXPECT_FALSE(capture(2));                     // Vocal role alone does not supply PCM.
+    EXPECT_FALSE(capture(1, M5KeysWetStream));    // Missing Keys cannot produce a wet stream.
+    EXPECT_FALSE(capture(1, M5ModulationStream)); // Missing analysis revision and range.
+    ASSERT_TRUE(engine->addPreparedClip(2, 3, pcm, 10, 0, 4));
+    EXPECT_FALSE(capture(1)); // Two contributing Vocal tracks.
+    engine->setTrackMixParams(2, 1.0F, 0.0F, true, false);
+    EXPECT_TRUE(capture(1));
+}
+
+TEST_F(AudioEngineRecording, M5CaptureRejectsInvalidPcmDimensionsAndBounds) {
+    using namespace dsp::m5;
+    using Payload = daw::AudioEngine::ClipPayload;
+    const auto vocal =
+        std::make_shared<const Payload>(std::vector<float>{0.25F, -0.5F}, 48000, 2, 1);
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, vocal, 10, 0, 1));
+    for (const auto &badPcm :
+         {std::make_shared<const Payload>(std::vector<float>{0.25F}, 44100, 1, 1),
+          std::make_shared<const Payload>(std::vector<float>(3), 48000, 3, 1),
+          std::make_shared<const Payload>(std::vector<float>(3), 48000, 2, 1),
+          std::make_shared<const Payload>(std::vector<float>(2), 48000, 1, 3)}) {
+        ASSERT_TRUE(engine->addPreparedClip(0, 1, badPcm, 10, 0, 1));
+        EXPECT_FALSE(engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1));
+    }
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, vocal, 10, 0, 1));
+    auto badId = kSnapshotIdentity;
+    badId.sampleRate = 44100;
+    EXPECT_FALSE(engine->captureM5PreparationRequest(badId, 7, M5PcmStream, 1));
+    badId = kSnapshotIdentity;
+    badId.endSample = badId.startSample;
+    EXPECT_FALSE(engine->captureM5PreparationRequest(badId, 7, M5PcmStream, 1));
+    badId.endSample = std::numeric_limits<std::int64_t>::max();
+    EXPECT_FALSE(engine->captureM5PreparationRequest(badId, 7, M5PcmStream, 1));
+    auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    ASSERT_TRUE(work);
+    std::array<float, 2> block{};
+    ASSERT_TRUE(work->vocalPcm->read(10, block));
+    EXPECT_EQ(block, (std::array{0.25F, -0.5F}));
+}
+
+TEST_F(AudioEngineRecording, M5PreparationRejectsMixedSnapshotAndPublishesValidRequest) {
+    using namespace dsp::m5;
+    const auto pcm = daw::AudioEngine::decodeClip(makeClip(48000));
+    ASSERT_TRUE(pcm);
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, pcm, 10, 0, 4));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, pcm, 10, 0, 4));
+    const auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    ASSERT_TRUE(work);
+    const auto another = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    ASSERT_TRUE(another);
+    auto wrongProject = *work;
+    ++wrongProject.identity.project;
+    auto wrongSettings = *work;
+    ++wrongSettings.identity.settingsRevision;
+    auto wrongGeneration = *work;
+    ++wrongGeneration.requestGeneration;
+    auto mixedSources = *work;
+    mixedSources.vocalPcm = another->vocalPcm;
+    auto noVocal = *work;
+    noVocal.vocalPcm.reset();
+    auto noBass = *work;
+    noBass.sourcePcm.reset();
+    const M5RenderPreparation preparation({.cacheRoot = directory.path() / "cache"});
+    const auto reject = [](const auto &renderer, const auto &request) {
+        int completions = 0;
+        renderer.prepare(request, std::atomic_bool{false}, [&](M5StreamCompletion result) {
+            ++completions;
+            EXPECT_EQ(result.status, M5CompletionStatus::Failed);
+            EXPECT_FALSE(result.resource);
+        });
+        EXPECT_EQ(completions, 1);
+    };
+    for (const auto &invalid :
+         {wrongProject, wrongSettings, wrongGeneration, mixedSources, noVocal, noBass}) {
+        reject(preparation, invalid);
+    }
+    reject(M5RenderPreparation({.cacheRoot = directory.path() / "cache", .residentGeneration = 8}),
+           *work);
+    EXPECT_FALSE(std::filesystem::exists(directory.path() / "cache"));
+
+    M5RenderBundle bundle(kSnapshotIdentity, M5PcmStream, 10, 14);
+    preparation.prepare(*work, std::atomic_bool{false}, [&](M5StreamCompletion result) {
+        ASSERT_EQ(result.status, M5CompletionStatus::Ready);
+        EXPECT_TRUE(bundle.accept(std::move(result)));
+    });
+    EXPECT_EQ(bundle.readiness(), M5RenderBundle::Readiness::Ready);
+    EXPECT_NE(bundle.pcmResource(), nullptr);
 }
 
 TEST_F(AudioEngineRecording, PreparedImportPublishesWithoutReopeningTheWav) {

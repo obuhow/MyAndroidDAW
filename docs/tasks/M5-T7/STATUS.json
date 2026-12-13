@@ -126,7 +126,7 @@
     "Historical CTest 634/635/642/649 identities: UNVERIFIED without the original artifacts. Recovered local baseline 642 to VF1 649 is +7/-0 by name.",
     "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log."
   ],
-  "next_action": "T7.3b.1 authorized: integrate the accepted M5 preparation lifecycle into AudioEngine on top of d573091, following docs/tasks/M5-T7/PROMPT-T7.3B-R1.md. T7.3b.2/T7.3b.3/T7.3c and any merge remain unauthorized.",
+  "next_action": "Review T7.3b.1-B immutable PCM capture on top of fc38032e. Coordinator generation handoff, worker lifecycle, stopped-boundary activation, and M4 parity against the independent baseline remain separate checkpoints.",
   "t7_3b_r1_base_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
   "t7_3b_r1_status": "READY_FOR_IMPLEMENTATION",
   "t7_3b_r1_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md",

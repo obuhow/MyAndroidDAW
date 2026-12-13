@@ -10,10 +10,12 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "dsp/ChannelEq.h"
@@ -31,6 +33,7 @@
 #include "dsp/StereoReverb.h"
 #include "dsp/StyleSnapshot.h"
 #include "dsp/TempoGrid.h"
+#include "dsp/m5/M5RenderWorker.h"
 
 namespace daw {
 
@@ -219,6 +222,13 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     struct ClipPayload;
     static constexpr std::size_t kMaxClipsPerTrack = 16;
     static std::shared_ptr<const ClipPayload> decodeClip(const std::string &wavPath);
+    // Non-RT. The caller supplies the current project revisions and preparation generation.
+    // Capture supports one contributing Vocal track; its slot must be explicitly selected.
+    [[nodiscard]] std::optional<dsp::m5::M5RenderWorkRequest>
+    captureM5PreparationRequest(const dsp::m5::M5RenderIdentity &identity, std::uint64_t generation,
+                                std::uint32_t requiredStreams,
+                                std::optional<std::size_t> vocalTrack,
+                                dsp::m5::M5RenderBudget budget = {});
     bool addPreparedClip(std::int32_t trackIndex, std::int64_t clipId,
                          std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,
                          std::int64_t trimStartFrames, std::int64_t lengthFrames);
@@ -252,10 +262,16 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // callback only reads the samples. A payload is freed after the slot stopped
     // publishing it and no callback reads it any more.
     struct ClipPayload {
-        std::vector<float> samples;
-        std::uint32_t sampleRate = 0;
-        std::uint16_t channels = 0;
-        std::size_t totalFrames = 0;
+        // Takes exclusive ownership of the decoded storage before publication.
+        ClipPayload(std::vector<float> &&pcm, std::uint32_t rate, std::uint16_t channelCount,
+                    std::size_t frames)
+            : samples(std::move(pcm)), sampleRate(rate), channels(channelCount),
+              totalFrames(frames) {}
+
+        const std::vector<float> samples;
+        const std::uint32_t sampleRate;
+        const std::uint16_t channels;
+        const std::size_t totalFrames;
 
         [[nodiscard]] std::size_t byteSize() const noexcept {
             return samples.size() * sizeof(float);
@@ -278,7 +294,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::shared_ptr<const ClipPayload> owner;
         // Id of the clip in the project model; the control thread only.
         std::int64_t clipId = 0;
+        // Producer-side geometry; independent of the callback's publication slots.
+        ClipDescriptor controlDescriptor;
         dsp::LatestPublication<ClipDescriptor> descriptor;
+
+        void publish(ClipDescriptor value) noexcept {
+            controlDescriptor = value;
+            descriptor.writable() = value;
+            descriptor.publish();
+        }
     };
 
     using TrackClipSlots = std::array<TrackClipSlot, kMaxClipsPerTrack>;

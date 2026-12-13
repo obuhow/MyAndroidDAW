@@ -42,29 +42,10 @@ std::uint64_t poolBytes(std::size_t slots, std::uint32_t pageFrames,
     return slots * (pageFrames * frameBytes + sizeof(M5PagePool::Slot) + sizeof(void *));
 }
 
-Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
-                 Layout &layout) noexcept {
+bool describeStreams(const M5RenderWorkRequest &work, Layout &layout) noexcept {
     const auto &id = work.identity;
     const auto streams = work.requiredStreams;
-    if (!id.valid() || work.requestGeneration == 0 || id.startSample != work.startSample ||
-        id.endSample != work.endSample || id.sampleRate != work.sampleRate ||
-        id.endSample <= id.startSample || id.endSample > KeysTailControl::kMaxProjectSample ||
-        work.sampleRate != M5RenderPreparation::kSampleRate || !work.sourcePcm || streams == 0 ||
-        (streams & ~kAllStreams) != 0 || config.cacheRoot.empty() || config.pcmPageFrames == 0 ||
-        config.pcmPageFrames > M5RenderPreparation::kMaxPcmPageFrames ||
-        config.timelinePageFrames == 0 ||
-        config.timelinePageFrames > M5TimelineStore::kPageFrames || config.partition == 0 ||
-        config.partition > M5RenderSession::kMaxPartition || config.prefetchWindowFrames == 0)
-        return Status::Failed;
-
     const auto frames = static_cast<std::uint64_t>(id.endSample - id.startSample);
-    const auto hasStereoRange = [&id](const auto &pcm) {
-        return pcm->covers(id.startSample, id.endSample, id.sampleRate);
-    };
-    if (!hasStereoRange(work.sourcePcm) || (work.vocalPcm && !hasStereoRange(work.vocalPcm)) ||
-        (work.keysPcm && !hasStereoRange(work.keysPcm)))
-        return Status::Failed;
-
     const bool pcm = (streams & M5PcmStream) != 0;
     const bool wet = (streams & M5KeysWetStream) != 0;
     const bool modulation =
@@ -73,7 +54,7 @@ Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRe
     if ((modulation && (id.modulation == 0 || frames < kModulationWindow)) ||
         (harmonic && (id.harmonic == 0 || frames <= kHarmonicWindow)) ||
         (wet && id.settingsRevision == 0))
-        return Status::Failed;
+        return false;
     layout = {pcm,
               modulation,
               harmonic,
@@ -81,28 +62,60 @@ Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRe
               frames,
               modulation ? 1 + (frames - kModulationWindow) / kHop : 0,
               harmonic ? 1 + (frames - kHarmonicWindow - 1) / kHop : 0};
+    return true;
+}
+
+bool validateRequest(const M5RenderWorkRequest &work, std::uint64_t residentGeneration,
+                     Layout &layout) noexcept {
+    const auto &id = work.identity;
+    const auto streams = work.requiredStreams;
+    if (!id.valid() || work.requestGeneration == 0 || id.startSample != work.startSample ||
+        id.endSample != work.endSample || id.sampleRate != work.sampleRate ||
+        id.endSample <= id.startSample || id.endSample > KeysTailControl::kMaxProjectSample ||
+        work.sampleRate != M5RenderPreparation::kSampleRate || !work.sourcePcm || streams == 0 ||
+        (streams & ~kAllStreams) != 0)
+        return false;
+
+    const auto validSource = [&](const auto &pcm) {
+        return !pcm || (pcm->covers(id.startSample, id.endSample, id.sampleRate) &&
+                        pcm->matchesRequest(work, residentGeneration));
+    };
+    return describeStreams(work, layout) && validSource(work.sourcePcm) &&
+           validSource(work.vocalPcm) && validSource(work.keysPcm);
+}
+
+Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
+                 Layout &layout) noexcept {
+    if (config.cacheRoot.empty() || config.pcmPageFrames == 0 ||
+        config.pcmPageFrames > M5RenderPreparation::kMaxPcmPageFrames ||
+        config.timelinePageFrames == 0 ||
+        config.timelinePageFrames > M5TimelineStore::kPageFrames || config.partition == 0 ||
+        config.partition > M5RenderSession::kMaxPartition || config.prefetchWindowFrames == 0 ||
+        !validateRequest(work, config.residentGeneration, layout))
+        return Status::Failed;
 
     // Memory is bounded by the fixed renderer workspaces and page capacities.
     // Only the serialized store payloads grow with the covered range.
     const auto pcmPoolBytes =
         poolBytes(M5RenderPreparation::kPcmSlots, config.pcmPageFrames, kStereoBytes);
-    if (pcm)
+    if (layout.pcm)
         layout.pcmBytes = pcmPoolBytes;
-    if (wet)
+    if (layout.wet)
         layout.wetBytes = pcmPoolBytes;
-    if ((streams & M5ModulationStream) != 0)
+    if ((work.requiredStreams & M5ModulationStream) != 0)
         layout.modulationBytes = poolBytes(M5RenderPreparation::kTimelineSlots,
                                            config.timelinePageFrames, sizeof(ModulationFrame));
-    if ((streams & M5HarmonicStream) != 0)
+    if ((work.requiredStreams & M5HarmonicStream) != 0)
         layout.harmonicBytes = poolBytes(M5RenderPreparation::kTimelineSlots,
                                          config.timelinePageFrames, sizeof(HarmonicContextFrame));
-    const auto sourceBytes = frames * kStereoBytes;
+    const auto sourceBytes = layout.frames * kStereoBytes;
     const auto residentPcm = layout.pcmBytes + layout.wetBytes;
     const auto residentTimeline = layout.modulationBytes + layout.harmonicBytes;
     // Include a conservative header allowance for each backing store.
-    const auto disk = (pcm + wet) * (sourceBytes + 192) +
-                      (modulation ? layout.modulationFrames * sizeof(ModulationFrame) + 64 : 0) +
-                      (harmonic ? layout.harmonicFrames * sizeof(HarmonicContextFrame) + 64 : 0);
+    const auto disk =
+        (layout.pcm + layout.wet) * (sourceBytes + 192) +
+        (layout.modulation ? layout.modulationFrames * sizeof(ModulationFrame) + 64 : 0) +
+        (layout.harmonic ? layout.harmonicFrames * sizeof(HarmonicContextFrame) + 64 : 0);
     const auto &limit = config.budget;
     const auto &reserved = work.budget;
     if (kFixedWorkspace >
@@ -463,6 +476,12 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
 }
 
 } // namespace
+
+bool M5RenderPreparation::validPcmRequest(const M5RenderWorkRequest &work,
+                                          std::uint64_t residentGeneration) noexcept {
+    Layout layout{};
+    return validateRequest(work, residentGeneration, layout);
+}
 
 void M5RenderPreparation::prepare(const M5RenderWorkRequest &work, const std::atomic_bool &cancel,
                                   M5RenderWorker::CompletionSink sink) const noexcept {

@@ -19,6 +19,7 @@
 #include <android/log.h>
 
 #include "dsp/WavFile.h"
+#include "dsp/m5/M5RenderPreparation.h"
 
 namespace daw {
 #ifdef AUDIO_ENGINE_HOST_TEST
@@ -700,8 +701,7 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
     for (auto &slot : slots) {
         if (slot.owner) {
             // Stop the audio thread from picking the payload up before it is retired.
-            slot.descriptor.writable() = {};
-            slot.descriptor.publish();
+            slot.publish({});
             retiredPayloads_.push_back(std::move(slot.owner));
         }
         slot.clipId = 0;
@@ -732,9 +732,7 @@ void AudioEngine::publishClipSlotLocked(TrackClipSlot &slot,
     }
 
     slot.owner = std::move(payload);
-    slot.descriptor.writable() = {slot.owner.get(), std::max<std::int64_t>(0, startFrame), trim,
-                                  length};
-    slot.descriptor.publish();
+    slot.publish({slot.owner.get(), std::max<std::int64_t>(0, startFrame), trim, length});
 }
 
 std::shared_ptr<const AudioEngine::ClipPayload>
@@ -774,18 +772,208 @@ AudioEngine::decodeClip(const std::string &wavPath) {
 
     const std::size_t channels = reader.channels();
     const std::size_t totalFrames = reader.totalFrames();
-    auto payload = std::make_shared<ClipPayload>();
-    payload->sampleRate = reader.sampleRate();
-    payload->channels = static_cast<std::uint16_t>(channels);
-    payload->totalFrames = totalFrames;
-    payload->samples.resize(totalFrames * channels);
-    const std::size_t framesRead = reader.readFrames(payload->samples.data(), totalFrames);
-    reader.close();
+    const auto rate = reader.sampleRate();
+    std::vector<float> samples(totalFrames * channels);
+    const std::size_t framesRead = reader.readFrames(samples.data(), totalFrames);
     if (framesRead != totalFrames) {
         return {};
     }
 
-    return payload;
+    return std::make_shared<const ClipPayload>(std::move(samples), rate,
+                                               static_cast<std::uint16_t>(channels), totalFrames);
+}
+
+namespace {
+enum class PreparationRole : std::size_t { Bass, Vocal, Keys };
+
+struct PreparationClip {
+    std::shared_ptr<const AudioEngine::ClipPayload> pcm;
+    std::int64_t start;
+    std::int64_t trim;
+    std::int64_t end;
+    float leftGain;
+    float rightGain;
+};
+
+struct PreparationSnapshot {
+    dsp::m5::M5RenderIdentity identity;
+    std::uint64_t generation;
+    std::uint32_t streams;
+    std::array<std::vector<PreparationClip>, 3> clips{};
+
+    const auto &clipsFor(PreparationRole role) const noexcept {
+        return clips[static_cast<std::size_t>(role)];
+    }
+};
+
+class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
+  public:
+    PreparationPcm(std::shared_ptr<const PreparationSnapshot> snapshot, PreparationRole role)
+        : snapshot_(std::move(snapshot)), role_(role) {}
+
+    bool covers(std::int64_t start, std::int64_t end, std::int32_t rate) const noexcept override {
+        const auto &id = snapshot_->identity;
+        return rate == id.sampleRate && start >= id.startSample && end >= start &&
+               end <= id.endSample;
+    }
+
+    bool read(std::int64_t start, std::span<float> out) const override {
+        const auto frames = out.size() / 2;
+        const auto rate = snapshot_->identity.sampleRate;
+        if (out.size() % 2 != 0 || frames > dsp::m5::M5RenderSession::kMaxPartition ||
+            !covers(start, start, rate) ||
+            !covers(start, start + static_cast<std::int64_t>(frames), rate))
+            return false;
+
+        const auto end = start + static_cast<std::int64_t>(frames);
+        std::ranges::fill(out, 0.0F);
+        for (const auto &clip : snapshot_->clipsFor(role_)) {
+            const auto first = std::max(start, clip.start);
+            const auto last = std::min(end, clip.end);
+            for (auto sample = first; sample < last; ++sample) {
+                const auto src = static_cast<std::size_t>(clip.trim + (sample - clip.start)) *
+                                 clip.pcm->channels;
+                const auto dst = static_cast<std::size_t>(sample - start) * 2;
+                out[dst] += clip.pcm->samples[src] * clip.leftGain;
+                out[dst + 1] += clip.pcm->samples[src + (clip.pcm->channels - 1)] * clip.rightGain;
+            }
+        }
+        return true;
+    }
+
+    bool matchesRequest(const dsp::m5::M5RenderWorkRequest &work,
+                        std::uint64_t residentGeneration) const noexcept override {
+        if (work.identity != snapshot_->identity ||
+            work.requestGeneration != snapshot_->generation ||
+            work.requiredStreams != snapshot_->streams ||
+            (residentGeneration != 0 && residentGeneration != snapshot_->generation))
+            return false;
+        const auto matches = [&](const auto &pcm, PreparationRole role) {
+            const auto *source = dynamic_cast<const PreparationPcm *>(pcm.get());
+            return source && source->snapshot_ == snapshot_ && source->role_ == role;
+        };
+        return matches(work.sourcePcm, PreparationRole::Bass) &&
+               matches(work.vocalPcm, PreparationRole::Vocal) &&
+               (snapshot_->clipsFor(PreparationRole::Keys).empty()
+                    ? !work.keysPcm
+                    : matches(work.keysPcm, PreparationRole::Keys));
+    }
+
+  private:
+    std::shared_ptr<const PreparationSnapshot> snapshot_;
+    PreparationRole role_;
+};
+} // namespace
+
+std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationRequest(
+    const dsp::m5::M5RenderIdentity &id, std::uint64_t generation, std::uint32_t requiredStreams,
+    std::optional<std::size_t> vocalTrack, dsp::m5::M5RenderBudget budget) {
+    using namespace dsp::m5;
+    if (!id.valid() || id.sampleRate != M5RenderPreparation::kSampleRate ||
+        id.startSample >= id.endSample || id.endSample > KeysTailControl::kMaxProjectSample ||
+        id.settingsRevision == 0 || id.leadVocal == 0 || id.algorithm == 0 || id.cacheFormat == 0 ||
+        generation == 0 || !vocalTrack || *vocalTrack >= dsp::kMaxTracks)
+        return std::nullopt;
+
+    PreparationSnapshot snapshot{id, generation, requiredStreams};
+    // Count each backing allocation once, including split clips and buffers shared by roles.
+    std::vector<const ClipPayload *> pinned;
+    auto remainingBytes = std::min(budget.residentPcm, M5RenderBudget::kResidentPcm);
+    try {
+        {
+            const std::lock_guard lock(controlMutex_);
+            const bool anySolo = std::ranges::any_of(
+                trackSolo_, [](const auto &solo) { return solo.load(std::memory_order_relaxed); });
+            for (std::size_t track = 0; track < trackClips_.size(); ++track) {
+                const auto role =
+                    static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
+                const dsp::TrackMixParams mix{
+                    .gain = trackGain_[track].load(std::memory_order_relaxed),
+                    .pan = trackPan_[track].load(std::memory_order_relaxed),
+                    .muted = trackMuted_[track].load(std::memory_order_relaxed),
+                    .solo = trackSolo_[track].load(std::memory_order_relaxed)};
+                const bool audible = trackIsAudible(mix, anySolo) && mix.gain > 0.0F;
+                PreparationRole output;
+                switch (role) {
+                case dsp::TrackRole::Vocal:
+                    if (track != *vocalTrack && !audible)
+                        continue;
+                    output = PreparationRole::Vocal;
+                    break;
+                case dsp::TrackRole::Bass:
+                    output = PreparationRole::Bass;
+                    break;
+                case dsp::TrackRole::Keys:
+                    output = PreparationRole::Keys;
+                    break;
+                default:
+                    continue;
+                }
+                auto [left, right] =
+                    role == dsp::TrackRole::Vocal ? std::pair{1.0F, 1.0F} : panGains(mix.pan);
+                auto gain = audible ? mix.gain : 0.0F;
+                if (role == dsp::TrackRole::Keys) {
+                    const auto send = trackReverbSend_[track].load(std::memory_order_relaxed);
+                    gain *= std::isfinite(send) ? std::clamp(send, 0.0F, 1.0F) : 0.0F;
+                }
+                for (const auto &slot : trackClips_[track]) {
+                    if (!slot.owner)
+                        continue;
+                    const auto &[pcm, start, trim, length] = slot.controlDescriptor;
+                    if (length == 0 || start >= id.endSample)
+                        continue;
+                    if (start < 0 || length < 0 ||
+                        length > std::numeric_limits<std::int64_t>::max() - start)
+                        return std::nullopt;
+                    const auto end = start + length;
+                    if (end <= id.startSample)
+                        continue;
+                    if (role == dsp::TrackRole::Vocal && track != *vocalTrack)
+                        return std::nullopt; // Lead and audible Vocal aggregate must coincide.
+                    if (pcm != slot.owner.get() ||
+                        !std::cmp_equal(pcm->sampleRate, id.sampleRate) ||
+                        (pcm->channels != 1 && pcm->channels != 2) ||
+                        pcm->samples.size() % pcm->channels != 0 ||
+                        pcm->samples.size() / pcm->channels != pcm->totalFrames || trim < 0 ||
+                        std::cmp_greater(trim, pcm->totalFrames) ||
+                        std::cmp_greater(length, pcm->totalFrames - static_cast<std::size_t>(trim)))
+                        return std::nullopt;
+                    if (std::ranges::find(pinned, pcm) == pinned.end()) {
+                        if (pcm->byteSize() > remainingBytes)
+                            return std::nullopt;
+                        pinned.push_back(pcm);
+                        remainingBytes -= pcm->byteSize();
+                    }
+                    snapshot.clips[static_cast<std::size_t>(output)].push_back(
+                        {slot.owner, start, trim, end, gain * left, gain * right});
+                }
+            }
+        }
+
+        const bool hasKeys = !snapshot.clipsFor(PreparationRole::Keys).empty();
+        if (snapshot.clipsFor(PreparationRole::Bass).empty() ||
+            snapshot.clipsFor(PreparationRole::Vocal).empty() ||
+            (!hasKeys && (requiredStreams & M5KeysWetStream) != 0))
+            return std::nullopt;
+        const auto pcm = std::make_shared<const PreparationSnapshot>(std::move(snapshot));
+        M5RenderWorkRequest work{
+            .identity = id,
+            .requestGeneration = generation,
+            .requiredStreams = requiredStreams,
+            .startSample = id.startSample,
+            .endSample = id.endSample,
+            .sampleRate = id.sampleRate,
+            .sourcePcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Bass),
+            .budget = budget,
+            .vocalPcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Vocal)};
+        if (hasKeys)
+            work.keysPcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Keys);
+        if (M5RenderPreparation::validPcmRequest(work))
+            return work;
+    } catch (const std::bad_alloc &) {
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 void AudioEngine::reapRetiredPayloadsLocked() noexcept {
@@ -907,9 +1095,7 @@ bool AudioEngine::updateTrackClip(std::int32_t trackIndex, std::int64_t clipId,
 
     // Live Move / Trim: the geometry is atomic, so the audio thread picks the new
     // position up without restarting the transport.
-    slot->descriptor.writable() = {slot->owner.get(), std::max<std::int64_t>(0, startFrame), trim,
-                                   length};
-    slot->descriptor.publish();
+    slot->publish({slot->owner.get(), std::max<std::int64_t>(0, startFrame), trim, length});
     return true;
 }
 
@@ -921,8 +1107,7 @@ bool AudioEngine::removeTrackClip(std::int32_t trackIndex, std::int64_t clipId) 
     }
     // Allocate before unpublishing so a failed retirement leaves the slot intact.
     retiredPayloads_.reserve(retiredPayloads_.size() + 1);
-    slot->descriptor.writable() = {};
-    slot->descriptor.publish();
+    slot->publish({});
     retiredPayloads_.push_back(std::move(slot->owner));
     slot->clipId = 0;
     reapRetiredPayloadsLocked();
@@ -937,6 +1122,7 @@ void AudioEngine::setTrackMixParams(std::int32_t trackIndex, float gain, float p
     const auto index = static_cast<std::size_t>(trackIndex);
     const float safeGain = (std::isfinite(gain) && gain >= 0.0F) ? gain : 0.0F;
     const float safePan = std::isfinite(pan) ? std::clamp(pan, -1.0F, 1.0F) : 0.0F;
+    const std::lock_guard lock(controlMutex_);
     trackGain_[index].store(safeGain, std::memory_order_relaxed);
     trackPan_[index].store(safePan, std::memory_order_relaxed);
     trackMuted_[index].store(muted, std::memory_order_relaxed);
@@ -978,6 +1164,7 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
         return;
     }
+    const std::lock_guard lock(controlMutex_);
     trackReverbSend_[static_cast<std::size_t>(trackIndex)].store(send, std::memory_order_relaxed);
 }
 
@@ -995,6 +1182,7 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
         return;
     }
+    const std::lock_guard lock(controlMutex_);
     trackRole_[static_cast<std::size_t>(trackIndex)].store(static_cast<std::uint8_t>(role),
                                                            std::memory_order_relaxed);
 }

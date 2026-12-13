@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -222,13 +223,28 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     struct ClipPayload;
     static constexpr std::size_t kMaxClipsPerTrack = 16;
     static std::shared_ptr<const ClipPayload> decodeClip(const std::string &wavPath);
-    // Non-RT. The caller supplies the current project revisions and preparation generation.
+    struct M5ProjectContext {
+        std::string projectId;
+        std::uint64_t projectKey = 0;
+        std::uint64_t sessionGeneration = 0;
+        std::uint64_t sourceRevision = 1;
+        std::uint64_t settingsRevision = 1;
+        std::uint64_t engineEpoch = 0;
+    };
+    // Non-RT; Studio brackets multi-command updates before touching native resources.
+    void beginM5ResourceUpdate();
+    void finishM5ResourceUpdate(bool coherent, bool replacedProject);
+    bool publishM5ProjectContext(std::string projectId, std::uint64_t sessionGeneration);
+    void closeM5ProjectContext();
+    [[nodiscard]] std::optional<M5ProjectContext> m5ProjectContext() const;
+
+    // Non-RT. Session generation and worker request generation have distinct owners.
     // Capture supports one contributing Vocal track; its slot must be explicitly selected.
-    [[nodiscard]] std::optional<dsp::m5::M5RenderWorkRequest>
-    captureM5PreparationRequest(const dsp::m5::M5RenderIdentity &identity, std::uint64_t generation,
-                                std::uint32_t requiredStreams,
-                                std::optional<std::size_t> vocalTrack,
-                                dsp::m5::M5RenderBudget budget = {});
+    [[nodiscard]] std::optional<dsp::m5::M5RenderWorkRequest> captureM5PreparationRequest(
+        const dsp::m5::M5RenderIdentity &identity, std::string_view projectId,
+        std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,
+        std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
+        dsp::m5::M5RenderBudget budget = {});
     bool addPreparedClip(std::int32_t trackIndex, std::int64_t clipId,
                          std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,
                          std::int64_t trimStartFrames, std::int64_t lengthFrames);
@@ -400,6 +416,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                   "Realtime recording failure state must be lock-free");
 
     mutable std::mutex controlMutex_;
+    [[nodiscard]] bool hasM5ProjectContextLocked() const noexcept;
+    const std::uint64_t m5EngineEpoch_;
+    M5ProjectContext m5ProjectContext_;
+    std::size_t m5ResourceUpdates_ = 0;
+    bool m5ResourcesCoherent_ = true;
+    bool m5ProjectClosed_ = false;
+    // Retired slot mix values remain available to M4; M5 must ignore their solo flags.
+    std::array<bool, dsp::kMaxTracks> m5RetiredTracks_{};
     std::shared_ptr<oboe::AudioStream> inputStream_;
     std::shared_ptr<oboe::AudioStream> outputStream_;
     std::thread workerThread_;

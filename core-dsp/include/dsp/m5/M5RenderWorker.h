@@ -53,6 +53,8 @@ struct M5RenderWorkRequest {
     // Optional aligned stereo roles. Bass supplies omitted Keys, never Vocal.
     std::shared_ptr<const M5PreparationPcmSource> vocalPcm{};
     std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
+    // Runtime provenance for AudioEngine captures; not part of the cache identity.
+    std::uint64_t engineEpoch = 0;
 };
 
 class M5RenderWorker {

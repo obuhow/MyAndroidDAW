@@ -305,8 +305,45 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCr
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeDestroy(JNIEnv *, jobject, jlong handle) try {
+    if (const auto engine = fromHandle(handle))
+        engine->closeM5ProjectContext();
     engineRegistry().erase(static_cast<std::uint64_t>(handle));
 } catch (...) {
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeBeginM5ResourceUpdate(JNIEnv *, jobject,
+                                                                 jlong handle) try {
+    if (const auto engine = fromHandle(handle)) {
+        engine->beginM5ResourceUpdate();
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
+} catch (...) {
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeFinishM5ResourceUpdate(
+    JNIEnv *, jobject, jlong handle, jboolean coherent, jboolean replacedProject) try {
+    if (const auto engine = fromHandle(handle))
+        engine->finishM5ResourceUpdate(coherent == JNI_TRUE, replacedProject == JNI_TRUE);
+} catch (...) {
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativePublishM5ProjectContext(JNIEnv *env, jobject,
+                                                                   jlong handle, jstring projectId,
+                                                                   jlong sessionGeneration) try {
+    if (sessionGeneration <= 0 || projectId == nullptr || env->GetStringLength(projectId) > 128)
+        return JNI_FALSE;
+    if (const auto engine = fromHandle(handle))
+        return engine->publishM5ProjectContext(copyString(env, projectId),
+                                               static_cast<std::uint64_t>(sessionGeneration))
+                   ? JNI_TRUE
+                   : JNI_FALSE;
+    return JNI_FALSE;
+} catch (...) {
+    return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartRecording(

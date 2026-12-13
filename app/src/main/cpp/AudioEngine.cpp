@@ -12,6 +12,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <limits>
+#include <stdexcept>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -31,6 +32,17 @@ void (*beforeOutputTelemetry)() = nullptr;
 namespace {
 constexpr std::size_t kWorkerChunkFrames = 4096;
 constexpr auto kWorkerSleep = std::chrono::milliseconds(2);
+
+std::uint64_t allocateM5EngineEpoch() {
+    static std::atomic<std::uint64_t> lastIssued{0};
+    auto previous = lastIssued.load(std::memory_order_relaxed);
+    for (;;) {
+        if (previous == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("AudioEngine epochs exhausted");
+        if (lastIssued.compare_exchange_weak(previous, previous + 1, std::memory_order_relaxed))
+            return previous + 1;
+    }
+}
 
 std::uint16_t channelsFor(dsp::InputSource source) noexcept {
     return source == dsp::InputSource::StereoIn12 ? 2 : 1;
@@ -167,7 +179,7 @@ bool trackIsAudible(const dsp::TrackMixParams &params, bool anySolo) noexcept {
 }
 } // namespace
 
-AudioEngine::AudioEngine() {
+AudioEngine::AudioEngine() : m5EngineEpoch_(allocateM5EngineEpoch()) {
     for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
         trackGain_[track].store(1.0F, std::memory_order_relaxed);
         trackPan_[track].store(0.0F, std::memory_order_relaxed);
@@ -698,6 +710,8 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
     const auto occupied = std::count_if(slots.begin(), slots.end(),
                                         [](const auto &slot) { return slot.owner != nullptr; });
     retiredPayloads_.reserve(retiredPayloads_.size() + static_cast<std::size_t>(occupied));
+    if (occupied != 0)
+        ++m5ProjectContext_.sourceRevision;
     for (auto &slot : slots) {
         if (slot.owner) {
             // Stop the audio thread from picking the payload up before it is retired.
@@ -733,6 +747,7 @@ void AudioEngine::publishClipSlotLocked(TrackClipSlot &slot,
 
     slot.owner = std::move(payload);
     slot.publish({slot.owner.get(), std::max<std::int64_t>(0, startFrame), trim, length});
+    ++m5ProjectContext_.sourceRevision;
 }
 
 std::shared_ptr<const AudioEngine::ClipPayload>
@@ -800,6 +815,7 @@ struct PreparationClip {
 struct PreparationSnapshot {
     dsp::m5::M5RenderIdentity identity;
     std::uint64_t generation;
+    std::uint64_t engineEpoch;
     std::uint32_t streams;
     std::array<std::vector<PreparationClip>, 3> clips{};
 
@@ -847,6 +863,7 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
                         std::uint64_t residentGeneration) const noexcept override {
         if (work.identity != snapshot_->identity ||
             work.requestGeneration != snapshot_->generation ||
+            work.engineEpoch != snapshot_->engineEpoch ||
             work.requiredStreams != snapshot_->streams ||
             (residentGeneration != 0 && residentGeneration != snapshot_->generation))
             return false;
@@ -867,9 +884,64 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
 };
 } // namespace
 
+void AudioEngine::beginM5ResourceUpdate() {
+    const std::lock_guard lock(controlMutex_);
+    ++m5ResourceUpdates_;
+}
+
+void AudioEngine::finishM5ResourceUpdate(bool coherent, bool replacedProject) {
+    const std::lock_guard lock(controlMutex_);
+    if (m5ResourceUpdates_ == 0)
+        return;
+    m5ResourcesCoherent_ = coherent && (m5ResourcesCoherent_ || replacedProject);
+    --m5ResourceUpdates_;
+}
+
+bool AudioEngine::publishM5ProjectContext(std::string projectId, std::uint64_t sessionGeneration) {
+    if (projectId.empty() || projectId.size() > 512)
+        return false;
+    // M5RenderIdentity has a numeric project field. Keep the exact coordinator ID
+    // alongside its stable key; session generation also has to match for capture.
+    std::uint64_t key = 14695981039346656037ULL;
+    for (const auto byte : projectId) {
+        key ^= static_cast<unsigned char>(byte);
+        key *= 1099511628211ULL;
+    }
+    const std::lock_guard lock(controlMutex_);
+    if (key == 0 || m5ProjectClosed_ || m5ResourceUpdates_ == 0 ||
+        sessionGeneration <= m5ProjectContext_.sessionGeneration)
+        return false;
+    m5ProjectContext_ = {std::move(projectId),
+                         key,
+                         sessionGeneration,
+                         m5ProjectContext_.sourceRevision + 1,
+                         m5ProjectContext_.settingsRevision + 1,
+                         m5EngineEpoch_};
+    return true;
+}
+
+void AudioEngine::closeM5ProjectContext() {
+    const std::lock_guard lock(controlMutex_);
+    m5ProjectClosed_ = true;
+}
+
+bool AudioEngine::hasM5ProjectContextLocked() const noexcept {
+    return !m5ProjectClosed_ && m5ResourceUpdates_ == 0 && m5ResourcesCoherent_ &&
+           m5ProjectContext_.sessionGeneration != 0;
+}
+
+std::optional<AudioEngine::M5ProjectContext> AudioEngine::m5ProjectContext() const {
+    const std::lock_guard lock(controlMutex_);
+    if (!hasM5ProjectContextLocked())
+        return std::nullopt;
+    return m5ProjectContext_;
+}
+
 std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationRequest(
-    const dsp::m5::M5RenderIdentity &id, std::uint64_t generation, std::uint32_t requiredStreams,
-    std::optional<std::size_t> vocalTrack, dsp::m5::M5RenderBudget budget) {
+    const dsp::m5::M5RenderIdentity &id, std::string_view projectId,
+    std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,
+    std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
+    dsp::m5::M5RenderBudget budget) {
     using namespace dsp::m5;
     if (!id.valid() || id.sampleRate != M5RenderPreparation::kSampleRate ||
         id.startSample >= id.endSample || id.endSample > KeysTailControl::kMaxProjectSample ||
@@ -877,15 +949,24 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
         generation == 0 || !vocalTrack || *vocalTrack >= dsp::kMaxTracks)
         return std::nullopt;
 
-    PreparationSnapshot snapshot{id, generation, requiredStreams};
+    PreparationSnapshot snapshot{id, generation, engineEpoch, requiredStreams};
     // Count each backing allocation once, including split clips and buffers shared by roles.
     std::vector<const ClipPayload *> pinned;
     auto remainingBytes = std::min(budget.residentPcm, M5RenderBudget::kResidentPcm);
     try {
         {
             const std::lock_guard lock(controlMutex_);
-            const bool anySolo = std::ranges::any_of(
-                trackSolo_, [](const auto &solo) { return solo.load(std::memory_order_relaxed); });
+            if (!hasM5ProjectContextLocked() || engineEpoch != m5EngineEpoch_ ||
+                projectId != m5ProjectContext_.projectId ||
+                id.project != m5ProjectContext_.projectKey ||
+                sessionGeneration != m5ProjectContext_.sessionGeneration ||
+                id.sourceRevision != m5ProjectContext_.sourceRevision ||
+                id.settingsRevision != m5ProjectContext_.settingsRevision)
+                return std::nullopt;
+            bool anySolo = false;
+            for (std::size_t track = 0; track < trackSolo_.size(); ++track)
+                anySolo |=
+                    !m5RetiredTracks_[track] && trackSolo_[track].load(std::memory_order_relaxed);
             for (std::size_t track = 0; track < trackClips_.size(); ++track) {
                 const auto role =
                     static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
@@ -967,7 +1048,8 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
             .sampleRate = id.sampleRate,
             .sourcePcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Bass),
             .budget = budget,
-            .vocalPcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Vocal)};
+            .vocalPcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Vocal),
+            .engineEpoch = engineEpoch};
         if (hasKeys)
             work.keysPcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Keys);
         if (M5RenderPreparation::validPcmRequest(work))
@@ -1055,8 +1137,13 @@ void AudioEngine::retireTrack(std::int32_t trackIndex) {
     }
     std::lock_guard<std::mutex> lock(controlMutex_);
     clearTrackClipsLocked(trackIndex);
+    const auto index = static_cast<std::size_t>(trackIndex);
+    if (!m5RetiredTracks_[index]) {
+        m5RetiredTracks_[index] = true;
+        ++m5ProjectContext_.sourceRevision;
+    }
     // Publish retirement after unpublishing old clips and before publishing new clips.
-    trackGeneration_[static_cast<std::size_t>(trackIndex)].fetch_add(1);
+    trackGeneration_[index].fetch_add(1);
 }
 
 bool AudioEngine::addTrackClip(std::int32_t trackIndex, std::int64_t clipId,
@@ -1097,7 +1184,11 @@ bool AudioEngine::updateTrackClip(std::int32_t trackIndex, std::int64_t clipId,
 
     // Live Move / Trim: the geometry is atomic, so the audio thread picks the new
     // position up without restarting the transport.
-    slot->publish({slot->owner.get(), std::max<std::int64_t>(0, startFrame), trim, length});
+    const auto start = std::max<std::int64_t>(0, startFrame);
+    const auto &old = slot->controlDescriptor;
+    if (start != old.start || trim != old.trim || length != old.length)
+        ++m5ProjectContext_.sourceRevision;
+    slot->publish({slot->owner.get(), start, trim, length});
     return true;
 }
 
@@ -1112,6 +1203,7 @@ bool AudioEngine::removeTrackClip(std::int32_t trackIndex, std::int64_t clipId) 
     slot->publish({});
     retiredPayloads_.push_back(std::move(slot->owner));
     slot->clipId = 0;
+    ++m5ProjectContext_.sourceRevision;
     reapRetiredPayloadsLocked();
     return true;
 }
@@ -1125,10 +1217,15 @@ void AudioEngine::setTrackMixParams(std::int32_t trackIndex, float gain, float p
     const float safeGain = (std::isfinite(gain) && gain >= 0.0F) ? gain : 0.0F;
     const float safePan = std::isfinite(pan) ? std::clamp(pan, -1.0F, 1.0F) : 0.0F;
     const std::lock_guard lock(controlMutex_);
-    trackGain_[index].store(safeGain, std::memory_order_relaxed);
-    trackPan_[index].store(safePan, std::memory_order_relaxed);
-    trackMuted_[index].store(muted, std::memory_order_relaxed);
-    trackSolo_[index].store(solo, std::memory_order_relaxed);
+    const auto oldGain = trackGain_[index].exchange(safeGain, std::memory_order_relaxed);
+    const auto oldPan = trackPan_[index].exchange(safePan, std::memory_order_relaxed);
+    const auto oldMuted = trackMuted_[index].exchange(muted, std::memory_order_relaxed);
+    const auto oldSolo = trackSolo_[index].exchange(solo, std::memory_order_relaxed);
+    if (oldMuted != muted || oldSolo != solo || m5RetiredTracks_[index])
+        ++m5ProjectContext_.sourceRevision;
+    m5RetiredTracks_[index] = false;
+    if (oldGain != safeGain || oldPan != safePan)
+        ++m5ProjectContext_.settingsRevision;
 }
 
 void AudioEngine::setMasterGain(float gain) noexcept {
@@ -1144,6 +1241,13 @@ void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
         return;
     }
     const auto index = static_cast<std::size_t>(trackIndex);
+    const std::lock_guard lock(controlMutex_);
+    const dsp::ChannelEqParams old{eqEnabled_[index].load(),   eqHpfEnabled_[index].load(),
+                                   eqHpfFreqHz_[index].load(), eqLowGainDb_[index].load(),
+                                   eqMidGainDb_[index].load(), eqMidFreqHz_[index].load(),
+                                   eqHighGainDb_[index].load()};
+    if (old != params)
+        ++m5ProjectContext_.settingsRevision;
     // The DSP-side setters clamp every field; the atomics only carry the raw values.
     eqEnabled_[index].store(params.enabled, std::memory_order_relaxed);
     eqHpfEnabled_[index].store(params.hpfEnabled, std::memory_order_relaxed);
@@ -1167,10 +1271,19 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
         return;
     }
     const std::lock_guard lock(controlMutex_);
-    trackReverbSend_[static_cast<std::size_t>(trackIndex)].store(send, std::memory_order_relaxed);
+    const auto old = trackReverbSend_[static_cast<std::size_t>(trackIndex)].exchange(
+        send, std::memory_order_relaxed);
+    if (old != send)
+        ++m5ProjectContext_.settingsRevision;
 }
 
 void AudioEngine::setMasterReverbParams(const dsp::ReverbParams &params) noexcept {
+    const std::lock_guard lock(controlMutex_);
+    const auto &old = currentStyleSnapshot_.masterReverb;
+    if (old.enabled != params.enabled || old.roomSize != params.roomSize ||
+        old.damping != params.damping || old.width != params.width ||
+        old.returnGain != params.returnGain)
+        ++m5ProjectContext_.settingsRevision;
     currentStyleSnapshot_.masterReverb = params;
     styleSnapshot_.publish(currentStyleSnapshot_);
 }
@@ -1185,22 +1298,31 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
         return;
     }
     const std::lock_guard lock(controlMutex_);
-    trackRole_[static_cast<std::size_t>(trackIndex)].store(static_cast<std::uint8_t>(role),
-                                                           std::memory_order_relaxed);
+    const auto value = static_cast<std::uint8_t>(role);
+    const auto old =
+        trackRole_[static_cast<std::size_t>(trackIndex)].exchange(value, std::memory_order_relaxed);
+    if (old != value)
+        ++m5ProjectContext_.sourceRevision;
 }
 
 bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<const float> unmask,
                                    std::span<const float> reverb, bool dynamicEnabled,
                                    bool unmaskEnabled, std::int32_t mode,
                                    bool reverbEnabled) noexcept {
-    return dsp::applyStylePresetTransaction(currentStyleSnapshot_, styleSnapshot_, dynamic, unmask,
-                                            reverb, dynamicEnabled, unmaskEnabled, mode,
-                                            reverbEnabled);
+    const std::lock_guard lock(controlMutex_);
+    if (!dsp::applyStylePresetTransaction(currentStyleSnapshot_, styleSnapshot_, dynamic, unmask,
+                                          reverb, dynamicEnabled, unmaskEnabled, mode,
+                                          reverbEnabled))
+        return false;
+    ++m5ProjectContext_.settingsRevision;
+    return true;
 }
 
 void AudioEngine::setStyleIntensity(float intensity) noexcept {
     const float clamped = std::isfinite(intensity) ? std::clamp(intensity, 0.0F, 2.0F) : 1.0F;
-    styleIntensity_.store(clamped, std::memory_order_relaxed);
+    const std::lock_guard lock(controlMutex_);
+    if (styleIntensity_.exchange(clamped, std::memory_order_relaxed) != clamped)
+        ++m5ProjectContext_.settingsRevision;
 }
 
 float AudioEngine::styleIntensity() const noexcept {
@@ -1208,7 +1330,9 @@ float AudioEngine::styleIntensity() const noexcept {
 }
 
 void AudioEngine::setStyleBypass(bool bypass) noexcept {
-    styleBypass_.store(bypass, std::memory_order_relaxed);
+    const std::lock_guard lock(controlMutex_);
+    if (styleBypass_.exchange(bypass, std::memory_order_relaxed) != bypass)
+        ++m5ProjectContext_.settingsRevision;
 }
 
 bool AudioEngine::styleBypass() const noexcept {
@@ -1221,7 +1345,7 @@ void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
 }
 
 AudioEngine::ExportStyle AudioEngine::exportStyle() const noexcept {
-    // Called on the serialized control path; only the callback consumes the SPSC publisher.
+    const std::lock_guard lock(controlMutex_);
     return {currentStyleSnapshot_, styleIntensity(), styleBypass()};
 }
 
@@ -2373,8 +2497,10 @@ bool AudioEngine::isMetronomeEnabled() const noexcept { return metronome_.isEnab
 void AudioEngine::setBpm(double bpm) {
     const double safeBpm =
         std::isfinite(bpm) ? std::clamp(bpm, dsp::kMinBpm, dsp::kMaxBpm) : dsp::kDefaultBpm;
-    metronome_.setBpm(safeBpm);
     std::lock_guard<std::mutex> lock(controlMutex_);
+    if (metronome_.bpm() != safeBpm)
+        ++m5ProjectContext_.settingsRevision;
+    metronome_.setBpm(safeBpm);
     tempoGrid_.setBpm(safeBpm);
 }
 
@@ -2384,8 +2510,11 @@ void AudioEngine::setTimeSignature(int numerator, int denominator) {
     dsp::TimeSignature signature{};
     signature.numerator = static_cast<std::uint32_t>(std::clamp(numerator, 1, 16));
     signature.denominator = static_cast<std::uint32_t>(std::clamp(denominator, 1, 16));
-    metronome_.setTimeSignature(signature);
     std::lock_guard<std::mutex> lock(controlMutex_);
+    const auto old = tempoGrid_.timeSignature();
+    if (old.numerator != signature.numerator || old.denominator != signature.denominator)
+        ++m5ProjectContext_.settingsRevision;
+    metronome_.setTimeSignature(signature);
     tempoGrid_.setTimeSignature(signature);
 }
 

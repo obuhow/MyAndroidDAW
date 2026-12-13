@@ -116,6 +116,39 @@ private val STYLE_PRESET_FILES = listOf(
     "vintage_warmth",
 )
 
+internal suspend fun restoreHistory(
+    undo: Boolean,
+    history: UndoRedoManager<ProjectSnapshot>,
+    snapshot: () -> ProjectSnapshot,
+    applySnapshot: (ProjectSnapshot) -> Boolean,
+    withResourceUpdate: suspend (suspend () -> Boolean) -> Unit,
+    syncTracks: suspend (List<TrackUi>, List<ClipUi>) -> Boolean,
+    updateTrackMix: (TrackUi) -> Unit,
+    onRestored: () -> Unit,
+) {
+    // Only audio geometry and source paths require reloading the lanes.
+    fun audioClips(items: List<ClipUi>) = items.map {
+        it.copy(name = "", waveformPeaks = emptyList(), totalFrames = 0)
+    }
+
+    withResourceUpdate {
+        val before = snapshot()
+        val restored = if (undo) history.undo(before, applySnapshot)
+            else history.redo(before, applySnapshot)
+        if (restored == null) return@withResourceUpdate true
+        val coherent = if (audioClips(before.clips) != audioClips(restored.clips) ||
+            before.tracks.map { it.id } != restored.tracks.map { it.id }
+        ) {
+            syncTracks(restored.tracks, restored.clips)
+        } else {
+            restored.tracks.forEach(updateTrackMix)
+            true
+        }
+        onRestored()
+        coherent
+    }
+}
+
 /**
  * Studio shell of the app: the Top Transport Bar, the Timeline / Mixer screens and the
  * Audio & USB Diagnostics sheet (docs/UI_DESIGN.md).
@@ -319,11 +352,15 @@ fun StudioApp() {
 
     /** Restores a saved style preset (Spec 014), or clears style-only DSP state. */
     fun restoreStylePreset(name: String?, intensity: Float = session.styleIntensity): Boolean {
-        val restored = restoreProjectStyle(
-            name, intensity, ::loadStylePreset, session::applyStylePreset, session::updateStyleIntensity,
-        ) {
-            appliedStylePresetName = it?.presetName
-            appliedStylePreset = it
+        var restored = false
+        session.withM5ResourceUpdate {
+            restored = restoreProjectStyle(
+                name, intensity, ::loadStylePreset, session::applyStylePreset, session::updateStyleIntensity,
+            ) {
+                appliedStylePresetName = it?.presetName
+                appliedStylePreset = it
+            }
+            true // A rejected preset leaves the previous settings in place.
         }
         if (!restored) session.updateStatus("The project style could not be restored")
         return restored
@@ -363,22 +400,28 @@ fun StudioApp() {
                 clipOperations.canCommit(identity, clip.trackId, clips)
 
             if (!canCommit()) return@withLock false
-            val loaded = session.appendClip(clip, preparedToken) {
-                isCurrent() && clipOperations.isCurrent(identity)
+            var accepted = false
+            session.withM5ResourceUpdate {
+                val loaded = session.appendClip(clip, preparedToken) {
+                    isCurrent() && clipOperations.isCurrent(identity)
+                }
+                if (!loaded) return@withM5ResourceUpdate true
+                val updated = if (canCommit()) {
+                    clipOperations.commit(identity, clip, clips, ::pushUndoStep)
+                } else null
+                if (updated == null) {
+                    return@withM5ResourceUpdate session.removeUncommittedClip(clip) {
+                        clipOperations.isCurrent(identity)
+                    }
+                }
+                clips = updated
+                onAccepted()
+                selectedClipId = clip.id
+                persistProject()
+                accepted = true
+                true
             }
-            if (!loaded) return@withLock false
-            val updated = if (canCommit()) {
-                clipOperations.commit(identity, clip, clips, ::pushUndoStep)
-            } else null
-            if (updated == null) {
-                session.removeUncommittedClip(clip) { clipOperations.isCurrent(identity) }
-                return@withLock false
-            }
-            clips = updated
-            onAccepted()
-            selectedClipId = clip.id
-            persistProject()
-            true
+            accepted
         }
 
     suspend fun discardUncommittedWav(
@@ -467,7 +510,11 @@ fun StudioApp() {
 
     /** Applies a snapshot from the undo history to the UI and to the engine. */
     fun applySnapshot(state: ProjectSnapshot): Boolean {
-        if (!restoreStylePreset(state.stylePresetName, state.styleIntensity)) return false
+        if (state.stylePresetName != appliedStylePresetName) {
+            if (!restoreStylePreset(state.stylePresetName, state.styleIntensity)) return false
+        } else {
+            session.updateStyleIntensity(state.styleIntensity)
+        }
         voiceAnalysisOperation.invalidate()
         pitchLoader.cancel()
         tracks = state.tracks
@@ -487,30 +534,39 @@ fun StudioApp() {
         // ... and the measured vocal analysis.
         voiceAnalysis = state.voiceAnalysis
         voiceAnalysisError = null
-        val restoredTracks = tracks
-        val restoredClips = clips
-        val generation = projectOperations.generation
-        scope.launch {
-            clipCommitMutex.withLock {
-                if (generation == projectOperations.generation) session.syncTracks(restoredTracks, restoredClips)
-            }
-        }
         return true
     }
 
-    fun undo() {
-        undoRedo.undo(currentSnapshot(), ::applySnapshot) ?: return
-        historyState += 1
-        persistProject()
-        session.updateStatus("Undo")
+    // Resolve the edit against the same project under the same lock used by Open/Save As.
+    fun editTimeline(edit: suspend () -> Unit) {
+        val generation = projectOperations.generation
+        scope.launch {
+            clipCommitMutex.withLock {
+                if (generation == projectOperations.generation) edit()
+            }
+        }
     }
 
-    fun redo() {
-        undoRedo.redo(currentSnapshot(), ::applySnapshot) ?: return
-        historyState += 1
-        persistProject()
-        session.updateStatus("Redo")
+    fun restoreHistory(undo: Boolean) = editTimeline {
+        restoreHistory(
+            undo = undo,
+            history = undoRedo,
+            snapshot = ::currentSnapshot,
+            applySnapshot = ::applySnapshot,
+            withResourceUpdate = { update -> session.withM5ResourceUpdate { update() } },
+            syncTracks = { tracks, clips -> session.syncTracks(tracks, clips, rejectUnreadableAudio = true) },
+            updateTrackMix = session::updateTrackMix,
+            onRestored = {
+                historyState += 1
+                persistProject()
+                session.updateStatus(if (undo) "Undo" else "Redo")
+            },
+        )
     }
+
+    fun undo() = restoreHistory(undo = true)
+
+    fun redo() = restoreHistory(undo = false)
 
     /** Refreshes the list of the saved projects. */
     fun refreshProjectList() {
@@ -520,6 +576,14 @@ fun StudioApp() {
     }
 
     val projectEditor = object : ProjectOperationCoordinator.Editor {
+        override fun beginResourceUpdate() = session.beginM5ResourceUpdate()
+
+        override fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean) =
+            session.finishM5ResourceUpdate(coherent, replacedProject)
+
+        override fun publishProjectContext(projectId: String, generation: Long) =
+            session.publishM5ProjectContext(projectId, generation)
+
         override fun snapshot() = currentSnapshot()
 
         override suspend fun prepare(file: ProjectFile): ProjectFile? {
@@ -590,8 +654,13 @@ fun StudioApp() {
     // Cold start: the last active project is restored automatically.
     LaunchedEffect(Unit) {
         val lastId = projectStore.lastProjectId()
-        if (lastId.isNullOrBlank()) return@LaunchedEffect
-        openProject(lastId)
+        if (!lastId.isNullOrBlank()) {
+            val request = projectOperations.begin()
+            projectOperations.open(
+                request, lastId, { withContext(Dispatchers.IO) { projectStore.load(it) } }, projectEditor,
+            )
+        }
+        projectOperations.publishInitialProject(projectEditor)
     }
 
     // The current project is saved when the app goes to the background.
@@ -630,16 +699,36 @@ fun StudioApp() {
     }
 
     fun updateTrack(trackId: Int, transform: (TrackUi) -> TrackUi) {
-        tracks = tracks.map { track -> if (track.id == trackId) transform(track) else track }
-        tracks.firstOrNull { it.id == trackId }?.let { session.updateTrackMix(it) }
+        fun apply() {
+            tracks = tracks.map { track -> if (track.id == trackId) transform(track) else track }
+            tracks.firstOrNull { it.id == trackId }?.let { session.updateTrackMix(it) }
+        }
+        if (projectOperations.replacingResources) {
+            editTimeline {
+                apply()
+                persistProject()
+            }
+        } else {
+            apply()
+        }
     }
 
     // --- Spec 008: channel EQ / master limiter edits ---------------------------------
 
     /** Live EQ change of one track (drag): pushes to the engine instantly, no undo step. */
     fun updateTrackEq(trackId: Int, eq: ChannelEqUi) {
-        tracks = tracks.map { track -> if (track.id == trackId) track.copy(eq = eq) else track }
-        session.updateTrackEq(trackId, eq)
+        fun apply() {
+            tracks = tracks.map { track -> if (track.id == trackId) track.copy(eq = eq) else track }
+            session.updateTrackEq(trackId, eq)
+        }
+        if (projectOperations.replacingResources) {
+            editTimeline {
+                apply()
+                persistProject()
+            }
+        } else {
+            apply()
+        }
     }
 
     /** Committed EQ change (toggle / reset / double tap reset): one undo step at once. */
@@ -706,13 +795,13 @@ fun StudioApp() {
         startFrame: Long,
         trimStartFrames: Long,
         lengthFrames: Long,
-    ) {
-        val current = clips.firstOrNull { it.id == clipId } ?: return
+    ) = editTimeline {
+        val current = clips.firstOrNull { it.id == clipId } ?: return@editTimeline
         if (current.startFrame == startFrame &&
             current.trimStartFrames == trimStartFrames &&
             current.lengthFrames == lengthFrames
         ) {
-            return
+            return@editTimeline
         }
         pushUndoStep()
         val updated = current.copy(
@@ -721,13 +810,8 @@ fun StudioApp() {
             lengthFrames = lengthFrames,
         )
         clips = clips.map { if (it.id == clipId) updated else it }
-        val generation = projectOperations.generation
-        scope.launch {
-            clipCommitMutex.withLock {
-                if (generation == projectOperations.generation) {
-                    session.updateTrackClipGeometry(updated.trackId, updated)
-                }
-            }
+        session.withM5ResourceUpdate {
+            session.updateTrackClipGeometry(updated.trackId, updated)
         }
         persistProject()
     }
@@ -744,21 +828,21 @@ fun StudioApp() {
         startFrame: Long,
         trimStartFrames: Long,
         lengthFrames: Long,
-    ) {
-        val clip = clips.firstOrNull { it.id == clipId } ?: return
+    ) = editTimeline {
+        val clip = clips.firstOrNull { it.id == clipId } ?: return@editTimeline
         val recordingTrackId = if (snapshot.recordingActive) session.pendingTake?.trackId else null
         when (evaluateClipTrackMove(clips, clipId, targetTrackId, recordingTrackId)) {
             ClipTrackMoveStatus.OK -> Unit
-            ClipTrackMoveStatus.SAME_TRACK, ClipTrackMoveStatus.NOT_FOUND -> return
+            ClipTrackMoveStatus.SAME_TRACK, ClipTrackMoveStatus.NOT_FOUND -> return@editTimeline
             ClipTrackMoveStatus.TARGET_FULL -> {
                 session.updateStatus(
                     "Дорожка $targetTrackId заполнена: $MAX_CLIPS_PER_TRACK клипов",
                 )
-                return
+                return@editTimeline
             }
             ClipTrackMoveStatus.RECORDING_TARGET -> {
                 session.updateStatus("Дорожка $targetTrackId сейчас записывается")
-                return
+                return@editTimeline
             }
         }
         pushUndoStep()
@@ -771,32 +855,31 @@ fun StudioApp() {
         clips = clips.map { if (it.id == clipId) moved else it }
         selectedClipId = clipId
         // D7: both affected lanes resync with the engine outside the audio callback.
-        scope.launch {
-            clipCommitMutex.withLock {
-                session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
-                session.syncTrackClips(targetTrackId, clips.filter { it.trackId == targetTrackId })
-            }
+        session.withM5ResourceUpdate {
+            val source = session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+            val target = session.syncTrackClips(targetTrackId, clips.filter { it.trackId == targetTrackId })
+            source && target
         }
         persistProject()
         session.updateStatus("Клип перенесён на дорожку $targetTrackId")
     }
 
     /** Splits the selected clip at the playhead. */
-    fun splitSelectedClip() {
+    fun splitSelectedClip() = editTimeline {
         val clip = clips.firstOrNull { it.id == selectedClipId }
         val playhead = snapshot.playheadFrames
         if (clip == null) {
             session.updateStatus("Select a clip before splitting")
-            return
+            return@editTimeline
         }
         if (playhead <= clip.startFrame || playhead >= clip.startFrame + clip.lengthFrames) {
             session.updateStatus("Split needs the playhead inside the selected clip")
-            return
+            return@editTimeline
         }
-        val identity = clipOperations.reserve() ?: return
+        val identity = clipOperations.reserve() ?: return@editTimeline
         if (!clipOperations.canCommit(identity, clip.trackId, clips)) {
             session.updateStatus("Track ${clip.trackId} is full")
-            return
+            return@editTimeline
         }
         val leftFrames = playhead - clip.startFrame
         val rightFrames = clip.lengthFrames - leftFrames
@@ -808,37 +891,29 @@ fun StudioApp() {
             trimStartFrames = clip.trimStartFrames + leftFrames,
         )
         val index = clips.indexOfFirst { it.id == clip.id }
-        val updated = clipOperations.commit(identity, right, clips, ::pushUndoStep) ?: return
+        val updated = clipOperations.commit(identity, right, clips, ::pushUndoStep) ?: return@editTimeline
         clips = updated.toMutableList().apply {
             removeAt(lastIndex)
             set(index, left)
             add(index + 1, right)
         }
         selectedClipId = right.id
-        scope.launch {
-            clipCommitMutex.withLock {
-                session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
-            }
-        }
+        session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
         persistProject()
         session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
     }
 
     /** Deletes the selected clip. */
-    fun deleteSelectedClip() {
+    fun deleteSelectedClip() = editTimeline {
         val clip = clips.firstOrNull { it.id == selectedClipId }
         if (clip == null) {
             session.updateStatus("Select a clip before deleting")
-            return
+            return@editTimeline
         }
         pushUndoStep()
         clips = clips.filterNot { it.id == clip.id }
         selectedClipId = null
-        scope.launch {
-            clipCommitMutex.withLock {
-                session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
-            }
-        }
+        session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
         persistProject()
         session.updateStatus("Clip deleted")
     }

@@ -68,6 +68,32 @@ class ProjectStoreRevisionTest {
         var afterTracks: suspend (String) -> Unit = {}
         val commands = mutableListOf<String>()
         val messages = mutableListOf<String>()
+        private var updatingResources = false
+        private var projectContext: Triple<String, Long, ProjectSnapshot>? = null
+        private var coherent = true
+        var rejectHandoff = false
+        fun captureContext() = projectContext.takeIf { !updatingResources && coherent }
+
+        override fun beginResourceUpdate(): Boolean {
+            check(!updatingResources)
+            updatingResources = true
+            return true
+        }
+
+        override fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean) {
+            check(updatingResources)
+            this.coherent = coherent && (replacedProject || this.coherent)
+            updatingResources = false
+        }
+
+        override fun publishProjectContext(projectId: String, generation: Long): Boolean {
+            check(updatingResources)
+            assertEquals(current.projectId, projectId)
+            assertEquals(current.snapshot, native)
+            if (rejectHandoff) return false
+            projectContext = Triple(projectId, generation, native)
+            return true
+        }
 
         override fun snapshot() = current.snapshot
         override suspend fun prepare(file: ProjectFile) = file.takeUnless { failPreparation }
@@ -122,6 +148,7 @@ class ProjectStoreRevisionTest {
         assertEquals(b, editor.current.snapshot)
         assertEquals(b, editor.native)
         assertEquals(listOf("tracks:B", "parameters:140.0"), editor.commands)
+        assertEquals(Triple("B", 1L, b), editor.captureContext())
         assertEquals(1L, operations.generation)
         assertFalse(history.canUndo)
         assertFalse(history.canRedo)
@@ -138,22 +165,26 @@ class ProjectStoreRevisionTest {
         val history = UndoRedoManager<ProjectSnapshot>()
         history.push(x.snapshot)
         val operations = ProjectOperationCoordinator(store, Mutex(), history, "X")
+        operations.publishInitialProject(editor)
         editor.failPreparation = true
         assertFalse(operations.open(operations.begin(), "A", store::load, editor))
+        assertEquals(Triple("X", 1L, x.snapshot), editor.captureContext())
         assertTrue(editor.commands.isEmpty())
         editor.failPreparation = false
         editor.failTrackName = "A"
         assertFalse(operations.open(operations.begin(), "A", store::load, editor))
         assertEquals(listOf("tracks:A", "tracks:X"), editor.commands)
         assertEquals(x.snapshot, editor.native)
+        assertEquals(Triple("X", 1L, x.snapshot), editor.captureContext())
         editor.commands.clear()
         editor.failTrackName = null
         editor.failParameters = true
         assertFalse(operations.open(operations.begin(), "A", store::load, editor))
         assertEquals(listOf("tracks:A", "parameters:120.0", "tracks:X"), editor.commands)
         assertEquals(x.snapshot, editor.native)
+        assertEquals(Triple("X", 1L, x.snapshot), editor.captureContext())
         assertEquals(x, editor.current)
-        assertEquals(0L, operations.generation)
+        assertEquals(1L, operations.generation)
         assertTrue(history.canUndo)
         assertEquals("X", store.lastProjectId())
     }
@@ -178,6 +209,7 @@ class ProjectStoreRevisionTest {
         partial.await()
         assertEquals("X", editor.current.projectId)
         assertEquals("A", editor.native.tracks.single().name)
+        assertNull(editor.captureContext())
         val requestB = operations.begin()
         val loadedB = CompletableDeferred<Unit>()
         val b = async {
@@ -191,6 +223,7 @@ class ProjectStoreRevisionTest {
         assertEquals(listOf("tracks:A", "tracks:X", "tracks:B", "parameters:120.0"), editor.commands)
         assertEquals("B", editor.current.projectId)
         assertEquals(editor.current.snapshot, editor.native)
+        assertEquals(Triple("B", 1L, editor.current.snapshot), editor.captureContext())
         assertEquals(1L, operations.generation)
         assertEquals("B", store.lastProjectId())
     }
@@ -460,18 +493,65 @@ class ProjectStoreRevisionTest {
         val pendingA = flow.activeSave()
         flow.history.push(flow.styled)
         assertTrue(flow.operations.saveAs(flow.operations.begin(), "Copy", flow.editor, flow.enqueue))
-        val copy = flow.pending.single()
+        val copy = flow.editor.current
+        val context = Triple(copy.projectId, 1L, flow.styled)
+        assertEquals(context, flow.editor.captureContext())
+        assertTrue(flow.pending.isEmpty())
         assertEquals("A", pendingA.projectId)
         assertTrue(copy.projectId != "A")
         assertTrue(flow.history.canUndo)
         assertTrue(flow.editor.commands.isEmpty())
-        assertTrue(flow.save(copy))
+        assertTrue(flow.save(flow.activeSave()))
         assertTrue(flow.save(pendingA))
+        assertEquals(context, flow.editor.captureContext())
         assertEquals("A", flow.store.load("A")!!.name)
         assertEquals("Copy", flow.store.load(copy.projectId)!!.name)
         assertEquals(flow.store.load("A")!!.snapshot, flow.store.load(copy.projectId)!!.snapshot)
         assertEquals(copy.projectId, flow.store.lastProjectId())
         assertTrue(flow.wav.isFile)
+    }
+
+    @Test
+    fun failedSaveAsKeepsCommittedIdentityAndContext() = runBlocking {
+        val directory = folder.newFolder()
+        val flow = Lifecycle(directory)
+        flow.operations.publishInitialProject(flow.editor)
+        val before = flow.editor.captureContext()
+        assertNotNull(before)
+        assertTrue(directory.delete())
+        assertTrue(directory.createNewFile()) // Cannot create the copy's project directory.
+        assertFalse(flow.operations.saveAs(flow.operations.begin(), "Copy", flow.editor, flow.enqueue))
+        assertEquals("A", flow.operations.activeProjectId)
+        assertEquals(1L, flow.operations.generation)
+        assertEquals(before, flow.editor.captureContext())
+        assertEquals(listOf("Project could not be saved as a copy"), flow.editor.messages)
+    }
+
+    @Test
+    fun newAndReopenPublishDistinctCommittedContexts() = runBlocking {
+        val flow = Lifecycle()
+        assertTrue(flow.operations.newProject(flow.operations.begin(), flow.editor, flow.enqueue))
+        val created = flow.editor.current
+        assertEquals(Triple(created.projectId, 1L, created.snapshot), flow.editor.captureContext())
+        assertTrue(flow.save(flow.pending.single()))
+        assertTrue(flow.open(created.projectId))
+        assertEquals(Triple(created.projectId, 2L, created.snapshot), flow.editor.captureContext())
+    }
+
+    @Test
+    fun rejectedNativeHandoffKeepsSavedCopyAndDisablesCapture() = runBlocking {
+        val flow = Lifecycle()
+        flow.operations.publishInitialProject(flow.editor)
+        flow.editor.rejectHandoff = true
+        assertTrue(flow.operations.saveAs(flow.operations.begin(), "Copy", flow.editor, flow.enqueue))
+        val copy = flow.editor.current
+        assertEquals(copy.projectId, flow.operations.activeProjectId)
+        assertEquals(copy.snapshot, flow.store.load(copy.projectId)?.snapshot)
+        assertNull(flow.editor.captureContext())
+        assertEquals(listOf("Audio preparation context could not be published"), flow.editor.messages)
+        flow.editor.rejectHandoff = false
+        assertTrue(flow.open(copy.projectId))
+        assertEquals(Triple(copy.projectId, 3L, copy.snapshot), flow.editor.captureContext())
     }
 
     @Test

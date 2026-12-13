@@ -139,6 +139,27 @@ class StudioSession(context: Context) {
         return synchronized(engineLock) { lifecycle.runReady(operation) }
     }
 
+    internal fun beginM5ResourceUpdate(): Boolean =
+        engineCommand(AudioEngineBridge::nativeBeginM5ResourceUpdate) == true
+
+    internal fun finishM5ResourceUpdate(coherent: Boolean, replacedProject: Boolean = false) {
+        engineCommand { AudioEngineBridge.nativeFinishM5ResourceUpdate(it, coherent, replacedProject) }
+    }
+
+    internal fun publishM5ProjectContext(projectId: String, generation: Long): Boolean =
+        engineCommand { AudioEngineBridge.nativePublishM5ProjectContext(it, projectId, generation) } == true
+
+    internal inline fun withM5ResourceUpdate(update: () -> Boolean): Boolean {
+        if (!beginM5ResourceUpdate()) return false
+        var coherent = false
+        try {
+            coherent = update()
+            return coherent
+        } finally {
+            finishM5ResourceUpdate(coherent)
+        }
+    }
+
     private suspend fun <T> readyOnIo(unavailable: T, operation: suspend () -> T): T {
         if (!isReady) return unavailable
         val result = withContext(Dispatchers.IO) {
@@ -356,43 +377,32 @@ class StudioSession(context: Context) {
             commandMutex.withLock {
                 if (!checkTimelineRates(clips)) return@withLock false
                 engineCommand { engineHandle ->
-                    val incomingIds = tracks.mapTo(mutableSetOf()) { it.id }
-                    for (id in 1..MAX_TRACKS) {
-                        if (replaceProject || (id in syncedTrackIds && id !in incomingIds)) {
-                            AudioEngineBridge.nativeRetireTrack(engineHandle, id - 1)
-                        } else if (id !in incomingIds) {
-                            AudioEngineBridge.nativeClearTrackClips(engineHandle, id - 1)
+                    val sync = {
+                        val incomingIds = tracks.mapTo(mutableSetOf()) { it.id }
+                        for (id in 1..MAX_TRACKS) {
+                            if (replaceProject || (id in syncedTrackIds && id !in incomingIds)) {
+                                AudioEngineBridge.nativeRetireTrack(engineHandle, id - 1)
+                            } else if (id !in incomingIds) {
+                                AudioEngineBridge.nativeClearTrackClips(engineHandle, id - 1)
+                            }
                         }
-                    }
-                    syncedTrackIds = incomingIds
-                    var accepted = true
-                    tracks.forEach { track ->
-                        val engineIndex = track.id - 1
-                        if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
-                            return@forEach
+                        syncedTrackIds = incomingIds
+                        var allClipsAccepted = true
+                        tracks.forEach { track ->
+                            val engineIndex = track.id - 1
+                            if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
+                                return@forEach
+                            }
+                            val clipsAccepted = syncTrackClipsLocked(
+                                engineHandle, engineIndex, clips.filter { it.trackId == track.id },
+                            )
+                            allClipsAccepted = allClipsAccepted && clipsAccepted
+                            applyTrackNativeStateLocked(engineHandle, track)
                         }
-                        val clipsAccepted = syncTrackClipsLocked(
-                            engineHandle, engineIndex, clips.filter { it.trackId == track.id },
-                        )
-                        accepted = accepted && clipsAccepted
-                        // Reusing a slot restores every setting owned by the new strip.
-                        applyTrackNativeState(
-                            track,
-                            engineIndex,
-                            setMix = { index, gain, pan, muted, solo ->
-                                AudioEngineBridge.nativeSetTrackMixParams(
-                                    engineHandle, index, gain, pan, muted, solo,
-                                )
-                            },
-                            setEq = { index, eq -> updateTrackEqLocked(engineHandle, index, eq) },
-                            setReverbSend = { index, send ->
-                                AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, index, send)
-                            },
-                            setRole = { index, role ->
-                                AudioEngineBridge.nativeSetTrackRole(engineHandle, index, role)
-                            },
-                        )
+                        allClipsAccepted
                     }
+                    // The coordinator already owns the gate and may restore the old project.
+                    val accepted = if (replaceProject) sync() else withM5ResourceUpdate(sync)
                     accepted || !rejectUnreadableAudio
                 } ?: false
             }
@@ -423,15 +433,12 @@ class StudioSession(context: Context) {
                 return@readyOnIo false
             }
             commandMutex.withLock {
-                if (!checkTimelineRates(clips)) return@withLock false
-                engineCommand { engineHandle ->
-                    syncTrackClipsLocked(
-                        engineHandle,
-                        engineIndex,
-                        clips.filter { it.trackId == trackId },
-                    )
-                    true
-                } ?: false
+                withM5ResourceUpdate {
+                    if (!checkTimelineRates(clips)) return@withM5ResourceUpdate false
+                    engineCommand { engineHandle ->
+                        syncTrackClipsLocked(engineHandle, engineIndex, clips.filter { it.trackId == trackId })
+                    } ?: false
+                }
             }
         }
 
@@ -457,16 +464,14 @@ class StudioSession(context: Context) {
             }
         }
 
-    internal suspend fun removeUncommittedClip(clip: ClipUi, isCurrent: () -> Boolean) =
-        readyOnIo(Unit) {
+    internal suspend fun removeUncommittedClip(clip: ClipUi, isCurrent: () -> Boolean): Boolean =
+        readyOnIo(false) {
             commandMutex.withLock {
                 engineCommand { handle ->
-                    if (isCurrent()) {
+                    isCurrent() &&
                         AudioEngineBridge.nativeRemoveTrackClip(handle, clip.trackId - 1, clip.id.toLong())
-                    }
-                }
+                } ?: false
             }
-            Unit
         }
 
     /**
@@ -777,21 +782,26 @@ class StudioSession(context: Context) {
     /** Pushes every fader / pan / mute / solo change to the realtime mixer immediately. */
     fun updateTrackMix(track: TrackUi) {
         engineCommand { engineHandle ->
-            applyTrackNativeState(
-                track,
-                track.id - 1,
-                setMix = { index, gain, pan, muted, solo ->
-                    AudioEngineBridge.nativeSetTrackMixParams(
-                        engineHandle, index, gain, pan, muted, solo,
-                    )
-                },
-                setEq = { index, eq -> updateTrackEqLocked(engineHandle, index, eq) },
-                setReverbSend = { index, send ->
-                    AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, index, send)
-                },
-                setRole = { index, role -> AudioEngineBridge.nativeSetTrackRole(engineHandle, index, role) },
-            )
+            withM5ResourceUpdate {
+                applyTrackNativeStateLocked(engineHandle, track)
+                true
+            }
         }
+    }
+
+    private fun applyTrackNativeStateLocked(engineHandle: Long, track: TrackUi) {
+        applyTrackNativeState(
+            track,
+            track.id - 1,
+            setMix = { index, gain, pan, muted, solo ->
+                AudioEngineBridge.nativeSetTrackMixParams(engineHandle, index, gain, pan, muted, solo)
+            },
+            setEq = { index, eq -> updateTrackEqLocked(engineHandle, index, eq) },
+            setReverbSend = { index, send ->
+                AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, index, send)
+            },
+            setRole = { index, role -> AudioEngineBridge.nativeSetTrackRole(engineHandle, index, role) },
+        )
     }
 
     /** Pushes the channel EQ of one track to the realtime engine (control thread only). */

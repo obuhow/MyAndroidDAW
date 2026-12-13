@@ -3,6 +3,7 @@ package com.daw.ui.studio
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -23,8 +24,13 @@ internal class ProjectOperationCoordinator(
     private val deletedProjects = mutableSetOf<String>()
     var generation by mutableLongStateOf(0L)
         private set
+    var replacingResources = false
+        private set
 
     interface Editor {
+        fun beginResourceUpdate(): Boolean
+        fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean)
+        fun publishProjectContext(projectId: String, generation: Long): Boolean
         fun snapshot(): ProjectSnapshot
         suspend fun prepare(file: ProjectFile): ProjectFile?
         suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean
@@ -44,6 +50,18 @@ internal class ProjectOperationCoordinator(
         generation++
         if (replacing) history.clear()
         editor.publish(candidate, replacing)
+    }
+
+    suspend fun publishInitialProject(editor: Editor) = commitMutex.withLock {
+        if (generation != 0L || !editor.beginResourceUpdate()) return@withLock
+        var handedOff = false
+        try {
+            generation++
+            handedOff = editor.publishProjectContext(activeProjectId, generation)
+        } finally {
+            editor.finishResourceUpdate(handedOff, replacedProject = false)
+        }
+        if (!handedOff) editor.status("Audio preparation context could not be published")
     }
 
     suspend fun open(
@@ -93,10 +111,32 @@ internal class ProjectOperationCoordinator(
         enqueue: (SaveRequest) -> Unit,
     ): Boolean = commitMutex.withLock {
         if (request != requestId) return@withLock false
-        val file = ProjectFile(store.newProjectId(), name, 0, editor.snapshot())
-        publish(file, editor, replacing = false)
-        enqueue(reserveSave(name, file.snapshot))
-        true
+        // Once admitted, finish the write and its identity commit in this transaction.
+        // An ordinary queued save stays bound to the project ID it was reserved for.
+        withContext(NonCancellable) {
+            val file = ProjectFile(store.newProjectId(), name, 0, editor.snapshot())
+            val save = SaveRequest(
+                file.projectId, name, file.snapshot, generation + 1, store.reserveSave(file.projectId),
+            )
+            if (!withContext(Dispatchers.IO) { writeSave(save) }) {
+                editor.status("Project could not be saved as a copy")
+                return@withContext false
+            }
+            val began = editor.beginResourceUpdate()
+            var handedOff = false
+            try {
+                // Live mixer edits can happen while the copy is on the IO dispatcher.
+                val current = editor.snapshot()
+                publish(file.copy(snapshot = current), editor, replacing = false)
+                handedOff = began && editor.publishProjectContext(activeProjectId, generation)
+                finishSave(save, true, editor::status)
+                if (current != file.snapshot) enqueue(reserveSave(name, current))
+            } finally {
+                if (began) editor.finishResourceUpdate(handedOff, replacedProject = false)
+            }
+            if (!handedOff) editor.status("Audio preparation context could not be published")
+            true
+        }
     }
 
     suspend fun delete(
@@ -148,8 +188,11 @@ internal class ProjectOperationCoordinator(
         // JNI may already have retired tracks when cancellation or a newer open arrives.
         // Keep the commit lock until the old timeline is restored in that case.
         return withContext(NonCancellable) {
+            if (!editor.beginResourceUpdate()) return@withContext false
+            replacingResources = true
             var committed = false
             var restored = false
+            var handedOff = false
             try {
                 if (editor.replaceTracks(candidate.snapshot) &&
                     caller.isActive && request == requestId &&
@@ -157,11 +200,18 @@ internal class ProjectOperationCoordinator(
                 ) {
                     publish(candidate, editor, replacing = true)
                     committed = true
+                    handedOff = editor.publishProjectContext(activeProjectId, generation)
                     accepted()
                 }
             } finally {
-                if (!committed) restored = editor.replaceTracks(editor.snapshot())
+                try {
+                    if (!committed) restored = editor.replaceTracks(editor.snapshot())
+                } finally {
+                    replacingResources = false
+                    editor.finishResourceUpdate(handedOff || restored, replacedProject = handedOff)
+                }
             }
+            if (committed && !handedOff) editor.status("Audio preparation context could not be published")
             if (!committed && caller.isActive && request == requestId) {
                 editor.status(
                     if (restored) "The project could not be applied"

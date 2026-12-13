@@ -269,6 +269,318 @@ const dsp::m5::M5RenderIdentity kSnapshotIdentity{.project = 1,
                                                   .startSample = 10,
                                                   .endSample = 14,
                                                   .leadVocal = 5};
+constexpr std::uint64_t kProjectGeneration = 1;
+
+bool commitM5Project(daw::AudioEngine &engine, const std::string &id = "A",
+                     std::uint64_t generation = kProjectGeneration) {
+    engine.beginM5ResourceUpdate();
+    const bool published = engine.publishM5ProjectContext(id, generation);
+    engine.finishM5ResourceUpdate(published, published);
+    return published;
+}
+
+dsp::m5::M5RenderIdentity snapshotIdentity(const daw::AudioEngine &engine) {
+    const auto context = engine.m5ProjectContext().value();
+    auto identity = kSnapshotIdentity;
+    identity.project = context.projectKey;
+    identity.sourceRevision = context.sourceRevision;
+    identity.settingsRevision = context.settingsRevision;
+    return identity;
+}
+
+TEST_F(AudioEngineRecording, M5CaptureRejectsMissingProjectContext) {
+    using namespace dsp::m5;
+    const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, 4));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 10, 0, 4));
+    EXPECT_FALSE(engine->m5ProjectContext());
+    EXPECT_FALSE(engine->captureM5PreparationRequest(kSnapshotIdentity, "A", kProjectGeneration, 0,
+                                                     7, M5PcmStream, 1));
+    engine->beginM5ResourceUpdate();
+    EXPECT_FALSE(engine->publishM5ProjectContext("", kProjectGeneration));
+    EXPECT_FALSE(engine->publishM5ProjectContext("A", 0));
+    engine->finishM5ResourceUpdate(false, false);
+    EXPECT_FALSE(engine->m5ProjectContext());
+}
+
+TEST_F(AudioEngineRecording, M5CaptureRejectsStaleSourceRevision) {
+    using namespace dsp::m5;
+    const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, 4));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 10, 0, 4));
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto oldIdentity = snapshotIdentity(*engine);
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
+    ASSERT_TRUE(engine->captureM5PreparationRequest(oldIdentity, "A", kProjectGeneration, epoch, 7,
+                                                    M5PcmStream, 1));
+    ASSERT_TRUE(engine->updateTrackClip(0, 1, 11, 0, 3));
+    EXPECT_FALSE(engine->captureM5PreparationRequest(oldIdentity, "A", kProjectGeneration, epoch, 7,
+                                                     M5PcmStream, 1));
+    const auto updated = snapshotIdentity(*engine);
+    EXPECT_GT(updated.sourceRevision, oldIdentity.sourceRevision);
+    EXPECT_EQ(updated.settingsRevision, oldIdentity.settingsRevision);
+    EXPECT_TRUE(engine->captureM5PreparationRequest(updated, "A", kProjectGeneration, epoch, 7,
+                                                    M5PcmStream, 1));
+}
+
+TEST_F(AudioEngineRecording, M5CaptureRejectsStaleIdentityGenerationAndSettings) {
+    using namespace dsp::m5;
+    const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, 4));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 10, 0, 4));
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto first = snapshotIdentity(*engine);
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
+    const auto capture = [&](const auto &identity, auto session, std::string_view project = "A") {
+        return engine->captureM5PreparationRequest(identity, project, session, epoch, 7,
+                                                   M5PcmStream, 1);
+    };
+    EXPECT_TRUE(capture(first, 1));
+    auto wrongProject = first;
+    ++wrongProject.project;
+    EXPECT_FALSE(capture(wrongProject, 1));
+    EXPECT_FALSE(capture(first, 1, "B"));
+    EXPECT_FALSE(capture(first, 1, ""));
+    EXPECT_FALSE(capture(first, 0));
+    EXPECT_FALSE(capture(first, 2));
+
+    engine->setMasterGain(0.5F);
+    engine->setMetronomeEnabled(true);
+    engine->setTrackMixParams(0, 1.0F, 0.0F, false, false);
+    EXPECT_TRUE(capture(first, 1));
+    engine->setTrackMixParams(0, 0.5F, -1.0F, false, false);
+    EXPECT_FALSE(capture(first, 1));
+    const auto settings = snapshotIdentity(*engine);
+    EXPECT_EQ(settings.sourceRevision, first.sourceRevision);
+    EXPECT_GT(settings.settingsRevision, first.settingsRevision);
+    EXPECT_TRUE(capture(settings, 1));
+    engine->setTrackReverbSend(0, 0.5F);
+    EXPECT_FALSE(capture(settings, 1));
+    const auto withSend = snapshotIdentity(*engine);
+    engine->setMasterReverbParams({.enabled = true});
+    EXPECT_FALSE(capture(withSend, 1));
+    const auto withReverb = snapshotIdentity(*engine);
+    engine->setTrackEqParams(0, {.enabled = true});
+    EXPECT_FALSE(capture(withReverb, 1));
+    const auto withEq = snapshotIdentity(*engine);
+    engine->setStyleBypass(true);
+    EXPECT_FALSE(capture(withEq, 1));
+    const auto withBypass = snapshotIdentity(*engine);
+    engine->setBpm(125);
+    EXPECT_FALSE(capture(withBypass, 1));
+
+    ASSERT_TRUE(commitM5Project(*engine, "A", 2));
+    const auto reopened = snapshotIdentity(*engine);
+    EXPECT_EQ(engine->m5ProjectContext()->projectId, "A");
+    EXPECT_EQ(engine->m5ProjectContext()->sessionGeneration, 2U);
+    EXPECT_EQ(reopened.project, first.project);
+    EXPECT_FALSE(capture(reopened, 1));
+    EXPECT_FALSE(capture(settings, 2));
+    engine->beginM5ResourceUpdate();
+    EXPECT_FALSE(engine->publishM5ProjectContext("B", 1));
+    EXPECT_FALSE(engine->publishM5ProjectContext("B", 2));
+    engine->finishM5ResourceUpdate(true, false);
+    EXPECT_TRUE(capture(reopened, 2));
+    engine->closeM5ProjectContext();
+    EXPECT_FALSE(engine->m5ProjectContext());
+    EXPECT_FALSE(capture(reopened, 2));
+    engine->beginM5ResourceUpdate();
+    EXPECT_FALSE(engine->publishM5ProjectContext("A", 3));
+    engine->finishM5ResourceUpdate(true, false);
+}
+
+TEST_F(AudioEngineRecording, M5CaptureRejectsStaleHistoryGeometryAndSettings) {
+    using namespace dsp::m5;
+    using Payload = daw::AudioEngine::ClipPayload;
+    const auto pcm = std::make_shared<const Payload>(std::vector<float>{0.5F, 0.75F}, 48000, 2, 1);
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    engine->setTrackMixParams(0, 1.0F, -1.0F, false, false);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, pcm, 10, 0, 1));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, pcm, 10, 0, 1));
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
+    const auto capture = [&](const auto &identity) {
+        return engine->captureM5PreparationRequest(identity, "A", kProjectGeneration, epoch, 7,
+                                                   M5PcmStream, 1);
+    };
+    const auto checkBass = [&](const M5RenderWorkRequest &work, float atTen, float atEleven) {
+        std::array<float, 4> frames{};
+        ASSERT_TRUE(work.sourcePcm->read(10, frames));
+        EXPECT_EQ(frames, (std::array{atTen, 0.0F, atEleven, 0.0F}));
+    };
+    const auto initial = snapshotIdentity(*engine);
+    const auto original = capture(initial);
+    ASSERT_TRUE(original);
+    checkBass(*original, 0.5F, 0.0F);
+
+    ASSERT_TRUE(engine->updateTrackClip(0, 1, 11, 0, 1));
+    auto previous = snapshotIdentity(*engine);
+    EXPECT_GT(previous.sourceRevision, initial.sourceRevision);
+    EXPECT_EQ(previous.settingsRevision, initial.settingsRevision);
+    EXPECT_FALSE(capture(initial));
+    const auto edited = capture(previous);
+    ASSERT_TRUE(edited);
+    checkBass(*edited, 0.0F, 0.5F);
+
+    // History restores clip lanes with clear/add, rather than the live geometry setter.
+    for (const auto start : {10, 11}) {
+        engine->beginM5ResourceUpdate();
+        engine->clearTrackClips(0);
+        EXPECT_FALSE(capture(previous));
+        const bool restored = engine->addPreparedClip(0, 1, pcm, start, 0, 1);
+        engine->finishM5ResourceUpdate(restored, false);
+        ASSERT_TRUE(restored);
+        const auto current = snapshotIdentity(*engine);
+        EXPECT_GT(current.sourceRevision, previous.sourceRevision);
+        EXPECT_EQ(current.settingsRevision, previous.settingsRevision);
+        EXPECT_FALSE(capture(previous));
+        const auto work = capture(current);
+        ASSERT_TRUE(work);
+        checkBass(*work, start == 10 ? 0.5F : 0.0F, start == 11 ? 0.5F : 0.0F);
+        previous = current;
+    }
+
+    // Strip-only history applies mix settings without reloading PCM.
+    for (float gain : {0.5F, 1.0F, 0.5F}) {
+        engine->beginM5ResourceUpdate();
+        engine->setTrackMixParams(0, gain, -1.0F, false, false);
+        engine->finishM5ResourceUpdate(true, false);
+        const auto current = snapshotIdentity(*engine);
+        EXPECT_EQ(current.sourceRevision, previous.sourceRevision);
+        EXPECT_GT(current.settingsRevision, previous.settingsRevision);
+        EXPECT_FALSE(capture(previous));
+        const auto work = capture(current);
+        ASSERT_TRUE(work);
+        checkBass(*work, 0.0F, 0.5F * gain);
+        previous = current;
+    }
+}
+
+TEST_F(AudioEngineRecording, M5CaptureRejectsProvenanceFromClosedEngineAfterReopen) {
+    using namespace dsp::m5;
+    const auto pcm = daw::AudioEngine::decodeClip(makeClip(48000));
+    const auto load = [&](daw::AudioEngine &target) {
+        target.setTrackRole(0, dsp::TrackRole::Bass);
+        target.setTrackRole(1, dsp::TrackRole::Vocal);
+        return target.addPreparedClip(0, 1, pcm, 10, 0, 4) &&
+               target.addPreparedClip(1, 2, pcm, 10, 0, 4) && commitM5Project(target);
+    };
+    ASSERT_TRUE(load(*engine));
+    const auto previous = engine->m5ProjectContext().value();
+    const auto work = engine->captureM5PreparationRequest(
+        snapshotIdentity(*engine), previous.projectId, previous.sessionGeneration,
+        previous.engineEpoch, 7, M5PcmStream, 1);
+    ASSERT_TRUE(work);
+    EXPECT_EQ(work->engineEpoch, previous.engineEpoch);
+    engine->closeM5ProjectContext();
+    auto reopened = std::make_unique<daw::AudioEngine>();
+    ASSERT_TRUE(load(*reopened));
+    const auto current = reopened->m5ProjectContext().value();
+    EXPECT_EQ(previous.projectId, current.projectId);
+    EXPECT_EQ(previous.sessionGeneration, current.sessionGeneration);
+    EXPECT_EQ(previous.sourceRevision, current.sourceRevision);
+    EXPECT_EQ(previous.settingsRevision, current.settingsRevision);
+    EXPECT_NE(previous.engineEpoch, 0U);
+    EXPECT_NE(previous.engineEpoch, current.engineEpoch);
+    EXPECT_FALSE(reopened->captureM5PreparationRequest(work->identity, previous.projectId,
+                                                       previous.sessionGeneration,
+                                                       work->engineEpoch, 7, M5PcmStream, 1));
+    const auto fresh = reopened->captureM5PreparationRequest(
+        snapshotIdentity(*reopened), current.projectId, current.sessionGeneration,
+        current.engineEpoch, 7, M5PcmStream, 1);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->engineEpoch, current.engineEpoch);
+    auto relabeled = *work;
+    relabeled.engineEpoch = current.engineEpoch;
+    EXPECT_FALSE(M5RenderPreparation::validPcmRequest(relabeled));
+
+    ASSERT_TRUE(commitM5Project(*reopened, "A", 2));
+    EXPECT_EQ(reopened->m5ProjectContext()->engineEpoch, current.engineEpoch);
+    EXPECT_FALSE(reopened->captureM5PreparationRequest(snapshotIdentity(*reopened),
+                                                       current.projectId, current.sessionGeneration,
+                                                       current.engineEpoch, 7, M5PcmStream, 1));
+
+    auto concurrent = std::make_unique<daw::AudioEngine>();
+    ASSERT_TRUE(load(*concurrent));
+    EXPECT_NE(concurrent->m5ProjectContext()->engineEpoch, current.engineEpoch);
+    EXPECT_NE(concurrent->m5ProjectContext()->engineEpoch, previous.engineEpoch);
+}
+
+TEST_F(AudioEngineRecording, M5CaptureIsGatedAcrossProjectResourceReplacement) {
+    using namespace dsp::m5;
+    using Payload = daw::AudioEngine::ClipPayload;
+    const auto old =
+        std::make_shared<const Payload>(std::vector<float>{0.125F, 0.25F}, 48000, 2, 1);
+    const auto next = std::make_shared<const Payload>(std::vector<float>{0.5F, 0.75F}, 48000, 2, 1);
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    engine->setTrackMixParams(0, 1.0F, -1.0F, false, false);
+    engine->setTrackMixParams(2, 1.0F, 0.0F, false, true);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, old, 10, 0, 1));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, old, 10, 0, 1));
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto first = snapshotIdentity(*engine);
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
+    const auto capture = [&](const auto &identity, auto session, std::string_view project = "A") {
+        return engine->captureM5PreparationRequest(identity, project, session, epoch, 7,
+                                                   M5PcmStream, 1);
+    };
+    ASSERT_TRUE(capture(first, 1));
+    std::binary_semaphore partial{0};
+    std::binary_semaphore resume{0};
+    std::binary_semaphore published{0};
+    std::binary_semaphore finish{0};
+    std::jthread replace([&] {
+        engine->beginM5ResourceUpdate();
+        EXPECT_TRUE(engine->addPreparedClip(0, 1, next, 10, 0, 1));
+        partial.release();
+        resume.acquire();
+        engine->retireTrack(2); // The old project's empty solo strip must not mute the new Bass.
+        EXPECT_TRUE(engine->addPreparedClip(1, 2, next, 10, 0, 1));
+        EXPECT_TRUE(engine->publishM5ProjectContext("B", 2));
+        published.release();
+        finish.acquire();
+        engine->finishM5ResourceUpdate(true, true);
+    });
+    partial.acquire();
+    EXPECT_FALSE(engine->m5ProjectContext());
+    EXPECT_FALSE(capture(first, 1)); // New Bass, old Vocal.
+    resume.release();
+    published.acquire();
+    EXPECT_FALSE(engine->m5ProjectContext()); // Identity staged, transaction still open.
+    EXPECT_FALSE(capture(first, 1));
+    finish.release();
+    replace.join();
+    const auto current = snapshotIdentity(*engine);
+    EXPECT_EQ(engine->m5ProjectContext()->projectId, "B");
+    EXPECT_NE(current.project, first.project);
+    EXPECT_FALSE(capture(first, 2, "B"));
+    const auto work = capture(current, 2, "B");
+    ASSERT_TRUE(work);
+    std::array<float, 2> frame{};
+    ASSERT_TRUE(work->sourcePcm->read(10, frame));
+    EXPECT_EQ(frame, (std::array{0.5F, 0.0F}));
+    ASSERT_TRUE(work->vocalPcm->read(10, frame));
+    EXPECT_EQ(frame, (std::array{0.5F, 0.75F}));
+
+    engine->beginM5ResourceUpdate();
+    engine->clearTrackClips(0);
+    engine->finishM5ResourceUpdate(false, false);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, old, 10, 0, 1));
+    engine->beginM5ResourceUpdate();
+    EXPECT_TRUE(engine->publishM5ProjectContext("Copy", 3));
+    engine->finishM5ResourceUpdate(true, false); // Save As cannot repair a failed update.
+    EXPECT_FALSE(engine->m5ProjectContext());
+    ASSERT_TRUE(commitM5Project(*engine, "B", 4));
+    EXPECT_TRUE(capture(snapshotIdentity(*engine), 4, "B"));
+}
 
 TEST_F(AudioEngineRecording, PublishedPcmIsolatedFromRetainedWritableAlias) {
     using namespace dsp::m5;
@@ -286,7 +598,10 @@ TEST_F(AudioEngineRecording, PublishedPcmIsolatedFromRetainedWritableAlias) {
     engine->setTrackRole(1, dsp::TrackRole::Vocal);
     ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, 1));
     ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 10, 0, 1));
-    const auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto work = engine->captureM5PreparationRequest(
+        snapshotIdentity(*engine), "A", kProjectGeneration, engine->m5ProjectContext()->engineEpoch,
+        7, M5PcmStream, 1);
     ASSERT_TRUE(work);
     std::array<float, 2> block{};
     ASSERT_TRUE(work->vocalPcm->read(10, block));
@@ -321,9 +636,14 @@ TEST_F(AudioEngineRecording, M5CapturePinsDecodedPcmAcrossReplacement) {
     ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 11, 1584, 3));
     M5RenderBudget budget;
     budget.residentPcm = payload->byteSize(); // One pin, despite two independent clip slots.
-    auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1, budget);
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto identity = snapshotIdentity(*engine);
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
+    auto work = engine->captureM5PreparationRequest(identity, "A", kProjectGeneration, epoch, 7,
+                                                    M5PcmStream, 1, budget);
     ASSERT_TRUE(work);
-    auto second = engine->captureM5PreparationRequest(kSnapshotIdentity, 8, M5PcmStream, 1, budget);
+    auto second = engine->captureM5PreparationRequest(identity, "A", kProjectGeneration, epoch, 8,
+                                                      M5PcmStream, 1, budget);
     ASSERT_TRUE(second);
     ASSERT_TRUE(engine->updateTrackClip(0, 1, 10, 1584, 4));
     const auto replacement = daw::AudioEngine::decodeClip(makeClip(48000));
@@ -359,8 +679,11 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsMissingAndAmbiguousVocalMapping) {
     engine->setTrackRole(1, dsp::TrackRole::Vocal);
     engine->setTrackRole(2, dsp::TrackRole::Vocal);
     ASSERT_TRUE(engine->addPreparedClip(1, 2, pcm, 10, 0, 4));
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
     auto capture = [&](std::optional<std::size_t> track, std::uint32_t streams = M5PcmStream) {
-        return engine->captureM5PreparationRequest(kSnapshotIdentity, 7, streams, track);
+        return engine->captureM5PreparationRequest(snapshotIdentity(*engine), "A",
+                                                   kProjectGeneration, epoch, 7, streams, track);
     };
     EXPECT_FALSE(capture(1)); // No Bass source.
     ASSERT_TRUE(engine->addPreparedClip(0, 1, pcm, 10, 0, 4));
@@ -383,24 +706,31 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsInvalidPcmDimensionsAndBounds) {
     engine->setTrackRole(0, dsp::TrackRole::Bass);
     engine->setTrackRole(1, dsp::TrackRole::Vocal);
     ASSERT_TRUE(engine->addPreparedClip(1, 2, vocal, 10, 0, 1));
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
+    const auto capture = [&](const auto &identity) {
+        return engine->captureM5PreparationRequest(identity, "A", kProjectGeneration, epoch, 7,
+                                                   M5PcmStream, 1);
+    };
     for (const auto &badPcm :
          {std::make_shared<const Payload>(std::vector<float>{0.25F}, 44100, 1, 1),
           std::make_shared<const Payload>(std::vector<float>(3), 48000, 3, 1),
           std::make_shared<const Payload>(std::vector<float>(3), 48000, 2, 1),
           std::make_shared<const Payload>(std::vector<float>(2), 48000, 1, 3)}) {
         ASSERT_TRUE(engine->addPreparedClip(0, 1, badPcm, 10, 0, 1));
-        EXPECT_FALSE(engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1));
+        EXPECT_FALSE(capture(snapshotIdentity(*engine)));
     }
     ASSERT_TRUE(engine->addPreparedClip(0, 1, vocal, 10, 0, 1));
-    auto badId = kSnapshotIdentity;
+    const auto identity = snapshotIdentity(*engine);
+    auto badId = identity;
     badId.sampleRate = 44100;
-    EXPECT_FALSE(engine->captureM5PreparationRequest(badId, 7, M5PcmStream, 1));
-    badId = kSnapshotIdentity;
+    EXPECT_FALSE(capture(badId));
+    badId = identity;
     badId.endSample = badId.startSample;
-    EXPECT_FALSE(engine->captureM5PreparationRequest(badId, 7, M5PcmStream, 1));
+    EXPECT_FALSE(capture(badId));
     badId.endSample = std::numeric_limits<std::int64_t>::max();
-    EXPECT_FALSE(engine->captureM5PreparationRequest(badId, 7, M5PcmStream, 1));
-    auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    EXPECT_FALSE(capture(badId));
+    auto work = capture(identity);
     ASSERT_TRUE(work);
     std::array<float, 2> block{};
     ASSERT_TRUE(work->vocalPcm->read(10, block));
@@ -415,9 +745,14 @@ TEST_F(AudioEngineRecording, M5PreparationRejectsMixedSnapshotAndPublishesValidR
     engine->setTrackRole(1, dsp::TrackRole::Vocal);
     ASSERT_TRUE(engine->addPreparedClip(0, 1, pcm, 10, 0, 4));
     ASSERT_TRUE(engine->addPreparedClip(1, 2, pcm, 10, 0, 4));
-    const auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    ASSERT_TRUE(commitM5Project(*engine));
+    const auto identity = snapshotIdentity(*engine);
+    const auto epoch = engine->m5ProjectContext()->engineEpoch;
+    const auto work = engine->captureM5PreparationRequest(identity, "A", kProjectGeneration, epoch,
+                                                          7, M5PcmStream, 1);
     ASSERT_TRUE(work);
-    const auto another = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    const auto another = engine->captureM5PreparationRequest(identity, "A", kProjectGeneration,
+                                                             epoch, 7, M5PcmStream, 1);
     ASSERT_TRUE(another);
     auto wrongProject = *work;
     ++wrongProject.identity.project;
@@ -449,7 +784,7 @@ TEST_F(AudioEngineRecording, M5PreparationRejectsMixedSnapshotAndPublishesValidR
            *work);
     EXPECT_FALSE(std::filesystem::exists(directory.path() / "cache"));
 
-    M5RenderBundle bundle(kSnapshotIdentity, M5PcmStream, 10, 14);
+    M5RenderBundle bundle(identity, M5PcmStream, 10, 14);
     preparation.prepare(*work, std::atomic_bool{false}, [&](M5StreamCompletion result) {
         ASSERT_EQ(result.status, M5CompletionStatus::Ready);
         EXPECT_TRUE(bundle.accept(std::move(result)));

@@ -393,3 +393,44 @@ Deferred limitations (not converted to PASS):
 - Android runtime/HIL belongs to later acceptance.
 
 No main merge, release tag, or T7.3b work is authorized by this acceptance.
+T7.3b.1 is authorized separately below; T7.3b.2, T7.3b.3, T7.3c and any merge
+remain unauthorized.
+
+## T7.3b.1 authorization record
+
+Status: `T7_3B_R1_READY_FOR_IMPLEMENTATION`.
+
+Base SHA: `d573091c9d8a61a5937c8ba88eebe838981c1a5a`
+(`docs(m5): accept bounded preparation infrastructure (#T7.3a)`).
+Accepted T7.3a code: `0f7638dea2bb29e933547f0e94000b4b5a7f2005`.
+
+Authorized scope: integrate the accepted M5 preparation infrastructure into the
+native `AudioEngine` lifecycle only — an immutable request snapshot built off the
+audio thread, a compatible `Ready` bundle, and activation solely at a proven
+stopped boundary with callback quiescence demonstrated.
+
+Explicitly not authorized by this record:
+- T7.3b.2 / T7.3b.3: running playback replacement, seek, PDC.
+- T7.3c: Kotlin/JNI cache-root wiring.
+- Any merge into `feat/m5-adaptive-acoustics`, `main`, or a release tag.
+- New branches, clones or worktrees.
+
+Continuation documents:
+- [handoff](HANDOFF-T7.3B-R1.md)
+- [prompt](PROMPT-T7.3B-R1.md)
+- [checklist](CHECKLIST-T7.3B-R1.md)
+
+Mandatory scenario set: 13 scenarios. A 14th scenario is referenced by number in
+the originating task but has no recorded description anywhere in the repository,
+the handoffs, or spec 021; the task owner excluded it from the mandatory set. If
+the architect later supplies it, it becomes its own checkpoint and does not block
+T7.3b.1.
+
+Sample-rate trace (closed): `AudioEngine::decodeClip`, `startTransportLocked`,
+`prepareTransportOutputLocked` and `M5RenderPreparation::preflight` are all
+48 kHz-only, so an incompatible M5 request is rejected explicitly, M4 stays
+effective, and PCM is never reinterpreted.
+
+Acceptance is pending: implementation, local targeted Release evidence on the
+exact candidate SHA, exact-SHA CI, and architect acceptance. Expected status after
+delivery is `T7_3B_1_SUBMITTED_FOR_CI`.

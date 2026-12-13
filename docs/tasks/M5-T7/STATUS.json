@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3A_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS",
+  "current_stage": "T7_3B_R1_READY_FOR_IMPLEMENTATION",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -108,9 +108,14 @@
     "T7.3a R3-VF1 exact-SHA CI and architect acceptance",
     "T7.3a R3 RED-to-GREEN: UNVERIFIED (R3 tests depend on R3-only API; a full non-test revert is a compile failure, not a behavioral RED)",
     "T7.3a R3-VF1 sanitizer runs on the exact SHA (CI)",
-    "T7.3b AudioEngine integration",
     "T7.4",
-    "T9 Android/HIL: UNVERIFIED"
+    "T9 Android/HIL: UNVERIFIED",
+    "T7.3b.1 AudioEngine preparation lifecycle integration",
+    "T7.3b.1 13 mandatory AudioEngine scenarios: NOT_IMPLEMENTED",
+    "T7.3b.1 M4 regression maxAbs <= 2e-6 against /tmp/opencode/t72-baseline: UNVERIFIED",
+    "T7.3b.1 exact-SHA CI: UNVERIFIED",
+    "T7.3b.2 running playback replacement / seek / PDC",
+    "T7.3c Kotlin/JNI cache-root wiring"
   ],
   "blockers": [
     "Aggregate memory compliance is not claimed",
@@ -121,5 +126,12 @@
     "Historical CTest 634/635/642/649 identities: UNVERIFIED without the original artifacts. Recovered local baseline 642 to VF1 649 is +7/-0 by name.",
     "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log."
   ],
-  "next_action": "T7.3a integrated with documented limitations. Do not start T7.3b or merge main without architect approval."
+  "next_action": "T7.3b.1 authorized: integrate the accepted M5 preparation lifecycle into AudioEngine on top of d573091, following docs/tasks/M5-T7/PROMPT-T7.3B-R1.md. T7.3b.2/T7.3b.3/T7.3c and any merge remain unauthorized.",
+  "t7_3b_r1_base_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
+  "t7_3b_r1_status": "READY_FOR_IMPLEMENTATION",
+  "t7_3b_r1_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md",
+  "t7_3b_r1_prompt": "docs/tasks/M5-T7/PROMPT-T7.3B-R1.md",
+  "t7_3b_r1_mandatory_scenarios": 13,
+  "t7_3b_r1_scenario_14": "EXCLUDED_BY_OWNER (number-only reference, no description recorded anywhere)",
+  "t7_3b_r1_scope": "AudioEngine M5 preparation lifecycle only; T7.3b.2/T7.3b.3 (running playback, seek, PDC), T7.3c (JNI cache root) and any merge are out of scope"
 }

@@ -1,6 +1,7 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_3A_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS`.
+Status: `T7_3A_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS`; `T7.3b.1` authorized
+(`T7_3B_R1_READY_FOR_IMPLEMENTATION`).
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`
@@ -17,7 +18,27 @@ Integration branch: `feat/m5-adaptive-acoustics`
 Integration before SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`
 Integration after SHA: pending documentation commit (fast-forward)
 
-## T7.3a R3-VF1 checkpoint (current)
+## T7.3b.1 continuation (current)
+
+- Base/HEAD: `d573091c9d8a61a5937c8ba88eebe838981c1a5a`
+  (`docs(m5): accept bounded preparation infrastructure (#T7.3a)`); accepted
+  T7.3a code `0f7638dea2bb29e933547f0e94000b4b5a7f2005`.
+- Authorized scope is **only** T7.3b.1: wire the accepted preparation
+  infrastructure into the native `AudioEngine` lifecycle — immutable request
+  snapshot built off-RT, compatible `Ready` bundle, activation only at a proven
+  stopped boundary.
+- Not authorized: T7.3b.2 / T7.3b.3 (running playback replacement, seek, PDC),
+  T7.3c (Kotlin/JNI cache root), any merge, and new branches/worktrees/clones.
+- Continuation documents:
+  [handoff](docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md),
+  [prompt](docs/tasks/M5-T7/PROMPT-T7.3B-R1.md),
+  [checklist](docs/tasks/M5-T7/CHECKLIST-T7.3B-R1.md).
+- 13 mandatory scenarios are recorded; the 14th exists only as a number with no
+  description anywhere and is excluded by the task owner.
+- Historical "do not start T7.3b" lines below were accurate when written and are
+  superseded by this section for T7.3b.1 only.
+
+## T7.3a R3-VF1 checkpoint (accepted base)
 
 - Base: `d7f7c5138f03e3bf03f5254ef05aaa1f67aa641a`, which records the
   [independent rejection of R3](docs/reports/M5-T7.3A-R3-INDEPENDENT-AUDIT.md).

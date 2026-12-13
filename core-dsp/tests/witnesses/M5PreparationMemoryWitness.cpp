@@ -16,8 +16,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -56,12 +60,31 @@ constexpr std::array<std::string_view, kCategoryCount> kCategoryNames{
     "pcm_page_pool",   "timeline_page_pool", "prefetch",
     "bundle_metadata", "dsp_pdc_reservation"};
 
+struct AllocationBytes {
+    std::size_t requested = 0;
+    std::size_t allocatorRequest = 0;
+    std::size_t header = 0;
+    std::size_t padding = 0;
+
+    std::size_t owned() const noexcept { return allocatorRequest + header; }
+};
+
 struct Account {
-    std::atomic<std::size_t> live{0};
-    std::atomic<std::size_t> peak{0};
+    AllocationBytes bytes{};
+    AllocationBytes atOwnedPeak{};
+    std::size_t peak = 0;
+    std::uint64_t allocations = 0;
+    std::uint64_t deallocations = 0;
 };
 
 std::array<Account, kCategoryCount> gAccounts{};
+Account gAll{};
+Account gTracked{};
+Account gUntracked{};
+Account gPreparation{};
+Account gNonPool{};
+std::atomic<std::uint64_t> gAllocationIdentity{0};
+std::atomic<std::uint64_t> gFailedAllocations{0};
 
 std::size_t categoryIndex(Category value) noexcept { return static_cast<std::size_t>(value); }
 
@@ -70,57 +93,220 @@ std::string_view categoryName(Category value) noexcept {
     return index < kCategoryNames.size() ? kCategoryNames[index] : std::string_view{"invalid"};
 }
 
-void accountAllocate(Category value, std::size_t bytes) noexcept {
-    auto &account = gAccounts[categoryIndex(value)];
-    const auto live = account.live.fetch_add(bytes, std::memory_order_relaxed) + bytes;
-    auto peak = account.peak.load(std::memory_order_relaxed);
-    while (live > peak &&
-           !account.peak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {
-    }
+bool isM5Category(Category value) noexcept {
+    return value != Category::Untracked && value != Category::SourcePcm;
 }
 
-void accountFree(Category value, std::size_t bytes) noexcept {
-    gAccounts[categoryIndex(value)].live.fetch_sub(bytes, std::memory_order_relaxed);
+bool isPoolCategory(Category value) noexcept {
+    return value == Category::PcmPool || value == Category::TimelinePool;
 }
 
-struct alignas(std::max_align_t) AllocationHeader {
+bool isTrackedCategory(Category value) noexcept { return value != Category::Untracked; }
+
+// Metadata is never placed before the pointer returned to C++.  A side record
+// keeps strict object-pointer semantics and makes corrupt metadata detectable.
+struct AllocationHeader {
     void *raw = nullptr;
-    std::size_t size = 0;
+    void *user = nullptr;
+    std::size_t requestedBytes = 0;
+    std::size_t allocatorRequestBytes = 0;
+    std::size_t headerBytes = 0;
+    std::size_t alignmentPaddingBytes = 0;
+    std::size_t totalOwnedBytes = 0;
+    std::uint64_t identity = 0;
     Category category = Category::Untracked;
+    std::uint64_t checksum = 0;
+    AllocationHeader *next = nullptr;
 };
 
-static_assert(sizeof(AllocationHeader) % alignof(std::max_align_t) == 0);
+constexpr std::size_t kRegistryBuckets = 4096;
+std::array<AllocationHeader *, kRegistryBuckets> gRegistryBuckets{};
+std::atomic_flag gRegistryLock{};
+
+class RegistryLock {
+  public:
+    RegistryLock() noexcept {
+        while (gRegistryLock.test_and_set(std::memory_order_acquire) != false) {
+        }
+    }
+    ~RegistryLock() { gRegistryLock.clear(std::memory_order_release); }
+    RegistryLock(const RegistryLock &) = delete;
+    RegistryLock &operator=(const RegistryLock &) = delete;
+};
+
+std::uint64_t metadataChecksum(const AllocationHeader &header) noexcept {
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&hash](std::uint64_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    mix(reinterpret_cast<std::uintptr_t>(header.raw));
+    mix(reinterpret_cast<std::uintptr_t>(header.user));
+    mix(header.requestedBytes);
+    mix(header.allocatorRequestBytes);
+    mix(header.headerBytes);
+    mix(header.alignmentPaddingBytes);
+    mix(header.totalOwnedBytes);
+    mix(header.identity);
+    mix(static_cast<std::uint64_t>(header.category));
+    return hash;
+}
+
+std::size_t registryBucket(const void *value) noexcept {
+    auto bits = reinterpret_cast<std::uintptr_t>(value);
+    bits ^= bits >> 16;
+    bits *= 0x9e3779b97f4a7c15ull;
+    bits ^= bits >> 32;
+    return static_cast<std::size_t>(bits) & (kRegistryBuckets - 1);
+}
+
+[[noreturn]] void registryCorruption(const char *message) noexcept {
+    std::fprintf(stderr, "preparation_memory_witness=FAIL: %s\n", message);
+    std::fflush(stderr);
+    std::abort();
+}
+
+AllocationHeader allocationInfo(const void *value) noexcept {
+    const RegistryLock lock;
+    for (auto *header = gRegistryBuckets[registryBucket(value)]; header != nullptr;
+         header = header->next) {
+        if (header->user != value)
+            continue;
+        if (header->checksum != metadataChecksum(*header))
+            registryCorruption("allocation metadata checksum mismatch");
+        return *header;
+    }
+    registryCorruption("requested metadata is missing");
+}
+
+void creditAccount(Account &account, const AllocationHeader &header) noexcept {
+    account.bytes.requested += header.requestedBytes;
+    account.peak = std::max(account.peak, account.bytes.requested);
+    account.bytes.allocatorRequest += header.allocatorRequestBytes;
+    account.bytes.header += header.headerBytes;
+    account.bytes.padding += header.alignmentPaddingBytes;
+    if (account.bytes.owned() > account.atOwnedPeak.owned())
+        account.atOwnedPeak = account.bytes;
+    ++account.allocations;
+}
+
+void debitAccount(Account &account, const AllocationHeader &header) noexcept {
+    account.bytes.requested -= header.requestedBytes;
+    account.bytes.allocatorRequest -= header.allocatorRequestBytes;
+    account.bytes.header -= header.headerBytes;
+    account.bytes.padding -= header.alignmentPaddingBytes;
+    ++account.deallocations;
+}
+
+// The registry lock also linearizes every counter update. Consequently each
+// global peak is a simultaneous live-byte peak, never a sum of category peaks.
+void accountAllocateLocked(const AllocationHeader &header) noexcept {
+    creditAccount(gAccounts[categoryIndex(header.category)], header);
+    creditAccount(gAll, header);
+    creditAccount(isTrackedCategory(header.category) ? gTracked : gUntracked, header);
+    if (isM5Category(header.category))
+        creditAccount(gPreparation, header);
+    if (isM5Category(header.category) && !isPoolCategory(header.category))
+        creditAccount(gNonPool, header);
+}
+
+void accountFreeLocked(const AllocationHeader &header) noexcept {
+    debitAccount(gAccounts[categoryIndex(header.category)], header);
+    debitAccount(gAll, header);
+    debitAccount(isTrackedCategory(header.category) ? gTracked : gUntracked, header);
+    if (isM5Category(header.category))
+        debitAccount(gPreparation, header);
+    if (isM5Category(header.category) && !isPoolCategory(header.category))
+        debitAccount(gNonPool, header);
+}
 
 void *allocate(std::size_t size, std::size_t alignment) noexcept {
-    if (size == 0)
-        size = 1;
-    if (alignment < alignof(std::max_align_t))
-        alignment = alignof(std::max_align_t);
-    const auto overhead = sizeof(AllocationHeader) + alignment;
-    if (size > std::numeric_limits<std::size_t>::max() - overhead)
+    const auto requestedBytes = size;
+    const auto payloadBytes = size == 0 ? std::size_t{1} : size;
+    alignment = std::max(alignment, alignof(std::max_align_t));
+    if ((alignment & (alignment - 1)) != 0) {
+        gFailedAllocations.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
-    auto *raw = static_cast<std::byte *>(std::malloc(size + overhead));
-    if (raw == nullptr)
+    }
+    const auto alignmentPaddingBytes =
+        alignment > alignof(std::max_align_t) ? alignment - 1 : std::size_t{0};
+    if (alignmentPaddingBytes >
+            std::numeric_limits<std::size_t>::max() - sizeof(AllocationHeader) ||
+        payloadBytes > std::numeric_limits<std::size_t>::max() - sizeof(AllocationHeader) -
+                           alignmentPaddingBytes) {
+        gFailedAllocations.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
-    auto *candidate = raw + sizeof(AllocationHeader);
-    const auto address = reinterpret_cast<std::uintptr_t>(candidate);
-    const auto aligned = (address + alignment - 1) & ~(alignment - 1);
-    auto *result = reinterpret_cast<void *>(aligned);
-    auto *header = static_cast<AllocationHeader *>(result) - 1;
+    }
+
+    const auto allocatorRequestBytes = payloadBytes + alignmentPaddingBytes;
+    auto *raw = std::malloc(allocatorRequestBytes);
+    if (raw == nullptr) {
+        gFailedAllocations.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    auto *header = static_cast<AllocationHeader *>(std::malloc(sizeof(AllocationHeader)));
+    if (header == nullptr) {
+        std::free(raw);
+        gFailedAllocations.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+    const auto userAddress =
+        (rawAddress + alignment - 1) & ~static_cast<std::uintptr_t>(alignment - 1);
+    *header = AllocationHeader{};
     header->raw = raw;
-    header->size = size;
+    header->user = reinterpret_cast<void *>(userAddress);
+    header->requestedBytes = requestedBytes;
+    header->allocatorRequestBytes = allocatorRequestBytes;
+    header->headerBytes = sizeof(AllocationHeader);
+    header->alignmentPaddingBytes = alignmentPaddingBytes;
+    header->totalOwnedBytes = allocatorRequestBytes + sizeof(AllocationHeader);
+    header->identity = gAllocationIdentity.fetch_add(1, std::memory_order_relaxed) + 1;
     header->category = preparation_memory::category;
-    accountAllocate(header->category, size);
-    return result;
+    header->checksum = metadataChecksum(*header);
+
+    const RegistryLock lock;
+    auto &bucket = gRegistryBuckets[registryBucket(header->user)];
+    for (auto *current = bucket; current != nullptr; current = current->next) {
+        if (current->user == header->user)
+            registryCorruption("allocation registry contains a duplicate user pointer");
+    }
+    header->next = bucket;
+    bucket = header;
+    accountAllocateLocked(*header);
+    return header->user;
 }
 
 void deallocate(void *value) noexcept {
     if (value == nullptr)
         return;
-    AllocationHeader header{};
-    const auto *bytes = static_cast<const std::byte *>(value);
-    std::memcpy(&header, bytes - sizeof(AllocationHeader), sizeof(header));
-    accountFree(header.category, header.size);
+
+    AllocationHeader header;
+    AllocationHeader *match = nullptr;
+    {
+        const RegistryLock lock;
+        auto &bucket = gRegistryBuckets[registryBucket(value)];
+        AllocationHeader *previous = nullptr;
+        for (auto *current = bucket; current != nullptr;
+             previous = current, current = current->next) {
+            if (current->user != value)
+                continue;
+            if (current->checksum != metadataChecksum(*current))
+                registryCorruption("allocation metadata checksum mismatch");
+            match = current;
+            header = *current;
+            if (previous == nullptr)
+                bucket = current->next;
+            else
+                previous->next = current->next;
+            accountFreeLocked(header);
+            break;
+        }
+    }
+    if (match == nullptr || header.user != value)
+        registryCorruption("deallocation without matching allocation metadata");
+    std::free(match);
     std::free(header.raw);
 }
 
@@ -135,24 +321,119 @@ long rssKiB() {
     return usage.ru_maxrss;
 }
 
+void resetAccountPeaks(Account &account) noexcept {
+    account.peak = account.bytes.requested;
+    account.atOwnedPeak = account.bytes;
+}
+
 void resetPeaks() noexcept {
+    const RegistryLock lock;
     for (auto &account : gAccounts)
-        account.peak.store(account.live.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        resetAccountPeaks(account);
+    resetAccountPeaks(gAll);
+    resetAccountPeaks(gTracked);
+    resetAccountPeaks(gUntracked);
+    resetAccountPeaks(gPreparation);
+    resetAccountPeaks(gNonPool);
 }
 
 std::array<std::size_t, kCategoryCount> liveSnapshot() noexcept {
+    const RegistryLock lock;
     std::array<std::size_t, kCategoryCount> result{};
     for (std::size_t index = 0; index < result.size(); ++index)
-        result[index] = gAccounts[index].live.load(std::memory_order_relaxed);
+        result[index] = gAccounts[index].bytes.requested;
     return result;
 }
 
-bool isM5Category(Category value) noexcept {
-    return value != Category::Untracked && value != Category::SourcePcm;
+std::array<std::size_t, kCategoryCount> ownedLiveSnapshot() noexcept {
+    const RegistryLock lock;
+    std::array<std::size_t, kCategoryCount> result{};
+    for (std::size_t index = 0; index < result.size(); ++index)
+        result[index] = gAccounts[index].bytes.owned();
+    return result;
 }
 
-bool isPoolCategory(Category value) noexcept {
-    return value == Category::PcmPool || value == Category::TimelinePool;
+std::size_t subtractAlive(std::size_t value, std::size_t baseline) noexcept {
+    return value > baseline ? value - baseline : 0;
+}
+
+struct GlobalSample {
+    std::size_t preparationLive = 0;
+    std::size_t preparationPeak = 0;
+    std::size_t preparationOwnedLive = 0;
+    std::size_t preparationOwnedPeak = 0;
+    std::size_t trackedLive = 0;
+    std::size_t trackedPeak = 0;
+    std::size_t trackedOwnedLive = 0;
+    std::size_t trackedOwnedPeak = 0;
+    std::size_t untrackedLive = 0;
+    std::size_t untrackedPeak = 0;
+    std::size_t untrackedOwnedLive = 0;
+    std::size_t untrackedOwnedPeak = 0;
+    std::size_t allLive = 0;
+    std::size_t allPeak = 0;
+    std::size_t allOwnedLive = 0;
+    std::size_t allOwnedPeak = 0;
+    std::uint64_t trackedAllocations = 0;
+    std::uint64_t trackedDeallocations = 0;
+    std::uint64_t untrackedAllocations = 0;
+    std::uint64_t untrackedDeallocations = 0;
+    std::uint64_t failedAllocations = 0;
+};
+
+GlobalSample globalSnapshot() noexcept {
+    const RegistryLock lock;
+    return {.preparationLive = gPreparation.bytes.requested,
+            .preparationPeak = gPreparation.peak,
+            .preparationOwnedLive = gPreparation.bytes.owned(),
+            .preparationOwnedPeak = gPreparation.atOwnedPeak.owned(),
+            .trackedLive = gTracked.bytes.requested,
+            .trackedPeak = gTracked.peak,
+            .trackedOwnedLive = gTracked.bytes.owned(),
+            .trackedOwnedPeak = gTracked.atOwnedPeak.owned(),
+            .untrackedLive = gUntracked.bytes.requested,
+            .untrackedPeak = gUntracked.peak,
+            .untrackedOwnedLive = gUntracked.bytes.owned(),
+            .untrackedOwnedPeak = gUntracked.atOwnedPeak.owned(),
+            .allLive = gAll.bytes.requested,
+            .allPeak = gAll.peak,
+            .allOwnedLive = gAll.bytes.owned(),
+            .allOwnedPeak = gAll.atOwnedPeak.owned(),
+            .trackedAllocations = gTracked.allocations,
+            .trackedDeallocations = gTracked.deallocations,
+            .untrackedAllocations = gUntracked.allocations,
+            .untrackedDeallocations = gUntracked.deallocations,
+            .failedAllocations = gFailedAllocations.load(std::memory_order_relaxed)};
+}
+
+struct AllocationSample {
+    AllocationBytes live;
+    AllocationBytes atOwnedPeak;
+};
+
+void printAllocationBytes(std::string_view label, std::string_view account, const char *state,
+                          const AllocationBytes &bytes) {
+    std::printf("bytes run=%.*s account=%.*s state=%s requested=%zu allocator_request=%zu "
+                "header=%zu alignment_slack=%zu owned=%zu overhead=%zu\n",
+                static_cast<int>(label.size()), label.data(), static_cast<int>(account.size()),
+                account.data(), state, bytes.requested, bytes.allocatorRequest, bytes.header,
+                bytes.padding, bytes.owned(), bytes.owned() - bytes.requested);
+}
+
+void printGlobalAllocationBytes(std::string_view label) {
+    constexpr std::array accounts{&gAll, &gTracked, &gUntracked, &gPreparation, &gNonPool};
+    constexpr std::array<std::string_view, accounts.size()> names{"all", "tracked", "untracked",
+                                                                  "m5", "m5_non_pool"};
+    std::array<AllocationSample, accounts.size()> samples{};
+    {
+        const RegistryLock lock;
+        for (std::size_t index = 0; index < accounts.size(); ++index)
+            samples[index] = {accounts[index]->bytes, accounts[index]->atOwnedPeak};
+    }
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        printAllocationBytes(label, names[index], "after_preparation", samples[index].live);
+        printAllocationBytes(label, names[index], "at_owned_peak", samples[index].atOwnedPeak);
+    }
 }
 
 const char *pathText(const std::filesystem::path &value) {
@@ -226,9 +507,19 @@ struct CategorySample {
     std::size_t baseline = 0;
     std::size_t peak = 0;
     std::size_t after = 0;
+    std::size_t ownedBaseline = 0;
+    std::size_t ownedPeak = 0;
+    std::size_t ownedAfter = 0;
+    std::uint64_t allocations = 0;
+    std::uint64_t deallocations = 0;
+    AllocationSample bytes{};
 
-    std::size_t peakDelta() const noexcept { return peak > baseline ? peak - baseline : 0; }
-    std::size_t afterDelta() const noexcept { return after > baseline ? after - baseline : 0; }
+    std::size_t peakDelta() const noexcept { return subtractAlive(peak, baseline); }
+    std::size_t afterDelta() const noexcept { return subtractAlive(after, baseline); }
+    std::size_t ownedPeakDelta() const noexcept { return subtractAlive(ownedPeak, ownedBaseline); }
+    std::size_t ownedAfterDelta() const noexcept {
+        return subtractAlive(ownedAfter, ownedBaseline);
+    }
 };
 
 struct RunMetrics {
@@ -241,8 +532,14 @@ struct RunMetrics {
     std::size_t reservedBytes = 0;
     std::size_t m5Peak = 0;
     std::size_t m5After = 0;
+    std::size_t m5OwnedPeak = 0;
+    std::size_t m5OwnedAfter = 0;
+    std::size_t m5PeakCategorySum = 0;
     std::size_t nonPoolPeak = 0;
+    std::size_t nonPoolOwnedPeak = 0;
     long rss = 0;
+    GlobalSample globalBaseline{};
+    GlobalSample globalAfter{};
     std::array<CategorySample, kCategoryCount> categories{};
 
     std::size_t peak(Category value) const noexcept {
@@ -266,12 +563,15 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
     auto keys =
         includeRoleSources ? makeSource(frames) : std::shared_ptr<const M5PreparationPcmSource>{};
     const auto baseline = liveSnapshot();
+    const auto ownedBaseline = ownedLiveSnapshot();
+    const auto globalBaseline = globalSnapshot();
     resetPeaks();
 
     RunMetrics metrics;
     metrics.label = std::string(label);
     metrics.frames = frames;
     metrics.streams = streams;
+    metrics.globalBaseline = globalBaseline;
     std::size_t residentBytes = 0;
     {
         const auto identity = renderIdentity(frames, streams);
@@ -301,15 +601,27 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
             if (const auto *resource = bundle.resource(stream))
                 residentBytes += resource->metadata().residentBytes;
         }
-        for (std::size_t index = 0; index < kCategoryCount; ++index) {
-            metrics.categories[index].baseline = baseline[index];
-            metrics.categories[index].peak = gAccounts[index].peak.load(std::memory_order_relaxed);
-        }
     }
 
     const auto after = liveSnapshot();
-    for (std::size_t index = 0; index < kCategoryCount; ++index)
-        metrics.categories[index].after = after[index];
+    metrics.globalAfter = globalSnapshot();
+    {
+        const RegistryLock lock;
+        for (std::size_t index = 0; index < kCategoryCount; ++index) {
+            const auto &account = gAccounts[index];
+            metrics.categories[index] = {baseline[index],
+                                         account.peak,
+                                         after[index],
+                                         ownedBaseline[index],
+                                         account.atOwnedPeak.owned(),
+                                         account.bytes.owned(),
+                                         account.allocations,
+                                         account.deallocations,
+                                         {account.bytes, account.atOwnedPeak}};
+        }
+        metrics.nonPoolPeak = gNonPool.peak;
+        metrics.nonPoolOwnedPeak = gNonPool.atOwnedPeak.owned();
+    }
 
     metrics.sourceBytes = baseline[categoryIndex(Category::SourcePcm)];
     metrics.residentBytes = residentBytes;
@@ -318,35 +630,58 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
         const auto value = static_cast<Category>(index);
         const auto &sample = metrics.categories[index];
         if (isM5Category(value)) {
-            metrics.m5Peak += sample.peakDelta();
+            metrics.m5PeakCategorySum += sample.peakDelta();
             metrics.m5After += sample.afterDelta();
-            if (!isPoolCategory(value))
-                metrics.nonPoolPeak += sample.peakDelta();
         }
     }
+    metrics.m5Peak =
+        subtractAlive(metrics.globalAfter.preparationPeak, metrics.globalBaseline.preparationLive);
+    metrics.m5OwnedPeak = subtractAlive(metrics.globalAfter.preparationOwnedPeak,
+                                        metrics.globalBaseline.preparationOwnedLive);
+    metrics.m5OwnedAfter = subtractAlive(metrics.globalAfter.preparationOwnedLive,
+                                         metrics.globalBaseline.preparationOwnedLive);
     metrics.rss = rssKiB();
 
     require(metrics.ready, "preparation did not reach Ready");
-    require(metrics.m5After == 0, "preparation leaked M5-owned bytes");
-    require(metrics.m5Peak <= M5RenderBudget::kAggregate, "measured M5 peak exceeds aggregate");
+    require(metrics.m5After == 0 && metrics.m5OwnedAfter == 0, "preparation leaked M5-owned bytes");
+    require(metrics.m5Peak <= M5RenderBudget::kAggregate &&
+                metrics.m5OwnedPeak <= M5RenderBudget::kAggregate,
+            "measured M5 peak exceeds aggregate");
     require(metrics.reservedBytes <= M5RenderBudget::kAggregate,
             "reserved M5 bytes exceed aggregate");
 
     std::printf("run label=%.*s frames=%lld streams=%u ready=%d source_pcm_bytes=%zu "
-                "m5_peak_bytes=%zu m5_after_bytes=%zu resident_bytes=%zu reserved_bytes=%zu "
-                "maxrss_kib=%ld\n",
+                "m5_simultaneous_payload_peak_bytes=%zu m5_simultaneous_owned_peak_bytes=%zu "
+                "m5_category_peak_sum_bytes=%zu m5_after_bytes=%zu m5_owned_after_bytes=%zu "
+                "resident_bytes=%zu reserved_bytes=%zu maxrss_kib=%ld\n",
                 static_cast<int>(metrics.label.size()), metrics.label.data(),
                 static_cast<long long>(frames), static_cast<unsigned>(streams),
-                metrics.ready ? 1 : 0, metrics.sourceBytes, metrics.m5Peak, metrics.m5After,
+                metrics.ready ? 1 : 0, metrics.sourceBytes, metrics.m5Peak, metrics.m5OwnedPeak,
+                metrics.m5PeakCategorySum, metrics.m5After, metrics.m5OwnedAfter,
                 metrics.residentBytes, metrics.reservedBytes, metrics.rss);
+    const auto &afterGlobal = metrics.globalAfter;
+    std::printf("global run=%.*s tracked_payload_peak=%zu untracked_payload_peak=%zu "
+                "all_payload_peak=%zu failed_allocations_total=%llu\n",
+                static_cast<int>(metrics.label.size()), metrics.label.data(),
+                afterGlobal.trackedPeak, afterGlobal.untrackedPeak, afterGlobal.allPeak,
+                static_cast<unsigned long long>(afterGlobal.failedAllocations));
+    printGlobalAllocationBytes(metrics.label);
     for (std::size_t index = 0; index < kCategoryCount; ++index) {
         const auto &sample = metrics.categories[index];
         const auto name = categoryName(static_cast<Category>(index));
         std::printf("category run=%.*s name=%.*s baseline=%zu peak=%zu after=%zu peak_delta=%zu "
-                    "after_delta=%zu\n",
+                    "after_delta=%zu owned_baseline=%zu owned_peak=%zu owned_after=%zu "
+                    "owned_peak_delta=%zu owned_after_delta=%zu allocations_total=%llu "
+                    "deallocations_total=%llu\n",
                     static_cast<int>(metrics.label.size()), metrics.label.data(),
                     static_cast<int>(name.size()), name.data(), sample.baseline, sample.peak,
-                    sample.after, sample.peakDelta(), sample.afterDelta());
+                    sample.after, sample.peakDelta(), sample.afterDelta(), sample.ownedBaseline,
+                    sample.ownedPeak, sample.ownedAfter, sample.ownedPeakDelta(),
+                    sample.ownedAfterDelta(), static_cast<unsigned long long>(sample.allocations),
+                    static_cast<unsigned long long>(sample.deallocations));
+        printAllocationBytes(metrics.label, name, "category_after_preparation", sample.bytes.live);
+        printAllocationBytes(metrics.label, name, "category_at_owned_peak",
+                             sample.bytes.atOwnedPeak);
     }
     return metrics;
 }
@@ -424,18 +759,24 @@ void verifyFullPreparation(const std::filesystem::path &root) {
     require(full.peak(Category::TimelinePool) != 0, "timeline page pool category was not measured");
     require(full.peak(Category::Prefetch) != 0, "prefetch category was not measured");
     require(full.peak(Category::Metadata) != 0, "bundle metadata category was not measured");
-    require(full.nonPoolPeak <= M5RenderBudget::kWorkerTemp,
+    require(full.nonPoolOwnedPeak <= M5RenderBudget::kWorkerTemp,
             "measured non-pool preparation peak exceeds worker/temp budget");
-    std::printf("worker_workspace declared_bytes=%llu measured_non_pool_peak_bytes=%zu "
+    std::printf("worker_workspace declared_bytes=%llu measured_non_pool_payload_peak_bytes=%zu "
+                "measured_non_pool_owned_peak_bytes=%zu "
                 "within_declared=%d reserved_bytes=%zu measured_peak_bytes=%zu "
                 "reserved_vs_measured=%.3f\n",
                 static_cast<unsigned long long>(M5RenderPreparation::kWorkerWorkspaceBytes),
-                full.nonPoolPeak,
-                full.nonPoolPeak <= M5RenderPreparation::kWorkerWorkspaceBytes ? 1 : 0,
+                full.nonPoolPeak, full.nonPoolOwnedPeak,
+                full.nonPoolOwnedPeak <= M5RenderPreparation::kWorkerWorkspaceBytes ? 1 : 0,
                 full.reservedBytes, full.m5Peak,
                 full.m5Peak == 0
                     ? 0.0
                     : static_cast<double>(full.reservedBytes) / static_cast<double>(full.m5Peak));
+}
+
+std::size_t categoryPeakDelta(Category value, std::size_t baseline) noexcept {
+    const RegistryLock lock;
+    return subtractAlive(gAccounts[categoryIndex(value)].peak, baseline);
 }
 
 void verifyDspPdcReservation() {
@@ -455,11 +796,8 @@ void verifyDspPdcReservation() {
     }
     const auto preparedBytes = path.preparedBytes();
     const auto latency = path.latencySamples();
-    const auto peak = gAccounts[categoryIndex(Category::DspPdc)].peak.load() >
-                              baseline[categoryIndex(Category::DspPdc)]
-                          ? gAccounts[categoryIndex(Category::DspPdc)].peak.load() -
-                                baseline[categoryIndex(Category::DspPdc)]
-                          : 0;
+    const auto peak =
+        categoryPeakDelta(Category::DspPdc, baseline[categoryIndex(Category::DspPdc)]);
     require(prepared, "DSP/PDC signal path did not prepare");
     require(path.status() == M5PathStatus::Ready, "DSP/PDC signal path is not Ready");
     require(preparedBytes != 0, "DSP/PDC prepared reservation is zero");
@@ -705,25 +1043,34 @@ void verifyLifecycle() {
 }
 
 void verifyCancelledButRunning() {
+    struct WorkerGate {
+        std::atomic_bool started{false};
+        std::atomic_bool released{false};
+
+        void open() noexcept {
+            released.store(true, std::memory_order_release);
+            released.notify_one();
+        }
+    } gate;
     M5Quota quota(1 * kMiB);
     M5RenderCoordinator coordinator(&quota, 2, 1);
-    std::atomic_bool started{false};
-    std::atomic_bool release{false};
+    struct OpenOnExit {
+        WorkerGate &gate;
+        ~OpenOnExit() { gate.open(); }
+    } openOnExit{gate};
     auto request = admissionRequest(1, 300, 150, 75, 30);
-    request.renderFunction = [&started, &release](const M5RenderWorkRequest &,
-                                                  const std::atomic_bool &,
-                                                  M5RenderWorker::CompletionSink) {
-        started.store(true, std::memory_order_release);
-        while (!release.load(std::memory_order_acquire))
-            std::this_thread::yield();
+    request.renderFunction = [&gate](const M5RenderWorkRequest &, const std::atomic_bool &,
+                                     M5RenderWorker::CompletionSink) {
+        gate.started.store(true, std::memory_order_release);
+        gate.released.wait(false, std::memory_order_acquire);
     };
     require(coordinator.request(request) == M5RenderCoordinator::RequestResult::Accepted,
             "cancelled-running request");
     require(coordinator.beginRendering(request.identity), "cancelled-running render");
     const auto startDeadline = Clock::now() + std::chrono::seconds(10);
-    while (!started.load(std::memory_order_acquire) && Clock::now() < startDeadline)
+    while (!gate.started.load(std::memory_order_acquire) && Clock::now() < startDeadline)
         std::this_thread::yield();
-    require(started.load(std::memory_order_acquire), "cancelled-running render did not start");
+    require(gate.started.load(std::memory_order_acquire), "cancelled-running render did not start");
 
     require(coordinator.cancel(request.identity), "cancelled-running cancel");
     const auto cancelled = counters(coordinator);
@@ -735,7 +1082,7 @@ void verifyCancelledButRunning() {
     require(coordinator.advance() == 0, "advance crossed an unreleased stop barrier");
     requireSame(counters(coordinator), cancelled);
 
-    release.store(true, std::memory_order_release);
+    gate.open();
     const auto stopDeadline = Clock::now() + std::chrono::seconds(10);
     while ((coordinator.reservedBytes() != 0 || coordinator.residentBundleCount() != 0) &&
            Clock::now() < stopDeadline) {
@@ -749,12 +1096,320 @@ void verifyCancelledButRunning() {
                 static_cast<unsigned long long>(cancelled.reserved));
 }
 
+void verifyGlobalPeakSemantics() {
+    const auto baseline = liveSnapshot();
+    const auto globalBaseline = globalSnapshot();
+    resetPeaks();
+    void *first = nullptr;
+    {
+        M5_PREPARATION_MEMORY(Analysis);
+        first = ::operator new(100, std::align_val_t{256}, std::nothrow);
+    }
+    require(first != nullptr, "sequential peak first allocation");
+    ::operator delete(first, std::align_val_t{256});
+    void *second = nullptr;
+    {
+        M5_PREPARATION_MEMORY(MicroTuner);
+        second = ::operator new(200, std::nothrow);
+    }
+    require(second != nullptr, "sequential peak second allocation");
+    ::operator delete(second);
+    const auto sequential = globalSnapshot();
+    const auto sequentialGlobal =
+        subtractAlive(sequential.preparationPeak, globalBaseline.preparationLive);
+    const auto sequentialCategorySum =
+        categoryPeakDelta(Category::Analysis, baseline[categoryIndex(Category::Analysis)]) +
+        categoryPeakDelta(Category::MicroTuner, baseline[categoryIndex(Category::MicroTuner)]);
+    require(sequentialGlobal == 200 && sequentialCategorySum == 300 &&
+                sequentialGlobal != sequentialCategorySum,
+            "global peak was confused with a sum of non-simultaneous category peaks");
+    {
+        const RegistryLock lock;
+        const auto &atOwnedPeak = gPreparation.atOwnedPeak;
+        if (atOwnedPeak.requested != globalBaseline.preparationLive + 100 ||
+            atOwnedPeak.padding != 255 ||
+            atOwnedPeak.owned() !=
+                globalBaseline.preparationOwnedLive + 355 + sizeof(AllocationHeader))
+            registryCorruption("owned-peak breakdown combined different allocation states");
+    }
+
+    const auto overlapBaseline = liveSnapshot();
+    const auto overlapGlobalBaseline = globalSnapshot();
+    resetPeaks();
+    {
+        M5_PREPARATION_MEMORY(Analysis);
+        first = ::operator new(100, std::nothrow);
+    }
+    require(first != nullptr, "overlap peak first allocation");
+    {
+        M5_PREPARATION_MEMORY(MicroTuner);
+        second = ::operator new(200, std::nothrow);
+    }
+    require(second != nullptr, "overlap peak second allocation");
+    ::operator delete(second);
+    ::operator delete(first);
+    const auto overlap = globalSnapshot();
+    const auto overlapGlobal =
+        subtractAlive(overlap.preparationPeak, overlapGlobalBaseline.preparationLive);
+    const auto overlapCategorySum =
+        categoryPeakDelta(Category::Analysis, overlapBaseline[categoryIndex(Category::Analysis)]) +
+        categoryPeakDelta(Category::MicroTuner,
+                          overlapBaseline[categoryIndex(Category::MicroTuner)]);
+    require(overlapGlobal == 300 && overlapCategorySum == 300,
+            "simultaneous allocations were not included in the global peak");
+    std::printf("accounting_peak sequential_global=%zu sequential_category_sum=%zu "
+                "overlap_global=%zu overlap_category_sum=%zu PASS\n",
+                sequentialGlobal, sequentialCategorySum, overlapGlobal, overlapCategorySum);
+}
+
+void verifyAllocationInstrumentation() {
+    const auto nullBaseline = globalSnapshot();
+    ::operator delete(nullptr);
+    ::operator delete[](nullptr, std::align_val_t{64});
+    const auto nullAfter = globalSnapshot();
+    require(nullAfter.allLive == nullBaseline.allLive &&
+                nullAfter.allOwnedLive == nullBaseline.allOwnedLive &&
+                nullAfter.untrackedDeallocations == nullBaseline.untrackedDeallocations,
+            "null deallocation changed accounting");
+
+    auto *zero = ::operator new(0, std::nothrow);
+    require(zero != nullptr, "zero-size nothrow allocation");
+    const auto zeroInfo = allocationInfo(zero);
+    require(zeroInfo.requestedBytes == 0 && zeroInfo.allocatorRequestBytes == 1 &&
+                zeroInfo.headerBytes == sizeof(AllocationHeader) &&
+                zeroInfo.alignmentPaddingBytes == 0 &&
+                zeroInfo.totalOwnedBytes == 1 + sizeof(AllocationHeader) &&
+                zeroInfo.identity != 0 && zeroInfo.category == Category::Untracked &&
+                reinterpret_cast<std::uintptr_t>(zero) % alignof(std::max_align_t) == 0,
+            "zero-size allocation metadata is wrong");
+    const auto zeroLive = globalSnapshot();
+    require(zeroLive.allLive == nullBaseline.allLive &&
+                zeroLive.allOwnedLive == nullBaseline.allOwnedLive + zeroInfo.totalOwnedBytes &&
+                zeroLive.untrackedAllocations == nullBaseline.untrackedAllocations + 1,
+            "zero-size owned bytes were not measured");
+    ::operator delete(zero);
+    require(globalSnapshot().allOwnedLive == nullBaseline.allOwnedLive,
+            "zero-size deallocation did not subtract owned bytes");
+
+    const auto missingBaseline = globalSnapshot();
+    void *missing = nullptr;
+    {
+        M5_PREPARATION_MEMORY(Analysis);
+        missing = ::operator new(73, std::nothrow);
+    }
+    require(missing != nullptr, "missing-deallocation control allocation");
+    const auto missingLive = globalSnapshot();
+    require(missingLive.preparationLive == missingBaseline.preparationLive + 73 &&
+                missingLive.preparationOwnedLive ==
+                    missingBaseline.preparationOwnedLive + allocationInfo(missing).totalOwnedBytes,
+            "missing deallocation negative control did not change counters");
+    ::operator delete(missing);
+    require(globalSnapshot().preparationOwnedLive == missingBaseline.preparationOwnedLive,
+            "missing-deallocation control did not return to baseline");
+
+    const auto untrackedBaseline = globalSnapshot();
+    auto *untracked = ::operator new(48, std::nothrow);
+    require(untracked != nullptr, "untracked control allocation");
+    const auto untrackedLive = globalSnapshot();
+    require(untrackedLive.untrackedLive == untrackedBaseline.untrackedLive + 48 &&
+                untrackedLive.trackedLive == untrackedBaseline.trackedLive &&
+                untrackedLive.preparationLive == untrackedBaseline.preparationLive &&
+                untrackedLive.allLive == untrackedBaseline.allLive + 48,
+            "untracked allocation was silently omitted or charged to M5");
+    ::operator delete(untracked);
+
+    const auto nestedBaseline = globalSnapshot();
+    void *outer = nullptr;
+    void *inner = nullptr;
+    void *after = nullptr;
+    {
+        M5_PREPARATION_MEMORY(Analysis);
+        outer = ::operator new(33, std::nothrow);
+        {
+            M5_PREPARATION_MEMORY(MicroTuner);
+            inner = ::operator new(129, std::align_val_t{64}, std::nothrow);
+        }
+        after = ::operator new[](17, std::nothrow);
+    }
+    require(outer != nullptr && inner != nullptr && after != nullptr, "nested allocations");
+    const auto outerInfo = allocationInfo(outer);
+    const auto innerInfo = allocationInfo(inner);
+    const auto afterInfo = allocationInfo(after);
+    require(
+        outerInfo.category == Category::Analysis && innerInfo.category == Category::MicroTuner &&
+            afterInfo.category == Category::Analysis && outerInfo.requestedBytes == 33 &&
+            innerInfo.requestedBytes == 129 && afterInfo.requestedBytes == 17 &&
+            innerInfo.allocatorRequestBytes == 129 + 63 && innerInfo.alignmentPaddingBytes == 63 &&
+            innerInfo.totalOwnedBytes == innerInfo.allocatorRequestBytes + innerInfo.headerBytes &&
+            reinterpret_cast<std::uintptr_t>(inner) % 64 == 0,
+        "nested scope, requested-byte, or alignment accounting is wrong");
+    require(outerInfo.identity != innerInfo.identity && innerInfo.identity != afterInfo.identity &&
+                outerInfo.identity != afterInfo.identity,
+            "live allocation identities are not unique");
+    ::operator delete(inner, std::align_val_t{64});
+    ::operator delete[](after);
+    ::operator delete(outer, 33);
+    require(globalSnapshot().preparationOwnedLive == nestedBaseline.preparationOwnedLive,
+            "nested allocations did not release owned bytes");
+
+    std::uint64_t previousIdentity = 0;
+    for (std::size_t iteration = 0; iteration < 32; ++iteration) {
+        auto *value = ::operator new[](iteration % 11, std::nothrow);
+        require(value != nullptr, "repeated allocation");
+        const auto identity = allocationInfo(value).identity;
+        require(identity > previousIdentity, "allocation identity was reused");
+        previousIdentity = identity;
+        ::operator delete[](value);
+    }
+
+    const auto failureBaseline = globalSnapshot();
+    auto *failure =
+        ::operator new(std::numeric_limits<std::size_t>::max(), std::align_val_t{64}, std::nothrow);
+    const auto failureAfter = globalSnapshot();
+    require(failure == nullptr &&
+                failureAfter.failedAllocations == failureBaseline.failedAllocations + 1 &&
+                failureAfter.allLive == failureBaseline.allLive &&
+                failureAfter.allOwnedLive == failureBaseline.allOwnedLive,
+            "allocation failure was not clean and countable");
+    std::printf("allocation_regression zero_null=PASS missing_deallocation_control=PASS "
+                "untracked_control=PASS nested_aligned_repeated_failure=PASS "
+                "allocation_header_bytes=%zu\n",
+                sizeof(AllocationHeader));
+}
+
+void verifyConcurrentAllocationInstrumentation() {
+    constexpr std::size_t kThreadCount = 4;
+    constexpr std::size_t kIterations = 128;
+    constexpr std::array<Category, kThreadCount> categories{
+        Category::Analysis, Category::MicroTuner, Category::KeysTail, Category::SpectralScratch};
+    const auto baseline = globalSnapshot();
+    resetPeaks();
+    std::barrier start(static_cast<std::ptrdiff_t>(kThreadCount + 1));
+    std::barrier overlap(static_cast<std::ptrdiff_t>(kThreadCount));
+    std::atomic_bool failed{false};
+    std::array<std::thread, kThreadCount> threads;
+    for (std::size_t threadIndex = 0; threadIndex < kThreadCount; ++threadIndex) {
+        threads[threadIndex] = std::thread([&, threadIndex] {
+            start.arrive_and_wait();
+            for (std::size_t iteration = 0; iteration < kIterations; ++iteration) {
+                void *first = nullptr;
+                void *second = nullptr;
+                {
+                    const preparation_memory::Scope scope(categories[threadIndex]);
+                    first = ::operator new(32 + iteration % 17, std::nothrow);
+                    {
+                        M5_PREPARATION_MEMORY(Prefetch);
+                        second =
+                            ::operator new(48 + iteration % 7, std::align_val_t{64}, std::nothrow);
+                    }
+                }
+                // The first allocations must be live on all threads at the same time.
+                if (iteration == 0)
+                    overlap.arrive_and_wait();
+                if (first == nullptr || second == nullptr) {
+                    ::operator delete(first);
+                    ::operator delete(second, std::align_val_t{64});
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+                std::memset(first, static_cast<int>(threadIndex), 32 + iteration % 17);
+                std::memset(second, static_cast<int>(iteration), 48 + iteration % 7);
+                ::operator delete(second, 48 + iteration % 7, std::align_val_t{64});
+                ::operator delete(first);
+            }
+        });
+    }
+    start.arrive_and_wait();
+    for (auto &thread : threads)
+        thread.join();
+    require(!failed.load(std::memory_order_acquire), "concurrent allocation failed");
+    const auto after = globalSnapshot();
+    constexpr auto expectedOperations = static_cast<std::uint64_t>(kThreadCount * kIterations * 2);
+    require(after.trackedAllocations == baseline.trackedAllocations + expectedOperations &&
+                after.trackedDeallocations == baseline.trackedDeallocations + expectedOperations &&
+                after.trackedLive == baseline.trackedLive &&
+                after.trackedOwnedLive == baseline.trackedOwnedLive &&
+                after.preparationLive == baseline.preparationLive &&
+                after.preparationOwnedLive == baseline.preparationOwnedLive &&
+                after.preparationPeak >= baseline.preparationLive + kThreadCount * (32 + 48),
+            "concurrent allocation accounting is unbalanced");
+    std::printf("allocation_concurrent threads=%zu iterations=%zu operations=%llu "
+                "simultaneous_preparation_peak=%zu balanced=PASS\n",
+                kThreadCount, kIterations, static_cast<unsigned long long>(expectedOperations),
+                subtractAlive(after.preparationPeak, baseline.preparationLive));
+}
+
+void corruptAllocationMetadata(void *value, bool changeCategory) noexcept {
+    const RegistryLock lock;
+    for (auto *header = gRegistryBuckets[registryBucket(value)]; header != nullptr;
+         header = header->next) {
+        if (header->user == value) {
+            if (changeCategory)
+                header->category = Category::MicroTuner;
+            else
+                ++header->headerBytes;
+            return;
+        }
+    }
+    registryCorruption("negative-control allocation is missing");
+}
+
+void doubleFreeChild() {
+    auto *value = ::operator new(24, std::nothrow);
+    if (value == nullptr)
+        ::_Exit(2);
+    std::atomic<void *> opaque{value};
+    ::operator delete(value);
+    ::operator delete(opaque.exchange(nullptr, std::memory_order_relaxed));
+}
+
+void invalidPointerChild() {
+    int value = 0;
+    deallocate(&value);
+}
+
+template <bool ChangeCategory> void corruptMetadataChild() {
+    auto *value = ::operator new(24, std::nothrow);
+    if (value == nullptr)
+        ::_Exit(2);
+    corruptAllocationMetadata(value, ChangeCategory);
+    ::operator delete(value);
+}
+
+void expectAbort(void (*child)()) {
+    const auto pid = ::fork();
+    require(pid >= 0, "fork negative control");
+    if (pid == 0) {
+        static_cast<void>(::close(STDERR_FILENO));
+        child();
+        ::_Exit(0);
+    }
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    require(waited == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+            "invalid allocation metadata was not detected");
+}
+
+void verifyAllocationNegativeControls() {
+    expectAbort(doubleFreeChild);
+    expectAbort(invalidPointerChild);
+    expectAbort(corruptMetadataChild<true>);
+    expectAbort(corruptMetadataChild<false>);
+    std::printf("allocation_negative_controls double_free=ABORT invalid_pointer=ABORT "
+                "wrong_category=ABORT invalid_metadata=ABORT PASS\n");
+}
+
 void requireNoM5Leaks() {
+    const auto requested = liveSnapshot();
+    const auto owned = ownedLiveSnapshot();
     for (std::size_t index = 0; index < kCategoryCount; ++index) {
         const auto value = static_cast<Category>(index);
         if (value == Category::Untracked)
             continue;
-        require(gAccounts[index].live.load(std::memory_order_relaxed) == 0,
+        require(requested[index] == 0 && owned[index] == 0,
                 "M5 allocation category leaked after witness completion");
     }
 }
@@ -845,6 +1500,10 @@ int main(int argc, char **argv) {
         verifyAdmission();
         verifyLifecycle();
         verifyCancelledButRunning();
+        verifyGlobalPeakSemantics();
+        verifyAllocationInstrumentation();
+        verifyConcurrentAllocationInstrumentation();
+        verifyAllocationNegativeControls();
         requireNoM5Leaks();
         std::printf("preparation_memory_witness=PASS maxrss_kib=%ld\n", rssKiB());
 

@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3A_R3_SUBMITTED_FOR_CI",
+  "current_stage": "T7_3A_R3_VF1_SUBMITTED_FOR_CI",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -12,10 +12,13 @@
   "t7_3a_r2_base_sha": "fb3bdf68b042536949c03485768313baf05dd603",
   "t7_3a_r2_candidate_sha": "af0348b (fix(m5): preserve bounded preparation and timeline addressing (#T7.3a-R2))",
   "t7_3a_r3_base_sha": "e3a2a05c5838f09283c2e8fa50dfd9f3ad3be7a0",
-  "t7_3a_r3_status": "SUBMITTED_FOR_CI",
+  "t7_3a_r3_status": "REJECTED_BY_INDEPENDENT_AUDIT",
   "t7_3a_r3_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3A-R3.md",
   "t7_3a_r3_prompt": "docs/tasks/M5-T7/PROMPT-T7.3A-R3.md",
-  "candidate_sha": "R3 submission commit on feat/m5-spec021-signal-path-integration (base e3a2a05c5838f09283c2e8fa50dfd9f3ad3be7a0)",
+  "t7_3a_r3_candidate_sha": "f21a740db2a4779d0fdf810c402d8713bbd205d7",
+  "t7_3a_r3_vf1_base_sha": "d7f7c5138f03e3bf03f5254ef05aaa1f67aa641a",
+  "t7_3a_r3_vf1_verdict": "PASS_WITH_DOCUMENTED_LIMITATIONS",
+  "candidate_sha": "Commit containing the R3-VF1 submission record in ACCEPTANCE.md",
   "t7_3a_base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "t7_2_production_fix_sha": "1c9d799fb16b48036f3ddc375edf0bb10504ff1e",
   "accepted_sha": "6d63a14b8fb3056cf2516a71fc6afc18e78466c9",
@@ -76,7 +79,10 @@
     "t7_3a_r3_preparation_memory_witness_pass",
     "t7_3a_r3_memory_capacities_flat_2s_15s_60s",
     "t7_3a_r3_budget_admission_without_partial_admission",
-    "t7_3a_r3_cancelled_running_stop_barrier"
+    "t7_3a_r3_cancelled_running_stop_barrier",
+    "t7_3a_r3_vf1_strict_release_witness_gcc_11_and_13",
+    "t7_3a_r3_vf1_local_targeted_21_of_21",
+    "t7_3a_r3_vf1_local_manifest_642_to_649_by_name"
   ],
   "pending_criteria": [
     "T7.2 Extended CI aggregate report: FAIL",
@@ -86,9 +92,9 @@
     "aggregate_memory_accounting: UNVERIFIED",
     "production_quota_admission",
     "T7.2",
-    "T7.3a R3 exact-SHA CI and architect acceptance",
+    "T7.3a R3-VF1 exact-SHA CI and architect acceptance",
     "T7.3a R3 RED-to-GREEN: UNVERIFIED (R3 tests depend on R3-only API; a full non-test revert is a compile failure, not a behavioral RED)",
-    "T7.3a R3 sanitizer runs on the exact SHA (CI)",
+    "T7.3a R3-VF1 sanitizer runs on the exact SHA (CI)",
     "T7.3b AudioEngine integration",
     "T7.4",
     "T9 Android/HIL: UNVERIFIED"
@@ -99,7 +105,8 @@
     "Aggregate memory and Android hardware evidence remain pending",
     "R1-B Android CI job 150468644890: Build debug APK exited 1; compiler error unavailable. R2 push does not rerun Android.",
     "RED-to-GREEN: UNVERIFIED. The seven R3 tests use R3-only API, so reverting all non-test changes does not compile; tests were not weakened to force a behavioral RED.",
-    "CTest 634 vs 635 manifest difference: UNVERIFIED without the CI qa-out manifest artifacts. Local R3 full CTest is 649 (642 base + 7 new)."
+    "Historical CTest 634/635/642/649 identities: UNVERIFIED without the original artifacts. Recovered local baseline 642 to VF1 649 is +7/-0 by name.",
+    "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log."
   ],
-  "next_action": "T7.3a R3 is submitted for CI at the exact branch SHA. Await exact-SHA Release/ASan+UBSan/TSan/fast-feedback evidence and architect acceptance. Do not merge to integration or start T7.3b before acceptance. RED-to-GREEN remains UNVERIFIED for the documented API-coupling reason."
+  "next_action": "Retrieve exact-SHA Release, ASan+UBSan, TSan and Fast Feedback results for R3-VF1, then obtain architect acceptance. Do not merge to integration or start T7.3b before acceptance."
 }

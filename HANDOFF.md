@@ -1,6 +1,6 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_3A_R3_SUBMITTED_FOR_CI`.
+Status: `T7_3A_R3_VF1_SUBMITTED_FOR_CI`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`
@@ -17,10 +17,22 @@ Integration branch: `feat/m5-adaptive-acoustics`
 Integration before SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`
 Integration after SHA: pending documentation commit (fast-forward)
 
-## T7.3a R3 checkpoint (current)
+## T7.3a R3-VF1 checkpoint (current)
+
+- Base: `d7f7c5138f03e3bf03f5254ef05aaa1f67aa641a`, which records the
+  [independent rejection of R3](docs/reports/M5-T7.3A-R3-INDEPENDENT-AUDIT.md).
+- VF1 fixes the standalone preparation witness's GCC 13 Release failure and
+  reports simultaneous payload and owned-byte peaks separately from the sum
+  of category peaks. The local Release manifest contains 649 tests (+7 / −0
+  against the recovered 642-test baseline).
+- See the [VF1 acceptance record](docs/tasks/M5-T7/ACCEPTANCE.md#t73a-r3-vf1-submission-record)
+  for evidence and limitations. Exact-SHA CI and architect acceptance are
+  pending. Do not merge or start T7.3b.
+
+## T7.3a R3 checkpoint (historical)
 
 - Base: `e3a2a05c5838f09283c2e8fa50dfd9f3ad3be7a0`.
-- Candidate: the commit containing this section,
+- Candidate: `f21a740db2a4779d0fdf810c402d8713bbd205d7`,
   `fix(m5): finalize preparation semantics and resource bounds (#T7.3a-R3) [verify-no-storage]`.
 - 48 kHz is the preparation contract: 44.1 kHz PCM is rejected, and
   `activateConfiguration` requires the signal-path rate to match the bundle identity.

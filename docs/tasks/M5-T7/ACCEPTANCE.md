@@ -252,13 +252,13 @@ and Android/HIL are not established on this SHA. R1-B Android job
 AudioEngine wiring remains T7.3b. Do not merge or start T7.3b before architect
 acceptance.
 
-## T7.3a R3 submission record
+## T7.3a R3 submission record (historical)
 
-Status: `T7_3A_R3_SUBMITTED_FOR_CI`; architect acceptance pending.
+Status: **REJECTED** in the [independent audit](../../reports/M5-T7.3A-R3-INDEPENDENT-AUDIT.md).
 
 Base SHA: `e3a2a05c5838f09283c2e8fa50dfd9f3ad3be7a0`.
 
-The candidate is the commit containing this record,
+The audited candidate is `f21a740db2a4779d0fdf810c402d8713bbd205d7`,
 `fix(m5): finalize preparation semantics and resource bounds (#T7.3a-R3) [verify-no-storage]`.
 
 - Sample-rate contract: preparation accepts only 48 kHz and
@@ -308,3 +308,50 @@ manufacture a RED.
 Not claimed on this SHA: exact-SHA CI, ASan+UBSan, TSan, Android/HIL, exact cause
 of the historical 634/635 CTest manifest difference, and architect acceptance.
 Do not merge to `feat/m5-adaptive-acoustics` or start T7.3b before acceptance.
+
+## T7.3a R3-VF1 submission record
+
+Status: `T7_3A_R3_VF1_SUBMITTED_FOR_CI`; local verdict:
+`PASS_WITH_DOCUMENTED_LIMITATIONS`. The candidate is the commit containing
+this record, based on `d7f7c5138f03e3bf03f5254ef05aaa1f67aa641a`.
+
+- Strict C++20 Release (`-Wall -Wextra -Wpedantic -Werror`): the standalone
+  witness builds and passes on local GCC 11.4 and GCC 13.3 (Ubuntu 24.04).
+  Targeted CTest: 21/21 locally. Formatting passes.
+- A side registry removes the pre-pointer read that failed on GCC 13. An
+  allocation's payload request, witness metadata and alignment slack are
+  charged to its category at allocation and debited at deallocation. The
+  global peaks sample simultaneous live allocations. The witness reports
+  unscoped C++ allocations separately and Linux process peak RSS via
+  `getrusage`. Owned bytes are the sizes requested from `malloc` by the
+  instrumented allocations, including their side records; allocator-private
+  overhead and direct C allocations are outside that accounting.
+- The witness checks sequential and concurrent peaks, aligned/nested/repeated
+  allocation and allocation failure, detects leaks and untracked allocations,
+  and rejects double frees and corrupt category/size metadata. Budget checks
+  pass at the declared limits (128/64/32/224 MiB memory, 1 GiB disk) and reject
+  over-budget requests without partial reservations. Retiring and
+  cancelled-running reservations release only after acknowledgement. This
+  exercises coordinator admission with a witness quota; production application
+  quota wiring remains unverified. The 32 GiB storage test quota is separate.
+- CTest raw JSON SHA-256: 642-test recovered local base
+  `1fe47eb9ea0847ca721e8b29c862782f11992de5260612854d81c61209cd0819`;
+  649-test VF1
+  `1fdb871682ac4a212ba79f30c7a3a422634085a1f76601de29cc45da7fd89f9e`.
+  Comparing names gives +7 / −0 and zero duplicate registrations. The
+  sorted LF-terminated name lists hash to
+  `e08ffa801fe90742dc61d9777f4e6df2771b1b8837d037e423570e5986504799` (base)
+  and `d2c8dc10943dfeaa880d99ff9d69aeac220bc197efd95f5122bb2466a0046817` (VF1).
+  The original historical 634/635/642/649 manifests remain **UNVERIFIED**.
+- Historical `8,903,662 B` vs `8,903,622 B`: **UNVERIFIED**. The recovered
+  raw log's category peaks sum to `8,903,622 B`; no source supports the other
+  figure or ties the 40 B difference to a specific allocation.
+
+The feature-branch push triggers
+[Linux CI](https://github.com/obuhow/MyAndroidDAW/actions/workflows/ci.yml?query=branch%3Afeat%2Fm5-spec021-signal-path-integration),
+[DSP Extended Verification](https://github.com/obuhow/MyAndroidDAW/actions/workflows/dsp-extended.yml?query=branch%3Afeat%2Fm5-spec021-signal-path-integration)
+and [Storage Witness Fast Feedback](https://github.com/obuhow/MyAndroidDAW/actions/workflows/storage-witness-fast.yml?query=branch%3Afeat%2Fm5-spec021-signal-path-integration).
+`[verify-no-storage]` selects the storage smoke
+profile; Release, sanitizer and witness CI results and architect acceptance
+remain pending. Do not advance integration or start T7.3b before acceptance.
+Detailed local evidence: `build/m5-t7.3a-r3-vf1/report.md`.

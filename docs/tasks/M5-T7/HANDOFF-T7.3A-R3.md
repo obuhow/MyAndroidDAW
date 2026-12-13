@@ -1,6 +1,9 @@
 # T7.3a R3 — continuation handoff
 
-Status: **R3 submitted for CI.** The R3 submission commit contains this file.
+Status: **Historical R3 handoff.** The
+[independent audit](../../reports/M5-T7.3A-R3-INDEPENDENT-AUDIT.md) rejected
+`f21a740db2a4779d0fdf810c402d8713bbd205d7`. The current submission is
+[R3-VF1](ACCEPTANCE.md#t73a-r3-vf1-submission-record), a witness-only fix.
 Local GREEN is captured; RED-to-GREEN remains UNVERIFIED because the seven new
 tests use R3-only API, so a full non-test revert is a compile failure rather than
 a behavioral RED. Nothing here is accepted: do not merge to

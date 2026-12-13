@@ -8,7 +8,7 @@ Spec: docs/specs/021-m5-signal-path-integration.md
 
 Authorized: .github/workflows, scripts/qa, core-dsp/CMakeLists.txt, witness source, docs/tasks, AGENTS.md, HANDOFF.md.
 
-Status: `T7_3A_SUBMITTED_FOR_CI`.
+Status: `T7_3A_R3_VF1_SUBMITTED_FOR_CI`.
 
 Accepted SHA: `bb647ea1ec0820b6859197cea93287a7af047697`
 Integrated into: `feat/m5-adaptive-acoustics` (fast-forward).
@@ -30,10 +30,18 @@ routing evidence is recorded by T7.2-QA.
 Production Live/Export parity, aggregate memory compliance, production quota
 admission, nonzero stopped-seek reconstruction, Android/HIL acceptance, and
 T7.3/T7.4 criteria remain UNVERIFIED. No complete production parity, aggregate
-memory compliance, or HIL acceptance is claimed. The preceding T7.2 record is
-historical; the current task status is recorded below as T7.3a submitted for CI.
+memory compliance, or HIL acceptance is claimed. The T7.2 acceptance and
+original T7.3a submission records are historical.
 
-## T7.3a submission
+## T7.3a R3-VF1 submission
+
+Scope: repair the standalone preparation memory witness after the
+[R3 audit](../../reports/M5-T7.3A-R3-INDEPENDENT-AUDIT.md) without changing
+production behavior. Verification covers GCC 13 strict Release, simultaneous
+accounting and allocation self-tests, and the local CTest manifest comparison.
+See [acceptance evidence and remaining criteria](ACCEPTANCE.md#t73a-r3-vf1-submission-record).
+
+## Original T7.3a submission
 
 Status: `T7_3A_SUBMITTED_FOR_CI`.
 

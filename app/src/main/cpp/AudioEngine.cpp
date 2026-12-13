@@ -779,8 +779,10 @@ AudioEngine::decodeClip(const std::string &wavPath) {
         return {};
     }
 
-    return std::make_shared<const ClipPayload>(std::move(samples), rate,
-                                               static_cast<std::uint16_t>(channels), totalFrames);
+    // The synchronous reader only borrows the local buffer during readFrames().
+    return std::shared_ptr<const ClipPayload>(
+        new const ClipPayload(ClipPayload::DecodedPcm{}, std::move(samples), rate,
+                              static_cast<std::uint16_t>(channels), totalFrames));
 }
 
 namespace {

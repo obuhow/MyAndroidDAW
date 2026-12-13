@@ -258,15 +258,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
   public:
     // Immutable PCM payload of one clip.
     //
-    // The control thread fills it (file I/O) and never touches it again; the realtime
-    // callback only reads the samples. A payload is freed after the slot stopped
-    // publishing it and no callback reads it any more.
+    // Completed off the realtime thread. The callback borrows the published payload;
+    // control-side owners and preparation snapshots can retain it after slot retirement.
     struct ClipPayload {
-        // Takes exclusive ownership of the decoded storage before publication.
-        ClipPayload(std::vector<float> &&pcm, std::uint32_t rate, std::uint16_t channelCount,
+        // Non-RT: copy one resource into independent storage, even for an rvalue.
+        // The source must remain valid and unmodified for the duration of the copy.
+        ClipPayload(const std::vector<float> &pcm, std::uint32_t rate, std::uint16_t channelCount,
                     std::size_t frames)
-            : samples(std::move(pcm)), sampleRate(rate), channels(channelCount),
-              totalFrames(frames) {}
+            : samples(pcm), sampleRate(rate), channels(channelCount), totalFrames(frames) {}
 
         const std::vector<float> samples;
         const std::uint32_t sampleRate;
@@ -276,6 +275,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         [[nodiscard]] std::size_t byteSize() const noexcept {
             return samples.size() * sizeof(float);
         }
+
+      private:
+        friend class AudioEngine;
+        struct DecodedPcm {};
+        // Only trusted decoding may transfer storage whose writable address never escaped.
+        ClipPayload(DecodedPcm, std::vector<float> &&pcm, std::uint32_t rate,
+                    std::uint16_t channelCount, std::size_t frames)
+            : samples(std::move(pcm)), sampleRate(rate), channels(channelCount),
+              totalFrames(frames) {}
     };
 
   private:

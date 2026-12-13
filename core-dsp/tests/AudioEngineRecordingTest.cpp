@@ -20,6 +20,8 @@
 #include <memory>
 #include <semaphore>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace dsp::test {
@@ -268,6 +270,44 @@ const dsp::m5::M5RenderIdentity kSnapshotIdentity{.project = 1,
                                                   .endSample = 14,
                                                   .leadVocal = 5};
 
+TEST_F(AudioEngineRecording, PublishedPcmIsolatedFromRetainedWritableAlias) {
+    using namespace dsp::m5;
+    using Payload = daw::AudioEngine::ClipPayload;
+    static_assert(std::is_constructible_v<Payload, const std::vector<float> &, std::uint32_t,
+                                          std::uint16_t, std::size_t>);
+    static_assert(
+        std::is_same_v<decltype(std::declval<Payload &>().samples.data()), const float *>);
+
+    const std::array expected{0.25F, -0.5F};
+    std::vector<float> source(expected.begin(), expected.end());
+    float *const writable = source.data();
+    const auto payload = std::make_shared<const Payload>(std::move(source), 48000, 2, 1);
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, 1));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 10, 0, 1));
+    const auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1);
+    ASSERT_TRUE(work);
+    std::array<float, 2> block{};
+    ASSERT_TRUE(work->vocalPcm->read(10, block));
+    ASSERT_EQ(block, expected);
+
+    // On the old move-in API the payload, rather than source, keeps writable alive.
+    ASSERT_TRUE(source.data() == writable || payload->samples.data() == writable);
+    writable[0] = 0.75F;
+    EXPECT_NE(payload->samples.data(), writable);
+    EXPECT_FLOAT_EQ(payload->samples[0], expected[0]);
+    ASSERT_TRUE(work->vocalPcm->read(10, block));
+    EXPECT_EQ(block, expected);
+
+    engine->setTrackMixParams(0, 1.0F, 0.0F, true, false);
+    ASSERT_TRUE(engine->startTransport());
+    std::array<float, 24> output{};
+    Streams::output->process(output.data(), 12);
+    EXPECT_NEAR(output[20], expected[0] * std::sqrt(0.5F), 2e-6F);
+    EXPECT_NEAR(output[21], expected[1] * std::sqrt(0.5F), 2e-6F);
+}
+
 TEST_F(AudioEngineRecording, M5CapturePinsDecodedPcmAcrossReplacement) {
     using namespace dsp::m5;
     auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
@@ -283,6 +323,8 @@ TEST_F(AudioEngineRecording, M5CapturePinsDecodedPcmAcrossReplacement) {
     budget.residentPcm = payload->byteSize(); // One pin, despite two independent clip slots.
     auto work = engine->captureM5PreparationRequest(kSnapshotIdentity, 7, M5PcmStream, 1, budget);
     ASSERT_TRUE(work);
+    auto second = engine->captureM5PreparationRequest(kSnapshotIdentity, 8, M5PcmStream, 1, budget);
+    ASSERT_TRUE(second);
     ASSERT_TRUE(engine->updateTrackClip(0, 1, 10, 1584, 4));
     const auto replacement = daw::AudioEngine::decodeClip(makeClip(48000));
     ASSERT_TRUE(engine->addPreparedClip(1, 2, replacement, 10, 0, 4));
@@ -296,10 +338,16 @@ TEST_F(AudioEngineRecording, M5CapturePinsDecodedPcmAcrossReplacement) {
     EXPECT_EQ(block, (std::array{0.125F, 0.0F, 0.125F, 0.0F, 0.125F, 0.0F, 0.125F, 0.0F}));
     ASSERT_TRUE(work->vocalPcm->read(10, block));
     EXPECT_EQ(block, (std::array{0.0F, 0.0F, 0.375F, 0.375F, 0.375F, 0.375F, 0.375F, 0.375F}));
+    std::array<float, 8> secondBlock{};
+    ASSERT_TRUE(second->vocalPcm->read(10, secondBlock));
+    EXPECT_EQ(secondBlock, block);
     EXPECT_FALSE(work->vocalPcm->read(9, block));
     EXPECT_FALSE(work->vocalPcm->read(11, block));
     EXPECT_FALSE(work->vocalPcm->read(10, std::span(block).first(3)));
     work.reset();
+    ASSERT_FALSE(original.expired());
+    EXPECT_EQ(original.lock()->samples.data(), samples);
+    second.reset();
     EXPECT_TRUE(original.expired());
 }
 
@@ -800,6 +848,10 @@ TEST_F(AudioEngineRecording, StopDrainsOnlyInputToProjectRatePcm24) {
     ASSERT_EQ(reader.readFrames(pcm.data(), pcm.size()), pcm.size());
     for (const float sample : pcm)
         EXPECT_FLOAT_EQ(sample, 0.25F);
+    const auto payload = daw::AudioEngine::decodeClip(path.string());
+    ASSERT_TRUE(payload);
+    EXPECT_EQ(payload->totalFrames, pcm.size());
+    EXPECT_TRUE(std::ranges::equal(payload->samples, pcm));
 }
 
 TEST_F(AudioEngineRecording, EmptyTakeIsRejected) {

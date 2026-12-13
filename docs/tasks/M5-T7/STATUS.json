@@ -133,5 +133,7 @@
   "t7_3b_r1_prompt": "docs/tasks/M5-T7/PROMPT-T7.3B-R1.md",
   "t7_3b_r1_mandatory_scenarios": 13,
   "t7_3b_r1_scenario_14": "EXCLUDED_BY_OWNER (number-only reference, no description recorded anywhere)",
-  "t7_3b_r1_scope": "AudioEngine M5 preparation lifecycle only; T7.3b.2/T7.3b.3 (running playback, seek, PDC), T7.3c (JNI cache root) and any merge are out of scope"
+  "t7_3b_r1_scope": "AudioEngine M5 preparation lifecycle only; T7.3b.2/T7.3b.3 (running playback, seek, PDC), T7.3c (JNI cache root) and any merge are out of scope",
+  "t7_3b_r1_package_sha": "1dd22d4e5166feced81c20575e9c2eeb4332b429",
+  "t7_3b_r1_checklist": "docs/tasks/M5-T7/CHECKLIST-T7.3B-R1.md"
 }

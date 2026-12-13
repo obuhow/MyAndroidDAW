@@ -8,6 +8,9 @@
 `feat/m5-spec021-signal-path-integration` от базы
 `d573091c9d8a61a5937c8ba88eebe838981c1a5a` (Workflow из `AGENTS.md`: CI-first,
 один чекпоинт за сессию, RESOURCE-GUARD-02 для тяжёлых локальных операций).
+Пакет подготовки уже закоммичен и запушен: `1dd22d4e5166feced81c20575e9c2eeb4332b429`
+(`docs(m5): prepare T7.3b.1 continuation package (#T7.3b.1)`) — HEAD новой сессии,
+рабочее дерево должно быть чистым.
 
 Полное состояние: `docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md`. Читай сначала его, затем
 `AGENTS.md`, `docs/specs/021-m5-signal-path-integration.md`, `docs/tasks/M5-T7/TASK.md`

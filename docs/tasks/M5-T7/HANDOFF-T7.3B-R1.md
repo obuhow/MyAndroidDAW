@@ -16,10 +16,9 @@
   (`docs(m5): accept bounded preparation infrastructure (#T7.3a)`)
 - Принятый код T7.3a: `0f7638dea2bb29e933547f0e94000b4b5a7f2005`
 - Статус T7.3a: `T7_3A_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS`
-- Пакет подготовки (`HANDOFF-T7.3B-R1.md`, `PROMPT-T7.3B-R1.md`,
-  `CHECKLIST-T7.3B-R1.md`, правки `HANDOFF.md`, `ACCEPTANCE.md`, `STATUS.json`) —
-  отдельный `docs(m5): ...` коммит поверх `d573091`; на старте новой сессии HEAD =
-  этот коммит (`git log -1 --format=%H`), рабочее дерево чистое.
+- Пакет подготовки закоммичен и запушен: `1dd22d4e5166feced81c20575e9c2eeb4332b429`
+  (`docs(m5): prepare T7.3b.1 continuation package (#T7.3b.1)`) — HEAD новой сессии,
+  рабочее дерево чистое.
 - `gh` CLI отсутствует: CI проверяется через API/URL, не через `gh run view`.
 
 ## 2. Цель и объём

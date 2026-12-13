@@ -1,5 +1,7 @@
 #include "dsp/m5/M5FeatureExtractor.h"
 
+#include "M5PreparationMemoryScope.h"
+
 #include "dsp/PitchTracker.h"
 
 #include <algorithm>
@@ -424,6 +426,7 @@ AnalysisResult M5FeatureExtractor::tryExtract(std::uint64_t revision, const floa
 
             // Spectral features
             if (leadRms >= static_cast<double>(cfg_.silenceRmsThreshold)) {
+                M5_PREPARATION_MEMORY(SpectralScratch);
                 // compute mean
                 double mean = 0.0;
                 for (int k = 0; k < N; ++k) {

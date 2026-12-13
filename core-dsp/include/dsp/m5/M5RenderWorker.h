@@ -45,7 +45,7 @@ struct M5RenderWorkRequest {
     std::int32_t sampleRate = 0;
     std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
     M5RenderBudget budget{};
-    // Optional aligned stereo roles. sourcePcm is Bass and supplies omitted roles.
+    // Optional aligned stereo roles. Bass supplies omitted Keys, never Vocal.
     std::shared_ptr<const M5PreparationPcmSource> vocalPcm{};
     std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
 };

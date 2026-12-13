@@ -471,7 +471,8 @@ bool M5RenderCoordinator::activateConfiguration(const M5RenderIdentity &identity
                                                 const M5SignalPathConfig &config) noexcept {
     if (activeIndex_ == kNoIndex || entries_[activeIndex_].state != State::Active ||
         entries_[activeIndex_].published.identity != identity || !config.enabled ||
-        (config.sampleRate != 44100 && config.sampleRate != 48000) || config.projectSample < 0)
+        (config.sampleRate != 44100 && config.sampleRate != 48000) ||
+        config.sampleRate != identity.sampleRate || config.projectSample < 0)
         return false;
     activeConfig_ = config;
     activeConfigValid_ = true;

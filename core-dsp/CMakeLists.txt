@@ -206,4 +206,41 @@ if(CORE_DSP_BUILD_TESTS)
     target_compile_features(m5_storage_witness PRIVATE cxx_std_20)
     set_target_properties(m5_storage_witness PROPERTIES CXX_EXTENSIONS OFF)
     target_compile_options(m5_storage_witness PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+    # Preparation memory witness (not an ordinary CTest; fast-feedback workflow).
+    # The annotated translation units are compiled here with category scopes
+    # enabled. Their objects precede the core_dsp archive on the link line, so
+    # the archive members with the same symbols are never pulled in.
+    add_library(m5_preparation_memory_witness_objects OBJECT
+        src/m5/M5RenderPreparation.cpp
+        src/m5/M5FeatureExtractor.cpp
+        src/m5/PitchShiftKernel.cpp
+    )
+    target_compile_definitions(m5_preparation_memory_witness_objects
+        PRIVATE M5_PREPARATION_MEMORY_WITNESS)
+    target_include_directories(m5_preparation_memory_witness_objects
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/m5)
+    target_compile_features(m5_preparation_memory_witness_objects PRIVATE cxx_std_20)
+    set_target_properties(m5_preparation_memory_witness_objects PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_options(m5_preparation_memory_witness_objects
+        PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+    add_executable(m5_preparation_memory_witness
+        $<TARGET_OBJECTS:m5_preparation_memory_witness_objects>
+        tests/witnesses/M5PreparationMemoryWitness.cpp
+    )
+    target_compile_definitions(m5_preparation_memory_witness
+        PRIVATE M5_PREPARATION_MEMORY_WITNESS)
+    target_include_directories(m5_preparation_memory_witness
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/m5)
+    target_link_libraries(m5_preparation_memory_witness
+        PRIVATE
+            android_daw::core_dsp
+            Threads::Threads)
+    target_compile_features(m5_preparation_memory_witness PRIVATE cxx_std_20)
+    set_target_properties(m5_preparation_memory_witness PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_options(m5_preparation_memory_witness
+        PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()

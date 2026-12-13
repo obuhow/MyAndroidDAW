@@ -1,6 +1,6 @@
 # M5-T7 / Spec 021 handoff
 
-Status: `T7_3A_R2_SUBMITTED_FOR_VERIFICATION`.
+Status: `T7_3A_R3_SUBMITTED_FOR_CI`.
 
 Branch: `feat/m5-spec021-signal-path-integration`
 Base SHA: `6dc0175de7c0a8fe7f31276bd467d0e24b689bc3`
@@ -17,7 +17,30 @@ Integration branch: `feat/m5-adaptive-acoustics`
 Integration before SHA: `73bf4c1a9f4d067974eee29b74714bf7fdae1a54`
 Integration after SHA: pending documentation commit (fast-forward)
 
-## T7.3a R2 checkpoint (current)
+## T7.3a R3 checkpoint (current)
+
+- Base: `e3a2a05c5838f09283c2e8fa50dfd9f3ad3be7a0`.
+- Candidate: the commit containing this section,
+  `fix(m5): finalize preparation semantics and resource bounds (#T7.3a-R3) [verify-no-storage]`.
+- 48 kHz is the preparation contract: 44.1 kHz PCM is rejected, and
+  `activateConfiguration` requires the signal-path rate to match the bundle identity.
+- Missing Vocal keeps an empty lead with neutral Breath/pitch; Bass never becomes the
+  Ghost/Vocal lead, while Keys/Bass harmonic context is preserved.
+- The initial playback window is independent of DSP partition: 96,000 frames
+  (2 s / 2,000 ms at 48 kHz), clamped by source coverage, PCM pool capacity and
+  timeline span.
+- The standalone preparation memory witness passes. It measures category peaks,
+  proves flat M5 capacities at 2/15/60 s while source PCM ownership grows, checks
+  every budget boundary without partial admission, and verifies deterministic
+  cancelled-but-running release after the generation-specific stop barrier.
+- Local evidence: Release `-Werror` with `-j2`; targeted CTest 21/21; full CTest
+  649/649; witness `preparation_memory_witness=PASS`. RED-to-GREEN is UNVERIFIED:
+  the new tests depend on R3-only API, so a full non-test revert is a compile
+  failure rather than a behavioral RED, and tests were not rewritten to force one.
+- Exact-SHA CI, sanitizers, Android/HIL and architect acceptance remain pending.
+  Do not merge or start T7.3b.
+
+## T7.3a R2 checkpoint (historical)
 
 - Base: R1-B, `fb3bdf68b042536949c03485768313baf05dd603`.
 - Candidate: `fix(m5): preserve bounded preparation and timeline addressing (#T7.3a-R2)`

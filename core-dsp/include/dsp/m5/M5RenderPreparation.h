@@ -13,6 +13,9 @@ class M5RenderPreparation {
     static constexpr std::size_t kPcmSlots = 64;
     static constexpr std::size_t kTimelineSlots = 16;
     static constexpr std::uint32_t kMaxPcmPageFrames = 4096;
+    static constexpr std::int32_t kSampleRate = 48000;
+    static constexpr std::uint32_t kDefaultPrefetchFrames = 2 * kSampleRate;
+    static constexpr std::uint64_t kWorkerWorkspaceBytes = 4ull * 1024 * 1024;
 
     struct Config {
         std::filesystem::path cacheRoot;
@@ -20,6 +23,8 @@ class M5RenderPreparation {
         std::uint32_t pcmPageFrames = kMaxPcmPageFrames;
         std::uint32_t timelinePageFrames = M5TimelineStore::kPageFrames;
         std::size_t partition = M5RenderSession::kMaxPartition;
+        // Initial playback coverage in project samples, independent of DSP partition.
+        std::uint32_t prefetchWindowFrames = kDefaultPrefetchFrames;
         // Zero uses the worker request generation.
         std::uint64_t residentGeneration = 0;
         // Zero uses identity.sourceRevision for the Keys send.

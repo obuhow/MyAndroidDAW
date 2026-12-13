@@ -53,20 +53,24 @@ M5RenderCoordinator::Request request() {
 
 class StereoTones final : public M5PreparationPcmSource {
   public:
-    explicit StereoTones(std::initializer_list<double> frequencies) : frequencies_(frequencies) {}
+    explicit StereoTones(std::initializer_list<double> frequencies, std::int64_t end = kEnd,
+                         std::int32_t rate = kRate)
+        : frequencies_(frequencies), end_(end), rate_(rate) {}
 
     bool covers(std::int64_t start, std::int64_t end, std::int32_t rate) const noexcept override {
-        return start >= kStart && start <= end && end <= kEnd && rate == kRate;
+        return start >= kStart && start <= end && end <= end_ && rate == rate_;
     }
 
     bool read(std::int64_t start, std::span<float> out) const override {
         const auto frames = static_cast<std::int64_t>(out.size() / 2);
-        if (out.size() % 2 != 0 || frames > 1024 || !covers(start, start + frames, kRate))
+        if (out.size() % 2 != 0 ||
+            frames > static_cast<std::int64_t>(M5RenderSession::kMaxPartition) ||
+            !covers(start, start + frames, rate_))
             return false;
         for (std::int64_t i = 0; i < frames; ++i) {
             double sample = 0;
             for (const auto hz : frequencies_)
-                sample += 0.15 * std::sin(2 * std::numbers::pi * hz * (start - kStart + i) / kRate);
+                sample += 0.15 * std::sin(2 * std::numbers::pi * hz * (start - kStart + i) / rate_);
             out[2 * i] = static_cast<float>(sample);
             out[2 * i + 1] = static_cast<float>(0.75 * sample);
         }
@@ -75,6 +79,8 @@ class StereoTones final : public M5PreparationPcmSource {
 
   private:
     std::vector<double> frequencies_;
+    std::int64_t end_;
+    std::int32_t rate_;
 };
 
 auto stereoTones(std::initializer_list<double> frequencies) {
@@ -162,6 +168,217 @@ struct ResidentPcm {
     }
 };
 
+void expectPreparedVocal(std::shared_ptr<const M5PreparationPcmSource> vocal,
+                         std::shared_ptr<const M5PreparationPcmSource> keys, bool audible) {
+    dsp::test::UniqueTempDirectory cache("m5-prepared-vocal");
+    auto id = request().identity;
+    id.endSample = kStart + 16384;
+    const M5RenderWorkRequest work{.identity = id,
+                                   .requestGeneration = kGeneration,
+                                   .requiredStreams =
+                                       M5PcmStream | M5ModulationStream | M5HarmonicStream,
+                                   .startSample = kStart,
+                                   .endSample = id.endSample,
+                                   .sampleRate = kRate,
+                                   .sourcePcm = stereoTones({65.406, 130.812}),
+                                   .vocalPcm = std::move(vocal),
+                                   .keysPcm = std::move(keys)};
+    M5RenderBundle bundle(id, work.requiredStreams, work.startSample, work.endSample);
+    M5RenderPreparation({.cacheRoot = cache.path()})
+        .prepare(work, std::atomic_bool{false}, [&](M5StreamCompletion completion) {
+            EXPECT_EQ(completion.status, Status::Ready);
+            EXPECT_TRUE(bundle.accept(std::move(completion)));
+        });
+    ASSERT_EQ(bundle.readiness(), M5RenderBundle::Readiness::Ready);
+    ASSERT_EQ(bundle.servicePlaybackWindow(work.startSample, work.endSample - work.startSample),
+              M5PrefetchStatus::Ready);
+    const auto *mod = bundle.timelineResource(Stream::Modulation)->modulationProvider();
+    const auto *harm = bundle.timelineResource(Stream::Harmonic)->harmonicProvider();
+    ASSERT_NE(mod, nullptr);
+    ASSERT_NE(harm, nullptr);
+    bool bassContext = false;
+    bool keysContext = false;
+    bool vocalPitch = false;
+    for (std::uint64_t i = 0; i < mod->frameCount(); ++i) {
+        ModulationFrame frame{};
+        ASSERT_EQ(mod->readFrameByIndex(i, frame), M5ControlStatus::Valid);
+        if (audible) {
+            EXPECT_GT(frame.vocalEnvelope, 0.0f);
+            vocalPitch |= (frame.validFlags & ModulationFrame::ValidPitch) &&
+                          frame.freqHz > 220.0f && frame.freqHz < 232.0f;
+        } else {
+            EXPECT_EQ(frame.validFlags, ModulationFrame::ValidEnvelope);
+            EXPECT_EQ(frame.freqHz, 0.0f);
+            EXPECT_EQ(frame.centsDeviation, 0.0f);
+            EXPECT_EQ(frame.vocalEnvelope, 0.0f);
+        }
+    }
+    for (std::uint64_t i = 0; i < harm->frameCount(); ++i) {
+        HarmonicContextFrame frame{};
+        ASSERT_EQ(harm->readFrameByIndex(i, frame), M5ControlStatus::Valid);
+        bassContext |= (frame.validFlags & HarmonicContextFrame::ValidBass) != 0;
+        for (std::size_t note = 0; note < frame.activeNoteCount; ++note)
+            keysContext |= frame.activeNotes[note].midiNote >= 60;
+    }
+    EXPECT_TRUE(bassContext);
+    EXPECT_EQ(keysContext, work.keysPcm != nullptr);
+    EXPECT_EQ(vocalPitch, audible);
+    const auto *pcm = bundle.pcmResource();
+    ASSERT_NE(pcm, nullptr);
+    std::array<float, 2048> prepared{}, original{};
+    double difference = 0;
+    for (auto sample = work.startSample; sample < work.endSample; sample += 1024) {
+        ASSERT_EQ(pcm->store().read(sample, prepared, id), M5CacheStatus::Ready);
+        ASSERT_TRUE(work.sourcePcm->read(sample, original));
+        ASSERT_TRUE(finite(prepared));
+        if (!audible) {
+            EXPECT_EQ(prepared, original);
+        }
+        for (std::size_t i = 0; i < prepared.size(); ++i)
+            difference += std::abs(prepared[i] - original[i]);
+    }
+    if (audible) {
+        EXPECT_GT(difference, 1.0);
+    }
+}
+
+TEST(M5RenderPreparationTest, AbsentVocalKeepsKeysAndBassContextButNoVocalControls) {
+    expectPreparedVocal({}, stereoTones({261.626, 329.628, 391.995}), false);
+}
+
+TEST(M5RenderPreparationTest, SilentVocalKeepsBreathAndPitchNeutral) {
+    expectPreparedVocal(stereoTones({}), stereoTones({261.626, 329.628, 391.995}), false);
+}
+
+TEST(M5RenderPreparationTest, AudibleVocalDrivesEnvelopeAndBassPitchCorrection) {
+    expectPreparedVocal(stereoTones({226.0, 452.0}), stereoTones({261.626, 329.628, 391.995}),
+                        true);
+}
+
+TEST(M5RenderPreparationTest, BassOnlyDoesNotBecomeGhostLead) {
+    expectPreparedVocal({}, {}, false);
+}
+
+TEST(M5RenderPreparationTest, Rejects44100PcmWithoutAnalysisOrCacheFiles) {
+    dsp::test::UniqueTempDirectory cache("m5-prepare-rate");
+    auto id = request().identity;
+    const auto source =
+        std::make_shared<const StereoTones>(std::initializer_list<double>{65.406}, kEnd, 44100);
+    for (const int rate : {kRate, 44100}) {
+        SCOPED_TRACE(rate);
+        id.sampleRate = rate;
+        const M5RenderWorkRequest work{.identity = id,
+                                       .requestGeneration = kGeneration,
+                                       .requiredStreams = kStreams,
+                                       .startSample = kStart,
+                                       .endSample = kEnd,
+                                       .sampleRate = rate,
+                                       .sourcePcm = source};
+        int completions = 0;
+        M5RenderPreparation({.cacheRoot = cache.path()})
+            .prepare(work, std::atomic_bool{false}, [&](M5StreamCompletion completion) {
+                ++completions;
+                EXPECT_EQ(completion.status, Status::Failed);
+                EXPECT_EQ(completion.resource, nullptr);
+            });
+        EXPECT_EQ(completions, 1);
+        EXPECT_TRUE(std::filesystem::is_empty(cache.path()));
+    }
+}
+
+TEST(M5RenderPreparationTest, DefaultPrefetchWindowIsIndependentOfPartition) {
+    dsp::test::UniqueTempDirectory cache("m5-prepare-window");
+    auto id = request().identity;
+    constexpr std::uint32_t frames = 100003;
+    constexpr std::uint32_t pageFrames = M5RenderPreparation::kMaxPcmPageFrames;
+    constexpr std::uint32_t window = 96000;
+    id.endSample = kStart + frames;
+    const M5RenderWorkRequest work{.identity = id,
+                                   .requestGeneration = kGeneration,
+                                   .requiredStreams = M5PcmStream,
+                                   .startSample = kStart,
+                                   .endSample = id.endSample,
+                                   .sampleRate = kRate,
+                                   .sourcePcm = std::make_shared<const StereoTones>(
+                                       std::initializer_list<double>{65.406}, id.endSample)};
+    id.modulation = 0;
+    auto pcmOnly = work;
+    pcmOnly.identity = id;
+    for (const std::size_t partition : {128, 256, 512, 4096}) {
+        SCOPED_TRACE(partition);
+        M5RenderBundle bundle(id, pcmOnly.requiredStreams, kStart, id.endSample);
+        M5RenderPreparation({.cacheRoot = cache.path(), .partition = partition})
+            .prepare(pcmOnly, std::atomic_bool{false}, [&](M5StreamCompletion completion) {
+                EXPECT_TRUE(bundle.accept(std::move(completion)));
+            });
+        ASSERT_EQ(bundle.readiness(), M5RenderBundle::Readiness::Ready);
+        const auto *pcm = bundle.pcmResource();
+        ASSERT_NE(pcm, nullptr);
+        EXPECT_EQ(pcm->initialWindowFrames(), window);
+        EXPECT_TRUE(pcm->initialWindowResident());
+        for (std::uint32_t page = 0; page <= (frames - 1) / pageFrames; ++page)
+            EXPECT_EQ(pcm->pagePool()->isResidentPage(page, kGeneration),
+                      page <= (window - 1) / pageFrames);
+    }
+}
+
+TEST(M5RenderPreparationTest, PrefetchClampsAndReadyRequiresEveryInitialPage) {
+    dsp::test::UniqueTempDirectory cache("m5-prepare-clamped-window");
+    auto id = request().identity;
+    id.modulation = 0;
+    constexpr std::uint32_t pageFrames = 8;
+    constexpr auto slots = M5RenderPreparation::kPcmSlots;
+    constexpr auto capacity = slots * pageFrames;
+    for (const std::uint32_t frames : {23, 601}) {
+        SCOPED_TRACE(frames);
+        id.endSample = kStart + frames;
+        const M5RenderWorkRequest work{.identity = id,
+                                       .requestGeneration = kGeneration,
+                                       .requiredStreams = M5PcmStream,
+                                       .startSample = kStart,
+                                       .endSample = id.endSample,
+                                       .sampleRate = kRate,
+                                       .sourcePcm = stereoTones({65.406})};
+        const auto initialFrames = std::min<std::uint32_t>(frames, capacity);
+        M5RenderBundle bundle(id, work.requiredStreams, kStart, id.endSample);
+        M5RenderPreparation(
+            {.cacheRoot = cache.path(), .pcmPageFrames = pageFrames, .prefetchWindowFrames = 550})
+            .prepare(work, std::atomic_bool{false}, [&](M5StreamCompletion completion) {
+                ASSERT_EQ(completion.status, Status::Ready);
+                auto *pcm = dynamic_cast<M5PcmResource *>(completion.resource.get());
+                ASSERT_NE(pcm, nullptr);
+                EXPECT_EQ(pcm->initialWindowFrames(), initialFrames);
+                ASSERT_TRUE(pcm->initialWindowResident());
+                auto *pool = pcm->pagePool();
+                if (frames < capacity) {
+                    ASSERT_TRUE(pool->retirePublishedPage(2, kGeneration));
+                    EXPECT_FALSE(pcm->initialWindowResident());
+                    EXPECT_FALSE(bundle.accept(std::move(completion)));
+                    EXPECT_EQ(bundle.readiness(), M5RenderBundle::Readiness::Pending);
+                    return;
+                }
+                auto *pinned = pool->acquirePublishedPage(0, kGeneration);
+                ASSERT_NE(pinned, nullptr);
+                // A same-sized, unaligned range touches an extra page.
+                EXPECT_EQ(pcm->servicePlaybackWindow(kStart + 1, capacity),
+                          M5PrefetchStatus::QueueFull);
+                EXPECT_TRUE(pcm->initialWindowResident());
+                EXPECT_EQ(pcm->servicePlaybackWindow(kStart + pageFrames, capacity),
+                          M5PrefetchStatus::QueueFull);
+                EXPECT_FALSE(pool->isResidentPage(slots, kGeneration));
+                ASSERT_TRUE(pool->releaseRead(*pinned));
+                EXPECT_EQ(pcm->servicePlaybackWindow(kStart + pageFrames, capacity),
+                          M5PrefetchStatus::Ready);
+                EXPECT_TRUE(pool->isResidentPage(1, kGeneration));
+                EXPECT_TRUE(pool->isResidentPage(slots, kGeneration));
+                EXPECT_FALSE(pcm->initialWindowResident());
+                ASSERT_EQ(pcm->servicePlaybackWindow(kStart, capacity), M5PrefetchStatus::Ready);
+                EXPECT_TRUE(bundle.accept(std::move(completion)));
+                EXPECT_EQ(bundle.readiness(), M5RenderBundle::Readiness::Ready);
+            });
+    }
+}
+
 TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame) {
     constexpr std::size_t kBlock = 1024;
     constexpr std::uint32_t kPageFrames = 509;
@@ -239,14 +456,17 @@ TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame)
     ASSERT_LT(pcmSlots * kPageFrames, kFrames);
     for (const auto *resource : {pcm, static_cast<const M5PcmResource *>(wet)}) {
         EXPECT_EQ(resource->pagePool()->size(), pcmSlots);
-        EXPECT_TRUE(resource->pagePool()->isResidentPage(0, kGeneration));
-        EXPECT_FALSE(resource->pagePool()->isResidentPage(3, kGeneration));
+        EXPECT_EQ(resource->initialWindowFrames(), 10240u);
+        for (std::size_t page = 0; page * kPageFrames < kFrames; ++page)
+            EXPECT_EQ(resource->pagePool()->isResidentPage(page, kGeneration), page < 21);
     }
     for (const auto *resource : {modulation, harmonic}) {
         EXPECT_LT(timelineSlots, resource->store().frameCount());
         EXPECT_EQ(resource->pagePool()->size(), timelineSlots);
-        EXPECT_TRUE(resource->pagePool()->isResidentPage(0, kGeneration));
-        EXPECT_FALSE(resource->pagePool()->isResidentPage(1, kGeneration));
+        EXPECT_EQ(resource->initialWindowFrames(), 10240u);
+        const auto resident = resource == modulation ? 16u : 4u;
+        for (std::uint64_t page = 0; page < resource->store().frameCount(); ++page)
+            EXPECT_EQ(resource->pagePool()->isResidentPage(page, kGeneration), page < resident);
     }
     EXPECT_EQ(bundle->servicePlaybackWindow(kStart, kFrames), M5PrefetchStatus::QueueFull);
     EXPECT_EQ(bundle->servicePlaybackWindow(kEnd, 1), M5PrefetchStatus::Missing);

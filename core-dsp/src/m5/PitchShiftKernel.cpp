@@ -1,5 +1,7 @@
 #include "dsp/m5/PitchShiftKernel.h"
 
+#include "M5PreparationMemoryScope.h"
+
 #include "dsp/m5/BandlimitedResampler.h"
 #include "dsp/m5/M5RenderSession.h"
 #include "dsp/m5/PhaseVocoder.h"
@@ -230,6 +232,7 @@ M5RenderSession::M5RenderSession(std::int64_t frames, RenderStereoSource source,
     if (frames < 0 || frames > PitchShiftKernel::kMaxFrames || (frames && !source.read)) {
         failure_ = Status::InvalidRange;
     } else if (frames && trajectory.centsAt) {
+        M5_PREPARATION_MEMORY(SpectralScratch);
         spectral_ = std::make_unique<SpectralState>(trajectory, frames);
     }
 }

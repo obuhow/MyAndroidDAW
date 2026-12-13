@@ -79,19 +79,19 @@ class M5MemoryResource final : public M5FinalizedResource {
 class M5PcmResource : public M5FinalizedResource {
   public:
     M5PcmResource(Metadata metadata, M5PcmStore store, std::unique_ptr<M5PagePool> pool,
-                  std::unique_ptr<M5Prefetch> prefetch,
-                  std::shared_ptr<M5CacheDirectory> directory = {},
-                  std::uint64_t generation = 0) noexcept
+                  std::unique_ptr<M5Prefetch> prefetch, std::shared_ptr<M5CacheDirectory> directory,
+                  std::uint64_t generation, std::uint32_t initialWindowFrames) noexcept
         : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
-          prefetch_(std::move(prefetch)), directory_(std::move(directory)),
-          generation_(generation) {}
+          prefetch_(std::move(prefetch)), directory_(std::move(directory)), generation_(generation),
+          initialWindowFrames_(initialWindowFrames) {}
     bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
     const M5PcmStore &store() const noexcept { return store_; }
     M5PcmStore &store() noexcept { return store_; }
     M5PagePool *pagePool() const noexcept { return pool_.get(); }
     M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
     std::uint64_t residentGeneration() const noexcept { return generation_; }
-    bool initialWindowResident() const noexcept { return initialWindowResident_; }
+    std::uint32_t initialWindowFrames() const noexcept { return initialWindowFrames_; }
+    bool initialWindowResident() const noexcept;
     M5PrefetchStatus servicePlaybackWindow(std::int64_t startSample,
                                            std::uint32_t frames) const noexcept;
 
@@ -101,21 +101,21 @@ class M5PcmResource : public M5FinalizedResource {
     std::unique_ptr<M5Prefetch> prefetch_;
     std::shared_ptr<M5CacheDirectory> directory_;
     std::uint64_t generation_ = 0;
-    mutable bool initialWindowResident_ = false;
+    std::uint32_t initialWindowFrames_;
 };
 
 class M5TimelineResource final : public M5FinalizedResource {
   public:
     M5TimelineResource(Metadata metadata, M5TimelineStore store, std::unique_ptr<M5PagePool> pool,
                        std::unique_ptr<M5Prefetch> prefetch,
-                       std::shared_ptr<M5CacheDirectory> directory = {},
-                       std::unique_ptr<ModulationControlProvider> modulation = {},
-                       std::unique_ptr<HarmonicControlProvider> harmonic = {},
-                       std::uint64_t generation = 0) noexcept
+                       std::shared_ptr<M5CacheDirectory> directory,
+                       std::unique_ptr<ModulationControlProvider> modulation,
+                       std::unique_ptr<HarmonicControlProvider> harmonic, std::uint64_t generation,
+                       std::uint32_t initialWindowFrames) noexcept
         : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
           prefetch_(std::move(prefetch)), directory_(std::move(directory)),
           modulation_(std::move(modulation)), harmonic_(std::move(harmonic)),
-          generation_(generation) {}
+          generation_(generation), initialWindowFrames_(initialWindowFrames) {}
     bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
     const M5TimelineStore &store() const noexcept { return store_; }
     M5TimelineStore &store() noexcept { return store_; }
@@ -126,11 +126,14 @@ class M5TimelineResource final : public M5FinalizedResource {
     }
     const HarmonicControlProvider *harmonicProvider() const noexcept { return harmonic_.get(); }
     std::uint64_t residentGeneration() const noexcept { return generation_; }
-    bool initialWindowResident() const noexcept { return initialWindowResident_; }
+    std::uint32_t initialWindowFrames() const noexcept { return initialWindowFrames_; }
+    bool initialWindowResident() const noexcept;
     M5PrefetchStatus servicePlaybackWindow(std::int64_t startSample,
                                            std::uint32_t frames) const noexcept;
 
   private:
+    std::uint64_t frameAt(std::int64_t sample) const noexcept;
+
     M5TimelineStore store_;
     std::unique_ptr<M5PagePool> pool_;
     std::unique_ptr<M5Prefetch> prefetch_;
@@ -138,16 +141,17 @@ class M5TimelineResource final : public M5FinalizedResource {
     std::unique_ptr<ModulationControlProvider> modulation_;
     std::unique_ptr<HarmonicControlProvider> harmonic_;
     std::uint64_t generation_ = 0;
-    mutable bool initialWindowResident_ = false;
+    std::uint32_t initialWindowFrames_;
 };
 
 class M5WetResource final : public M5PcmResource {
   public:
     M5WetResource(Metadata metadata, RenderedWetIdentity identity, M5PcmStore store,
                   std::unique_ptr<M5PagePool> pool, std::unique_ptr<M5Prefetch> prefetch,
-                  std::shared_ptr<M5CacheDirectory> directory, std::uint64_t generation) noexcept
+                  std::shared_ptr<M5CacheDirectory> directory, std::uint64_t generation,
+                  std::uint32_t initialWindowFrames) noexcept
         : M5PcmResource(metadata, std::move(store), std::move(pool), std::move(prefetch),
-                        std::move(directory), generation),
+                        std::move(directory), generation, initialWindowFrames),
           identity_(identity) {}
     const RenderedWetIdentity &identity() const noexcept { return identity_; }
 

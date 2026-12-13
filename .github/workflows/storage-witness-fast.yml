@@ -84,6 +84,8 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror"
           cmake --build build --target m5_storage_witness --parallel 2
+      - name: Build preparation memory witness
+        run: cmake --build build --target m5_preparation_memory_witness --parallel 2
       - name: Record ccache statistics
         if: always()
         run: ccache -s || true
@@ -109,6 +111,11 @@ jobs:
           bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/run" \
              /tmp/scratchpad/keys.wav "$SECONDS_VAL" "$QUOTA" \
              /tmp/scratchpad/vocal.wav /tmp/scratchpad/bass.wav
+      - name: Run preparation memory witness
+        run: |
+          mkdir -p "$WITNESS_ROOT/run/logs" "$WITNESS_ROOT/run/metrics"
+          ./build/m5_preparation_memory_witness "$WITNESS_ROOT/preparation" \
+            | tee "$WITNESS_ROOT/run/logs/preparation-memory-witness.log"
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4

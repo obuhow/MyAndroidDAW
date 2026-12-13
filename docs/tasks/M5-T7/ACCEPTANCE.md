@@ -251,3 +251,60 @@ and Android/HIL are not established on this SHA. R1-B Android job
 `150468644890` exited 1 at `Build debug APK`; compiler output is unavailable.
 AudioEngine wiring remains T7.3b. Do not merge or start T7.3b before architect
 acceptance.
+
+## T7.3a R3 submission record
+
+Status: `T7_3A_R3_SUBMITTED_FOR_CI`; architect acceptance pending.
+
+Base SHA: `e3a2a05c5838f09283c2e8fa50dfd9f3ad3be7a0`.
+
+The candidate is the commit containing this record,
+`fix(m5): finalize preparation semantics and resource bounds (#T7.3a-R3) [verify-no-storage]`.
+
+- Sample-rate contract: preparation accepts only 48 kHz and
+  `M5RenderCoordinator::activateConfiguration` requires the configuration rate
+  to equal the active bundle identity rate. 44.1 kHz PCM is never reinterpreted
+  as 48 kHz.
+- Missing Vocal: the lead span is empty when Vocal is absent, Breath/pitch stay
+  neutral, Bass never becomes the Ghost/Vocal lead, and Keys/Bass harmonic
+  context is preserved. Release/hold behavior is unchanged.
+- Initial window: `kDefaultPrefetchFrames = 96000` frames = 2 s = 2,000 ms at
+  48 kHz, independent of DSP partition and clamped by source coverage, PCM pool
+  capacity (64 x 4096 frames, about 5.46 s) and timeline span. Ready requires the
+  complete initial window to be resident and finalized.
+- Preparation memory witness (standalone, not CTest) is registered in
+  `core-dsp/CMakeLists.txt` and runs in `Storage Witness Fast Feedback`. It
+  compiles the annotated translation units as an OBJECT library with
+  `M5_PREPARATION_MEMORY_WITNESS` ahead of `core_dsp`; the final link has no
+  duplicate symbols and uses no linker workaround.
+- Witness measurements at 48 kHz: source PCM grows from 768,064 bytes (2 s) to
+  23,040,064 bytes (60 s), while the M5 peak is 5,486,004 / 5,486,016 /
+  5,486,016 bytes and the resident reservation is 4,134,144 bytes at 2 / 15 /
+  60 s. Full preparation (four streams) measured a 8,903,609-byte M5 peak and a
+  10,429,184-byte reservation; the non-pool peak was 2,668,633 bytes, within
+  the declared 4 MiB worker workspace. `maxrss` is reported separately by
+  `getrusage`.
+- Admission evidence covers exact acceptance and one-byte-over rejection for
+  128 MiB worker/temp, 64 MiB resident PCM, 32 MiB resident timelines, 224 MiB
+  aggregate and 1 GiB disk, with counters and quota unchanged after every
+  rejection. An aggregate-exact request admits all categories together; a
+  concurrent over-budget request is rejected without partial admission.
+- Lifecycle evidence: pending reservations are additive; a retiring bundle
+  keeps its reservation until the generation-specific callback-read
+  acknowledgement, then `reclaimRetired()` releases it. A cancelled-but-running
+  render keeps its reservation and resident entry after `cancel()`, and releases
+  both only after the atomic latch is opened and `advance()` consumes the
+  generation-specific stop barrier (no sleeps).
+
+Local evidence: Release build with `-Wall -Wextra -Wpedantic -Werror` and `-j2`;
+targeted CTest `-j1` 21/21; full CTest `-j1` 649/649; witness
+`preparation_memory_witness=PASS`.
+
+RED-to-GREEN is UNVERIFIED. The seven new tests use R3-only API, so temporarily
+reverting all non-test changes makes the test translation unit uncompilable
+rather than producing a behavioral RED. Tests were not rewritten or weakened to
+manufacture a RED.
+
+Not claimed on this SHA: exact-SHA CI, ASan+UBSan, TSan, Android/HIL, exact cause
+of the historical 634/635 CTest manifest difference, and architect acceptance.
+Do not merge to `feat/m5-adaptive-acoustics` or start T7.3b before acceptance.

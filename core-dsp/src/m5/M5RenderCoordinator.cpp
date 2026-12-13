@@ -410,8 +410,11 @@ bool M5RenderCoordinator::acknowledgeWorkerStopped(const M5RenderIdentity &ident
     entry->vocalPcm.reset();
     entry->keysPcm.reset();
     entry->renderFunction = {};
+    // Deactivation clears both callback slots. Ordinary retirement still uses reclaimRetired().
+    const bool detached = entry->state == State::Stale &&
+                          retiringIndex_ != static_cast<std::size_t>(entry - entries_.data());
     if (entry->state == State::Cancelled || entry->state == State::Failed ||
-        entry->state == State::ResourceLimited ||
+        entry->state == State::ResourceLimited || detached ||
         entry->bundle->readiness() == M5RenderBundle::Readiness::Stale)
         static_cast<void>(releaseEntry(*entry));
     return true;
@@ -440,6 +443,26 @@ bool M5RenderCoordinator::activateAtStoppedBoundary(const M5RenderIdentity &iden
     active_ = identity;
     activeConfigValid_ = false;
     state_ = State::Active;
+    return true;
+}
+
+bool M5RenderCoordinator::deactivateAtStoppedBoundary() noexcept {
+    for (const auto index : {activeIndex_, retiringIndex_}) {
+        if (index == kNoIndex)
+            continue;
+        auto &entry = entries_[index];
+        entry.callbackReadOutstanding = false;
+        entry.state = State::Stale;
+        static_cast<void>(releaseEntry(entry));
+    }
+    activeIndex_ = kNoIndex;
+    retiringIndex_ = kNoIndex;
+    active_ = {};
+    activeConfig_ = {};
+    activeConfigValid_ = false;
+    // Keep the request watermark and any newer request's state intact.
+    if (state_ == State::Active)
+        state_ = State::Disabled;
     return true;
 }
 
@@ -483,8 +506,18 @@ const M5RenderCoordinator::PublishedBundle *M5RenderCoordinator::activeBundle() 
     return activeIndex_ == kNoIndex ? nullptr : &entries_[activeIndex_].published;
 }
 
+const M5RenderCoordinator::PublishedBundle *M5RenderCoordinator::requestedBundle() const noexcept {
+    const auto *entry = find(requested_);
+    return entry != nullptr && entry->state != State::Stale ? &entry->published : nullptr;
+}
+
 const M5RenderBundle *M5RenderCoordinator::activeResources() const noexcept {
     return activeIndex_ == kNoIndex ? nullptr : entries_[activeIndex_].bundle.get();
+}
+
+const M5RenderBundle *M5RenderCoordinator::readyResources() const noexcept {
+    const auto *entry = find(requested_);
+    return entry != nullptr && entry->state == State::Ready ? entry->bundle.get() : nullptr;
 }
 
 } // namespace dsp::m5

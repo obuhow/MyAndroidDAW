@@ -71,6 +71,9 @@ class M5RenderWorker {
     bool pollCompletion(M5StreamCompletion &completion);
     bool pollStopped(StoppedWork &stopped);
     bool waitForStart(const M5RenderIdentity &identity, std::uint64_t generation);
+    // Test control thread only, after submit. Observes but does not dequeue the barrier.
+    // Returns false if the pair is neither in flight nor in the stopped queue.
+    bool waitForStoppedForTest(const M5RenderIdentity &identity, std::uint64_t generation);
     void stop() noexcept;
     bool running() const noexcept;
 
@@ -86,7 +89,7 @@ class M5RenderWorker {
     const std::size_t completionCapacity_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
-    std::condition_variable startedCondition_;
+    std::condition_variable stateCondition_;
     std::deque<WorkItem> pending_;
     std::deque<M5StreamCompletion> completions_;
     std::array<StoppedWork, kStoppedCapacity> stopped_{};

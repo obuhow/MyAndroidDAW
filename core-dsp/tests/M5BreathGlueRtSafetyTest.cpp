@@ -435,12 +435,14 @@ TEST(M5BreathGlueRtSafety, ActiveSignalPathM5BlockProcessingIsAllocationFree) {
     Counts count;
     {
         AllocationScope guard(count);
-        for (int block = 0; block < 8; ++block)
+        for (int block = 0; block < 8; ++block) {
+            path.setM5BlockEnabled(block % 2 == 0);
             path.process(tracks, output.data(), frames, 1.0F, limiter, reverb);
+        }
     }
     EXPECT_EQ(count.allocations, 0u);
     EXPECT_EQ(count.frees, 0u);
-    EXPECT_EQ(preparedBass.reads, 9u);
+    EXPECT_EQ(preparedBass.reads, 5u);
     for (const float sample : output)
         EXPECT_TRUE(std::isfinite(sample));
 }

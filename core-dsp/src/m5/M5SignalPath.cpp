@@ -65,6 +65,13 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
     enabled_ = config.enabled;
     status_ = config.enabled ? M5PathStatus::Invalid : M5PathStatus::Disabled;
     if (!config.enabled) {
+        modulation_ = nullptr;
+        harmonic_ = nullptr;
+        tunedBass_ = {};
+        keysTail_ = {};
+        keysTailEnabled_ = false;
+        featuresContext_ = nullptr;
+        readFeatures_ = nullptr;
         totalLatency_ = 0;
         return true;
     }

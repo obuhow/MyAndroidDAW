@@ -107,6 +107,13 @@ class SignalPath {
     // M5 topology is selected at a stopped boundary. Sources in config are
     // borrowed immutable objects and must outlive detachment at another boundary.
     bool configureM5(const m5::M5SignalPathConfig &config);
+    // Stopped boundary only. A fresh configureM5 is required to apply M5 again.
+    void detachM5() noexcept;
+    // Audio-thread block gate. Does not change the attached configuration or its lifetime.
+    void setM5BlockEnabled(bool enabled) noexcept;
+    // True when the ready M5 topology is enabled for the block. Processing may still
+    // use the M4 fallback if an M5 dependency is unavailable for that block.
+    [[nodiscard]] bool m5Applied() const noexcept { return m5Configured_; }
     void setM5ProjectSample(std::int64_t sample) noexcept {
         if (m5Path_ != nullptr)
             m5Path_->setProjectSample(sample);
@@ -115,7 +122,7 @@ class SignalPath {
         return m5Path_ != nullptr ? m5Path_->status() : m5::M5PathStatus::Disabled;
     }
     [[nodiscard]] std::int64_t m5LatencySamples() const noexcept {
-        return m5Path_ != nullptr ? m5Path_->latencySamples() : 0;
+        return m5Configured_ ? m5Path_->latencySamples() : 0;
     }
 
     void setTapBuffer(float *buffer, std::size_t trackIndex) noexcept {

@@ -101,8 +101,20 @@ bool SignalPath::configureM5(const m5::M5SignalPathConfig &config) {
         m5Configured_ = false;
         return false;
     }
-    m5Configured_ = config.enabled;
+    m5Configured_ = m5Path_->status() == m5::M5PathStatus::Ready;
     return true;
+}
+
+void SignalPath::detachM5() noexcept {
+    m5Configured_ = false;
+    if (m5Path_ != nullptr)
+        m5Path_->prepare(m5::M5SignalPathConfig{});
+}
+
+void SignalPath::setM5BlockEnabled(bool enabled) noexcept {
+    m5Configured_ = enabled && m5Path_ != nullptr && m5Path_->status() == m5::M5PathStatus::Ready;
+    if (m5Path_ != nullptr)
+        m5Path_->setEnabled(m5Configured_);
 }
 
 void SignalPath::setSilenceThresholdDb(float db) noexcept {

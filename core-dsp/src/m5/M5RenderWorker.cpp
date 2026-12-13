@@ -59,11 +59,32 @@ bool M5RenderWorker::pollStopped(StoppedWork &stopped) {
 
 bool M5RenderWorker::waitForStart(const M5RenderIdentity &identity, std::uint64_t generation) {
     std::unique_lock lock(mutex_);
-    startedCondition_.wait(lock, [&] {
+    stateCondition_.wait(lock, [&] {
         return stopping_ || pending_.empty() ||
                (active_ && activeIdentity_ == identity && activeGeneration_ == generation);
     });
     return active_ && activeIdentity_ == identity && activeGeneration_ == generation;
+}
+
+bool M5RenderWorker::waitForStoppedForTest(const M5RenderIdentity &identity,
+                                           std::uint64_t generation) {
+    std::unique_lock lock(mutex_);
+    bool stopped = false;
+    stateCondition_.wait(lock, [&] {
+        for (std::size_t i = 0; i < stoppedCount_; ++i) {
+            const auto &item = stopped_[(stoppedHead_ + i) % kStoppedCapacity];
+            if (item.identity == identity && item.requestGeneration == generation) {
+                stopped = true;
+                return true;
+            }
+        }
+        const bool active =
+            active_ && activeIdentity_ == identity && activeGeneration_ == generation;
+        const bool pending = !pending_.empty() && pending_.front().request.identity == identity &&
+                             pending_.front().request.requestGeneration == generation;
+        return !active && !pending;
+    });
+    return stopped;
 }
 
 void M5RenderWorker::stop() noexcept {
@@ -81,7 +102,7 @@ void M5RenderWorker::stop() noexcept {
         }
     }
     condition_.notify_one();
-    startedCondition_.notify_all();
+    stateCondition_.notify_all();
     if (thread_.joinable())
         thread_.join();
 }
@@ -94,7 +115,7 @@ bool M5RenderWorker::running() const noexcept {
 void M5RenderWorker::pushStopped(StoppedWork stopped) noexcept {
     stopped_[(stoppedHead_ + stoppedCount_) % kStoppedCapacity] = stopped;
     ++stoppedCount_;
-    startedCondition_.notify_all();
+    stateCondition_.notify_all();
 }
 
 void M5RenderWorker::run() {
@@ -111,7 +132,7 @@ void M5RenderWorker::run() {
             activeIdentity_ = item.request.identity;
             activeGeneration_ = item.request.requestGeneration;
             cancelActive_.store(false, std::memory_order_release);
-            startedCondition_.notify_all();
+            stateCondition_.notify_all();
         }
 
         try {

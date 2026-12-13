@@ -83,6 +83,9 @@ class M5RenderCoordinator {
                                   std::uint64_t requestGeneration) noexcept;
 
     bool activateAtStoppedBoundary(const M5RenderIdentity &identity) noexcept;
+    // Control thread only, after output callbacks are quiescent and their borrowed
+    // views have been detached. Entries still held by the worker await its stop barrier.
+    bool deactivateAtStoppedBoundary() noexcept;
     bool acknowledgeActiveRead(const M5RenderIdentity &identity, std::uint64_t generation) noexcept;
     bool acknowledgeActiveRead() noexcept;
     bool reclaimRetired() noexcept;
@@ -97,6 +100,9 @@ class M5RenderCoordinator {
     [[nodiscard]] const M5RenderIdentity &activeIdentity() const noexcept { return active_; }
     [[nodiscard]] const PublishedBundle *activeBundle() const noexcept;
     [[nodiscard]] const M5RenderBundle *activeResources() const noexcept;
+    // Borrowed control-thread views. Reacquire after coordinator mutations.
+    [[nodiscard]] const PublishedBundle *requestedBundle() const noexcept;
+    [[nodiscard]] const M5RenderBundle *readyResources() const noexcept;
     [[nodiscard]] std::uint64_t generation() const noexcept { return nextGeneration_; }
     [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] std::size_t residentBundleCount() const noexcept { return residentCount_; }
@@ -107,6 +113,7 @@ class M5RenderCoordinator {
         return residentTimelineBytes_;
     }
     [[nodiscard]] std::uint64_t diskCacheBytes() const noexcept { return diskCacheBytes_; }
+    [[nodiscard]] std::uint64_t aggregateBytes() const noexcept { return aggregateBytes_; }
 
   private:
     struct Entry {

@@ -82,6 +82,56 @@ M5SignalPathConfig activeConfig(IndexedPcm &bass, std::int32_t sampleRate, bool 
     return config;
 }
 
+TEST(M5SignalPathTest, BlockGateKeepsConfigurationButDetachRequiresFreshBorrowedSources) {
+    constexpr std::size_t frames = 32;
+    std::array<float, 2 * frames> bass{}, dry{}, output{}, m4Output{};
+    bass.fill(0.5F);
+    dry.fill(0.25F);
+    const std::array tracks{dsp::SignalPathTrack{.data = dry.data(), .numFrames = frames}};
+    dsp::SignalPath m4;
+    m4.prepare(48000);
+    m4.process(tracks, m4Output.data(), frames, 1.0F, {}, {});
+    ASSERT_NE(m4Output[0], 0.0F);
+
+    dsp::SignalPath path;
+    path.prepare(48000);
+    {
+        IndexedPcm source{bass};
+        ASSERT_TRUE(path.configureM5(activeConfig(source, 48000, true, false)));
+        ASSERT_TRUE(path.m5Applied());
+        ASSERT_GT(path.m5LatencySamples(), 0);
+
+        path.setM5BlockEnabled(false);
+        EXPECT_FALSE(path.m5Applied());
+        EXPECT_EQ(path.m5LatencySamples(), 0);
+        path.process(tracks, output.data(), frames, 1.0F, {}, {});
+        EXPECT_EQ(source.reads, 0U);
+        EXPECT_EQ(output, m4Output);
+
+        path.setM5BlockEnabled(true);
+        ASSERT_TRUE(path.m5Applied());
+        path.setM5ProjectSample(0);
+        path.process(tracks, output.data(), frames, 1.0F, {}, {});
+        EXPECT_EQ(source.reads, 1U);
+        path.detachM5();
+    }
+
+    path.setM5BlockEnabled(true);
+    ASSERT_FALSE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Disabled);
+    EXPECT_EQ(path.m5LatencySamples(), 0);
+    path.setM5ProjectSample(0);
+    path.process(tracks, output.data(), frames, 1.0F, {}, {});
+    EXPECT_EQ(output, m4Output);
+
+    IndexedPcm replacement{bass};
+    ASSERT_TRUE(path.configureM5(activeConfig(replacement, 48000, false, false)));
+    ASSERT_TRUE(path.m5Applied());
+    path.process(tracks, output.data(), frames, 1.0F, {}, {});
+    EXPECT_EQ(replacement.reads, 1U);
+    path.detachM5();
+}
+
 TEST(M5SignalPathTest, DisabledTopologyHasNoLatencyAndDoesNotReadSources) {
     M5SignalPath path;
     M5SignalPathConfig config{};
@@ -472,6 +522,7 @@ TEST(M5SignalPathTest, KeysTailReplacesOnlyKeysSendAndUnavailableTailPreservesBo
         path.prepare(48000);
         ASSERT_TRUE(path.configureM5(config));
         EXPECT_EQ(path.m5Status(), status);
+        EXPECT_EQ(path.m5Applied(), ready);
         path.process(tracks, output.data(), frames, 1.0F, {}, params);
         EXPECT_EQ(tailSource.reads, 1U);
         dsp::StereoReverb reference;

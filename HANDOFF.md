@@ -38,6 +38,28 @@ Integration after SHA: pending documentation commit (fast-forward)
 - Historical "do not start T7.3b" lines below were accurate when written and are
   superseded by this section for T7.3b.1 only.
 
+## T7.3b.1 integration gate (current)
+
+- Status: `T7_3B_1_SUBMITTED_FOR_CI` (not fully accepted; independent audit pending).
+- Original accepted code SHA: `dff9658bd154804db50ef9dfb6f03e6e823d9219`.
+- Formatting correction SHA: `77eabf5c51970d757e15dc3aeb242b83b12b3cf2`
+  (`style(m5): fix namespace closing formatting (#T7.3b.1)`), direct child of the
+  original accepted code SHA.
+- Full-repository clang-format: PASS.
+- Incremental Release `-Werror`, `-j2`: PASS.
+- CTest registrations: 714.
+- Full Release CTest, `-j1`: 714/714 PASS.
+- Numerical evidence preserved: M4 parity 245,760 finite samples, peak
+  0.909931123, `maxAbs = 0`; Bass replacement expected/M4/M5 =
+  0.176776692, delta 0.
+- Source audit: lock order `m5OperationMutex_` → `streamOperationMutex_` →
+  `controlMutex_` → worker mutex observed; no new functionality added.
+- Integration handoff: `docs/handoff/HANDOFF-T7.3B1-INTEGRATION.md`.
+- Publication: normal non-force push of `feat/m5-spec021-signal-path-integration`
+  and exact-SHA CI verification remain to be completed in this gate.
+- Not claimed: full acceptance, T7 completion, M5 completion, measured aggregate
+  memory compliance.
+
 ## T7.3a R3-VF1 checkpoint (accepted base)
 
 - Base: `d7f7c5138f03e3bf03f5254ef05aaa1f67aa641a`, which records the

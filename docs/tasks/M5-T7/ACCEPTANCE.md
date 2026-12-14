@@ -434,3 +434,49 @@ effective, and PCM is never reinterpreted.
 Acceptance is pending: implementation, local targeted Release evidence on the
 exact candidate SHA, exact-SHA CI, and architect acceptance. Expected status after
 delivery is `T7_3B_1_SUBMITTED_FOR_CI`.
+
+## T7.3b.1 integration gate record
+
+Status: `T7_3B_1_SUBMITTED_FOR_CI` (not fully accepted; independent audit pending).
+
+Original accepted code SHA: `dff9658bd154804db50ef9dfb6f03e6e823d9219`.
+
+Formatting correction SHA: `77eabf5c51970d757e15dc3aeb242b83b12b3cf2`
+(`style(m5): fix namespace closing formatting (#T7.3b.1)`), direct child of the
+original accepted code SHA. Diff is formatting-only:
+namespace-closing comments in `app/src/main/cpp/AudioEngine.cpp` and
+`core-dsp/tests/AudioEngineRecordingTest.cpp`.
+
+Local verification on the formatting-corrected candidate:
+- Full-repository clang-format (`core-dsp`, `app/src/main/cpp`): PASS.
+- `git diff --check`: PASS.
+- Incremental Release build with `-Wall -Wextra -Wpedantic -Werror`, `-j2`: PASS.
+- CTest registration count: 714.
+- Full Release CTest, `-j1`: 714/714 PASS.
+
+Preserved numerical evidence:
+- M4 parity: 245,760 finite samples, peak 0.909931123, `maxAbs = 0`
+  (required `<= 2e-6`).
+- Stopped-boundary live M5 PCM: full CTest pass, including
+  `NonzeroPcmDiffersFromM4AndReportsEffectiveLatency`.
+- Bass replacement: expected 0.176776692, M4 0.176776692, M5 0.176776692,
+  delta 0.
+- Callback lifetime / RT allocation cases: included in the 714/714 CTest pass.
+
+Source audit:
+- Lock order `m5OperationMutex_` → `streamOperationMutex_` → `controlMutex_` →
+  worker mutex observed at the M5 preparation/activation sites.
+- No new functionality, DSP routing, ownership, synchronization, or acceptance
+  tolerance changes were made by this gate.
+- Host instrumentation does not establish sanitizer or device RT acceptance.
+
+Open obligations:
+- Exact-SHA GitHub Actions on the publication candidate.
+- T7.3b.2 / T7.3b.3 (running playback replacement, seek, PDC).
+- T7.3c (Kotlin/JNI cache-root wiring).
+- Aggregate memory compliance (T7.4).
+- Android runtime / HIL acceptance.
+- Independent architect acceptance of T7.3b.1.
+
+No main merge, release tag, or T7.3b.2/T7.3b.3/T7.3c work is authorized by
+this record.

@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3B_R1_READY_FOR_IMPLEMENTATION",
+  "current_stage": "T7_3B_1_SUBMITTED_FOR_CI",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -26,7 +26,7 @@
   "t7_1_status": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
   "integration_branch": "feat/m5-adaptive-acoustics",
   "integration_before_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
-  "integration_after_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (see final report)",
+  "integration_after_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (this gate; see final report)",
   "workflow_run_reference": {
     "smoke_r7": "48726678342",
     "storage_5min_r8": "48734619593",
@@ -95,7 +95,15 @@
     "t7_3a_preparation_memory_witness_pass",
     "t7_3a_ci_memory_evidence_recorded",
     "t7_3a_acceptance_with_documented_limitations",
-    "t7_3a_integration_fast_forward"
+    "t7_3a_integration_fast_forward",
+    "t7_3b_1_local_release_werror_714_of_714",
+    "t7_3b_1_local_full_ctest_714_of_714",
+    "t7_3b_1_full_repository_clang_format_pass",
+    "t7_3b_1_lock_order_audit_pass",
+    "t7_3b_1_m4_parity_maxabs_0",
+    "t7_3b_1_bass_replacement_delta_0",
+    "t7_3b_1_formatting_blocker_resolved",
+    "t7_3b_1_integration_handoff_created"
   ],
   "pending_criteria": [
     "T7.2 Extended CI aggregate report: FAIL",
@@ -111,9 +119,9 @@
     "T7.4",
     "T9 Android/HIL: UNVERIFIED",
     "T7.3b.1 AudioEngine preparation lifecycle integration",
-    "T7.3b.1 13 mandatory AudioEngine scenarios: NOT_IMPLEMENTED",
-    "T7.3b.1 M4 regression maxAbs <= 2e-6 against /tmp/opencode/t72-baseline: UNVERIFIED",
-    "T7.3b.1 exact-SHA CI: UNVERIFIED",
+    "T7.3b.1 13 mandatory AudioEngine scenarios: implemented and covered by 714/714 local Release CTest; exact-SHA CI pending",
+    "T7.3b.1 M4 regression maxAbs=0 against /tmp/opencode/t72-baseline (historical witness preserved); exact-SHA CI pending",
+    "T7.3b.1 exact-SHA CI: PENDING on publication candidate",
     "T7.3b.2 running playback replacement / seek / PDC",
     "T7.3c Kotlin/JNI cache-root wiring"
   ],
@@ -126,7 +134,7 @@
     "Historical CTest 634/635/642/649 identities: UNVERIFIED without the original artifacts. Recovered local baseline 642 to VF1 649 is +7/-0 by name.",
     "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log."
   ],
-  "next_action": "Review T7.3b.1-B immutable PCM capture on top of fc38032e. Coordinator generation handoff, worker lifecycle, stopped-boundary activation, and M4 parity against the independent baseline remain separate checkpoints.",
+  "next_action": "T7.3b.1 integration gate submitted for CI after formatting correction; exact-SHA CI and architect acceptance remain pending.",
   "t7_3b_r1_base_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
   "t7_3b_r1_status": "READY_FOR_IMPLEMENTATION",
   "t7_3b_r1_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md",
@@ -135,5 +143,13 @@
   "t7_3b_r1_scenario_14": "EXCLUDED_BY_OWNER (number-only reference, no description recorded anywhere)",
   "t7_3b_r1_scope": "AudioEngine M5 preparation lifecycle only; T7.3b.2/T7.3b.3 (running playback, seek, PDC), T7.3c (JNI cache root) and any merge are out of scope",
   "t7_3b_r1_package_sha": "1dd22d4e5166feced81c20575e9c2eeb4332b429",
-  "t7_3b_r1_checklist": "docs/tasks/M5-T7/CHECKLIST-T7.3B-R1.md"
+  "t7_3b_r1_checklist": "docs/tasks/M5-T7/CHECKLIST-T7.3B-R1.md",
+  "t7_3b_1_original_accepted_code_sha": "dff9658bd154804db50ef9dfb6f03e6e823d9219",
+  "t7_3b_1_formatting_correction_sha": "77eabf5c51970d757e15dc3aeb242b83b12b3cf2",
+  "t7_3b_1_status": "T7_3B_1_SUBMITTED_FOR_CI",
+  "t7_3b_1_handoff": "docs/handoff/HANDOFF-T7.3B1-INTEGRATION.md",
+  "t7_3b_1_integration_gate": "docs/handoff/HANDOFF-T7.3B1-INTEGRATION.md",
+  "t7_3b_1_local_release_werror": "PASS_714_of_714",
+  "t7_3b_1_local_clang_format": "PASS_full_repository",
+  "t7_3b_1_next_action": "Push feature branch normally and verify exact-SHA GitHub Actions; independent architect acceptance remains pending."
 }

@@ -228,6 +228,8 @@ class M5RenderBundle {
                                            std::uint32_t frames) const noexcept;
 
   private:
+    friend class M5RenderCoordinator;
+    bool acceptRetainingRejected(M5StreamCompletion &completion) noexcept;
     static std::uint32_t bit(M5RenderStream stream) noexcept;
 
     M5RenderIdentity identity_;

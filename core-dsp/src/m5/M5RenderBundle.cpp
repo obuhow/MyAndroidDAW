@@ -84,6 +84,10 @@ std::uint32_t M5RenderBundle::bit(M5RenderStream stream) noexcept {
 }
 
 bool M5RenderBundle::accept(M5StreamCompletion completion) noexcept {
+    return acceptRetainingRejected(completion);
+}
+
+bool M5RenderBundle::acceptRetainingRejected(M5StreamCompletion &completion) noexcept {
     if (readiness_ != Readiness::Pending || completion.identity != identity_ ||
         completion.startSample != start_ || completion.endSample != end_ ||
         completion.sampleRate != identity_.sampleRate || completion.resource == nullptr)

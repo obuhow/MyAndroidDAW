@@ -2,6 +2,7 @@
 
 #include "dsp/m5/M5RenderBundle.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace dsp::m5 {
@@ -27,6 +29,11 @@ struct M5RenderBudget {
 };
 
 struct M5RenderWorkRequest;
+
+struct M5RenderProjectProvenance {
+    std::string projectId;
+    std::uint64_t sessionGeneration = 0;
+};
 
 // An immutable, non-RT stereo source. Implementations fill bounded blocks in
 // absolute project coordinates without copying the project's PCM into the request.
@@ -55,6 +62,7 @@ struct M5RenderWorkRequest {
     std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
     // Runtime provenance for AudioEngine captures; not part of the cache identity.
     std::uint64_t engineEpoch = 0;
+    std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
 };
 
 class M5RenderWorker {
@@ -68,6 +76,14 @@ class M5RenderWorker {
         std::uint64_t requestGeneration = 0;
     };
 
+    struct Events {
+        static constexpr std::size_t kCapacity = 32;
+        std::array<M5StreamCompletion, kCapacity> completions{};
+        std::array<StoppedWork, kCapacity> stopped{};
+        std::size_t completionCount = 0;
+        std::size_t stoppedCount = 0;
+    };
+
     explicit M5RenderWorker(std::size_t completionCapacity = 32);
     ~M5RenderWorker();
     M5RenderWorker(const M5RenderWorker &) = delete;
@@ -77,6 +93,9 @@ class M5RenderWorker {
     bool cancel(const M5RenderIdentity &identity, std::uint64_t generation) noexcept;
     bool pollCompletion(M5StreamCompletion &completion);
     bool pollStopped(StoppedWork &stopped);
+    // A single snapshot: every completion preceding a returned barrier is visible.
+    // The output must be empty so no resources are destroyed under the worker mutex.
+    void takeEvents(Events &empty) noexcept;
     bool waitForStart(const M5RenderIdentity &identity, std::uint64_t generation);
     // Test control thread only, after submit. Observes but does not dequeue the barrier.
     // Returns false if the pair is neither in flight nor in the stopped queue.
@@ -92,7 +111,7 @@ class M5RenderWorker {
     void run();
     void pushStopped(StoppedWork stopped) noexcept;
 
-    static constexpr std::size_t kStoppedCapacity = 32;
+    static constexpr std::size_t kStoppedCapacity = Events::kCapacity;
     const std::size_t completionCapacity_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;

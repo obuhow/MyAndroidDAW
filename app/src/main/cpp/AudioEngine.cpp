@@ -26,6 +26,12 @@ namespace daw {
 #ifdef AUDIO_ENGINE_HOST_TEST
 namespace test {
 void (*beforeOutputTelemetry)() = nullptr;
+void (*beforeM5Render)(const dsp::m5::M5RenderWorkRequest &, const std::atomic_bool &) = nullptr;
+void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &) = nullptr;
+void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &) = nullptr;
+void (*beforeM5PublicationLock)() = nullptr;
+void (*insideM5PublicationLock)() = nullptr;
+void (*afterM5ShutdownInvalidation)() = nullptr;
 }
 #endif
 
@@ -33,15 +39,21 @@ namespace {
 constexpr std::size_t kWorkerChunkFrames = 4096;
 constexpr auto kWorkerSleep = std::chrono::milliseconds(2);
 
-std::uint64_t allocateM5EngineEpoch() {
-    static std::atomic<std::uint64_t> lastIssued{0};
+std::uint64_t nextM5Serial(std::atomic<std::uint64_t> &lastIssued) noexcept {
     auto previous = lastIssued.load(std::memory_order_relaxed);
     for (;;) {
         if (previous == std::numeric_limits<std::uint64_t>::max())
-            throw std::overflow_error("AudioEngine epochs exhausted");
+            return 0;
         if (lastIssued.compare_exchange_weak(previous, previous + 1, std::memory_order_relaxed))
             return previous + 1;
     }
+}
+
+std::uint64_t allocateM5EngineEpoch() {
+    static std::atomic<std::uint64_t> lastIssued{0};
+    if (const auto epoch = nextM5Serial(lastIssued); epoch != 0)
+        return epoch;
+    throw std::overflow_error("AudioEngine epochs exhausted");
 }
 
 std::uint16_t channelsFor(dsp::InputSource source) noexcept {
@@ -212,9 +224,13 @@ AudioEngine::AudioEngine() : m5EngineEpoch_(allocateM5EngineEpoch()) {
 }
 
 AudioEngine::~AudioEngine() {
-    std::lock_guard<std::mutex> lock(controlMutex_);
-    stopRecordingLocked();
-    stopPlaybackLocked();
+    shutdownM5Preparation();
+    {
+        const std::lock_guard lock(controlMutex_);
+        m5ProjectClosed_ = true;
+        stopRecordingLocked();
+        stopPlaybackLocked();
+    }
 }
 
 bool AudioEngine::startRecording(const std::string &filePath, dsp::InputSource source,
@@ -711,7 +727,7 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
                                         [](const auto &slot) { return slot.owner != nullptr; });
     retiredPayloads_.reserve(retiredPayloads_.size() + static_cast<std::size_t>(occupied));
     if (occupied != 0)
-        ++m5ProjectContext_.sourceRevision;
+        bumpM5SourceRevisionLocked();
     for (auto &slot : slots) {
         if (slot.owner) {
             // Stop the audio thread from picking the payload up before it is retired.
@@ -747,7 +763,7 @@ void AudioEngine::publishClipSlotLocked(TrackClipSlot &slot,
 
     slot.owner = std::move(payload);
     slot.publish({slot.owner.get(), std::max<std::int64_t>(0, startFrame), trim, length});
-    ++m5ProjectContext_.sourceRevision;
+    bumpM5SourceRevisionLocked();
 }
 
 std::shared_ptr<const AudioEngine::ClipPayload>
@@ -817,6 +833,7 @@ struct PreparationSnapshot {
     std::uint64_t generation;
     std::uint64_t engineEpoch;
     std::uint32_t streams;
+    std::shared_ptr<const dsp::m5::M5RenderProjectProvenance> project;
     std::array<std::vector<PreparationClip>, 3> clips{};
 
     const auto &clipsFor(PreparationRole role) const noexcept {
@@ -864,6 +881,7 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
         if (work.identity != snapshot_->identity ||
             work.requestGeneration != snapshot_->generation ||
             work.engineEpoch != snapshot_->engineEpoch ||
+            work.projectProvenance != snapshot_->project ||
             work.requiredStreams != snapshot_->streams ||
             (residentGeneration != 0 && residentGeneration != snapshot_->generation))
             return false;
@@ -887,6 +905,7 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
 void AudioEngine::beginM5ResourceUpdate() {
     const std::lock_guard lock(controlMutex_);
     ++m5ResourceUpdates_;
+    invalidateM5PreparationLocked();
 }
 
 void AudioEngine::finishM5ResourceUpdate(bool coherent, bool replacedProject) {
@@ -895,6 +914,7 @@ void AudioEngine::finishM5ResourceUpdate(bool coherent, bool replacedProject) {
         return;
     m5ResourcesCoherent_ = coherent && (m5ResourcesCoherent_ || replacedProject);
     --m5ResourceUpdates_;
+    invalidateM5PreparationLocked();
 }
 
 bool AudioEngine::publishM5ProjectContext(std::string projectId, std::uint64_t sessionGeneration) {
@@ -917,12 +937,14 @@ bool AudioEngine::publishM5ProjectContext(std::string projectId, std::uint64_t s
                          m5ProjectContext_.sourceRevision + 1,
                          m5ProjectContext_.settingsRevision + 1,
                          m5EngineEpoch_};
+    invalidateM5PreparationLocked();
     return true;
 }
 
 void AudioEngine::closeM5ProjectContext() {
     const std::lock_guard lock(controlMutex_);
     m5ProjectClosed_ = true;
+    invalidateM5PreparationLocked();
 }
 
 bool AudioEngine::hasM5ProjectContextLocked() const noexcept {
@@ -942,27 +964,43 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
     std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,
     std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
     dsp::m5::M5RenderBudget budget) {
+    const std::lock_guard lock(controlMutex_);
+    return captureM5PreparationRequestLocked(id, projectId, sessionGeneration, engineEpoch,
+                                             generation, requiredStreams, vocalTrack, budget);
+}
+
+bool AudioEngine::matchesM5ContextLocked(const dsp::m5::M5RenderIdentity &id,
+                                         std::string_view projectId,
+                                         std::uint64_t sessionGeneration,
+                                         std::uint64_t engineEpoch) const noexcept {
+    return hasM5ProjectContextLocked() && engineEpoch == m5EngineEpoch_ &&
+           projectId == m5ProjectContext_.projectId && id.project == m5ProjectContext_.projectKey &&
+           sessionGeneration == m5ProjectContext_.sessionGeneration &&
+           id.sourceRevision == m5ProjectContext_.sourceRevision &&
+           id.settingsRevision == m5ProjectContext_.settingsRevision;
+}
+
+std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationRequestLocked(
+    const dsp::m5::M5RenderIdentity &id, std::string_view projectId,
+    std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,
+    std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
+    dsp::m5::M5RenderBudget budget) {
     using namespace dsp::m5;
-    if (!id.valid() || id.sampleRate != M5RenderPreparation::kSampleRate ||
-        id.startSample >= id.endSample || id.endSample > KeysTailControl::kMaxProjectSample ||
-        id.settingsRevision == 0 || id.leadVocal == 0 || id.algorithm == 0 || id.cacheFormat == 0 ||
-        generation == 0 || !vocalTrack || *vocalTrack >= dsp::kMaxTracks)
+    if (!matchesM5ContextLocked(id, projectId, sessionGeneration, engineEpoch) || !id.valid() ||
+        id.sampleRate != M5RenderPreparation::kSampleRate || id.startSample >= id.endSample ||
+        id.endSample > KeysTailControl::kMaxProjectSample || id.settingsRevision == 0 ||
+        id.leadVocal == 0 || id.algorithm == 0 || id.cacheFormat == 0 || generation == 0 ||
+        !vocalTrack || *vocalTrack >= dsp::kMaxTracks)
         return std::nullopt;
 
-    PreparationSnapshot snapshot{id, generation, engineEpoch, requiredStreams};
     // Count each backing allocation once, including split clips and buffers shared by roles.
     std::vector<const ClipPayload *> pinned;
     auto remainingBytes = std::min(budget.residentPcm, M5RenderBudget::kResidentPcm);
     try {
+        auto project = std::make_shared<const M5RenderProjectProvenance>(
+            M5RenderProjectProvenance{m5ProjectContext_.projectId, sessionGeneration});
+        PreparationSnapshot snapshot{id, generation, engineEpoch, requiredStreams, project};
         {
-            const std::lock_guard lock(controlMutex_);
-            if (!hasM5ProjectContextLocked() || engineEpoch != m5EngineEpoch_ ||
-                projectId != m5ProjectContext_.projectId ||
-                id.project != m5ProjectContext_.projectKey ||
-                sessionGeneration != m5ProjectContext_.sessionGeneration ||
-                id.sourceRevision != m5ProjectContext_.sourceRevision ||
-                id.settingsRevision != m5ProjectContext_.settingsRevision)
-                return std::nullopt;
             bool anySolo = false;
             for (std::size_t track = 0; track < trackSolo_.size(); ++track)
                 anySolo |=
@@ -1049,7 +1087,8 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
             .sourcePcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Bass),
             .budget = budget,
             .vocalPcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Vocal),
-            .engineEpoch = engineEpoch};
+            .engineEpoch = engineEpoch,
+            .projectProvenance = std::move(project)};
         if (hasKeys)
             work.keysPcm = std::make_shared<const PreparationPcm>(pcm, PreparationRole::Keys);
         if (M5RenderPreparation::validPcmRequest(work))
@@ -1059,6 +1098,191 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
     }
     return std::nullopt;
 }
+
+void AudioEngine::invalidateM5PreparationLocked() noexcept {
+    if (m5CurrentPreparation_) {
+        m5Coordinator_.invalidateRequested();
+        m5CurrentPreparation_.reset();
+        m5UnavailableState_ = dsp::m5::M5RenderCoordinator::State::Stale;
+    }
+}
+
+void AudioEngine::bumpM5SourceRevisionLocked() noexcept {
+    ++m5ProjectContext_.sourceRevision;
+    invalidateM5PreparationLocked();
+}
+
+void AudioEngine::bumpM5SettingsRevisionLocked() noexcept {
+    ++m5ProjectContext_.settingsRevision;
+    invalidateM5PreparationLocked();
+}
+
+bool AudioEngine::currentM5PreparationIsFreshLocked() const noexcept {
+    if (!m5CurrentPreparation_)
+        return false;
+    const auto &current = *m5CurrentPreparation_;
+    return matchesM5ContextLocked(current.identity, current.project->projectId,
+                                  current.project->sessionGeneration, current.engineEpoch);
+}
+
+dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
+    dsp::m5::M5RenderIdentity identity, std::string_view projectId, std::uint64_t sessionGeneration,
+    std::uint64_t engineEpoch, std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
+    std::filesystem::path cacheRoot, dsp::m5::M5RenderBudget budget) {
+    using namespace dsp::m5;
+    using Result = M5RenderCoordinator::RequestResult;
+    const std::lock_guard operation(m5OperationMutex_);
+    {
+        const std::lock_guard lock(controlMutex_);
+        if (m5UnavailableState_ == M5RenderCoordinator::State::Shutdown)
+            return Result::Shutdown;
+    }
+    const M5RenderPreparation::Config config{.cacheRoot = std::move(cacheRoot), .budget = budget};
+    M5RenderCoordinator::Request request;
+    try {
+        auto render = M5RenderPreparation::callback(config);
+#ifdef AUDIO_ENGINE_HOST_TEST
+        request.renderFunction = [render = std::move(render)](const auto &work, const auto &cancel,
+                                                              auto sink) {
+            if (test::beforeM5Render)
+                test::beforeM5Render(work, cancel);
+            render(work, cancel, [&](M5StreamCompletion completion) {
+                if (test::beforeM5WorkerCompletion)
+                    test::beforeM5WorkerCompletion(completion);
+                sink(std::move(completion));
+            });
+        };
+#else
+        request.renderFunction = std::move(render);
+#endif
+    } catch (const std::bad_alloc &) {
+        return Result::ResourceLimited;
+    }
+    static std::atomic<std::uint64_t> lastRequest{0};
+    {
+        M5RenderCoordinator::Reclamation retired;
+        const std::lock_guard lock(controlMutex_);
+        identity.request = nextM5Serial(lastRequest);
+        const auto generation = m5Coordinator_.generation();
+        auto work =
+            captureM5PreparationRequestLocked(identity, projectId, sessionGeneration, engineEpoch,
+                                              generation, requiredStreams, vocalTrack, budget);
+        if (!work)
+            return Result::Invalid;
+#ifdef AUDIO_ENGINE_HOST_TEST
+        if (test::afterM5Capture)
+            test::afterM5Capture(*work);
+#endif
+        const auto reserve = M5RenderPreparation::reservation(config, *work);
+        request.identity = identity;
+        request.requiredStreams = requiredStreams;
+        request.startSample = work->startSample;
+        request.endSample = work->endSample;
+        request.workerTempBytes = reserve.workerTemp;
+        request.residentPcmBytes = reserve.residentPcm;
+        request.residentTimelineBytes = reserve.residentTimeline;
+        request.aggregateBytes = reserve.aggregate;
+        request.diskCacheBytes = reserve.diskCache;
+        request.sourcePcm = std::move(work->sourcePcm);
+        request.vocalPcm = std::move(work->vocalPcm);
+        request.keysPcm = std::move(work->keysPcm);
+        request.engineEpoch = work->engineEpoch;
+        request.projectProvenance = std::move(work->projectProvenance);
+        invalidateM5PreparationLocked();
+        m5CurrentPreparation_ = {identity, generation, engineEpoch, request.projectProvenance};
+        m5Coordinator_.advance(retired);
+    }
+    const std::lock_guard lock(controlMutex_);
+    // The operation mutex excludes another submit or pump. Mutations and cancellation
+    // can still revoke this candidate while the previous cache resources are destroyed.
+    if (!currentM5PreparationIsFreshLocked())
+        return m5UnavailableState_ == M5RenderCoordinator::State::Cancelled ? Result::Cancelled
+                                                                            : Result::Stale;
+    const auto result = m5Coordinator_.request(request);
+    if (result != Result::Accepted)
+        return result;
+    if (!m5Coordinator_.beginRendering(identity))
+        return Result::ResourceLimited;
+    return result;
+}
+
+bool AudioEngine::cancelM5Preparation() {
+    const std::lock_guard lock(controlMutex_);
+    if (!m5CurrentPreparation_)
+        return false;
+    if (m5Coordinator_.requestedIdentity() == m5CurrentPreparation_->identity)
+        return m5Coordinator_.invalidateRequested();
+    // The caller can also cancel the next candidate before admission.
+    m5CurrentPreparation_.reset();
+    m5UnavailableState_ = dsp::m5::M5RenderCoordinator::State::Cancelled;
+    return true;
+}
+
+void AudioEngine::shutdownM5Preparation() {
+    using Coordinator = dsp::m5::M5RenderCoordinator;
+    const std::lock_guard operation(m5OperationMutex_);
+    {
+        const std::lock_guard lock(controlMutex_);
+        if (m5UnavailableState_ == Coordinator::State::Shutdown)
+            return;
+        invalidateM5PreparationLocked();
+        m5UnavailableState_ = Coordinator::State::Shutdown;
+    }
+#ifdef AUDIO_ENGINE_HOST_TEST
+    if (test::afterM5ShutdownInvalidation)
+        test::afterM5ShutdownInvalidation();
+#endif
+    m5Coordinator_.stopWorker();
+    Coordinator::Reclamation retired;
+    const std::lock_guard lock(controlMutex_);
+    m5Coordinator_.advance(retired);
+}
+
+AudioEngine::M5PreparationStatus AudioEngine::advanceM5Preparation() {
+    const std::lock_guard operation(m5OperationMutex_);
+    dsp::m5::M5RenderCoordinator::Reclamation retired;
+#ifdef AUDIO_ENGINE_HOST_TEST
+    if (test::beforeM5PublicationLock)
+        test::beforeM5PublicationLock();
+#endif
+    const std::lock_guard lock(controlMutex_);
+    const auto *bundle = m5Coordinator_.requestedBundle();
+    if (!currentM5PreparationIsFreshLocked() ||
+        (bundle && (bundle->identity != m5CurrentPreparation_->identity ||
+                    bundle->generation != m5CurrentPreparation_->generation)))
+        invalidateM5PreparationLocked();
+#ifdef AUDIO_ENGINE_HOST_TEST
+    if (test::insideM5PublicationLock)
+        test::insideM5PublicationLock();
+#endif
+    m5Coordinator_.advance(retired);
+    return m5PreparationStatusLocked();
+}
+
+AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatus() const {
+    const std::lock_guard lock(controlMutex_);
+    return m5PreparationStatusLocked();
+}
+
+AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const noexcept {
+    if (!currentM5PreparationIsFreshLocked() ||
+        m5Coordinator_.requestedIdentity() != m5CurrentPreparation_->identity)
+        return {.state = m5UnavailableState_, .ready = std::nullopt};
+    M5PreparationStatus result{.state = m5Coordinator_.state(), .ready = std::nullopt};
+    if (const auto *bundle = m5Coordinator_.requestedBundle();
+        bundle && bundle->generation == m5CurrentPreparation_->generation &&
+        m5Coordinator_.readyResources())
+        result.ready = *bundle;
+    return result;
+}
+
+#ifdef AUDIO_ENGINE_HOST_TEST
+bool AudioEngine::waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity &identity,
+                                                std::uint64_t generation) {
+    const std::lock_guard operation(m5OperationMutex_);
+    return m5Coordinator_.waitForWorkerStoppedForTest(identity, generation);
+}
+#endif
 
 void AudioEngine::reapRetiredPayloadsLocked() noexcept {
     // The payloads are freed only while no callback reads them. A callback announces
@@ -1140,7 +1364,7 @@ void AudioEngine::retireTrack(std::int32_t trackIndex) {
     const auto index = static_cast<std::size_t>(trackIndex);
     if (!m5RetiredTracks_[index]) {
         m5RetiredTracks_[index] = true;
-        ++m5ProjectContext_.sourceRevision;
+        bumpM5SourceRevisionLocked();
     }
     // Publish retirement after unpublishing old clips and before publishing new clips.
     trackGeneration_[index].fetch_add(1);
@@ -1187,7 +1411,7 @@ bool AudioEngine::updateTrackClip(std::int32_t trackIndex, std::int64_t clipId,
     const auto start = std::max<std::int64_t>(0, startFrame);
     const auto &old = slot->controlDescriptor;
     if (start != old.start || trim != old.trim || length != old.length)
-        ++m5ProjectContext_.sourceRevision;
+        bumpM5SourceRevisionLocked();
     slot->publish({slot->owner.get(), start, trim, length});
     return true;
 }
@@ -1203,7 +1427,7 @@ bool AudioEngine::removeTrackClip(std::int32_t trackIndex, std::int64_t clipId) 
     slot->publish({});
     retiredPayloads_.push_back(std::move(slot->owner));
     slot->clipId = 0;
-    ++m5ProjectContext_.sourceRevision;
+    bumpM5SourceRevisionLocked();
     reapRetiredPayloadsLocked();
     return true;
 }
@@ -1222,10 +1446,10 @@ void AudioEngine::setTrackMixParams(std::int32_t trackIndex, float gain, float p
     const auto oldMuted = trackMuted_[index].exchange(muted, std::memory_order_relaxed);
     const auto oldSolo = trackSolo_[index].exchange(solo, std::memory_order_relaxed);
     if (oldMuted != muted || oldSolo != solo || m5RetiredTracks_[index])
-        ++m5ProjectContext_.sourceRevision;
+        bumpM5SourceRevisionLocked();
     m5RetiredTracks_[index] = false;
     if (oldGain != safeGain || oldPan != safePan)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
 }
 
 void AudioEngine::setMasterGain(float gain) noexcept {
@@ -1247,7 +1471,7 @@ void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
                                    eqMidGainDb_[index].load(), eqMidFreqHz_[index].load(),
                                    eqHighGainDb_[index].load()};
     if (old != params)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
     // The DSP-side setters clamp every field; the atomics only carry the raw values.
     eqEnabled_[index].store(params.enabled, std::memory_order_relaxed);
     eqHpfEnabled_[index].store(params.hpfEnabled, std::memory_order_relaxed);
@@ -1274,7 +1498,7 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
     const auto old = trackReverbSend_[static_cast<std::size_t>(trackIndex)].exchange(
         send, std::memory_order_relaxed);
     if (old != send)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
 }
 
 void AudioEngine::setMasterReverbParams(const dsp::ReverbParams &params) noexcept {
@@ -1283,7 +1507,7 @@ void AudioEngine::setMasterReverbParams(const dsp::ReverbParams &params) noexcep
     if (old.enabled != params.enabled || old.roomSize != params.roomSize ||
         old.damping != params.damping || old.width != params.width ||
         old.returnGain != params.returnGain)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
     currentStyleSnapshot_.masterReverb = params;
     styleSnapshot_.publish(currentStyleSnapshot_);
 }
@@ -1302,7 +1526,7 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
     const auto old =
         trackRole_[static_cast<std::size_t>(trackIndex)].exchange(value, std::memory_order_relaxed);
     if (old != value)
-        ++m5ProjectContext_.sourceRevision;
+        bumpM5SourceRevisionLocked();
 }
 
 bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<const float> unmask,
@@ -1314,7 +1538,7 @@ bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<con
                                           reverb, dynamicEnabled, unmaskEnabled, mode,
                                           reverbEnabled))
         return false;
-    ++m5ProjectContext_.settingsRevision;
+    bumpM5SettingsRevisionLocked();
     return true;
 }
 
@@ -1322,7 +1546,7 @@ void AudioEngine::setStyleIntensity(float intensity) noexcept {
     const float clamped = std::isfinite(intensity) ? std::clamp(intensity, 0.0F, 2.0F) : 1.0F;
     const std::lock_guard lock(controlMutex_);
     if (styleIntensity_.exchange(clamped, std::memory_order_relaxed) != clamped)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
 }
 
 float AudioEngine::styleIntensity() const noexcept {
@@ -1332,7 +1556,7 @@ float AudioEngine::styleIntensity() const noexcept {
 void AudioEngine::setStyleBypass(bool bypass) noexcept {
     const std::lock_guard lock(controlMutex_);
     if (styleBypass_.exchange(bypass, std::memory_order_relaxed) != bypass)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
 }
 
 bool AudioEngine::styleBypass() const noexcept {
@@ -2499,7 +2723,7 @@ void AudioEngine::setBpm(double bpm) {
         std::isfinite(bpm) ? std::clamp(bpm, dsp::kMinBpm, dsp::kMaxBpm) : dsp::kDefaultBpm;
     std::lock_guard<std::mutex> lock(controlMutex_);
     if (metronome_.bpm() != safeBpm)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
     metronome_.setBpm(safeBpm);
     tempoGrid_.setBpm(safeBpm);
 }
@@ -2513,7 +2737,7 @@ void AudioEngine::setTimeSignature(int numerator, int denominator) {
     std::lock_guard<std::mutex> lock(controlMutex_);
     const auto old = tempoGrid_.timeSignature();
     if (old.numerator != signature.numerator || old.denominator != signature.denominator)
-        ++m5ProjectContext_.settingsRevision;
+        bumpM5SettingsRevisionLocked();
     metronome_.setTimeSignature(signature);
     tempoGrid_.setTimeSignature(signature);
 }

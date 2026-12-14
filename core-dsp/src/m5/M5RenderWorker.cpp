@@ -57,6 +57,20 @@ bool M5RenderWorker::pollStopped(StoppedWork &stopped) {
     return true;
 }
 
+void M5RenderWorker::takeEvents(Events &events) noexcept {
+    const std::lock_guard lock(mutex_);
+    events.completionCount = completions_.size();
+    for (std::size_t i = 0; i < events.completionCount; ++i) {
+        events.completions[i] = std::move(completions_.front());
+        completions_.pop_front();
+    }
+    events.stoppedCount = stoppedCount_;
+    for (std::size_t i = 0; i < stoppedCount_; ++i)
+        events.stopped[i] = stopped_[(stoppedHead_ + i) % kStoppedCapacity];
+    stoppedHead_ = 0;
+    stoppedCount_ = 0;
+}
+
 bool M5RenderWorker::waitForStart(const M5RenderIdentity &identity, std::uint64_t generation) {
     std::unique_lock lock(mutex_);
     stateCondition_.wait(lock, [&] {

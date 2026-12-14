@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,7 +35,7 @@
 #include "dsp/StereoReverb.h"
 #include "dsp/StyleSnapshot.h"
 #include "dsp/TempoGrid.h"
-#include "dsp/m5/M5RenderWorker.h"
+#include "dsp/m5/M5RenderCoordinator.h"
 
 namespace daw {
 
@@ -245,6 +246,25 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,
         std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
         dsp::m5::M5RenderBudget budget = {});
+
+    struct M5PreparationStatus {
+        dsp::m5::M5RenderCoordinator::State state = dsp::m5::M5RenderCoordinator::State::Disabled;
+        std::optional<dsp::m5::M5RenderCoordinator::PublishedBundle> ready;
+    };
+    // Controlled native entry point. The engine assigns identity.request; the other
+    // identity fields and the exact caller context must describe the current project.
+    dsp::m5::M5RenderCoordinator::RequestResult
+    submitM5Preparation(dsp::m5::M5RenderIdentity identity, std::string_view projectId,
+                        std::uint64_t sessionGeneration, std::uint64_t engineEpoch,
+                        std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
+                        std::filesystem::path cacheRoot, dsp::m5::M5RenderBudget budget = {});
+    bool cancelM5Preparation();
+    void shutdownM5Preparation();
+    M5PreparationStatus advanceM5Preparation();
+    [[nodiscard]] M5PreparationStatus m5PreparationStatus() const;
+#ifdef AUDIO_ENGINE_HOST_TEST
+    bool waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity &, std::uint64_t generation);
+#endif
     bool addPreparedClip(std::int32_t trackIndex, std::int64_t clipId,
                          std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,
                          std::int64_t trimStartFrames, std::int64_t lengthFrames);
@@ -417,11 +437,35 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     mutable std::mutex controlMutex_;
     [[nodiscard]] bool hasM5ProjectContextLocked() const noexcept;
+    [[nodiscard]] bool matchesM5ContextLocked(const dsp::m5::M5RenderIdentity &, std::string_view,
+                                              std::uint64_t sessionGeneration,
+                                              std::uint64_t engineEpoch) const noexcept;
+    std::optional<dsp::m5::M5RenderWorkRequest> captureM5PreparationRequestLocked(
+        const dsp::m5::M5RenderIdentity &, std::string_view, std::uint64_t sessionGeneration,
+        std::uint64_t engineEpoch, std::uint64_t generation, std::uint32_t requiredStreams,
+        std::optional<std::size_t> vocalTrack, dsp::m5::M5RenderBudget);
+    void invalidateM5PreparationLocked() noexcept;
+    void bumpM5SourceRevisionLocked() noexcept;
+    void bumpM5SettingsRevisionLocked() noexcept;
+    [[nodiscard]] bool currentM5PreparationIsFreshLocked() const noexcept;
+    [[nodiscard]] M5PreparationStatus m5PreparationStatusLocked() const noexcept;
     const std::uint64_t m5EngineEpoch_;
     M5ProjectContext m5ProjectContext_;
     std::size_t m5ResourceUpdates_ = 0;
     bool m5ResourcesCoherent_ = true;
     bool m5ProjectClosed_ = false;
+    struct M5CurrentPreparation {
+        dsp::m5::M5RenderIdentity identity;
+        std::uint64_t generation;
+        std::uint64_t engineEpoch;
+        std::shared_ptr<const dsp::m5::M5RenderProjectProvenance> project;
+    };
+    std::optional<M5CurrentPreparation> m5CurrentPreparation_;
+    dsp::m5::M5RenderCoordinator::State m5UnavailableState_ =
+        dsp::m5::M5RenderCoordinator::State::Disabled;
+    // Submit and pump take this before controlMutex_, retaining it during deferred
+    // reclamation so no new admission overlaps destruction of charged resources.
+    std::mutex m5OperationMutex_;
     // Retired slot mix values remain available to M4; M5 must ignore their solo flags.
     std::array<bool, dsp::kMaxTracks> m5RetiredTracks_{};
     std::shared_ptr<oboe::AudioStream> inputStream_;
@@ -608,6 +652,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::uint16_t recordingChannels_ = 1;
     std::string inputStreamDiagnostics_ = "Input stream not opened";
     std::string recordingError_;
+
+    // Last member: joins its M5 worker before any other engine members are destroyed.
+    dsp::m5::M5RenderCoordinator m5Coordinator_;
 };
 
 } // namespace daw

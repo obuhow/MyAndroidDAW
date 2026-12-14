@@ -66,7 +66,7 @@ M5RenderCoordinator::Entry *M5RenderCoordinator::findFree() noexcept {
     return nullptr;
 }
 
-bool M5RenderCoordinator::releaseEntry(Entry &entry) noexcept {
+bool M5RenderCoordinator::releaseEntry(Entry &entry, Reclamation *reclamation) noexcept {
     if (entry.bundle == nullptr || entry.callbackReadOutstanding || !entry.workerStopped)
         return false;
     const auto workerBytes = entry.workerTempBytes;
@@ -83,6 +83,9 @@ bool M5RenderCoordinator::releaseEntry(Entry &entry) noexcept {
         entry.aggregateBytes > aggregateBytes_ ? 0 : aggregateBytes_ - entry.aggregateBytes;
     diskCacheBytes_ =
         entry.diskCacheBytes > diskCacheBytes_ ? 0 : diskCacheBytes_ - entry.diskCacheBytes;
+    if (reclamation != nullptr)
+        reclamation->bundles_[static_cast<std::size_t>(&entry - entries_.data())] =
+            std::move(entry.bundle);
     entry = Entry{};
     if (retiringIndex_ == static_cast<std::size_t>(&entry - entries_.data()))
         retiringIndex_ = kNoIndex;
@@ -161,6 +164,8 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     try {
         renderFunction = requestValue.renderFunction;
     } catch (...) {
+        requested_ = identity;
+        state_ = State::ResourceLimited;
         return RequestResult::ResourceLimited;
     }
 
@@ -200,6 +205,7 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     }
     auto *entry = findFree();
     if (entry == nullptr || !reserve(requestValue, *entry)) {
+        requested_ = identity;
         state_ = State::ResourceLimited;
         return RequestResult::ResourceLimited;
     }
@@ -217,6 +223,7 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
         aggregateBytes_ -= entry->aggregateBytes;
         diskCacheBytes_ -= entry->diskCacheBytes;
         *entry = Entry{};
+        requested_ = identity;
         state_ = State::ResourceLimited;
         return RequestResult::ResourceLimited;
     }
@@ -234,6 +241,8 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->sourcePcm = requestValue.sourcePcm;
     entry->vocalPcm = requestValue.vocalPcm;
     entry->keysPcm = requestValue.keysPcm;
+    entry->engineEpoch = requestValue.engineEpoch;
+    entry->projectProvenance = requestValue.projectProvenance;
     ++residentCount_;
     setRequested(requestValue);
     return RequestResult::Accepted;
@@ -263,31 +272,32 @@ bool M5RenderCoordinator::beginRendering(const M5RenderIdentity &identity) noexc
 }
 
 std::size_t M5RenderCoordinator::advance() noexcept {
-    if (worker_ == nullptr)
-        return 0;
+    Reclamation reclamation;
+    return advance(reclamation);
+}
 
+std::size_t M5RenderCoordinator::advance(Reclamation &reclamation) noexcept {
     std::size_t processed = 0;
-    const auto drainCompletions = [&] {
-        M5StreamCompletion completion{};
-        while (worker_->pollCompletion(completion)) {
-            static_cast<void>(acceptCompletion(std::move(completion)));
-            ++processed;
-        }
-    };
-    drainCompletions();
-
-    M5RenderWorker::StoppedWork stopped{};
-    while (worker_->pollStopped(stopped)) {
-        // The worker may have enqueued completions since the previous drain.
-        // A stop barrier guarantees that all its completions are now visible.
-        drainCompletions();
+    auto &events = reclamation.events_;
+    if (worker_ != nullptr)
+        worker_->takeEvents(events);
+    for (std::size_t i = 0; i < events.completionCount; ++i) {
+        static_cast<void>(acceptWorkerCompletion(events.completions[i]));
+        ++processed;
+    }
+    for (std::size_t i = 0; i < events.stoppedCount; ++i) {
+        const auto &stopped = events.stopped[i];
         if (auto *entry = find(stopped.identity);
             entry != nullptr && entry->generation == stopped.requestGeneration) {
-            if (entry->state == State::Rendering)
-                static_cast<void>(fail(stopped.identity));
+            if (entry->state == State::Rendering) {
+                entry->bundle->fail();
+                entry->state = State::Failed;
+                if (stopped.identity == requested_)
+                    state_ = State::Failed;
+            }
             entry->submitted = false;
+            static_cast<void>(acknowledgeWorkerStopped(*entry, &reclamation));
         }
-        static_cast<void>(acknowledgeWorkerStopped(stopped.identity, stopped.requestGeneration));
         ++processed;
     }
 
@@ -296,10 +306,12 @@ std::size_t M5RenderCoordinator::advance() noexcept {
     // available stop barriers have been consumed.
     for (std::size_t i = 0; i < capacity_; ++i) {
         auto &entry = entries_[i];
-        if (entry.bundle == nullptr || entry.state != State::Rendering || entry.submitted ||
-            !entry.renderFunction)
+        if (entry.bundle == nullptr)
             continue;
-        if (submit(entry))
+        if (entry.state == State::Cancelled)
+            static_cast<void>(releaseEntry(entry, &reclamation));
+        else if (worker_ != nullptr && entry.state == State::Rendering && !entry.submitted &&
+                 entry.renderFunction && submit(entry))
             ++processed;
     }
     return processed;
@@ -318,7 +330,9 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                               entry.residentTimelineBytes, entry.aggregateBytes,
                               entry.diskCacheBytes},
                              entry.vocalPcm,
-                             entry.keysPcm};
+                             entry.keysPcm,
+                             entry.engineEpoch,
+                             entry.projectProvenance};
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
         return entry.submitted;
@@ -332,6 +346,10 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
 }
 
 bool M5RenderCoordinator::acceptCompletion(M5StreamCompletion completion) noexcept {
+    return acceptWorkerCompletion(completion);
+}
+
+bool M5RenderCoordinator::acceptWorkerCompletion(M5StreamCompletion &completion) noexcept {
     auto *entry = find(completion.identity);
     if (entry == nullptr || entry->state != State::Rendering || completion.identity != requested_ ||
         completion.requestGeneration != entry->generation)
@@ -353,10 +371,14 @@ bool M5RenderCoordinator::acceptCompletion(M5StreamCompletion completion) noexce
             state_ = entry->state;
         return true;
     }
-    if (entry->renderFunction && !dynamic_cast<const M5PcmResource *>(completion.resource.get()) &&
-        !dynamic_cast<const M5TimelineResource *>(completion.resource.get()))
-        return false;
-    if (!entry->bundle->accept(std::move(completion)))
+    if (entry->renderFunction) {
+        const auto *pcm = dynamic_cast<const M5PcmResource *>(completion.resource.get());
+        const auto *timeline = dynamic_cast<const M5TimelineResource *>(completion.resource.get());
+        if ((!pcm && !timeline) || (pcm && pcm->residentGeneration() != entry->generation) ||
+            (timeline && timeline->residentGeneration() != entry->generation))
+            return false;
+    }
+    if (!entry->bundle->acceptRetainingRejected(completion))
         return false;
     entry->published.completedStreams = entry->bundle->completedStreams();
     if (entry->bundle->readiness() == M5RenderBundle::Readiness::Ready) {
@@ -399,16 +421,38 @@ bool M5RenderCoordinator::cancel(const M5RenderIdentity &identity) noexcept {
     return true;
 }
 
+bool M5RenderCoordinator::invalidateRequested() noexcept {
+    auto *entry = find(requested_);
+    if (entry == nullptr || entry->state == State::Active)
+        return false;
+    cancelWorker(*entry);
+    entry->bundle->cancel();
+    entry->state = state_ = State::Cancelled;
+    return true;
+}
+
+void M5RenderCoordinator::stopWorker() noexcept {
+    if (worker_)
+        worker_->stop();
+}
+
 bool M5RenderCoordinator::acknowledgeWorkerStopped(const M5RenderIdentity &identity,
                                                    std::uint64_t requestGeneration) noexcept {
     auto *entry = find(identity);
-    if (entry == nullptr || entry->generation != requestGeneration || entry->submitted ||
-        entry->workerStopped)
+    return entry != nullptr && entry->generation == requestGeneration &&
+           acknowledgeWorkerStopped(*entry, nullptr);
+}
+
+bool M5RenderCoordinator::acknowledgeWorkerStopped(Entry &value,
+                                                   Reclamation *reclamation) noexcept {
+    auto *entry = &value;
+    if (entry->submitted || entry->workerStopped)
         return false;
     entry->workerStopped = true;
     entry->sourcePcm.reset();
     entry->vocalPcm.reset();
     entry->keysPcm.reset();
+    entry->projectProvenance.reset();
     entry->renderFunction = {};
     // Deactivation clears both callback slots. Ordinary retirement still uses reclaimRetired().
     const bool detached = entry->state == State::Stale &&
@@ -416,8 +460,13 @@ bool M5RenderCoordinator::acknowledgeWorkerStopped(const M5RenderIdentity &ident
     if (entry->state == State::Cancelled || entry->state == State::Failed ||
         entry->state == State::ResourceLimited || detached ||
         entry->bundle->readiness() == M5RenderBundle::Readiness::Stale)
-        static_cast<void>(releaseEntry(*entry));
+        static_cast<void>(releaseEntry(*entry, reclamation));
     return true;
+}
+
+bool M5RenderCoordinator::waitForWorkerStoppedForTest(const M5RenderIdentity &identity,
+                                                      std::uint64_t generation) {
+    return worker_ != nullptr && worker_->waitForStoppedForTest(identity, generation);
 }
 
 void M5RenderCoordinator::cancelWorker(Entry &entry) noexcept {

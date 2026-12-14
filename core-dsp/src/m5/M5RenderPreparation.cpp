@@ -84,16 +84,8 @@ bool validateRequest(const M5RenderWorkRequest &work, std::uint64_t residentGene
            validSource(work.vocalPcm) && validSource(work.keysPcm);
 }
 
-Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
-                 Layout &layout) noexcept {
-    if (config.cacheRoot.empty() || config.pcmPageFrames == 0 ||
-        config.pcmPageFrames > M5RenderPreparation::kMaxPcmPageFrames ||
-        config.timelinePageFrames == 0 ||
-        config.timelinePageFrames > M5TimelineStore::kPageFrames || config.partition == 0 ||
-        config.partition > M5RenderSession::kMaxPartition || config.prefetchWindowFrames == 0 ||
-        !validateRequest(work, config.residentGeneration, layout))
-        return Status::Failed;
-
+M5RenderBudget storage(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
+                       Layout &layout) noexcept {
     // Memory is bounded by the fixed renderer workspaces and page capacities.
     // Only the serialized store payloads grow with the covered range.
     const auto pcmPoolBytes =
@@ -116,17 +108,37 @@ Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRe
         (layout.pcm + layout.wet) * (sourceBytes + 192) +
         (layout.modulation ? layout.modulationFrames * sizeof(ModulationFrame) + 64 : 0) +
         (layout.harmonic ? layout.harmonicFrames * sizeof(HarmonicContextFrame) + 64 : 0);
+    return {kFixedWorkspace, residentPcm, residentTimeline,
+            kFixedWorkspace + residentPcm + residentTimeline, disk};
+}
+
+bool validLayout(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
+                 Layout &layout) noexcept {
+    return config.pcmPageFrames != 0 &&
+           config.pcmPageFrames <= M5RenderPreparation::kMaxPcmPageFrames &&
+           config.timelinePageFrames != 0 &&
+           config.timelinePageFrames <= M5TimelineStore::kPageFrames && config.partition != 0 &&
+           config.partition <= M5RenderSession::kMaxPartition && config.prefetchWindowFrames != 0 &&
+           validateRequest(work, config.residentGeneration, layout);
+}
+
+Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
+                 Layout &layout) noexcept {
+    if (config.cacheRoot.empty() || !validLayout(config, work, layout))
+        return Status::Failed;
+    const auto bytes = storage(config, work, layout);
     const auto &limit = config.budget;
     const auto &reserved = work.budget;
-    if (kFixedWorkspace >
+    if (bytes.workerTemp >
             std::min({limit.workerTemp, reserved.workerTemp, M5RenderBudget::kWorkerTemp}) ||
-        residentPcm >
+        bytes.residentPcm >
             std::min({limit.residentPcm, reserved.residentPcm, M5RenderBudget::kResidentPcm}) ||
-        residentTimeline > std::min({limit.residentTimeline, reserved.residentTimeline,
-                                     M5RenderBudget::kResidentTimeline}) ||
-        kFixedWorkspace + residentPcm + residentTimeline >
+        bytes.residentTimeline > std::min({limit.residentTimeline, reserved.residentTimeline,
+                                           M5RenderBudget::kResidentTimeline}) ||
+        bytes.aggregate >
             std::min({limit.aggregate, reserved.aggregate, M5RenderBudget::kAggregate}) ||
-        disk > std::min({limit.diskCache, reserved.diskCache, M5RenderBudget::kDiskCache}))
+        bytes.diskCache >
+            std::min({limit.diskCache, reserved.diskCache, M5RenderBudget::kDiskCache}))
         return Status::ResourceLimited;
     return Status::Ready;
 }
@@ -520,6 +532,14 @@ void M5RenderPreparation::prepare(const M5RenderWorkRequest &work, const std::at
     } catch (...) {
         // An external sink may throw. Do not publish a second terminal result.
     }
+}
+
+M5RenderBudget M5RenderPreparation::reservation(const Config &config,
+                                                const M5RenderWorkRequest &work) noexcept {
+    Layout layout{};
+    if (!validLayout(config, work, layout))
+        return {};
+    return storage(config, work, layout);
 }
 
 M5RenderWorker::RenderFunction M5RenderPreparation::callback(Config config) {

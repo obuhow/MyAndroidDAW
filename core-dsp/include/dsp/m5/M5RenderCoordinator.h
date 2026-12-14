@@ -15,6 +15,8 @@
 namespace dsp::m5 {
 
 class M5RenderCoordinator {
+    static constexpr std::size_t kMaxEntries = 8;
+
   public:
     enum class State : std::uint8_t {
         Disabled,
@@ -25,9 +27,18 @@ class M5RenderCoordinator {
         Cancelled,
         Failed,
         ResourceLimited,
-        Stale
+        Stale,
+        Shutdown
     };
-    enum class RequestResult : std::uint8_t { Accepted, Coalesced, ResourceLimited, Invalid };
+    enum class RequestResult : std::uint8_t {
+        Accepted,
+        Coalesced,
+        ResourceLimited,
+        Invalid,
+        Stale,
+        Cancelled,
+        Shutdown
+    };
 
     using ResourceBudget = M5RenderBudget;
 
@@ -50,6 +61,8 @@ class M5RenderCoordinator {
         M5RenderWorker::RenderFunction renderFunction;
         std::shared_ptr<const M5PreparationPcmSource> vocalPcm{};
         std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
+        std::uint64_t engineEpoch = 0;
+        std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
     };
 
     struct PublishedBundle {
@@ -75,12 +88,26 @@ class M5RenderCoordinator {
     // Control-thread pump.  It transfers worker completions and stop barriers
     // into the coordinator; it is never called from the audio callback.
     std::size_t advance() noexcept;
+    // Pass an empty batch. Destroy it outside the caller's publication lock and
+    // before admitting more work: retired files and pages still occupy resources.
+    class Reclamation {
+        friend class M5RenderCoordinator;
+        M5RenderWorker::Events events_;
+        std::array<std::unique_ptr<M5RenderBundle>, kMaxEntries> bundles_;
+    };
+    std::size_t advance(Reclamation &empty) noexcept;
+    // Excludes current work from publication immediately. advance() reaps it.
+    bool invalidateRequested() noexcept;
+    // The owner must exclude concurrent coordinator operations and release its
+    // publication lock before joining. advance() can then drain the final events.
+    void stopWorker() noexcept;
     bool completeStream(const M5RenderIdentity &identity) noexcept;
     bool acceptCompletion(M5StreamCompletion completion) noexcept;
     bool fail(const M5RenderIdentity &identity) noexcept;
     bool cancel(const M5RenderIdentity &identity) noexcept;
     bool acknowledgeWorkerStopped(const M5RenderIdentity &identity,
                                   std::uint64_t requestGeneration) noexcept;
+    bool waitForWorkerStoppedForTest(const M5RenderIdentity &identity, std::uint64_t generation);
 
     bool activateAtStoppedBoundary(const M5RenderIdentity &identity) noexcept;
     // Control thread only, after output callbacks are quiescent and their borrowed
@@ -133,12 +160,16 @@ class M5RenderCoordinator {
         std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
         std::shared_ptr<const M5PreparationPcmSource> vocalPcm;
         std::shared_ptr<const M5PreparationPcmSource> keysPcm;
+        std::uint64_t engineEpoch = 0;
+        std::shared_ptr<const M5RenderProjectProvenance> projectProvenance;
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;
     const Entry *find(const M5RenderIdentity &identity) const noexcept;
     Entry *findFree() noexcept;
-    bool releaseEntry(Entry &) noexcept;
+    bool releaseEntry(Entry &, Reclamation * = nullptr) noexcept;
+    bool acknowledgeWorkerStopped(Entry &, Reclamation *) noexcept;
+    bool acceptWorkerCompletion(M5StreamCompletion &) noexcept;
     bool reserve(const Request &, Entry &) noexcept;
     void setRequested(const Request &) noexcept;
     void cancelWorker(Entry &) noexcept;
@@ -146,7 +177,6 @@ class M5RenderCoordinator {
 
     M5Quota *quota_ = nullptr;
     std::size_t capacity_ = 0;
-    static constexpr std::size_t kMaxEntries = 8;
     std::array<Entry, kMaxEntries> entries_{};
     ResourceBudget budget_{};
     std::uint64_t nextGeneration_ = 1;

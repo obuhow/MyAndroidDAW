@@ -249,8 +249,20 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     struct M5PreparationStatus {
         dsp::m5::M5RenderCoordinator::State state = dsp::m5::M5RenderCoordinator::State::Disabled;
-        std::optional<dsp::m5::M5RenderCoordinator::PublishedBundle> ready;
+        std::optional<dsp::m5::M5RenderCoordinator::PublishedBundle> ready{};
+        std::optional<dsp::m5::M5RenderCoordinator::PublishedBundle> active{};
+        // Caller-facing configuration has no borrowed render resource pointers.
+        std::optional<dsp::m5::M5SignalPathConfig> requested{};
+        // Last rendered chunk of the active stream; empty before the first one.
+        std::optional<dsp::m5::M5PathStatus> blockResult{};
+        dsp::m5::M5PathStatus selection = dsp::m5::M5PathStatus::Disabled;
+        std::int64_t declaredLatencySamples = 0;
+        std::int64_t effectiveLatencySamples = 0;
     };
+
+    static constexpr std::uint32_t kM5ConfigurationVersion = 1;
+    // Native control only. The engine binds all PCM/control sources and time coordinates.
+    bool setM5Configuration(dsp::m5::M5SignalPathConfig, std::uint32_t version);
     // Controlled native entry point. The engine assigns identity.request; the other
     // identity fields and the exact caller context must describe the current project.
     dsp::m5::M5RenderCoordinator::RequestResult
@@ -351,31 +363,31 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     using TrackClipSlots = std::array<TrackClipSlot, kMaxClipsPerTrack>;
 
-    bool startRecordingLocked(const std::string &filePath, dsp::InputSource source,
+    using ControlLock = std::unique_lock<std::mutex>;
+    class StreamCallback;
+
+    bool startRecordingLocked(ControlLock &, const std::string &filePath, dsp::InputSource source,
                               std::int32_t inputDeviceId, std::int32_t captureProfile,
                               bool allowDuplicatedCapture, std::int32_t trackIndex,
                               std::int64_t startFrame);
-    void stopRecordingLocked();
-    bool startPlaybackLocked(const std::string &filePath);
-    void stopPlaybackLocked();
+    void stopRecordingLocked(ControlLock &);
+    bool startPlaybackLocked(ControlLock &, const std::string &filePath);
+    void stopPlaybackLocked(ControlLock &);
 
     // Spec 004/005 transport helpers. The transport owns the Oboe output stream: it mixes
     // the prepared track clips and the metronome click.
-    bool startTransportLocked();
-    void stopTransportLocked();
+    bool startTransportLocked(ControlLock &);
+    void stopTransportLocked(ControlLock &);
     void rewindTransportLocked();
-    bool openTransportOutputLocked(std::int32_t sampleRate);
-    bool addTrackClipLocked(std::int32_t trackIndex, std::int64_t clipId,
-                            const std::string &wavPath, std::int64_t startFrame,
-                            std::int64_t trimStartFrames, std::int64_t lengthFrames);
+    bool openTransportOutputLocked(ControlLock &, std::int32_t sampleRate);
     // Not noexcept: the retire list can allocate (std::bad_alloc) while a payload is
     // moved into it.
     void clearTrackClipsLocked(std::int32_t trackIndex);
     void publishClipSlotLocked(TrackClipSlot &slot, std::shared_ptr<const ClipPayload> payload,
                                std::int64_t startFrame, std::int64_t trimStartFrames,
                                std::int64_t lengthFrames);
-    std::shared_ptr<const ClipPayload> loadClipPayloadLocked(const std::string &wavPath);
-    bool addPreparedClipLocked(std::int32_t trackIndex, std::int64_t clipId,
+    std::shared_ptr<const ClipPayload> loadClipPayloadLocked(ControlLock &, const std::string &);
+    bool addPreparedClipLocked(ControlLock &, std::int32_t trackIndex, std::int64_t clipId,
                                std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,
                                std::int64_t trimStartFrames, std::int64_t lengthFrames);
     void reapRetiredPayloadsLocked() noexcept;
@@ -385,13 +397,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     void publishWorkerResult(bool succeeded) noexcept;
     bool waitForWorkerResult();
-    oboe::Result openInputStream(std::int32_t deviceId, std::int32_t captureProfile);
+    oboe::Result openInputStream(std::int32_t deviceId, std::int32_t captureProfile,
+                                 std::shared_ptr<oboe::AudioStream> &);
     oboe::Result openOutputStream(std::int32_t sampleRate,
                                   std::shared_ptr<oboe::AudioStream> &stream);
-    void closeInputStream() noexcept;
-    void closeOutputStream() noexcept;
-    bool prepareTransportOutputLocked(std::int32_t sampleRate);
-    bool startPreparedOutputLocked();
+    void closeInputStream(ControlLock &) noexcept;
+    void closeOutputStream(ControlLock &) noexcept;
+    bool prepareTransportOutputLocked(ControlLock &, std::int32_t sampleRate);
+    bool startPreparedOutputLocked(ControlLock &);
     void refreshAlignmentLocked();
     [[nodiscard]] std::int64_t recordingClipStartFrameLocked() const noexcept;
 
@@ -431,7 +444,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         Incomplete,
     };
     void failRecording(RecordingFailure failure) noexcept;
-    void finishRecordingFile();
+    void finishRecordingFile(ControlLock &);
     static_assert(std::atomic<RecordingFailure>::is_always_lock_free,
                   "Realtime recording failure state must be lock-free");
 
@@ -447,6 +460,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void invalidateM5PreparationLocked() noexcept;
     void bumpM5SourceRevisionLocked() noexcept;
     void bumpM5SettingsRevisionLocked() noexcept;
+    void stopActiveM5Locked(ControlLock &);
+    void detachM5Locked() noexcept;
+    void selectM5Locked(ControlLock &);
     [[nodiscard]] bool currentM5PreparationIsFreshLocked() const noexcept;
     [[nodiscard]] M5PreparationStatus m5PreparationStatusLocked() const noexcept;
     const std::uint64_t m5EngineEpoch_;
@@ -463,9 +479,19 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::optional<M5CurrentPreparation> m5CurrentPreparation_;
     dsp::m5::M5RenderCoordinator::State m5UnavailableState_ =
         dsp::m5::M5RenderCoordinator::State::Disabled;
-    // Submit and pump take this before controlMutex_, retaining it during deferred
-    // reclamation so no new admission overlaps destruction of charged resources.
+    // Lock order: m5OperationMutex_ -> streamOperationMutex_ -> controlMutex_.
+    // Submit and pump retain the preparation lock through deferred reclamation.
     std::mutex m5OperationMutex_;
+    // Stream transitions and project edits serialize here before controlMutex_.
+    // Callbacks never acquire either mutex.
+    std::mutex streamOperationMutex_;
+    std::shared_ptr<StreamCallback> inputCallback_;
+    std::shared_ptr<StreamCallback> outputCallback_;
+    dsp::m5::M5SignalPathConfig m5RequestedConfig_{};
+    dsp::m5::M5PathStatus m5Selection_ = dsp::m5::M5PathStatus::Disabled;
+    std::int64_t m5DeclaredLatency_ = 0;
+    static constexpr int kNoM5Block = -1;
+    std::atomic<int> m5LastBlock_{kNoM5Block};
     // Retired slot mix values remain available to M4; M5 must ignore their solo flags.
     std::array<bool, dsp::kMaxTracks> m5RetiredTracks_{};
     std::shared_ptr<oboe::AudioStream> inputStream_;

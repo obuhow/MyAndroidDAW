@@ -28,9 +28,13 @@ namespace dsp::test {
 extern void (*beforeWavWrite)(std::ostream &);
 extern void (*beforeWavFlush)(std::ostream &);
 extern thread_local std::function<void()> beforeNextPcmRead;
+std::array<std::size_t, 2> measureCppAllocations(const std::function<void()> &);
 } // namespace dsp::test
 namespace daw::test {
 extern void (*beforeOutputTelemetry)();
+extern void (*beforeM5PcmRead)();
+extern void (*outputWaitingForReaders)();
+extern void (*beforeM5ActivationCommit)();
 extern void (*beforeM5Render)(const dsp::m5::M5RenderWorkRequest &, const std::atomic_bool &);
 extern void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &);
 extern void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &);
@@ -57,6 +61,7 @@ class AudioEngineRecording : public testing::Test {
     void SetUp() override {
         Streams::actualInputRate = 0;
         Streams::actualOutputRate = 0;
+        Streams::failOutputStart = false;
         engine = std::make_unique<daw::AudioEngine>();
     }
 
@@ -65,6 +70,8 @@ class AudioEngineRecording : public testing::Test {
         dsp::test::beforeWavWrite = nullptr;
         dsp::test::beforeWavFlush = nullptr;
         daw::test::beforeOutputTelemetry = nullptr;
+        daw::test::beforeM5PcmRead = nullptr;
+        daw::test::outputWaitingForReaders = nullptr;
         Streams::input.reset();
         Streams::output.reset();
     }
@@ -918,6 +925,480 @@ class AudioEngineM5Lifecycle : public AudioEngineRecording {
     Gate publication;
     std::binary_semaphore shutdownInvalidated{0};
 };
+
+class AudioEngineM5StoppedBoundary : public AudioEngineM5Lifecycle {
+  protected:
+    using PathStatus = dsp::m5::M5PathStatus;
+    static constexpr auto version = daw::AudioEngine::kM5ConfigurationVersion;
+    static constexpr std::int64_t firstSample = 10;
+    using Block = std::array<float, 128>;
+
+    static dsp::m5::M5SignalPathConfig configuration(bool glue = false) {
+        dsp::m5::M5SignalPathConfig config{
+            .enabled = true, .requireModulation = false, .requireHarmonic = false};
+        config.glue.enabled = glue;
+        return config;
+    }
+
+    bool prepare(std::uint32_t streams = dsp::m5::M5PcmStream, dsp::m5::M5RenderBudget budget = {},
+                 std::uint32_t algorithm = 1, std::uint32_t format = 1) {
+        auto id = snapshotIdentity(*engine);
+        id.algorithm = algorithm;
+        id.cacheFormat = format;
+        const auto frames =
+            streams == dsp::m5::M5PcmStream ? 64 : dsp::m5::HarmonicContextTimeline::kWindow + 512;
+        id.endSample = id.startSample + frames;
+        id.modulation = (streams & dsp::m5::M5ModulationStream) != 0 ? 3 : 0;
+        id.harmonic = (streams & dsp::m5::M5HarmonicStream) != 0 ? 4 : 0;
+        const auto result =
+            submitWithIdentity(id, engine->m5ProjectContext().value(), budget, {}, streams);
+        EXPECT_EQ(result, Result::Accepted);
+        if (result != Result::Accepted)
+            return false;
+        before.entered.acquire();
+        before.resume.release();
+        if (!stopped(captures.back()))
+            return false;
+        engine->advanceM5Preparation();
+        return true;
+    }
+
+    bool startAt(std::int64_t sample = firstSample) {
+        engine->setPlayheadFrames(sample);
+        return engine->startTransport();
+    }
+
+    Block block(std::int32_t frames = 64) {
+        Block pcm{};
+        Streams::output->process(pcm.data(), frames);
+        return pcm;
+    }
+
+    void startActive(bool glue = false) {
+        ASSERT_TRUE(engine->setM5Configuration(configuration(glue), version));
+        ASSERT_TRUE(prepare());
+        ASSERT_TRUE(startAt());
+        ASSERT_TRUE(engine->m5PreparationStatus().active);
+    }
+};
+
+TEST_F(AudioEngineM5StoppedBoundary, DefaultDisabledEvenWithReadyResources) {
+    ASSERT_TRUE(startAt());
+    const auto expected = block();
+    engine->stopTransport();
+    ASSERT_TRUE(prepare());
+    ASSERT_TRUE(startAt());
+    EXPECT_EQ(block(), expected);
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_TRUE(status.ready);
+    EXPECT_FALSE(status.requested);
+    EXPECT_FALSE(status.active);
+    EXPECT_FALSE(status.blockResult);
+    EXPECT_EQ(status.selection, PathStatus::Disabled);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, ReadyPublicationDoesNotInterceptRunningM4) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    ASSERT_TRUE(startAt());
+    const auto expected = block();
+    ASSERT_TRUE(prepare());
+    ASSERT_TRUE(startAt());
+    EXPECT_EQ(block(), expected);
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_TRUE(status.requested);
+    EXPECT_TRUE(status.ready);
+    EXPECT_FALSE(status.active);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, StoppedStartPublishesActiveBeforeFirstBlock) {
+    ASSERT_NO_FATAL_FAILURE(startActive());
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.state, State::Active);
+    EXPECT_FALSE(status.ready);
+    EXPECT_EQ(status.active->identity, captures.back().identity);
+    EXPECT_EQ(status.active->generation, captures.back().generation);
+    EXPECT_EQ(status.selection, PathStatus::Ready);
+    EXPECT_FALSE(status.blockResult);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, NonzeroPcmDiffersFromM4AndReportsEffectiveLatency) {
+    ASSERT_TRUE(startAt());
+    const auto m4 = block();
+    engine->stopTransport();
+    ASSERT_NO_FATAL_FAILURE(startActive(true));
+    const auto selected = engine->m5PreparationStatus();
+    EXPECT_EQ(selected.effectiveLatencySamples, 0);
+
+    // This fixture has no wet send, Keys, or pitch correction: without a modulation
+    // timeline the prepared Bass is neutral. The two centered tracks each contribute
+    // 0.25 / sqrt(2). Feed that analytical sum into standalone Glue, without using
+    // AudioEngine, SignalPath, the render worker, or captured M4 PCM as reference inputs.
+    dsp::m5::Glue referenceGlue;
+    ASSERT_TRUE(referenceGlue.prepare({.enabled = true}));
+    EXPECT_EQ(selected.declaredLatencySamples, referenceGlue.latencySamples());
+    std::array<float, 64> referenceInput{}, expectedLeft{}, expectedRight{};
+    const float drySample = 2.0F * 0.25F / std::sqrt(2.0F);
+    referenceInput.fill(drySample);
+    referenceGlue.process(referenceInput.data(), referenceInput.data(), expectedLeft.data(),
+                          expectedRight.data(), referenceInput.size());
+
+    const auto m5 = block();
+    float m4Peak = 0, m5Peak = 0, difference = 0, referenceError = 0;
+    for (std::size_t i = 0; i < m5.size(); ++i) {
+        const auto expected = i % 2 == 0 ? expectedLeft[i / 2] : expectedRight[i / 2];
+        ASSERT_TRUE(std::isfinite(m5[i]) && std::isfinite(m4[i]) && std::isfinite(expected));
+        EXPECT_NEAR(m4[i], drySample, 2e-6F) << i;
+        EXPECT_NEAR(m5[i], expected, 2e-6F) << i;
+        referenceError = std::max(referenceError, std::abs(m5[i] - expected));
+        m4Peak = std::max(m4Peak, std::abs(m4[i]));
+        m5Peak = std::max(m5Peak, std::abs(m5[i]));
+        difference = std::max(difference, std::abs(m5[i] - m4[i]));
+    }
+    EXPECT_GT(m4Peak, 0.01F);
+    EXPECT_GT(m5Peak, 0.01F);
+    EXPECT_GT(difference, 0.01F);
+    const auto effective = engine->m5PreparationStatus();
+    EXPECT_EQ(effective.blockResult, PathStatus::Ready);
+    EXPECT_EQ(effective.effectiveLatencySamples, selected.declaredLatencySamples);
+    RecordProperty("samples", m5.size());
+    RecordProperty("m4_peak", std::to_string(m4Peak));
+    RecordProperty("m5_peak", std::to_string(m5Peak));
+    RecordProperty("max_abs_difference", std::to_string(difference));
+    RecordProperty("reference_max_abs_error", testing::PrintToString(referenceError));
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, CompatibleRestartRebindsSameGenerationAfterPrepare) {
+    ASSERT_NO_FATAL_FAILURE(startActive(true));
+    const auto pcm = block();
+    for (int restart = 0; restart < 3; ++restart) {
+        engine->stopTransport();
+        EXPECT_EQ(engine->m5PreparationStatus().state, State::Ready);
+        ASSERT_TRUE(startAt());
+        ASSERT_TRUE(engine->m5PreparationStatus().active);
+        EXPECT_EQ(engine->m5PreparationStatus().active->generation, captures.back().generation);
+        EXPECT_EQ(block(), pcm);
+    }
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, MissingStreamKeepsCompleteM4) {
+    ASSERT_TRUE(startAt());
+    const auto expected = block();
+    engine->stopTransport();
+    auto config = configuration(true);
+    config.keysTailEnabled = true;
+    ASSERT_TRUE(engine->setM5Configuration(config, version));
+    ASSERT_TRUE(prepare());
+    ASSERT_TRUE(startAt());
+    EXPECT_EQ(block(), expected);
+    EXPECT_EQ(engine->m5PreparationStatus().selection, PathStatus::Missing);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, CompleteTypedStreamsBindToOneGeneration) {
+    using namespace dsp::m5;
+    engine->setTrackRole(2, dsp::TrackRole::Keys);
+    engine->setTrackReverbSend(2, 0.5F);
+    ASSERT_TRUE(engine->addPreparedClip(2, 3, source.lock(), firstSample, 0, 64));
+    auto config = configuration();
+    config.requireModulation = config.requireHarmonic = config.keysTailEnabled = true;
+    ASSERT_TRUE(engine->setM5Configuration(config, version));
+    constexpr auto streams = M5PcmStream | M5ModulationStream | M5HarmonicStream | M5KeysWetStream;
+    ASSERT_TRUE(prepare(streams));
+    ASSERT_TRUE(startAt());
+    const auto status = engine->m5PreparationStatus();
+    ASSERT_TRUE(status.active);
+    EXPECT_EQ(status.active->generation, captures.back().generation);
+    EXPECT_EQ(status.active->requiredStreams, streams);
+    EXPECT_EQ(status.active->completedStreams, 4U);
+    EXPECT_NE(block(), Block{});
+    EXPECT_EQ(engine->m5PreparationStatus().blockResult, PathStatus::Ready);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, ReadyInvalidatedBeforeStartCannotBecomeActive) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    ASSERT_TRUE(prepare());
+    ASSERT_TRUE(engine->m5PreparationStatus().ready);
+    engine->setTrackReverbSend(0, 0.25F);
+    ASSERT_TRUE(startAt());
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.state, State::Stale);
+    EXPECT_EQ(status.selection, PathStatus::Stale);
+    EXPECT_FALSE(status.ready);
+    EXPECT_FALSE(status.active);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, CommitSerializesWithACompetingSettingsEdit) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    ASSERT_TRUE(prepare());
+    const auto context = engine->m5ProjectContext().value();
+    engine->setPlayheadFrames(firstSample);
+    daw::test::beforeM5ActivationCommit = pausePublication;
+    bool started = false;
+    std::thread starter([&] { started = engine->startTransport(); });
+    publication.entered.acquire();
+    EXPECT_TRUE(engine->m5PreparationStatus().ready);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_FALSE(Streams::output->started);
+    std::binary_semaphore editorEntered{0};
+    std::thread editor([&] {
+        editorEntered.release();
+        engine->setTrackReverbSend(0, 0.25F);
+    });
+    editorEntered.acquire();
+    publication.resume.release();
+    starter.join();
+    editor.join();
+    daw::test::beforeM5ActivationCommit = nullptr;
+    EXPECT_TRUE(started);
+    EXPECT_FALSE(engine->isTransportActive());
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, context.settingsRevision + 1);
+    EXPECT_EQ(engine->m5PreparationStatus().state, State::Stale);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    ASSERT_TRUE(startAt());
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, PendingBundleCannotActivate) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    ASSERT_EQ(submit(), Result::Accepted);
+    before.entered.acquire();
+    EXPECT_TRUE(startAt());
+    EXPECT_EQ(engine->m5PreparationStatus().state, State::Rendering);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    EXPECT_EQ(engine->advanceM5Preparation().state, State::Ready);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, ResourceLimitKeepsM4) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    dsp::m5::M5RenderBudget tight;
+    tight.workerTemp = 1;
+    ASSERT_TRUE(prepare(dsp::m5::M5PcmStream, tight));
+    ASSERT_TRUE(startAt());
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.state, State::ResourceLimited);
+    EXPECT_EQ(status.selection, PathStatus::Unavailable);
+    EXPECT_FALSE(status.active);
+    EXPECT_NEAR(block().front(), 0.35355339F, 2e-6F);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, IncompatibleOutputRateCannotActivate) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    ASSERT_TRUE(prepare());
+    Streams::actualOutputRate = 44100;
+    EXPECT_FALSE(startAt());
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_TRUE(status.ready);
+    EXPECT_FALSE(status.active);
+    EXPECT_EQ(status.selection, PathStatus::Invalid);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, IncompatibleConfigurationVersionAndRateAreRejected) {
+    auto config = configuration();
+    EXPECT_FALSE(engine->setM5Configuration(config, version + 1));
+    config.sampleRate = 44100;
+    EXPECT_FALSE(engine->setM5Configuration(config, version));
+    EXPECT_FALSE(engine->m5PreparationStatus().requested);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, IncompatibleAlgorithmCannotBindReady) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    ASSERT_TRUE(prepare(dsp::m5::M5PcmStream, {}, version + 1));
+    ASSERT_TRUE(startAt());
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_TRUE(engine->m5PreparationStatus().ready);
+    EXPECT_EQ(engine->m5PreparationStatus().selection, PathStatus::Invalid);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, InvalidDspConfigurationRollsBackWithoutPartialActive) {
+    auto config = configuration(true);
+    config.glue.oversampling = 3;
+    ASSERT_TRUE(engine->setM5Configuration(config, version));
+    ASSERT_TRUE(prepare());
+    ASSERT_TRUE(startAt());
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.selection, PathStatus::Invalid);
+    EXPECT_EQ(status.state, State::Ready);
+    EXPECT_FALSE(status.active);
+    EXPECT_NEAR(block().front(), 0.35355339F, 2e-6F);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, FailedDeviceStartReturnsBundleToReady) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    ASSERT_TRUE(prepare());
+    Streams::failOutputStart = true;
+    EXPECT_FALSE(startAt());
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_TRUE(engine->m5PreparationStatus().ready);
+    Streams::failOutputStart = false;
+    ASSERT_TRUE(startAt());
+    EXPECT_TRUE(engine->m5PreparationStatus().active);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, BlockOutsidePreparedRangeUsesFullM4AndZeroEffectiveLatency) {
+    ASSERT_TRUE(startAt(11));
+    const auto expected = block();
+    engine->stopTransport();
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    ASSERT_TRUE(prepare());
+    ASSERT_TRUE(startAt(11));
+    EXPECT_EQ(block(), expected);
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_TRUE(status.active);
+    EXPECT_EQ(status.blockResult, PathStatus::Missing);
+    EXPECT_GT(status.declaredLatencySamples, 0);
+    EXPECT_EQ(status.effectiveLatencySamples, 0);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, CallbackDoesNotAllocateOrFreeCppObjects) {
+    ASSERT_NO_FATAL_FAILURE(startActive(true));
+    Block pcm{};
+    const auto stream = Streams::output;
+    const auto counts = dsp::test::measureCppAllocations([&] {
+        // Exercise the stream-owned production callback without fake device locking.
+        stream->callback->onAudioReady(stream.get(), pcm.data(), 64);
+        stream->callback->onAudioReady(stream.get(), pcm.data(), 64);
+    });
+    EXPECT_EQ(counts[0], 0U);
+    EXPECT_EQ(counts[1], 0U);
+}
+
+TEST_F(AudioEngineM5StoppedBoundary, InFlightCallbackPinsActiveBundleEvenWhenCloseReturns) {
+    ASSERT_NO_FATAL_FAILURE(startActive(true));
+    const auto stream = Streams::output;
+    const auto cache = directory.path() / "m5";
+    ASSERT_FALSE(std::filesystem::is_empty(cache));
+    stream->serializeOutputStop = false;
+    daw::test::beforeM5PcmRead = pauseTelemetry;
+    std::counting_semaphore<> outcome(0);
+    static std::counting_semaphore<> *event = nullptr;
+    event = &outcome;
+    daw::test::outputWaitingForReaders = [] { event->release(); };
+    std::atomic_bool invalidated{false};
+    Block running{};
+    std::thread callback([&] { stream->process(running.data(), 64); });
+    telemetryEntered.acquire();
+    std::thread editor([&] {
+        engine->clearTrackClips(0);
+        engine->advanceM5Preparation();
+        invalidated.store(true);
+        outcome.release();
+    });
+    outcome.acquire(); // Either the reader barrier was observed or invalidation escaped it.
+    EXPECT_FALSE(invalidated.load());
+    EXPECT_FALSE(stream->started);
+    EXPECT_TRUE(engine->m5PreparationStatus().active);
+    EXPECT_FALSE(std::filesystem::is_empty(cache));
+    Block late;
+    late.fill(1);
+    EXPECT_EQ(stream->callback->onAudioReady(stream.get(), late.data(), 64),
+              oboe::DataCallbackResult::Stop);
+    EXPECT_EQ(late, Block{});
+    resumeTelemetry.release();
+    callback.join();
+    editor.join();
+    event = nullptr;
+    daw::test::outputWaitingForReaders = nullptr;
+    daw::test::beforeM5PcmRead = nullptr;
+    EXPECT_TRUE(invalidated.load());
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_TRUE(std::filesystem::is_empty(cache));
+    EXPECT_TRUE(std::ranges::any_of(running, [](float sample) { return sample != 0.0F; }));
+}
+
+enum class ActiveM5Edit {
+    Disable,
+    Geometry,
+    Gain,
+    Role,
+    BeginUpdate,
+    ReplaceProject,
+    CloseProject,
+    Cancel,
+    Shutdown,
+    ReplaceRequest
+};
+
+class AudioEngineM5ActiveInvalidation : public AudioEngineM5StoppedBoundary,
+                                        public testing::WithParamInterface<ActiveM5Edit> {};
+
+TEST_P(AudioEngineM5ActiveInvalidation, DetachesBeforePublishingChangeAndNeverHotReplaces) {
+    ASSERT_NO_FATAL_FAILURE(startActive(true));
+    const auto stream = Streams::output;
+    const auto original = engine->m5PreparationStatus().active->identity;
+    switch (GetParam()) {
+    case ActiveM5Edit::Disable:
+        EXPECT_TRUE(engine->setM5Configuration({}, version));
+        break;
+    case ActiveM5Edit::Geometry:
+        EXPECT_TRUE(engine->updateTrackClip(0, 1, 11, 0, 63));
+        break;
+    case ActiveM5Edit::Gain:
+        engine->setTrackMixParams(0, 0.5F, 0, false, false);
+        break;
+    case ActiveM5Edit::Role:
+        engine->setTrackRole(0, dsp::TrackRole::Other);
+        break;
+    case ActiveM5Edit::BeginUpdate:
+        engine->beginM5ResourceUpdate();
+        break;
+    case ActiveM5Edit::ReplaceProject:
+        EXPECT_TRUE(commitM5Project(*engine, "B", kProjectGeneration + 1));
+        break;
+    case ActiveM5Edit::CloseProject:
+        engine->closeM5ProjectContext();
+        break;
+    case ActiveM5Edit::Cancel:
+        EXPECT_TRUE(engine->cancelM5Preparation());
+        break;
+    case ActiveM5Edit::Shutdown:
+        engine->shutdownM5Preparation();
+        break;
+    case ActiveM5Edit::ReplaceRequest:
+        ASSERT_TRUE(prepare());
+        ASSERT_TRUE(engine->m5PreparationStatus().ready);
+        EXPECT_NE(engine->m5PreparationStatus().ready->identity, original);
+        break;
+    }
+    EXPECT_FALSE(engine->isTransportActive());
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_FALSE(engine->m5PreparationStatus().blockResult);
+    EXPECT_EQ(engine->m5PreparationStatus().effectiveLatencySamples, 0);
+    EXPECT_FALSE(stream->started);
+    ASSERT_TRUE(startAt());
+    EXPECT_EQ(engine->m5PreparationStatus().active.has_value(),
+              GetParam() == ActiveM5Edit::ReplaceRequest);
+}
+
+std::string activeM5EditName(const testing::TestParamInfo<ActiveM5Edit> &info) {
+    constexpr std::array names{"Disable",     "Geometry",       "Gain",         "Role",
+                               "BeginUpdate", "ReplaceProject", "CloseProject", "Cancel",
+                               "Shutdown",    "ReplaceRequest"};
+    return names[static_cast<std::size_t>(info.param)];
+}
+
+INSTANTIATE_TEST_SUITE_P(Active, AudioEngineM5ActiveInvalidation,
+                         testing::Values(ActiveM5Edit::Disable, ActiveM5Edit::Geometry,
+                                         ActiveM5Edit::Gain, ActiveM5Edit::Role,
+                                         ActiveM5Edit::BeginUpdate, ActiveM5Edit::ReplaceProject,
+                                         ActiveM5Edit::CloseProject, ActiveM5Edit::Cancel,
+                                         ActiveM5Edit::Shutdown, ActiveM5Edit::ReplaceRequest),
+                         activeM5EditName);
+
+TEST_F(AudioEngineM5StoppedBoundary, DestructionRevokesCallbacksOwnedByOldStream) {
+    ASSERT_NO_FATAL_FAILURE(startActive());
+    const auto stream = Streams::output;
+    engine.reset();
+    EXPECT_TRUE(std::filesystem::is_empty(directory.path() / "m5"));
+    Block late;
+    late.fill(1);
+    EXPECT_EQ(stream->callback->onAudioReady(stream.get(), late.data(), 64),
+              oboe::DataCallbackResult::Stop);
+    EXPECT_EQ(late, Block{});
+    stream->errorCallbackOwner->onErrorAfterClose(stream.get(), oboe::Result::ErrorDisconnected);
+}
 
 TEST_F(AudioEngineM5Lifecycle, SourceMutationCancelsInFlightWorkBeforePump) {
     ASSERT_EQ(submit(), Result::Accepted);

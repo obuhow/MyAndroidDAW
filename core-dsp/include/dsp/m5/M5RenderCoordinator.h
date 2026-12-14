@@ -112,7 +112,9 @@ class M5RenderCoordinator {
     bool activateAtStoppedBoundary(const M5RenderIdentity &identity) noexcept;
     // Control thread only, after output callbacks are quiescent and their borrowed
     // views have been detached. Entries still held by the worker await its stop barrier.
-    bool deactivateAtStoppedBoundary() noexcept;
+    // A compatible stop can return the currently requested entry to Ready without
+    // allocating a replacement. In that mode detached stale entries are reaped by advance().
+    bool deactivateAtStoppedBoundary(bool keepRequestedReady = false) noexcept;
     bool acknowledgeActiveRead(const M5RenderIdentity &identity, std::uint64_t generation) noexcept;
     bool acknowledgeActiveRead() noexcept;
     bool reclaimRetired() noexcept;

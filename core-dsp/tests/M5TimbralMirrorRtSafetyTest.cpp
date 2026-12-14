@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <new>
 
@@ -51,6 +52,17 @@ void *require(void *ptr) {
     return ptr;
 }
 } // namespace
+
+namespace dsp::test {
+std::array<std::size_t, 2> measureCppAllocations(const std::function<void()> &action) {
+    Counts counts;
+    {
+        const AllocationScope scope(counts);
+        action();
+    }
+    return {counts.allocations, counts.frees};
+}
+} // namespace dsp::test
 
 // Host-only interposition for global C++ allocation. Direct C allocation or
 // allocations inside non-interposed libraries require separate source review.

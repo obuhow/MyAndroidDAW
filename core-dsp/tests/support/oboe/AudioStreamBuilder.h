@@ -9,6 +9,7 @@ class AudioStreamBuilder {
     static inline std::shared_ptr<AudioStream> output;
     static inline int actualInputRate = 0;
     static inline int actualOutputRate = 0;
+    static inline bool failOutputStart = false;
 
     auto *setDirection(Direction value) {
         stream_.direction = value;
@@ -62,12 +63,22 @@ class AudioStreamBuilder {
         stream_.callback = value;
         return this;
     }
+    auto *setDataCallback(std::shared_ptr<AudioStreamDataCallback> value) {
+        stream_.callback = value.get();
+        stream_.dataCallbackOwner = std::move(value);
+        return this;
+    }
     auto *setErrorCallback(AudioStreamErrorCallback *) { return this; }
+    auto *setErrorCallback(std::shared_ptr<AudioStreamErrorCallback> value) {
+        stream_.errorCallbackOwner = std::move(value);
+        return this;
+    }
     Result openStream(std::shared_ptr<AudioStream> &stream) {
         const bool isInput = stream_.direction == Direction::Input;
         const int actual = isInput ? actualInputRate : actualOutputRate;
         if (actual > 0)
             stream_.rate = actual;
+        stream_.failStart = !isInput && failOutputStart;
         stream = std::make_shared<AudioStream>(stream_);
         (isInput ? input : output) = stream;
         return Result::OK;

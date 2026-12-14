@@ -50,6 +50,7 @@ inline float blockPeakDb(const float *data, std::size_t frames, std::uint32_t ch
 
 void SignalPath::prepare(double sampleRate) {
     m5Configured_ = false;
+    m5Status_ = m5::M5PathStatus::Disabled;
     m5Path_ = std::make_unique<m5::M5SignalPath>();
     m5Path_->prepare(m5::M5SignalPathConfig{});
     sampleRate_ = sampleRate;
@@ -72,6 +73,7 @@ void SignalPath::prepare(double sampleRate) {
     keysBassBus_.assign(2 * kMaxFrames, 0.0f);
     keysRiffBus_.assign(2 * kMaxFrames, 0.0f);
     otherBus_.assign(2 * kMaxFrames, 0.0f);
+    m5OtherBus_.assign(2 * kMaxFrames, 0.0f);
     sendBuffer_.assign(2 * kMaxFrames, 0.0f);
     keysSendBuffer_.assign(2 * kMaxFrames, 0.0f);
     m5WetBuffer_.assign(2 * kMaxFrames, 0.0f);
@@ -97,22 +99,22 @@ bool SignalPath::configureM5(const m5::M5SignalPathConfig &config) {
         return false;
     if (m5Path_ == nullptr)
         return false;
-    if (!m5Path_->prepare(config)) {
-        m5Configured_ = false;
-        return false;
-    }
-    m5Configured_ = m5Path_->status() == m5::M5PathStatus::Ready;
-    return true;
+    const bool prepared = m5Path_->prepare(config);
+    m5Status_ = m5Path_->status();
+    m5Configured_ = prepared && m5Status_ == m5::M5PathStatus::Ready;
+    return prepared;
 }
 
 void SignalPath::detachM5() noexcept {
     m5Configured_ = false;
+    m5Status_ = m5::M5PathStatus::Disabled;
     if (m5Path_ != nullptr)
         m5Path_->prepare(m5::M5SignalPathConfig{});
 }
 
 void SignalPath::setM5BlockEnabled(bool enabled) noexcept {
     m5Configured_ = enabled && m5Path_ != nullptr && m5Path_->status() == m5::M5PathStatus::Ready;
+    m5Status_ = m5Configured_ ? m5::M5PathStatus::Ready : m5::M5PathStatus::Disabled;
     if (m5Path_ != nullptr)
         m5Path_->setEnabled(m5Configured_);
 }
@@ -210,6 +212,8 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     std::fill_n(keysBassBus_.data(), sampleCount, 0.0f);
     std::fill_n(keysRiffBus_.data(), sampleCount, 0.0f);
     std::fill_n(otherBus_.data(), sampleCount, 0.0f);
+    if (m5Configured_)
+        std::fill_n(m5OtherBus_.data(), sampleCount, 0.0f);
     std::fill_n(sendBuffer_.data(), sampleCount, 0.0f);
     std::fill_n(keysSendBuffer_.data(), sampleCount, 0.0f);
     lastUnmaskReductionDb_ = 0.0f;
@@ -408,15 +412,22 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         auto &bus = t.role == TrackRole::Vocal  ? vocalBus_
                     : t.role == TrackRole::Keys ? keysBus_
                                                 : otherBus_;
+        // Keep the M4 summation intact even when an M5 dependency fails mid-block.
+        auto *m5Bus = &m5OtherBus_;
+        if (t.role == TrackRole::Bass ||
+            (t.role == TrackRole::Keys && t.m5KeysRole == M5KeysRole::Bass)) {
+            m5Bus = &keysBassBus_;
+        } else if (t.role == TrackRole::Keys) {
+            m5Bus = &keysRiffBus_;
+        }
         for (std::size_t f = 0; f < numFrames; ++f) {
             const float left = scratch[f * ch];
             const float right = scratch[f * ch + rightOffset];
             bus[2 * f] += (std::isfinite(left) ? left : 0.0f) * leftGain;
             bus[2 * f + 1] += (std::isfinite(right) ? right : 0.0f) * rightGain;
-            if (t.role == TrackRole::Keys && m5Configured_) {
-                auto &roleBus = t.m5KeysRole == M5KeysRole::Bass ? keysBassBus_ : keysRiffBus_;
-                roleBus[2 * f] += (std::isfinite(left) ? left : 0.0f) * leftGain;
-                roleBus[2 * f + 1] += (std::isfinite(right) ? right : 0.0f) * rightGain;
+            if (m5Configured_ && t.role != TrackRole::Vocal) {
+                (*m5Bus)[2 * f] += (std::isfinite(left) ? left : 0.0f) * leftGain;
+                (*m5Bus)[2 * f + 1] += (std::isfinite(right) ? right : 0.0f) * rightGain;
             }
         }
 
@@ -513,10 +524,10 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     // prepared dependency is unavailable, the original M4 buses below remain
     // authoritative and no partial adaptive contribution is mixed.
     if (m5Configured_ && m5Path_ != nullptr) {
-        const auto m5Status = m5Path_->processInterleaved(
+        m5Status_ = m5Path_->processInterleaved(
             keysBassBus_.data(), keysRiffBus_.data(), vocalBus_.data(), vocalKey_.data(),
-            otherBus_.data(), m5WetBuffer_.data(), outStereo, numFrames);
-        if (m5Status == m5::M5PathStatus::Ready) {
+            m5OtherBus_.data(), m5WetBuffer_.data(), outStereo, numFrames);
+        if (m5Status_ == m5::M5PathStatus::Ready) {
             // M5 has produced the aligned musical sum and its harmonic/tail return.
             // Keep Vocal/Other sends and any Keys sends not owned by KeysTail.
             for (std::size_t i = 0; i < sampleCount; ++i)

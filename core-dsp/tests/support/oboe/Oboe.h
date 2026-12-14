@@ -56,9 +56,13 @@ struct AudioStream {
     bool channelConversion = false;
     bool formatConversion = false;
     bool started = false;
+    bool failStart = false;
+    bool serializeOutputStop = true;
     int starts = 0;
     std::int64_t appFrames = 0;
     AudioStreamDataCallback *callback = nullptr;
+    std::shared_ptr<AudioStreamDataCallback> dataCallbackOwner;
+    std::shared_ptr<AudioStreamErrorCallback> errorCallbackOwner;
     std::optional<Timestamp> timestamp;
     std::optional<std::int32_t> xruns{0};
     std::shared_ptr<std::mutex> outputCallbackMutex = std::make_shared<std::mutex>();
@@ -85,13 +89,15 @@ struct AudioStream {
     auto getXRunCount() const { return xruns; }
     auto setBufferSizeInFrames(int size) { return size; }
     Result requestStart() {
+        if (failStart)
+            return Result::ErrorDisconnected;
         started = true;
         ++starts;
         return Result::OK;
     }
     Result requestStop() {
         std::unique_lock lock(*outputCallbackMutex, std::defer_lock);
-        if (direction == Direction::Output)
+        if (direction == Direction::Output && serializeOutputStop)
             lock.lock();
         started = false;
         return Result::OK;

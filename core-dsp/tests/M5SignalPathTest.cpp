@@ -82,6 +82,105 @@ M5SignalPathConfig activeConfig(IndexedPcm &bass, std::int32_t sampleRate, bool 
     return config;
 }
 
+TEST(M5SignalPathTest, ProjectBassReplacementPreservesEveryOtherDryRole) {
+    constexpr std::size_t frames = 64;
+    constexpr float center = 0.7071067811865475244F;
+    std::array<float, 2 * frames> bass{}, keys{}, vocal{}, other{}, prepared{}, output{};
+    for (std::size_t i = 0; i < bass.size(); ++i) {
+        bass[i] = static_cast<float>(i % 17) / 64.0F;
+        keys[i] = -static_cast<float>(i % 11) / 64.0F;
+        vocal[i] = static_cast<float>(i % 7) / 64.0F;
+        other[i] = static_cast<float>(i % 5) / 64.0F;
+    }
+    const std::array tracks{
+        dsp::SignalPathTrack{
+            .data = bass.data(), .numFrames = frames, .role = dsp::TrackRole::Bass},
+        dsp::SignalPathTrack{.data = other.data(), .numFrames = frames},
+        dsp::SignalPathTrack{
+            .data = keys.data(), .numFrames = frames, .role = dsp::TrackRole::Keys},
+        dsp::SignalPathTrack{
+            .data = vocal.data(), .numFrames = frames, .role = dsp::TrackRole::Vocal}};
+    dsp::SignalPath path;
+    path.prepare(48000);
+    path.process(std::span(tracks).first(1), output.data(), frames, 1.0F, {}, {});
+    for (std::size_t i = 0; i < output.size(); ++i)
+        EXPECT_NEAR(output[i], bass[i] * center, 2e-6F) << i;
+
+    IndexedPcm source{prepared};
+    path.prepare(48000);
+    ASSERT_TRUE(path.configureM5(activeConfig(source, 48000, false, false)));
+    for (const auto trackCount : {1U, 2U, 4U}) {
+        for (std::size_t i = 0; i < prepared.size(); ++i)
+            prepared[i] = trackCount == 1 ? bass[i] * center : -0.5F * bass[i];
+        path.setM5ProjectSample(0);
+        path.process(std::span(tracks).first(trackCount), output.data(), frames, 1.0F, {}, {});
+        for (std::size_t i = 0; i < output.size(); ++i) {
+            const auto otherDry = trackCount >= 2 ? other[i] : 0.0F;
+            const auto keysAndVocal = trackCount == 4 ? keys[i] + vocal[i] : 0.0F;
+            EXPECT_NEAR(output[i], prepared[i] + (otherDry + keysAndVocal) * center, 2e-6F)
+                << trackCount << " tracks, sample " << i;
+        }
+    }
+    EXPECT_EQ(source.reads, 3U);
+}
+
+TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
+    constexpr std::size_t frames = 256;
+    constexpr float center = 0.7071067811865475244F;
+    std::array<float, 2 * frames> bass{}, keys{}, other{}, output{}, expected{};
+    for (std::size_t i = 0; i < bass.size(); ++i) {
+        bass[i] = static_cast<float>(i % 17) / 64.0F;
+        keys[i] = -static_cast<float>(i % 11) / 64.0F;
+        other[i] = static_cast<float>(i % 7) / 64.0F;
+    }
+    const std::array tracks{
+        dsp::SignalPathTrack{.data = bass.data(),
+                             .numFrames = frames,
+                             .role = dsp::TrackRole::Bass,
+                             .reverbSend = 0.4F},
+        dsp::SignalPathTrack{.data = keys.data(),
+                             .numFrames = frames,
+                             .role = dsp::TrackRole::Keys,
+                             .reverbSend = 0.65F},
+        dsp::SignalPathTrack{.data = other.data(), .numFrames = frames, .reverbSend = 0.3F}};
+    const dsp::SmartReverbParams reverb{.masterReverb = {.enabled = true, .returnGain = 0.5F}};
+    ConstantPcm tuned{.value = -0.125F}, tail{.value = 0.0625F};
+    M5SignalPathConfig config{.enabled = true,
+                              .requireModulation = false,
+                              .requireHarmonic = false,
+                              .keysTailEnabled = true};
+    config.tunedBass = {&tuned, constantPcm, 1, 1, 48000, 0, frames, true};
+    config.keysTail = {&tail, constantPcm, 2, 2, 48000, 0, frames, true};
+    dsp::SignalPath path, reference;
+    path.prepare(48000);
+    reference.prepare(48000);
+    ASSERT_TRUE(path.configureM5(config));
+    ASSERT_TRUE(path.m5Applied());
+
+    for (int block = 0; block < 24; ++block) {
+        const bool success = block % 3 == 0;
+        constexpr std::array failures{M5PcmStatus::Missing, M5PcmStatus::Stale,
+                                      M5PcmStatus::Invalid, M5PcmStatus::Unavailable};
+        tail.status = success ? M5PcmStatus::Ready : failures[block / 3 % failures.size()];
+        auto referenceTracks = tracks;
+        if (success)
+            referenceTracks[1].reverbSend = 0.0F;
+        reference.process(referenceTracks, expected.data(), frames, 1.0F, {}, reverb);
+        path.setM5ProjectSample(0);
+        path.process(tracks, output.data(), frames, 1.0F, {}, reverb);
+        for (std::size_t i = 0; i < output.size(); ++i) {
+            // The M4 reference owns the same reverb history and original post-fader sends,
+            // except that KeysTail takes over the Keys send on successful blocks.
+            const auto dryAndTailDelta =
+                success ? tuned.value - bass[i] * center + tail.value : 0.0F;
+            EXPECT_NEAR(output[i], expected[i] + dryAndTailDelta, 2e-6F)
+                << "block " << block << ", sample " << i;
+        }
+    }
+    EXPECT_EQ(tuned.reads, 24U);
+    EXPECT_EQ(tail.reads, 24U); // Failure is injected after the prepared Bass read.
+}
+
 TEST(M5SignalPathTest, BlockGateKeepsConfigurationButDetachRequiresFreshBorrowedSources) {
     constexpr std::size_t frames = 32;
     std::array<float, 2 * frames> bass{}, dry{}, output{}, m4Output{};

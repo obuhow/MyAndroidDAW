@@ -308,7 +308,7 @@ std::size_t M5RenderCoordinator::advance(Reclamation &reclamation) noexcept {
         auto &entry = entries_[i];
         if (entry.bundle == nullptr)
             continue;
-        if (entry.state == State::Cancelled)
+        if (entry.state == State::Cancelled || (entry.state == State::Stale && i != retiringIndex_))
             static_cast<void>(releaseEntry(entry, &reclamation));
         else if (worker_ != nullptr && entry.state == State::Rendering && !entry.submitted &&
                  entry.renderFunction && submit(entry))
@@ -495,14 +495,20 @@ bool M5RenderCoordinator::activateAtStoppedBoundary(const M5RenderIdentity &iden
     return true;
 }
 
-bool M5RenderCoordinator::deactivateAtStoppedBoundary() noexcept {
+bool M5RenderCoordinator::deactivateAtStoppedBoundary(bool keepRequestedReady) noexcept {
     for (const auto index : {activeIndex_, retiringIndex_}) {
         if (index == kNoIndex)
             continue;
         auto &entry = entries_[index];
         entry.callbackReadOutstanding = false;
-        entry.state = State::Stale;
-        static_cast<void>(releaseEntry(entry));
+        if (keepRequestedReady && index == activeIndex_ && state_ == State::Active &&
+            entry.published.identity == requested_) {
+            entry.state = state_ = State::Ready;
+        } else {
+            entry.state = State::Stale;
+            if (!keepRequestedReady)
+                static_cast<void>(releaseEntry(entry));
+        }
     }
     activeIndex_ = kNoIndex;
     retiringIndex_ = kNoIndex;

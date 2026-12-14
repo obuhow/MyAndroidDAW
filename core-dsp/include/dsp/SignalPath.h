@@ -118,9 +118,7 @@ class SignalPath {
         if (m5Path_ != nullptr)
             m5Path_->setProjectSample(sample);
     }
-    [[nodiscard]] m5::M5PathStatus m5Status() const noexcept {
-        return m5Path_ != nullptr ? m5Path_->status() : m5::M5PathStatus::Disabled;
-    }
+    [[nodiscard]] m5::M5PathStatus m5Status() const noexcept { return m5Status_; }
     [[nodiscard]] std::int64_t m5LatencySamples() const noexcept {
         return m5Configured_ ? m5Path_->latencySamples() : 0;
     }
@@ -204,6 +202,7 @@ class SignalPath {
     std::vector<float> keysBassBus_;
     std::vector<float> keysRiffBus_;
     std::vector<float> otherBus_;
+    std::vector<float> m5OtherBus_;
     std::vector<float> sendBuffer_;
     std::vector<float> keysSendBuffer_;
     std::vector<float> m5WetBuffer_;
@@ -214,6 +213,7 @@ class SignalPath {
     std::size_t vocalKeyFrames_ = 0;
     std::unique_ptr<m5::M5SignalPath> m5Path_{};
     bool m5Configured_ = false;
+    m5::M5PathStatus m5Status_ = m5::M5PathStatus::Disabled;
 
     // Spec 014: mute/solo gate. The target is computed once per block and approached
     // sample by sample, so switching solo or mute never steps the waveform.

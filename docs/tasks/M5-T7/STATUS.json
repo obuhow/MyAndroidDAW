@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3B_1_ACCEPTED_AND_INTEGRATED",
+  "current_stage": "T7_3B_2_SUBMITTED_FOR_CI",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -153,7 +153,7 @@
     "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log.",
     "T7.3b.1 integrated via fast-forward (no merge commit)"
   ],
-  "next_action": "T7.3b.1 integration gate submitted for CI after formatting correction; exact-SHA CI and architect acceptance remain pending.",
+  "next_action": "Exact-SHA CI verification for T7.3b.2; independent acceptance audit pending; integration not authorized.",
   "t7_3b_r1_base_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
   "t7_3b_r1_status": "READY_FOR_IMPLEMENTATION",
   "t7_3b_r1_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md",
@@ -173,10 +173,16 @@
   "t7_3b_1_next_action": "Integrated into feat/m5-adaptive-acoustics via fast-forward; T7.3b.2/T7.3b.3/T7.3c and later tasks remain open.",
   "t7_3b_1_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B1.md",
   "t7_3b_1_acceptance_documentation_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (this gate; see final report)",
-  "t7_3b_1_independent_audit_verdict": "ACCEPTED — T7.3b.1",
+  "t7_3b_1_independent_audit_verdict": "ACCEPTED \u2014 T7.3b.1",
   "t7_3b_1_mandatory_scenarios_result": "13/13 PASS",
   "t7_3b_1_full_ctest": "714/714 PASS (63.95 s)",
   "t7_3b_1_exact_sha_ci_jobs": "5/5 PASS",
   "t7_3b_1_m4_parity": "245760 finite samples, maxAbs=0",
-  "t7_3b_1_host_rt_allocations": "0 measured C++ allocations/frees"
+  "t7_3b_1_host_rt_allocations": "0 measured C++ allocations/frees",
+  "t7_3b_2_base_sha": "e2d30e3174e01b68c05f0f0c2a335212e30bf08a",
+  "t7_3b_2_checkpoint_a_sha": "9e3b3737675473b52a29c0e66b6b0b929fe0147b",
+  "t7_3b_2_checkpoint_b_sha": "5f269b2193bcb36b0e0429cb9df10110008d3618",
+  "t7_3b_2_checkpoint_c_handoff": "docs/handoff/HANDOFF-T7.3B2-C.md",
+  "t7_3b_2_local_ctest": "750/750 PASS",
+  "t7_3b_2_status": "SUBMITTED_FOR_EXACT_SHA_CI"
 }

@@ -355,3 +355,14 @@ Deferred limitations are recorded in `docs/tasks/M5-T7/ACCEPTANCE.md`.
   `docs/handoff/QA-INFRA-ASAN-EVIDENCE-01.md`); T7.3b.2, T7.3b.3, T7.3c,
   full M5 Live/Export parity, T7.4, Android runtime/HIL.
 - No main merge, release tag, or further T7.3b.x work authorized.
+
+## T7.3b.2 publication and exact-SHA CI gate (current)
+
+- Implementation branch: `feat/m5-spec021-signal-path-integration`
+- Accepted T7.3b.1 base: `e2d30e3174e01b68c05f0f0c2a335212e30bf08a`
+- Checkpoint A: `9e3b3737675473b52a29c0e66b6b0b929fe0147b`
+- Checkpoint B: `5f269b2193bcb36b0e0429cb9df10110008d3618`
+- Checkpoint C local verification accepted; handoff: `docs/handoff/HANDOFF-T7.3B2-C.md`
+- Local Release CTest: 750/750 PASS; all 714 T7.3b.1 baseline names preserved.
+- Exact-SHA CI submitted with marker `[verify-no-storage]`; independent acceptance audit pending.
+- Integration and main remain unchanged.

@@ -526,3 +526,17 @@ Deferred (open):
 
 No main merge, release tag, or T7.3b.2/T7.3b.3/T7.3c work is authorized by
 this record. Full M5 acceptance is not claimed.
+
+## T7.3b.2 publication record (checkpoint C accepted)
+
+- Implementation branch: `feat/m5-spec021-signal-path-integration`
+- Accepted T7.3b.1 base: `e2d30e3174e01b68c05f0f0c2a335212e30bf08a`
+- Checkpoint A: `9e3b3737675473b52a29c0e66b6b0b929fe0147b`
+- Checkpoint B: `5f269b2193bcb36b0e0429cb9df10110008d3618`
+- Checkpoint C local verification: accepted; handoff `docs/handoff/HANDOFF-T7.3B2-C.md`.
+- A01–A18, B01–B22, REV-A01–REV-A04, REV-B01–REV-B04: PASS.
+- Local Release CTest: 750/750 PASS; all 714 T7.3b.1 baseline names preserved.
+- Numerical parity: restart 128 samples maxAbs=0; refresh 96 samples maxAbs=0; continuous editing 128 samples maxAbs=0; historical M4 245760 samples maxAbs=0.
+- Status: submitted for exact-SHA CI; independent acceptance audit pending.
+- Integration and main remain unchanged.
+- Open risks preserved: `M5-RT-CALLBACK-SERIALIZATION-01`, `M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`.

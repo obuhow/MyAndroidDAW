@@ -36,6 +36,7 @@ void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &) = nullptr;
 void (*beforeM5PublicationLock)() = nullptr;
 void (*insideM5PublicationLock)() = nullptr;
 void (*afterM5ShutdownInvalidation)() = nullptr;
+void (*afterTransportCommandPublication)() = nullptr;
 } // namespace test
 #endif
 
@@ -324,6 +325,31 @@ class AudioEngine::StreamCallback final : public oboe::AudioStreamDataCallback,
     std::atomic<unsigned> readers_{0};
 };
 
+class AudioEngine::CompetingTransportCommand {
+  public:
+    explicit CompetingTransportCommand(AudioEngine &engine) : engine_(engine) {
+        {
+            const std::lock_guard intent(engine_.transportIntentMutex_);
+            if (engine_.transportCommandSerial_ != std::numeric_limits<std::uint64_t>::max())
+                ++engine_.transportCommandSerial_;
+            ++engine_.competingTransportCommands_;
+        }
+#ifdef AUDIO_ENGINE_HOST_TEST
+        if (test::afterTransportCommandPublication)
+            test::afterTransportCommandPublication();
+#endif
+    }
+    ~CompetingTransportCommand() {
+        const std::lock_guard intent(engine_.transportIntentMutex_);
+        --engine_.competingTransportCommands_;
+    }
+    CompetingTransportCommand(const CompetingTransportCommand &) = delete;
+    CompetingTransportCommand &operator=(const CompetingTransportCommand &) = delete;
+
+  private:
+    AudioEngine &engine_;
+};
+
 AudioEngine::~AudioEngine() {
     shutdownM5Preparation();
     {
@@ -339,6 +365,7 @@ bool AudioEngine::startRecording(const std::string &filePath, dsp::InputSource s
                                  std::int32_t inputDeviceId, std::int32_t captureProfile,
                                  bool allowDuplicatedCapture, std::int32_t trackIndex,
                                  std::int64_t startFrame) {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     return startRecordingLocked(lock, filePath, source, inputDeviceId, captureProfile,
@@ -352,6 +379,7 @@ void AudioEngine::stopRecording() {
 }
 
 bool AudioEngine::startPlayback(const std::string &filePath) {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard preparation(m5OperationMutex_);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
@@ -359,6 +387,7 @@ bool AudioEngine::startPlayback(const std::string &filePath) {
 }
 
 void AudioEngine::stopPlayback() {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     stopPlaybackLocked(lock);
@@ -654,11 +683,12 @@ bool AudioEngine::startPlaybackLocked(ControlLock &lock, const std::string &file
     return startTransportLocked(lock);
 }
 
-void AudioEngine::stopPlaybackLocked(ControlLock &lock) {
+std::int64_t AudioEngine::stopPlaybackLocked(ControlLock &lock) {
     playbackActive_.store(false, std::memory_order_release);
     isPlaying_.store(false, std::memory_order_release);
     workerCondition_.notify_all();
     closeOutputStream(lock);
+    const auto nextProjectSample = playheadFrames_.load(std::memory_order_relaxed);
     detachM5Locked();
     for (auto &peak : trackPeak_) {
         peak.store(0.0F, std::memory_order_relaxed);
@@ -666,9 +696,11 @@ void AudioEngine::stopPlaybackLocked(ControlLock &lock) {
     // The output stream is closed: no callback reads the clip payloads any more, so the
     // retired ones can be released.
     reapRetiredPayloadsLocked();
+    return nextProjectSample;
 }
 
 bool AudioEngine::startTransport() {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard preparation(m5OperationMutex_);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
@@ -676,18 +708,21 @@ bool AudioEngine::startTransport() {
 }
 
 void AudioEngine::stopTransport() {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     stopTransportLocked(lock);
 }
 
 void AudioEngine::rewindTransport() {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     std::lock_guard<std::mutex> lock(controlMutex_);
     rewindTransportLocked();
 }
 
 void AudioEngine::setPlayheadFrames(std::int64_t frame) {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     std::lock_guard<std::mutex> lock(controlMutex_);
     const auto position = std::max<std::int64_t>(0, frame);
@@ -737,7 +772,11 @@ bool AudioEngine::startTransportLocked(ControlLock &lock) {
     if (!openTransportOutputLocked(lock, sampleRate)) {
         return false;
     }
+    publishPlaybackActiveLocked();
+    return true;
+}
 
+void AudioEngine::publishPlaybackActiveLocked() noexcept {
     bool anyLoaded = false;
     for (const auto &slots : trackClips_) {
         for (const auto &slot : slots) {
@@ -745,7 +784,6 @@ bool AudioEngine::startTransportLocked(ControlLock &lock) {
         }
     }
     playbackActive_.store(anyLoaded, std::memory_order_release);
-    return true;
 }
 
 void AudioEngine::stopTransportLocked(ControlLock &lock) {
@@ -1066,6 +1104,7 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
 } // namespace
 
 void AudioEngine::beginM5ResourceUpdate() {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     stopActiveM5Locked(lock);
@@ -1109,6 +1148,7 @@ bool AudioEngine::publishM5ProjectContext(std::string projectId, std::uint64_t s
 }
 
 void AudioEngine::closeM5ProjectContext() {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     stopActiveM5Locked(lock);
@@ -1301,6 +1341,7 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     if (version != kM5ConfigurationVersion ||
         (config.enabled && (config.sampleRate != 48000 || !config.requireTunedBass)))
         return false;
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     if (m5UnavailableState_ == M5RenderCoordinator::State::Shutdown)
@@ -1320,8 +1361,94 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
 }
 
 void AudioEngine::stopActiveM5Locked(ControlLock &lock) {
-    if (m5Coordinator_.activeBundle())
-        stopTransportLocked(lock);
+    beginM5TransitionLocked(lock, true, M5RestartPolicy::KeepStopped);
+}
+
+std::optional<AudioEngine::M5TransitionIntent>
+AudioEngine::beginM5TransitionLocked(ControlLock &lock, bool incompatible, M5RestartPolicy policy) {
+    if (!incompatible || !m5Coordinator_.activeBundle())
+        return std::nullopt;
+
+    auto result = M5TransitionResult::RestartProhibited;
+    std::optional<M5TransitionIntent> restart;
+    if (policy == M5RestartPolicy::PlaybackOnly) {
+        if (!isTransportActive() || workerMode_ == WorkerMode::Recording || inputStream_ ||
+            !hasM5ProjectContextLocked()) {
+            result = M5TransitionResult::UnsupportedTransport;
+        } else {
+            const std::lock_guard intent(transportIntentMutex_);
+            result = M5TransitionResult::Superseded;
+            if (competingTransportCommands_ == 0 &&
+                transportCommandSerial_ != std::numeric_limits<std::uint64_t>::max()) {
+                restart = {transportCommandSerial_, m5ProjectContext_.projectKey,
+                           m5ProjectContext_.sessionGeneration, m5EngineEpoch_, 0};
+            }
+        }
+    }
+    const auto next = stopPlaybackLocked(lock);
+    invalidateAlignment();
+    requestFxReset();
+    if (restart)
+        restart->projectSample = next;
+    else
+        m5LastTransition_ = {result, next};
+    return restart;
+}
+
+bool AudioEngine::canRestartM5TransitionLocked(const M5TransitionIntent &intent) const noexcept {
+    return competingTransportCommands_ == 0 && transportCommandSerial_ == intent.serial &&
+           hasM5ProjectContextLocked() && m5ProjectContext_.projectKey == intent.project &&
+           m5ProjectContext_.sessionGeneration == intent.session &&
+           m5EngineEpoch_ == intent.engine &&
+           m5UnavailableState_ != dsp::m5::M5RenderCoordinator::State::Shutdown &&
+           workerMode_ != WorkerMode::Recording && !inputStream_;
+}
+
+void AudioEngine::finishM5TransitionLocked(ControlLock &lock,
+                                           const std::optional<M5TransitionIntent> &restart) {
+    if (!restart)
+        return;
+    {
+        const std::lock_guard intent(transportIntentMutex_);
+        if (!canRestartM5TransitionLocked(*restart)) {
+            m5LastTransition_ = {M5TransitionResult::Superseded, restart->projectSample};
+            return;
+        }
+    }
+    const auto sampleRate = loadedTrackSampleRateLocked();
+    if (sampleRate != kDefaultOutputSampleRate || !prepareTransportOutputLocked(lock, sampleRate)) {
+        m5LastTransition_ = {M5TransitionResult::OutputPreparationFailed, restart->projectSample};
+        return;
+    }
+    // Each participating edit invalidates its preparation. The stream operation lock
+    // excludes submission of a new current bundle until this transaction completes.
+    if (m5UnavailableState_ == dsp::m5::M5RenderCoordinator::State::Stale)
+        m5Selection_ = dsp::m5::M5PathStatus::Stale;
+    bool authorized;
+    {
+        const std::lock_guard intent(transportIntentMutex_);
+        authorized = canRestartM5TransitionLocked(*restart);
+    }
+    auto result = M5TransitionResult::Superseded;
+    if (authorized) {
+        // Device start is provisional. Keep the operation locks through completion or rollback;
+        // a competing request can publish while Oboe is blocked without waiting for either.
+        const bool started = startPreparedOutputLocked(lock) && isTransportActive();
+        const std::lock_guard intent(transportIntentMutex_);
+        if (!started) {
+            result = M5TransitionResult::OutputStartFailed;
+        } else if (canRestartM5TransitionLocked(*restart)) {
+            publishPlaybackActiveLocked();
+            m5LastTransition_ = {M5TransitionResult::RestartedM4, restart->projectSample};
+            return;
+        }
+    }
+    stopPlaybackLocked(lock);
+    if (result == M5TransitionResult::OutputStartFailed) {
+        outputIdentity_.store(kFailedOutput, std::memory_order_release);
+        m5Selection_ = dsp::m5::M5PathStatus::Unavailable;
+    }
+    m5LastTransition_ = {result, restart->projectSample};
 }
 
 void AudioEngine::detachM5Locked() noexcept {
@@ -1441,6 +1568,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
     std::filesystem::path cacheRoot, dsp::m5::M5RenderBudget budget) {
     using namespace dsp::m5;
     using Result = M5RenderCoordinator::RequestResult;
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(m5OperationMutex_);
     {
         const std::lock_guard lock(controlMutex_);
@@ -1519,6 +1647,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
 }
 
 bool AudioEngine::cancelM5Preparation() {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     if (!m5CurrentPreparation_)
@@ -1534,6 +1663,7 @@ bool AudioEngine::cancelM5Preparation() {
 
 void AudioEngine::shutdownM5Preparation() {
     using Coordinator = dsp::m5::M5RenderCoordinator;
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(m5OperationMutex_);
     {
         const std::lock_guard streamOperation(streamOperationMutex_);
@@ -1586,7 +1716,8 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
     using namespace dsp::m5;
     M5PreparationStatus result{.state = m5UnavailableState_,
                                .selection = m5Selection_,
-                               .declaredLatencySamples = m5DeclaredLatency_};
+                               .declaredLatencySamples = m5DeclaredLatency_,
+                               .lastTransition = m5LastTransition_};
     if (m5RequestedConfig_.enabled)
         result.requested = m5RequestedConfig_;
     if (const auto *active = m5Coordinator_.activeBundle()) {
@@ -1629,6 +1760,7 @@ bool AudioEngine::addPreparedClip(std::int32_t trackIndex, std::int64_t clipId,
                                   std::shared_ptr<const ClipPayload> payload,
                                   std::int64_t startFrame, std::int64_t trimStartFrames,
                                   std::int64_t lengthFrames) {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     return addPreparedClipLocked(lock, trackIndex, clipId, std::move(payload), startFrame,
@@ -1672,6 +1804,7 @@ bool AudioEngine::addPreparedClipLocked(ControlLock &lock, std::int32_t trackInd
 void AudioEngine::clearTrackClips(std::int32_t trackIndex) {
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks))
         return;
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     if (std::ranges::any_of(trackClips_[static_cast<std::size_t>(trackIndex)],
@@ -1684,6 +1817,7 @@ void AudioEngine::retireTrack(std::int32_t trackIndex) {
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
         return;
     }
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     stopActiveM5Locked(lock);
@@ -1702,6 +1836,7 @@ bool AudioEngine::addTrackClip(std::int32_t trackIndex, std::int64_t clipId,
                                std::int64_t trimStartFrames, std::int64_t lengthFrames) {
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks))
         return false;
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     auto payload = loadClipPayloadLocked(lock, wavPath);
@@ -1731,6 +1866,7 @@ AudioEngine::TrackClipSlot *AudioEngine::findClipSlotLocked(std::int32_t trackIn
 bool AudioEngine::updateTrackClip(std::int32_t trackIndex, std::int64_t clipId,
                                   std::int64_t startFrame, std::int64_t trimStartFrames,
                                   std::int64_t lengthFrames) {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     auto *slot = findClipSlotLocked(trackIndex, clipId);
@@ -1756,6 +1892,7 @@ bool AudioEngine::updateTrackClip(std::int32_t trackIndex, std::int64_t clipId,
 }
 
 bool AudioEngine::removeTrackClip(std::int32_t trackIndex, std::int64_t clipId) {
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     auto *slot = findClipSlotLocked(trackIndex, clipId);
@@ -1787,8 +1924,9 @@ void AudioEngine::setTrackMixParams(std::int32_t trackIndex, float gain, float p
                                trackSolo_[index].load() != solo || m5RetiredTracks_[index];
     const bool settingsChanged =
         trackGain_[index].load() != safeGain || trackPan_[index].load() != safePan;
-    if (sourceChanged || settingsChanged)
-        stopActiveM5Locked(lock);
+    const auto transition = beginM5TransitionLocked(
+        lock, sourceChanged || settingsChanged,
+        m5RetiredTracks_[index] ? M5RestartPolicy::KeepStopped : M5RestartPolicy::PlaybackOnly);
     trackGain_[index].store(safeGain, std::memory_order_relaxed);
     trackPan_[index].store(safePan, std::memory_order_relaxed);
     trackMuted_[index].store(muted, std::memory_order_relaxed);
@@ -1798,6 +1936,7 @@ void AudioEngine::setTrackMixParams(std::int32_t trackIndex, float gain, float p
     m5RetiredTracks_[index] = false;
     if (settingsChanged)
         bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
 }
 
 void AudioEngine::setMasterGain(float gain) noexcept {
@@ -1819,10 +1958,8 @@ void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
                                    eqHpfFreqHz_[index].load(), eqLowGainDb_[index].load(),
                                    eqMidGainDb_[index].load(), eqMidFreqHz_[index].load(),
                                    eqHighGainDb_[index].load()};
-    if (old != params) {
-        stopActiveM5Locked(lock);
-        bumpM5SettingsRevisionLocked();
-    }
+    const bool changed = old != params;
+    const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
     // The DSP-side setters clamp every field; the atomics only carry the raw values.
     eqEnabled_[index].store(params.enabled, std::memory_order_relaxed);
     eqHpfEnabled_[index].store(params.hpfEnabled, std::memory_order_relaxed);
@@ -1831,6 +1968,9 @@ void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
     eqMidGainDb_[index].store(params.midGainDb, std::memory_order_relaxed);
     eqMidFreqHz_[index].store(params.midFreqHz, std::memory_order_relaxed);
     eqHighGainDb_[index].store(params.highGainDb, std::memory_order_relaxed);
+    if (changed)
+        bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
 }
 
 void AudioEngine::setMasterLimiterParams(const dsp::MasterLimiterParams &params) noexcept {
@@ -1848,25 +1988,27 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     auto &value = trackReverbSend_[static_cast<std::size_t>(trackIndex)];
-    if (value.load() != send) {
-        stopActiveM5Locked(lock);
-        bumpM5SettingsRevisionLocked();
-    }
+    const bool changed = value.load() != send;
+    const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
     value.store(send, std::memory_order_relaxed);
+    if (changed)
+        bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
 }
 
 void AudioEngine::setMasterReverbParams(const dsp::ReverbParams &params) noexcept {
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     const auto &old = currentStyleSnapshot_.masterReverb;
-    if (old.enabled != params.enabled || old.roomSize != params.roomSize ||
-        old.damping != params.damping || old.width != params.width ||
-        old.returnGain != params.returnGain) {
-        stopActiveM5Locked(lock);
-        bumpM5SettingsRevisionLocked();
-    }
+    const bool changed = old.enabled != params.enabled || old.roomSize != params.roomSize ||
+                         old.damping != params.damping || old.width != params.width ||
+                         old.returnGain != params.returnGain;
+    const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
     currentStyleSnapshot_.masterReverb = params;
     styleSnapshot_.publish(currentStyleSnapshot_);
+    if (changed)
+        bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
 }
 
 float AudioEngine::masterGainReductionDb() const noexcept {
@@ -1878,6 +2020,7 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
         return;
     }
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     const auto value = static_cast<std::uint8_t>(role);
@@ -1900,10 +2043,11 @@ bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<con
     if (!dsp::applyStylePresetTransaction(candidate, publication, dynamic, unmask, reverb,
                                           dynamicEnabled, unmaskEnabled, mode, reverbEnabled))
         return false;
-    stopActiveM5Locked(lock);
-    bumpM5SettingsRevisionLocked();
+    const auto transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);
     currentStyleSnapshot_ = candidate;
     styleSnapshot_.publish(currentStyleSnapshot_);
+    bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
     return true;
 }
 
@@ -1911,11 +2055,12 @@ void AudioEngine::setStyleIntensity(float intensity) noexcept {
     const float clamped = std::isfinite(intensity) ? std::clamp(intensity, 0.0F, 2.0F) : 1.0F;
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
-    if (styleIntensity_.load() != clamped) {
-        stopActiveM5Locked(lock);
-        bumpM5SettingsRevisionLocked();
-    }
+    const bool changed = styleIntensity_.load() != clamped;
+    const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
     styleIntensity_.store(clamped, std::memory_order_relaxed);
+    if (changed)
+        bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
 }
 
 float AudioEngine::styleIntensity() const noexcept {
@@ -1925,11 +2070,12 @@ float AudioEngine::styleIntensity() const noexcept {
 void AudioEngine::setStyleBypass(bool bypass) noexcept {
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
-    if (styleBypass_.load() != bypass) {
-        stopActiveM5Locked(lock);
-        bumpM5SettingsRevisionLocked();
-    }
+    const bool changed = styleBypass_.load() != bypass;
+    const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
     styleBypass_.store(bypass, std::memory_order_relaxed);
+    if (changed)
+        bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
 }
 
 bool AudioEngine::styleBypass() const noexcept {
@@ -3116,6 +3262,7 @@ bool AudioEngine::isMetronomeEnabled() const noexcept { return metronome_.isEnab
 void AudioEngine::setBpm(double bpm) {
     const double safeBpm =
         std::isfinite(bpm) ? std::clamp(bpm, dsp::kMinBpm, dsp::kMaxBpm) : dsp::kDefaultBpm;
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     if (metronome_.bpm() != safeBpm) {
@@ -3132,6 +3279,7 @@ void AudioEngine::setTimeSignature(int numerator, int denominator) {
     dsp::TimeSignature signature{};
     signature.numerator = static_cast<std::uint32_t>(std::clamp(numerator, 1, 16));
     signature.denominator = static_cast<std::uint32_t>(std::clamp(denominator, 1, 16));
+    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     const auto old = tempoGrid_.timeSignature();

@@ -10,6 +10,8 @@ class AudioStreamBuilder {
     static inline int actualInputRate = 0;
     static inline int actualOutputRate = 0;
     static inline bool failOutputStart = false;
+    static inline bool failOutputOpen = false;
+    static inline unsigned outputOpenAttempts = 0;
 
     auto *setDirection(Direction value) {
         stream_.direction = value;
@@ -75,6 +77,11 @@ class AudioStreamBuilder {
     }
     Result openStream(std::shared_ptr<AudioStream> &stream) {
         const bool isInput = stream_.direction == Direction::Input;
+        if (!isInput) {
+            ++outputOpenAttempts;
+            if (failOutputOpen)
+                return Result::ErrorDisconnected;
+        }
         const int actual = isInput ? actualInputRate : actualOutputRate;
         if (actual > 0)
             stream_.rate = actual;

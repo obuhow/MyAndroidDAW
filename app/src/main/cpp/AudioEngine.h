@@ -247,6 +247,21 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
         dsp::m5::M5RenderBudget budget = {});
 
+    enum class M5TransitionResult {
+        RestartedM4,
+        RestartProhibited,
+        UnsupportedTransport,
+        Superseded,
+        OutputPreparationFailed,
+        OutputStartFailed,
+    };
+
+    struct M5TransitionOutcome {
+        M5TransitionResult result;
+        // Next software project sample after draining the old stream and consuming its seek.
+        std::int64_t projectSample;
+    };
+
     struct M5PreparationStatus {
         dsp::m5::M5RenderCoordinator::State state = dsp::m5::M5RenderCoordinator::State::Disabled;
         std::optional<dsp::m5::M5RenderCoordinator::PublishedBundle> ready{};
@@ -258,6 +273,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         dsp::m5::M5PathStatus selection = dsp::m5::M5PathStatus::Disabled;
         std::int64_t declaredLatencySamples = 0;
         std::int64_t effectiveLatencySamples = 0;
+        // Last completed incompatible Active M5 transition, retained across ordinary M4 edits.
+        std::optional<M5TransitionOutcome> lastTransition{};
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
@@ -365,6 +382,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     using ControlLock = std::unique_lock<std::mutex>;
     class StreamCallback;
+    class CompetingTransportCommand;
 
     bool startRecordingLocked(ControlLock &, const std::string &filePath, dsp::InputSource source,
                               std::int32_t inputDeviceId, std::int32_t captureProfile,
@@ -372,11 +390,12 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                               std::int64_t startFrame);
     void stopRecordingLocked(ControlLock &);
     bool startPlaybackLocked(ControlLock &, const std::string &filePath);
-    void stopPlaybackLocked(ControlLock &);
+    std::int64_t stopPlaybackLocked(ControlLock &);
 
     // Spec 004/005 transport helpers. The transport owns the Oboe output stream: it mixes
     // the prepared track clips and the metronome click.
     bool startTransportLocked(ControlLock &);
+    void publishPlaybackActiveLocked() noexcept;
     void stopTransportLocked(ControlLock &);
     void rewindTransportLocked();
     bool openTransportOutputLocked(ControlLock &, std::int32_t sampleRate);
@@ -461,6 +480,19 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void bumpM5SourceRevisionLocked() noexcept;
     void bumpM5SettingsRevisionLocked() noexcept;
     void stopActiveM5Locked(ControlLock &);
+    enum class M5RestartPolicy { KeepStopped, PlaybackOnly };
+    struct M5TransitionIntent {
+        std::uint64_t serial;
+        std::uint64_t project;
+        std::uint64_t session;
+        std::uint64_t engine;
+        std::int64_t projectSample;
+    };
+    std::optional<M5TransitionIntent> beginM5TransitionLocked(ControlLock &, bool incompatible,
+                                                              M5RestartPolicy);
+    // Call after committing the edit and invalidating its incompatible preparation.
+    void finishM5TransitionLocked(ControlLock &, const std::optional<M5TransitionIntent> &);
+    [[nodiscard]] bool canRestartM5TransitionLocked(const M5TransitionIntent &) const noexcept;
     void detachM5Locked() noexcept;
     void selectM5Locked(ControlLock &);
     [[nodiscard]] bool currentM5PreparationIsFreshLocked() const noexcept;
@@ -485,6 +517,12 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Stream transitions and project edits serialize here before controlMutex_.
     // Callbacks never acquire either mutex.
     std::mutex streamOperationMutex_;
+    // Non-RT leaf lock. Commands publish/release it before acquiring operation locks.
+    // Transition authorization and completion take it inside controlMutex_.
+    std::mutex transportIntentMutex_;
+    std::uint64_t transportCommandSerial_ = 0;
+    std::size_t competingTransportCommands_ = 0;
+    std::optional<M5TransitionOutcome> m5LastTransition_;
     std::shared_ptr<StreamCallback> inputCallback_;
     std::shared_ptr<StreamCallback> outputCallback_;
     dsp::m5::M5SignalPathConfig m5RequestedConfig_{};

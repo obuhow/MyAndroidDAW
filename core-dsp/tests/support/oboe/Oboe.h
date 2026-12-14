@@ -39,6 +39,7 @@ struct AudioStreamErrorCallback {
 // Only the device boundary is faked. Tests issue actual AudioEngine commands
 // and drive its production callback with explicit blocks.
 struct AudioStream {
+    static inline void (*beforeOutputStartCompletion)() = nullptr;
     struct Timestamp {
         std::int64_t position;
         std::int64_t timestamp;
@@ -93,6 +94,8 @@ struct AudioStream {
             return Result::ErrorDisconnected;
         started = true;
         ++starts;
+        if (direction == Direction::Output && beforeOutputStartCompletion)
+            beforeOutputStartCompletion();
         return Result::OK;
     }
     Result requestStop() {

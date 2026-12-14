@@ -333,3 +333,25 @@ CI memory evidence:
 - Scaling 2/15/60 seconds: 4146109/4146117/4146117 bytes.
 
 Deferred limitations are recorded in `docs/tasks/M5-T7/ACCEPTANCE.md`.
+
+## T7.3b.1 acceptance and integration (current)
+
+- Status: `T7_3B_1_ACCEPTED_AND_INTEGRATED` (limited to T7.3b.1 only).
+- Architect decision: ACCEPTED — T7.3b.1.
+- Accepted implementation SHA: `dff9658bd154804db50ef9dfb6f03e6e823d9219`.
+- Formatting correction SHA: `77eabf5c51970d757e15dc3aeb242b83b12b3cf2`.
+- Exact-SHA CI candidate: `e8a59fe48e3f4c568c4d5cce8040892004cccd4a`.
+- Acceptance documentation: `docs/handoff/ACCEPTANCE-T7.3B1.md`.
+- Acceptance documentation SHA: recorded in the final report of this gate.
+- Integration branch: `feat/m5-adaptive-acoustics`, fast-forwarded to the
+  acceptance documentation commit (no merge commit, rebase, or force-push).
+- Main: unchanged at `8e4b0454335d7c4005952a02d694ab482914a09b`.
+- Independent audit: 13/13 scenarios PASS; 714/714 CTest PASS (63.95 s);
+  5/5 exact-SHA CI jobs PASS; M4 parity 245,760 finite samples, maxAbs = 0.
+- Verification boundaries preserved: CI-reported counts, raw sanitizer logs,
+  APK ABI, Android runtime/HIL, measured aggregate memory, and device RT
+  acceptance are NOT verified and are not upgraded.
+- Deferred: QA-INFRA-ASAN-EVIDENCE-01 (see
+  `docs/handoff/QA-INFRA-ASAN-EVIDENCE-01.md`); T7.3b.2, T7.3b.3, T7.3c,
+  full M5 Live/Export parity, T7.4, Android runtime/HIL.
+- No main merge, release tag, or further T7.3b.x work authorized.

@@ -480,3 +480,49 @@ Open obligations:
 
 No main merge, release tag, or T7.3b.2/T7.3b.3/T7.3c work is authorized by
 this record.
+
+## T7.3b.1 acceptance record
+
+Status: `ACCEPTED_AND_INTEGRATED_WITH_DOCUMENTED_LIMITATIONS` (limited to
+T7.3b.1). Architect decision: ACCEPTED — T7.3b.1.
+
+Accepted implementation SHA: `dff9658bd154804db50ef9dfb6f03e6e823d9219`.
+Formatting correction SHA: `77eabf5c51970d757e15dc3aeb242b83b12b3cf2`.
+Exact-SHA CI candidate: `e8a59fe48e3f4c568c4d5cce8040892004cccd4a`.
+Acceptance documentation SHA: recorded in the final report of this gate.
+
+Independent audit verdict: ACCEPTED — T7.3b.1.
+
+- 13/13 mandatory stopped-boundary scenarios: PASS.
+- Independent full Release CTest: 714/714 PASS (63.95 s).
+- Required exact-SHA CI jobs: 5/5 PASS.
+- Independent historical M4 parity: 245,760 finite samples, maxAbs = 0.
+- Bass routing RED and GREEN independently reproduced.
+- Host callback instrumentation: zero measured C++ allocations/frees.
+- Source-level concurrency and ownership audit: PASS.
+- No P0 or P1 findings reported.
+- Resource admission bounds verified analytically.
+
+Verification boundaries preserved (NOT VERIFIED, not upgraded):
+- CI job conclusions verified for the accepted SHA; CI-reported Release,
+  ASan/UBSan, TSan and Kotlin test counts are NOT VERIFIED.
+- Raw sanitizer logs and artifact contents are NOT VERIFIED (authentication
+  restrictions).
+- Actual APK ABI contents are NOT VERIFIED.
+- Android runtime and HIL are NOT VERIFIED.
+- Measured aggregate memory compliance is NOT VERIFIED.
+- Host RT evidence does not establish device RT acceptance.
+
+CI references:
+- Core-dsp Linux CI: https://github.com/obuhow/MyAndroidDAW/actions/runs/49207351891
+- Extended Verification: https://github.com/obuhow/MyAndroidDAW/actions/runs/49207351823
+- Storage Witness: https://github.com/obuhow/MyAndroidDAW/actions/runs/49207351913
+- APK artifact: https://github.com/obuhow/MyAndroidDAW/actions/runs/49207351891/artifacts/16714473763
+- Kotlin JUnit artifact: https://github.com/obuhow/MyAndroidDAW/actions/runs/49207351891/artifacts/16715166787
+
+Deferred (open):
+- T7.3b.2, T7.3b.3, T7.3c, full M5 Live/Export parity, T7.4, Android
+  runtime/HIL, QA-INFRA-ASAN-EVIDENCE-01.
+
+No main merge, release tag, or T7.3b.2/T7.3b.3/T7.3c work is authorized by
+this record. Full M5 acceptance is not claimed.

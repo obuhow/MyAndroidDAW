@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3B_1_SUBMITTED_FOR_CI",
+  "current_stage": "T7_3B_1_ACCEPTED_AND_INTEGRATED",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -25,7 +25,7 @@
   "t7_2_base_sha": "73bf4c1a9f4d067974eee29b74714bf7fdae1a54",
   "t7_1_status": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
   "integration_branch": "feat/m5-adaptive-acoustics",
-  "integration_before_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
+  "integration_before_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
   "integration_after_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (this gate; see final report)",
   "workflow_run_reference": {
     "smoke_r7": "48726678342",
@@ -103,7 +103,19 @@
     "t7_3b_1_m4_parity_maxabs_0",
     "t7_3b_1_bass_replacement_delta_0",
     "t7_3b_1_formatting_blocker_resolved",
-    "t7_3b_1_integration_handoff_created"
+    "t7_3b_1_integration_handoff_created",
+    "t7_3b_1_independent_audit_accepted",
+    "t7_3b_1_13_of_13_stopped_boundary_scenarios",
+    "t7_3b_1_exact_sha_ci_5_of_5",
+    "t7_3b_1_independent_full_ctest_714_of_714",
+    "t7_3b_1_independent_regression_63_95s",
+    "t7_3b_1_bass_routing_red_green_reproduced",
+    "t7_3b_1_host_rt_zero_allocations",
+    "t7_3b_1_concurrency_ownership_audit_pass",
+    "t7_3b_1_resource_admission_bounds_verified",
+    "t7_3b_1_acceptance_document_created",
+    "t7_3b_1_integration_fast_forward",
+    "t7_3b_1_qa_infra_defect_recorded"
   ],
   "pending_criteria": [
     "T7.2 Extended CI aggregate report: FAIL",
@@ -119,11 +131,17 @@
     "T7.4",
     "T9 Android/HIL: UNVERIFIED",
     "T7.3b.1 AudioEngine preparation lifecycle integration",
-    "T7.3b.1 13 mandatory AudioEngine scenarios: implemented and covered by 714/714 local Release CTest; exact-SHA CI pending",
-    "T7.3b.1 M4 regression maxAbs=0 against /tmp/opencode/t72-baseline (historical witness preserved); exact-SHA CI pending",
-    "T7.3b.1 exact-SHA CI: PENDING on publication candidate",
+    "T7.3b.1 13 mandatory AudioEngine scenarios: 13/13 PASS per independent audit",
+    "T7.3b.1 M4 regression maxAbs=0 independently verified (245,760 finite samples)",
+    "T7.3b.1 exact-SHA CI job conclusions verified (5/5 PASS); CI-reported counts NOT VERIFIED (see verification boundaries)",
     "T7.3b.2 running playback replacement / seek / PDC",
-    "T7.3c Kotlin/JNI cache-root wiring"
+    "T7.3c Kotlin/JNI cache-root wiring",
+    "T7.3b.1 CI-reported Release/ASan/UBSan/TSan/Kotlin counts NOT VERIFIED",
+    "T7.3b.1 raw sanitizer logs and artifact contents NOT VERIFIED",
+    "T7.3b.1 actual APK ABI contents NOT VERIFIED",
+    "T7.3b.1 Android runtime and HIL NOT VERIFIED",
+    "T7.3b.1 measured aggregate memory compliance NOT VERIFIED",
+    "T7.3b.1 host RT evidence does not establish device RT acceptance"
   ],
   "blockers": [
     "Aggregate memory compliance is not claimed",
@@ -132,7 +150,8 @@
     "R1-B Android CI job 150468644890: Build debug APK exited 1; compiler error unavailable. R2 push does not rerun Android.",
     "RED-to-GREEN: UNVERIFIED. The seven R3 tests use R3-only API, so reverting all non-test changes does not compile; tests were not weakened to force a behavioral RED.",
     "Historical CTest 634/635/642/649 identities: UNVERIFIED without the original artifacts. Recovered local baseline 642 to VF1 649 is +7/-0 by name.",
-    "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log."
+    "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log.",
+    "T7.3b.1 integrated via fast-forward (no merge commit)"
   ],
   "next_action": "T7.3b.1 integration gate submitted for CI after formatting correction; exact-SHA CI and architect acceptance remain pending.",
   "t7_3b_r1_base_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
@@ -146,10 +165,18 @@
   "t7_3b_r1_checklist": "docs/tasks/M5-T7/CHECKLIST-T7.3B-R1.md",
   "t7_3b_1_original_accepted_code_sha": "dff9658bd154804db50ef9dfb6f03e6e823d9219",
   "t7_3b_1_formatting_correction_sha": "77eabf5c51970d757e15dc3aeb242b83b12b3cf2",
-  "t7_3b_1_status": "T7_3B_1_SUBMITTED_FOR_CI",
-  "t7_3b_1_handoff": "docs/handoff/HANDOFF-T7.3B1-INTEGRATION.md",
+  "t7_3b_1_status": "ACCEPTED_AND_INTEGRATED",
+  "t7_3b_1_handoff": "docs/handoff/ACCEPTANCE-T7.3B1.md",
   "t7_3b_1_integration_gate": "docs/handoff/HANDOFF-T7.3B1-INTEGRATION.md",
   "t7_3b_1_local_release_werror": "PASS_714_of_714",
   "t7_3b_1_local_clang_format": "PASS_full_repository",
-  "t7_3b_1_next_action": "Push feature branch normally and verify exact-SHA GitHub Actions; independent architect acceptance remains pending."
+  "t7_3b_1_next_action": "Integrated into feat/m5-adaptive-acoustics via fast-forward; T7.3b.2/T7.3b.3/T7.3c and later tasks remain open.",
+  "t7_3b_1_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B1.md",
+  "t7_3b_1_acceptance_documentation_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (this gate; see final report)",
+  "t7_3b_1_independent_audit_verdict": "ACCEPTED — T7.3b.1",
+  "t7_3b_1_mandatory_scenarios_result": "13/13 PASS",
+  "t7_3b_1_full_ctest": "714/714 PASS (63.95 s)",
+  "t7_3b_1_exact_sha_ci_jobs": "5/5 PASS",
+  "t7_3b_1_m4_parity": "245760 finite samples, maxAbs=0",
+  "t7_3b_1_host_rt_allocations": "0 measured C++ allocations/frees"
 }

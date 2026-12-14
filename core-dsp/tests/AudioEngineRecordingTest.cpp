@@ -41,7 +41,7 @@ extern void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &);
 extern void (*beforeM5PublicationLock)();
 extern void (*insideM5PublicationLock)();
 extern void (*afterM5ShutdownInvalidation)();
-}
+} // namespace daw::test
 
 namespace {
 using Streams = oboe::AudioStreamBuilder;

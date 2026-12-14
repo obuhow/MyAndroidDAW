@@ -36,7 +36,7 @@ void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &) = nullptr;
 void (*beforeM5PublicationLock)() = nullptr;
 void (*insideM5PublicationLock)() = nullptr;
 void (*afterM5ShutdownInvalidation)() = nullptr;
-}
+} // namespace test
 #endif
 
 namespace {

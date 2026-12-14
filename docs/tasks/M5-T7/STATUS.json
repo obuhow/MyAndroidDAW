@@ -184,5 +184,11 @@
   "t7_3b_2_checkpoint_b_sha": "5f269b2193bcb36b0e0429cb9df10110008d3618",
   "t7_3b_2_checkpoint_c_handoff": "docs/handoff/HANDOFF-T7.3B2-C.md",
   "t7_3b_2_local_ctest": "750/750 PASS",
-  "t7_3b_2_status": "SUBMITTED_FOR_EXACT_SHA_CI"
+  "t7_3b_2_status": "ACCEPTED_AND_INTEGRATED",
+  "t7_3b_2_accepted_implementation_sha": "9985d3e02b75bdc855f09249d54d62c5ea288b35",
+  "t7_3b_2_checkpoint_a_sha": "9e3b3737675473b52a29c0e66b6b0b929fe0147b",
+  "t7_3b_2_checkpoint_b_sha": "5f269b2193bcb36b0e0429cb9df10110008d3618",
+  "t7_3b_2_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B2.md",
+  "t7_3b_2_next_task": "T7.3b.3 — Seek/PDC architecture investigation",
+  "next_action": "T7.3b.3 — Seek/PDC architecture investigation (not started)"
 }

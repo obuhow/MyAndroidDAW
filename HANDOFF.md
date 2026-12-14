@@ -366,3 +366,16 @@ Deferred limitations are recorded in `docs/tasks/M5-T7/ACCEPTANCE.md`.
 - Local Release CTest: 750/750 PASS; all 714 T7.3b.1 baseline names preserved.
 - Exact-SHA CI submitted with marker `[verify-no-storage]`; independent acceptance audit pending.
 - Integration and main remain unchanged.
+
+## T7.3b.2 integration gate (current)
+
+- Status: `T7_3B_2_ACCEPTED_AND_INTEGRATED` (limited to T7.3b.2).
+- Accepted implementation SHA: `9985d3e02b75bdc855f09249d54d62c5ea288b35`.
+- Checkpoint A: `9e3b3737675473b52a29c0e66b6b0b929fe0147b`.
+- Checkpoint B: `5f269b2193bcb36b0e0429cb9df10110008d3618`.
+- Acceptance documentation: `docs/handoff/ACCEPTANCE-T7.3B2.md`.
+- CI: https://github.com/obuhow/MyAndroidDAW/actions/runs/49249091307 (5/5 PASS).
+- Integration authorized as fast-forward to the acceptance documentation commit.
+- Next task: T7.3b.3 — Seek/PDC architecture investigation (not started).
+- Open risks preserved: `M5-RT-CALLBACK-SERIALIZATION-01`,
+  `M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`.

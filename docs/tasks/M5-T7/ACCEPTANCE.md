@@ -540,3 +540,30 @@ this record. Full M5 acceptance is not claimed.
 - Status: submitted for exact-SHA CI; independent acceptance audit pending.
 - Integration and main remain unchanged.
 - Open risks preserved: `M5-RT-CALLBACK-SERIALIZATION-01`, `M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`.
+
+## T7.3b.2 acceptance record
+
+Status: `ACCEPTED_AND_INTEGRATED` (limited to T7.3b.2).
+
+Accepted implementation SHA: `9985d3e02b75bdc855f09249d54d62c5ea288b35`.
+Checkpoint A: `9e3b3737675473b52a29c0e66b6b0b929fe0147b`.
+Checkpoint B: `5f269b2193bcb36b0e0429cb9df10110008d3618`.
+Acceptance documentation: `docs/handoff/ACCEPTANCE-T7.3B2.md`.
+CI run: https://github.com/obuhow/MyAndroidDAW/actions/runs/49249091307 (5/5 PASS).
+
+- A01–A18: PASS.
+- B01–B22: PASS.
+- REV-A01–REV-A04: PASS.
+- REV-B01–REV-B04: PASS.
+- Independent I01–I16: PASS.
+- No unresolved P0/P1 findings.
+- Full independent Release regression: 750/750 PASS, 58.68 s, exit 0.
+- All 714 accepted T7.3b.1 registrations preserved.
+- Exact full CI clang-format PASS.
+- `onAudioReady()` byte-identical to accepted base.
+- Independent numerical witnesses recorded in the acceptance document.
+- Exact-SHA CI results and artifact metadata recorded.
+
+Open risks preserved: `M5-RT-CALLBACK-SERIALIZATION-01`,
+`M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`.
+Full M5 not accepted. Next task: T7.3b.3 — Seek/PDC architecture investigation.

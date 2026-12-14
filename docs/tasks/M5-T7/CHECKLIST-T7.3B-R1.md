@@ -118,3 +118,9 @@ git commit -m "feat(m5): integrate preparation lifecycle into AudioEngine (#T7.3
 git push origin HEAD
 git ls-remote origin refs/heads/feat/m5-spec021-signal-path-integration
 ```
+
+## T7.3b.2 acceptance (appended)
+
+- [x] T7.3b.2 accepted and integrated (limited scope).
+- [x] Acceptance document: `docs/handoff/ACCEPTANCE-T7.3B2.md`.
+- [x] Open risks preserved; next task T7.3b.3 not started.

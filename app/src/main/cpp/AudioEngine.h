@@ -275,6 +275,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::int64_t effectiveLatencySamples = 0;
         // Last completed incompatible Active M5 transition, retained across ordinary M4 edits.
         std::optional<M5TransitionOutcome> lastTransition{};
+        std::optional<dsp::m5::M5RenderIdentity> requestedIdentity{};
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
@@ -472,6 +473,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] bool matchesM5ContextLocked(const dsp::m5::M5RenderIdentity &, std::string_view,
                                               std::uint64_t sessionGeneration,
                                               std::uint64_t engineEpoch) const noexcept;
+    [[nodiscard]] bool validM5CaptureLocked(const dsp::m5::M5RenderIdentity &, std::string_view,
+                                            std::uint64_t sessionGeneration,
+                                            std::uint64_t engineEpoch,
+                                            std::optional<std::size_t> vocalTrack) const noexcept;
     std::optional<dsp::m5::M5RenderWorkRequest> captureM5PreparationRequestLocked(
         const dsp::m5::M5RenderIdentity &, std::string_view, std::uint64_t sessionGeneration,
         std::uint64_t engineEpoch, std::uint64_t generation, std::uint32_t requiredStreams,
@@ -507,8 +512,25 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t generation;
         std::uint64_t engineEpoch;
         std::shared_ptr<const dsp::m5::M5RenderProjectProvenance> project;
+        std::size_t vocalTrack;
     };
+    struct M5PreparationIntent {
+        dsp::m5::M5RenderIdentity identity;
+        std::uint64_t sessionGeneration;
+        std::uint64_t engineEpoch;
+        std::uint32_t requiredStreams;
+        std::size_t vocalTrack;
+        dsp::m5::M5RenderBudget budget;
+        // Native Linux/Android path, including its terminator. No borrowed pathname.
+        std::array<char, 4096> cacheRoot{};
+    };
+    static_assert(sizeof(M5PreparationIntent) <= 4608);
+    [[nodiscard]] bool compatibleM5RefreshLocked(const M5PreparationIntent &) const noexcept;
+    dsp::m5::M5RenderCoordinator::RequestResult
+    admitM5PreparationLocked(const M5PreparationIntent &, ControlLock &, bool allowTransportChange);
     std::optional<M5CurrentPreparation> m5CurrentPreparation_;
+    std::optional<M5CurrentPreparation> m5ActivePreparation_;
+    std::optional<M5PreparationIntent> m5DeferredPreparation_;
     dsp::m5::M5RenderCoordinator::State m5UnavailableState_ =
         dsp::m5::M5RenderCoordinator::State::Disabled;
     // Lock order: m5OperationMutex_ -> streamOperationMutex_ -> controlMutex_.

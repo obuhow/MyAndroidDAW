@@ -66,6 +66,13 @@ M5RenderCoordinator::Entry *M5RenderCoordinator::findFree() noexcept {
     return nullptr;
 }
 
+bool M5RenderCoordinator::hasReplacementSlot() const noexcept {
+    return std::any_of(entries_.begin(), entries_.begin() + capacity_, [](const auto &entry) {
+        return entry.state != State::Active && entry.workerStopped &&
+               !entry.callbackReadOutstanding;
+    });
+}
+
 bool M5RenderCoordinator::releaseEntry(Entry &entry, Reclamation *reclamation) noexcept {
     if (entry.bundle == nullptr || entry.callbackReadOutstanding || !entry.workerStopped)
         return false;
@@ -204,7 +211,12 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
             static_cast<void>(releaseEntry(entry));
     }
     auto *entry = findFree();
-    if (entry == nullptr || !reserve(requestValue, *entry)) {
+    if (entry == nullptr) {
+        requested_ = identity;
+        state_ = State::Deferred;
+        return RequestResult::Backpressured;
+    }
+    if (!reserve(requestValue, *entry)) {
         requested_ = identity;
         state_ = State::ResourceLimited;
         return RequestResult::ResourceLimited;

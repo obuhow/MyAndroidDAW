@@ -60,6 +60,7 @@ struct AudioStream {
     bool failStart = false;
     bool serializeOutputStop = true;
     int starts = 0;
+    int closes = 0;
     std::int64_t appFrames = 0;
     AudioStreamDataCallback *callback = nullptr;
     std::shared_ptr<AudioStreamDataCallback> dataCallbackOwner;
@@ -105,7 +106,10 @@ struct AudioStream {
         started = false;
         return Result::OK;
     }
-    Result close() { return requestStop(); }
+    Result close() {
+        ++closes;
+        return requestStop();
+    }
     void process(float *samples, std::int32_t frames) {
         std::unique_lock lock(*outputCallbackMutex, std::defer_lock);
         if (direction == Direction::Output)

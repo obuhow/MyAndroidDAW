@@ -28,7 +28,8 @@ class M5RenderCoordinator {
         Failed,
         ResourceLimited,
         Stale,
-        Shutdown
+        Shutdown,
+        Deferred
     };
     enum class RequestResult : std::uint8_t {
         Accepted,
@@ -37,7 +38,8 @@ class M5RenderCoordinator {
         Invalid,
         Stale,
         Cancelled,
-        Shutdown
+        Shutdown,
+        Backpressured
     };
 
     using ResourceBudget = M5RenderBudget;
@@ -84,6 +86,8 @@ class M5RenderCoordinator {
     M5RenderCoordinator &operator=(const M5RenderCoordinator &) = delete;
 
     RequestResult request(const Request &request) noexcept;
+    // True if a request can get an entry without waiting for a lifetime barrier.
+    [[nodiscard]] bool hasReplacementSlot() const noexcept;
     bool beginRendering(const M5RenderIdentity &identity) noexcept;
     // Control-thread pump.  It transfers worker completions and stop barriers
     // into the coordinator; it is never called from the audio callback.

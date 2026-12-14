@@ -34,6 +34,8 @@ void (*beforeM5Render)(const dsp::m5::M5RenderWorkRequest &, const std::atomic_b
 void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &) = nullptr;
 void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &) = nullptr;
 void (*beforeM5PublicationLock)() = nullptr;
+void (*beforeM5DeferredCapture)() = nullptr;
+void (*afterM5WorkerDelivery)() = nullptr;
 void (*insideM5PublicationLock)() = nullptr;
 void (*afterM5ShutdownInvalidation)() = nullptr;
 void (*afterTransportCommandPublication)() = nullptr;
@@ -1189,17 +1191,26 @@ bool AudioEngine::matchesM5ContextLocked(const dsp::m5::M5RenderIdentity &id,
            id.settingsRevision == m5ProjectContext_.settingsRevision;
 }
 
+bool AudioEngine::validM5CaptureLocked(const dsp::m5::M5RenderIdentity &id,
+                                       std::string_view projectId, std::uint64_t sessionGeneration,
+                                       std::uint64_t engineEpoch,
+                                       std::optional<std::size_t> vocalTrack) const noexcept {
+    using namespace dsp::m5;
+    return matchesM5ContextLocked(id, projectId, sessionGeneration, engineEpoch) && id.valid() &&
+           id.sampleRate == M5RenderPreparation::kSampleRate && id.startSample < id.endSample &&
+           id.endSample <= KeysTailControl::kMaxProjectSample && id.settingsRevision != 0 &&
+           id.leadVocal != 0 && id.algorithm != 0 && id.cacheFormat != 0 && vocalTrack &&
+           *vocalTrack < dsp::kMaxTracks;
+}
+
 std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationRequestLocked(
     const dsp::m5::M5RenderIdentity &id, std::string_view projectId,
     std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,
     std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
     dsp::m5::M5RenderBudget budget) {
     using namespace dsp::m5;
-    if (!matchesM5ContextLocked(id, projectId, sessionGeneration, engineEpoch) || !id.valid() ||
-        id.sampleRate != M5RenderPreparation::kSampleRate || id.startSample >= id.endSample ||
-        id.endSample > KeysTailControl::kMaxProjectSample || id.settingsRevision == 0 ||
-        id.leadVocal == 0 || id.algorithm == 0 || id.cacheFormat == 0 || generation == 0 ||
-        !vocalTrack || *vocalTrack >= dsp::kMaxTracks)
+    if (!validM5CaptureLocked(id, projectId, sessionGeneration, engineEpoch, vocalTrack) ||
+        generation == 0)
         return std::nullopt;
 
     // Count each backing allocation once, including split clips and buffers shared by roles.
@@ -1309,11 +1320,12 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
 }
 
 void AudioEngine::invalidateM5PreparationLocked() noexcept {
-    if (m5CurrentPreparation_) {
+    if (m5CurrentPreparation_ || m5DeferredPreparation_) {
         m5Coordinator_.invalidateRequested();
         m5CurrentPreparation_.reset();
+        m5DeferredPreparation_.reset();
         m5UnavailableState_ = dsp::m5::M5RenderCoordinator::State::Stale;
-        if (m5RequestedConfig_.enabled)
+        if (m5RequestedConfig_.enabled && !m5Coordinator_.activeBundle())
             m5Selection_ = dsp::m5::M5PathStatus::Stale;
     }
 }
@@ -1347,6 +1359,8 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     if (m5UnavailableState_ == M5RenderCoordinator::State::Shutdown)
         return false;
     stopActiveM5Locked(lock);
+    if (m5DeferredPreparation_)
+        invalidateM5PreparationLocked();
     config.projectSample = 0;
     config.modulationRevision = config.harmonicRevision = 0;
     config.modulation = nullptr;
@@ -1456,6 +1470,7 @@ void AudioEngine::detachM5Locked() noexcept {
     // Neither a worker acknowledgement nor an Oboe state is a callback barrier.
     // Callers close admission and drain the stream before giving back the borrow.
     m5Coordinator_.deactivateAtStoppedBoundary(true);
+    m5ActivePreparation_.reset();
     m5DeclaredLatency_ = 0;
     m5LastBlock_.store(kNoM5Block, std::memory_order_relaxed);
     m5Selection_ = m5RequestedConfig_.enabled ? dsp::m5::M5PathStatus::Missing
@@ -1551,6 +1566,7 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
             selection = M5PathStatus::Stale;
         } else if (m5Coordinator_.activateAtStoppedBoundary(identity) &&
                    m5Coordinator_.activateConfiguration(identity, config)) {
+            m5ActivePreparation_ = m5CurrentPreparation_;
             m5Selection_ = M5PathStatus::Ready;
             m5DeclaredLatency_ = signalPath_.m5LatencySamples();
             return;
@@ -1562,22 +1578,95 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     m5Selection_ = selection == M5PathStatus::Disabled ? M5PathStatus::Unavailable : selection;
 }
 
+bool AudioEngine::compatibleM5RefreshLocked(const M5PreparationIntent &intent) const noexcept {
+    const auto *active = m5Coordinator_.activeBundle();
+    const auto *config = m5Coordinator_.activeConfiguration();
+    if (!active || !config || !m5ActivePreparation_)
+        return false;
+    const auto &binding = *m5ActivePreparation_;
+    auto equivalent = intent.identity;
+    equivalent.request = active->identity.request;
+    // The bound config is installed only at start and cannot change while attached.
+    // The same config, stream set and render dependencies keep the latency contract.
+    return equivalent == active->identity && binding.identity == active->identity &&
+           binding.generation == active->generation && binding.vocalTrack == intent.vocalTrack &&
+           matchesM5ContextLocked(binding.identity, binding.project->projectId,
+                                  binding.project->sessionGeneration, binding.engineEpoch) &&
+           active->requiredStreams == intent.requiredStreams &&
+           active->completedStreams == intent.requiredStreams &&
+           config->sampleRate == equivalent.sampleRate &&
+           referenceOutputRate_.load(std::memory_order_relaxed) == equivalent.sampleRate;
+}
+
 dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
     dsp::m5::M5RenderIdentity identity, std::string_view projectId, std::uint64_t sessionGeneration,
     std::uint64_t engineEpoch, std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
     std::filesystem::path cacheRoot, dsp::m5::M5RenderBudget budget) {
     using namespace dsp::m5;
     using Result = M5RenderCoordinator::RequestResult;
-    const CompetingTransportCommand command(*this);
     const std::lock_guard operation(m5OperationMutex_);
-    {
-        const std::lock_guard lock(controlMutex_);
-        if (m5UnavailableState_ == M5RenderCoordinator::State::Shutdown)
-            return Result::Shutdown;
+    const std::lock_guard streamOperation(streamOperationMutex_);
+    ControlLock lock(controlMutex_);
+    if (m5UnavailableState_ == M5RenderCoordinator::State::Shutdown)
+        return Result::Shutdown;
+    static std::atomic<std::uint64_t> lastRequest{0};
+    identity.request = nextM5Serial(lastRequest);
+    constexpr auto allStreams =
+        M5PcmStream | M5ModulationStream | M5HarmonicStream | M5KeysWetStream;
+    if (!validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch, vocalTrack) ||
+        requiredStreams == 0 || (requiredStreams & ~allStreams) != 0)
+        return Result::Invalid;
+    M5PreparationIntent intent{identity,        sessionGeneration, engineEpoch,
+                               requiredStreams, *vocalTrack,       budget};
+    const auto &path = cacheRoot.native();
+    if (path.size() >= intent.cacheRoot.size() || path.find('\0') != path.npos)
+        return Result::Invalid;
+    std::ranges::copy(path, intent.cacheRoot.begin());
+
+    if (!m5Coordinator_.hasReplacementSlot()) {
+        // A queued predecessor can acknowledge cancellation immediately. Reap it
+        // before deciding whether this request must wait, without capturing PCM.
+        invalidateM5PreparationLocked();
+        {
+            M5RenderCoordinator::Reclamation retired;
+            m5Coordinator_.advance(retired);
+            lock.unlock();
+        }
+        lock.lock();
+        if (!m5Coordinator_.hasReplacementSlot()) {
+            m5DeferredPreparation_ = intent;
+            m5UnavailableState_ = M5RenderCoordinator::State::Deferred;
+            return Result::Backpressured;
+        }
     }
-    const M5RenderPreparation::Config config{.cacheRoot = std::move(cacheRoot), .budget = budget};
+
+    return admitM5PreparationLocked(intent, lock, true);
+}
+
+dsp::m5::M5RenderCoordinator::RequestResult
+AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, ControlLock &lock,
+                                      bool allowTransportChange) {
+    using namespace dsp::m5;
+    using Result = M5RenderCoordinator::RequestResult;
+    const auto &identity = intent.identity;
+    const auto generation = m5Coordinator_.generation();
+    // Exact project ID was checked at submission. The committed ID cannot change
+    // without changing the session generation or closing the context.
+    auto work = captureM5PreparationRequestLocked(
+        identity, m5ProjectContext_.projectId, intent.sessionGeneration, intent.engineEpoch,
+        generation, intent.requiredStreams, intent.vocalTrack, intent.budget);
+    if (!work)
+        return Result::Invalid;
+#ifdef AUDIO_ENGINE_HOST_TEST
+    if (test::afterM5Capture)
+        test::afterM5Capture(*work);
+#endif
     M5RenderCoordinator::Request request;
+    M5RenderBudget reserve;
     try {
+        const M5RenderPreparation::Config config{.cacheRoot = intent.cacheRoot.data(),
+                                                 .budget = intent.budget};
+        reserve = M5RenderPreparation::reservation(config, *work);
         auto render = M5RenderPreparation::callback(config);
 #ifdef AUDIO_ENGINE_HOST_TEST
         request.renderFunction = [render = std::move(render)](const auto &work, const auto &cancel,
@@ -1588,6 +1677,8 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
                 if (test::beforeM5WorkerCompletion)
                     test::beforeM5WorkerCompletion(completion);
                 sink(std::move(completion));
+                if (test::afterM5WorkerDelivery)
+                    test::afterM5WorkerDelivery();
             });
         };
 #else
@@ -1596,48 +1687,32 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
     } catch (const std::bad_alloc &) {
         return Result::ResourceLimited;
     }
-    static std::atomic<std::uint64_t> lastRequest{0};
+    request.identity = identity;
+    request.requiredStreams = work->requiredStreams;
+    request.startSample = work->startSample;
+    request.endSample = work->endSample;
+    request.workerTempBytes = reserve.workerTemp;
+    request.residentPcmBytes = reserve.residentPcm;
+    request.residentTimelineBytes = reserve.residentTimeline;
+    request.aggregateBytes = reserve.aggregate;
+    request.diskCacheBytes = reserve.diskCache;
+    request.sourcePcm = std::move(work->sourcePcm);
+    request.vocalPcm = std::move(work->vocalPcm);
+    request.keysPcm = std::move(work->keysPcm);
+    request.engineEpoch = work->engineEpoch;
+    request.projectProvenance = std::move(work->projectProvenance);
+    if (allowTransportChange && !compatibleM5RefreshLocked(intent))
+        stopActiveM5Locked(lock);
+    invalidateM5PreparationLocked();
+    m5CurrentPreparation_ = {identity, generation, intent.engineEpoch, request.projectProvenance,
+                             intent.vocalTrack};
+    m5UnavailableState_ = M5RenderCoordinator::State::Pending;
     {
         M5RenderCoordinator::Reclamation retired;
-        const std::lock_guard streamOperation(streamOperationMutex_);
-        ControlLock lock(controlMutex_);
-        identity.request = nextM5Serial(lastRequest);
-        const auto generation = m5Coordinator_.generation();
-        auto work =
-            captureM5PreparationRequestLocked(identity, projectId, sessionGeneration, engineEpoch,
-                                              generation, requiredStreams, vocalTrack, budget);
-        if (!work)
-            return Result::Invalid;
-#ifdef AUDIO_ENGINE_HOST_TEST
-        if (test::afterM5Capture)
-            test::afterM5Capture(*work);
-#endif
-        const auto reserve = M5RenderPreparation::reservation(config, *work);
-        request.identity = identity;
-        request.requiredStreams = requiredStreams;
-        request.startSample = work->startSample;
-        request.endSample = work->endSample;
-        request.workerTempBytes = reserve.workerTemp;
-        request.residentPcmBytes = reserve.residentPcm;
-        request.residentTimelineBytes = reserve.residentTimeline;
-        request.aggregateBytes = reserve.aggregate;
-        request.diskCacheBytes = reserve.diskCache;
-        request.sourcePcm = std::move(work->sourcePcm);
-        request.vocalPcm = std::move(work->vocalPcm);
-        request.keysPcm = std::move(work->keysPcm);
-        request.engineEpoch = work->engineEpoch;
-        request.projectProvenance = std::move(work->projectProvenance);
-        stopActiveM5Locked(lock);
-        invalidateM5PreparationLocked();
-        m5CurrentPreparation_ = {identity, generation, engineEpoch, request.projectProvenance};
         m5Coordinator_.advance(retired);
+        lock.unlock();
     }
-    const std::lock_guard lock(controlMutex_);
-    // The operation mutex excludes another submit or pump. Mutations and cancellation
-    // can still revoke this candidate while the previous cache resources are destroyed.
-    if (!currentM5PreparationIsFreshLocked())
-        return m5UnavailableState_ == M5RenderCoordinator::State::Cancelled ? Result::Cancelled
-                                                                            : Result::Stale;
+    lock.lock();
     const auto result = m5Coordinator_.request(request);
     if (result != Result::Accepted)
         return result;
@@ -1650,15 +1725,16 @@ bool AudioEngine::cancelM5Preparation() {
     const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
+    if (m5DeferredPreparation_) {
+        invalidateM5PreparationLocked();
+        m5UnavailableState_ = dsp::m5::M5RenderCoordinator::State::Cancelled;
+        return true;
+    }
     if (!m5CurrentPreparation_)
         return false;
-    stopActiveM5Locked(lock);
-    if (m5Coordinator_.requestedIdentity() == m5CurrentPreparation_->identity)
-        return m5Coordinator_.invalidateRequested();
-    // The caller can also cancel the next candidate before admission.
-    m5CurrentPreparation_.reset();
-    m5UnavailableState_ = dsp::m5::M5RenderCoordinator::State::Cancelled;
-    return true;
+    if (m5Coordinator_.activeIdentity() == m5CurrentPreparation_->identity)
+        stopActiveM5Locked(lock);
+    return m5Coordinator_.invalidateRequested();
 }
 
 void AudioEngine::shutdownM5Preparation() {
@@ -1687,23 +1763,50 @@ void AudioEngine::shutdownM5Preparation() {
 }
 
 AudioEngine::M5PreparationStatus AudioEngine::advanceM5Preparation() {
+    using Coordinator = dsp::m5::M5RenderCoordinator;
     const std::lock_guard operation(m5OperationMutex_);
-    dsp::m5::M5RenderCoordinator::Reclamation retired;
 #ifdef AUDIO_ENGINE_HOST_TEST
     if (test::beforeM5PublicationLock)
         test::beforeM5PublicationLock();
 #endif
-    const std::lock_guard lock(controlMutex_);
-    const auto *bundle = m5Coordinator_.requestedBundle();
-    if (!currentM5PreparationIsFreshLocked() ||
-        (bundle && (bundle->identity != m5CurrentPreparation_->identity ||
-                    bundle->generation != m5CurrentPreparation_->generation)))
-        invalidateM5PreparationLocked();
+    {
+        Coordinator::Reclamation retired;
+        const std::lock_guard lock(controlMutex_);
+        const auto *bundle = m5Coordinator_.requestedBundle();
+        if (m5CurrentPreparation_ &&
+            (!currentM5PreparationIsFreshLocked() ||
+             (bundle && (bundle->identity != m5CurrentPreparation_->identity ||
+                         bundle->generation != m5CurrentPreparation_->generation))))
+            invalidateM5PreparationLocked();
 #ifdef AUDIO_ENGINE_HOST_TEST
-    if (test::insideM5PublicationLock)
-        test::insideM5PublicationLock();
+        if (test::insideM5PublicationLock)
+            test::insideM5PublicationLock();
 #endif
-    m5Coordinator_.advance(retired);
+        m5Coordinator_.advance(retired);
+        if (!m5DeferredPreparation_ || !m5Coordinator_.hasReplacementSlot())
+            return m5PreparationStatusLocked();
+    }
+#ifdef AUDIO_ENGINE_HOST_TEST
+    if (test::beforeM5DeferredCapture)
+        test::beforeM5DeferredCapture();
+#endif
+    // Recheck intent and slot after reclamation and before the one capture attempt.
+    // An incompatible deferred request waits for a stopped boundary; the pump
+    // does not initiate a transport transition.
+    const std::lock_guard streamOperation(streamOperationMutex_);
+    ControlLock lock(controlMutex_);
+    if (m5DeferredPreparation_ && m5Coordinator_.hasReplacementSlot() &&
+        (!m5Coordinator_.activeBundle() || compatibleM5RefreshLocked(*m5DeferredPreparation_))) {
+        const auto intent = *m5DeferredPreparation_;
+        const auto result = admitM5PreparationLocked(intent, lock, false);
+        if (m5DeferredPreparation_) {
+            // A failed capture is terminal. A later pump cannot recapture it.
+            invalidateM5PreparationLocked();
+            m5UnavailableState_ = result == Coordinator::RequestResult::ResourceLimited
+                                      ? Coordinator::State::ResourceLimited
+                                      : Coordinator::State::Failed;
+        }
+    }
     return m5PreparationStatusLocked();
 }
 
@@ -1728,6 +1831,10 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
         if (result.blockResult == M5PathStatus::Ready && hasLiveOutput())
             result.effectiveLatencySamples = m5DeclaredLatency_;
     }
+    if (m5DeferredPreparation_)
+        result.requestedIdentity = m5DeferredPreparation_->identity;
+    else if (currentM5PreparationIsFreshLocked())
+        result.requestedIdentity = m5CurrentPreparation_->identity;
     if (!currentM5PreparationIsFreshLocked() ||
         m5Coordinator_.requestedIdentity() != m5CurrentPreparation_->identity)
         return result;

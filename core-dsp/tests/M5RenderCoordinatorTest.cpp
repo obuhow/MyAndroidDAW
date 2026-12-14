@@ -255,10 +255,15 @@ TEST(M5RenderCoordinatorTest, LateWorkerStopReleasesRetiringSlotForReuse) {
     }
     ASSERT_TRUE(coordinator.acknowledgeActiveRead(first, 1));
     EXPECT_FALSE(coordinator.reclaimRetired());
-    EXPECT_EQ(coordinator.request(request(3)), M5RenderCoordinator::RequestResult::ResourceLimited);
+    EXPECT_FALSE(coordinator.hasReplacementSlot());
+    EXPECT_EQ(coordinator.request(request(3)), M5RenderCoordinator::RequestResult::Backpressured);
+    EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Deferred);
+    EXPECT_EQ(coordinator.residentBundleCount(), 2u);
+    EXPECT_EQ(coordinator.activeIdentity(), second);
     EXPECT_EQ(quota.used(), 200u);
     EXPECT_FALSE(coordinator.acknowledgeWorkerStopped(first, 2));
     ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(first, 1));
+    EXPECT_TRUE(coordinator.hasReplacementSlot());
     EXPECT_EQ(quota.used(), 100u);
     ASSERT_EQ(coordinator.request(request(3)), M5RenderCoordinator::RequestResult::Accepted);
     start(coordinator, third);
@@ -267,6 +272,36 @@ TEST(M5RenderCoordinatorTest, LateWorkerStopReleasesRetiringSlotForReuse) {
     ASSERT_NE(coordinator.activeBundle(), nullptr);
     EXPECT_EQ(coordinator.activeBundle()->identity, third);
     EXPECT_EQ(quota.used(), 200u);
+}
+
+TEST(M5RenderCoordinatorTest, OldReadyFailureAndResourceLimitCannotOverwriteNewReady) {
+    M5RenderCoordinator coordinator;
+    const auto active = identity(1);
+    const auto old = identity(2);
+    const auto latest = identity(3);
+    using Result = M5RenderCoordinator::RequestResult;
+    ASSERT_EQ(coordinator.request(request(1)), Result::Accepted);
+    start(coordinator, active);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(active, 1, M5RenderStream::Pcm)));
+    ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(active, 1));
+    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(active));
+    ASSERT_EQ(coordinator.request(request(2)), Result::Accepted);
+    start(coordinator, old);
+    ASSERT_EQ(coordinator.request(request(3)), Result::Backpressured);
+    ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(old, 2));
+    ASSERT_EQ(coordinator.request(request(3)), Result::Accepted);
+    start(coordinator, latest);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(latest, 3, M5RenderStream::Pcm)));
+    for (const auto outcome : {M5CompletionStatus::Ready, M5CompletionStatus::Failed,
+                               M5CompletionStatus::ResourceLimited}) {
+        auto stale = completion(old, 2, M5RenderStream::Pcm);
+        stale.status = outcome;
+        EXPECT_FALSE(coordinator.acceptCompletion(std::move(stale)));
+        ASSERT_NE(coordinator.readyResources(), nullptr);
+        EXPECT_EQ(coordinator.state(), M5RenderCoordinator::State::Ready);
+        EXPECT_EQ(coordinator.requestedBundle()->identity, latest);
+        EXPECT_EQ(coordinator.activeIdentity(), active);
+    }
 }
 
 TEST(M5RenderCoordinatorTest, ConfigurationIsStillCopiedOnlyForActiveCurrentBundle) {

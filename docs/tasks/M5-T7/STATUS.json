@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3B_2_SUBMITTED_FOR_CI",
+  "current_stage": "T7_3B_3_ACCEPTED_AND_INTEGRATED",
   "branch": "feat/m5-spec021-signal-path-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -25,7 +25,7 @@
   "t7_2_base_sha": "73bf4c1a9f4d067974eee29b74714bf7fdae1a54",
   "t7_1_status": "ACCEPTED_WITH_DOCUMENTED_LIMITATIONS",
   "integration_branch": "feat/m5-adaptive-acoustics",
-  "integration_before_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
+  "integration_before_sha": "74eadf3a57faac1a33b6cdacee98f0bc88d8f49c",
   "integration_after_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (this gate; see final report)",
   "workflow_run_reference": {
     "smoke_r7": "48726678342",
@@ -40,7 +40,10 @@
     "t7_3a_linux_ci": "49071775140",
     "t7_3a_extended_ci": "49071775135",
     "t7_3a_fast_feedback_ci": "49071775154",
-    "t7_3a_release_manifest_artifact": "16657949704"
+    "t7_3a_release_manifest_artifact": "16657949704",
+    "t7_3b_3_candidate_linux_ci": "49486074752",
+    "t7_3b_3_candidate_extended_ci": "49486074845",
+    "t7_3b_3_candidate_fast_feedback_ci": "49486074835"
   },
   "completed_criteria": [
     "checkpoint_commit",
@@ -115,7 +118,15 @@
     "t7_3b_1_resource_admission_bounds_verified",
     "t7_3b_1_acceptance_document_created",
     "t7_3b_1_integration_fast_forward",
-    "t7_3b_1_qa_infra_defect_recorded"
+    "t7_3b_1_qa_infra_defect_recorded",
+    "t7_3b_3_r2_independent_reaudit_pass",
+    "t7_3b_3_r2_local_release_770_of_770",
+    "t7_3b_3_r2_manifest_769_plus_1",
+    "t7_3b_3_r2_full_clang_format_pass",
+    "t7_3b_3_r2_rt_allocations_and_frees_0_0",
+    "t7_3b_3_r2_exact_sha_ci_5_of_5",
+    "t7_3b_3_acceptance_document_created",
+    "t7_3b_3_integration_fast_forward"
   ],
   "pending_criteria": [
     "T7.2 Extended CI aggregate report: FAIL",
@@ -134,7 +145,6 @@
     "T7.3b.1 13 mandatory AudioEngine scenarios: 13/13 PASS per independent audit",
     "T7.3b.1 M4 regression maxAbs=0 independently verified (245,760 finite samples)",
     "T7.3b.1 exact-SHA CI job conclusions verified (5/5 PASS); CI-reported counts NOT VERIFIED (see verification boundaries)",
-    "T7.3b.2 running playback replacement / seek / PDC",
     "T7.3c Kotlin/JNI cache-root wiring",
     "T7.3b.1 CI-reported Release/ASan/UBSan/TSan/Kotlin counts NOT VERIFIED",
     "T7.3b.1 raw sanitizer logs and artifact contents NOT VERIFIED",
@@ -153,7 +163,7 @@
     "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log.",
     "T7.3b.1 integrated via fast-forward (no merge commit)"
   ],
-  "next_action": "Exact-SHA CI verification for T7.3b.2; independent acceptance audit pending; integration not authorized.",
+  "next_action": "T7.3b.3 integrated; verify exact final-SHA integration CI. T7.3c and T7.4 remain separate, not started.",
   "t7_3b_r1_base_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
   "t7_3b_r1_status": "READY_FOR_IMPLEMENTATION",
   "t7_3b_r1_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md",
@@ -190,7 +200,7 @@
   "t7_3b_2_checkpoint_b_sha": "5f269b2193bcb36b0e0429cb9df10110008d3618",
   "t7_3b_2_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B2.md",
   "t7_3b_2_next_task": "T7.3b.3 — Seek/PDC architecture investigation",
-  "t7_3b_3_status": "R2_CANDIDATE_PENDING_EXACT_SHA_CI_AND_FOCUSED_INDEPENDENT_REAUDIT",
+  "t7_3b_3_status": "ACCEPTED_AND_INTEGRATED",
   "t7_3b_3_checkpoint_a_sha": "4c11f5d8d818ea20ac728eff82111b9b574eda88",
   "t7_3b_3_checkpoint_b_sha": "ed171be25f1ae0fe8c7073f697abaa10d5b7c384",
   "t7_3b_3_handoff": "docs/handoff/HANDOFF-T7.3B3-B3.md",
@@ -202,6 +212,13 @@
   "t7_3b_3_r1_local_ctest": "769/769 PASS (82.13 s); all 766 baseline names preserved",
   "t7_3b_3_r1_rejected_sha": "04a6378d7295c755a493bb0ffaa6c408d83ca62e",
   "t7_3b_3_r2_handoff": "docs/handoff/HANDOFF-T7.3B3-R2.md",
-  "t7_3b_3_r2_local_ctest": "770/770 PASS (80.03 s); all 769 R1 baseline names preserved; +1 endpoint witness",
-  "next_action": "T7.3b.3-R2 — verify exact-SHA CI and submit for focused independent re-audit"
+  "t7_3b_3_r2_local_ctest": "770/770 PASS; 0 skipped/disabled; all 769 R1 baseline names preserved; +1 endpoint witness",
+  "t7_3b_3_accepted_implementation_sha": "cbd58d755265bebda7dbdac33c224c523c77bd47",
+  "t7_3b_3_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B3.md",
+  "t7_3b_3_acceptance_documentation_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (this gate; see final report)",
+  "t7_3b_3_independent_matrices": "I01–I16 PASS; A01–A16 PASS; B01–B12 PASS",
+  "t7_3b_3_exact_sha_ci_jobs": "5/5 PASS (run 49486074752)",
+  "t7_3b_3_artifact_contents": "NOT INSPECTED; metadata verified",
+  "t7_3b_3_extended_ci": "substantive jobs PASS; Aggregate report FAIL at Generate report; preserve QA-INFRA-ASAN-EVIDENCE-01 and T7.4",
+  "next_action": "T7.3b.3 integrated; verify exact final-SHA integration CI. T7.3c and T7.4 remain separate, not started."
 }

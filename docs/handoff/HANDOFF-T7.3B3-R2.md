@@ -113,5 +113,8 @@ log.
 
 ## Classification
 
-All three findings are addressed locally. Exact-SHA CI and a focused
-independent re-audit remain before acceptance.
+All three findings are addressed. The focused independent re-audit accepted
+candidate `cbd58d755265bebda7dbdac33c224c523c77bd47`; the exact-SHA mandatory CI
+run passed 5/5, and the independent Release regression passed 770/770 with all
+769 R1 registrations preserved. The acceptance and verification boundaries are
+recorded in [ACCEPTANCE-T7.3B3.md](ACCEPTANCE-T7.3B3.md).

@@ -592,8 +592,11 @@ interval (with a regression witness at the representable endpoint), the
 rejected-coordinate fixture now observes Tap, style and project position
 against an uninterrupted reference, and the R1 Stale restoration metric is
 corrected to the measured `1.49012e-8`. Local strict Release: 770/770. The R2
-candidate requires exact-SHA CI and focused independent re-audit.
-Integration requires architect acceptance. The initial emergency
+candidate `cbd58d755265bebda7dbdac33c224c523c77bd47` is independently accepted
+and integrated. [Acceptance](../../handoff/ACCEPTANCE-T7.3B3.md) records the
+I01–I16, A01–A16 and B01–B12 reconciliation, exact-candidate mandatory CI run
+`49486074752` (5/5 PASS), artifact metadata and verification boundaries. There
+are no unresolved T7.3b.3 P0/P1 findings. The initial emergency
 effective-latency transition from L to zero is
 an accepted limitation; automatic recovery is suppressed until valid stopped
 activation. Physical PDC witnesses are host PCM evidence; aggregate resource

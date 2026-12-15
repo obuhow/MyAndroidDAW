@@ -195,6 +195,12 @@ const M5FinalizedResource *M5RenderBundle::resource(M5RenderStream stream) const
     return compatibilityResources_[index].has_value() ? &*compatibilityResources_[index] : nullptr;
 }
 
+std::shared_ptr<const M5FinalizedResource>
+M5RenderBundle::sharedResource(M5RenderStream stream) const noexcept {
+    const auto index = resourceIndex(stream);
+    return index < resources_.size() ? resources_[index] : nullptr;
+}
+
 const M5PcmResource *M5RenderBundle::pcmResource() const noexcept {
     return resource(M5RenderStream::Pcm) == nullptr
                ? nullptr

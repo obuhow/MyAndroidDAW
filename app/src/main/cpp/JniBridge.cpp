@@ -44,6 +44,7 @@ std::shared_ptr<daw::AudioEngine> fromHandle(jlong handle) noexcept try {
 
 dsp::HandleRegistry<const daw::AudioEngine::ClipPayload> preparedClips;
 dsp::HandleRegistry<const daw::AudioEngine::ExportStyle> exportStyles;
+dsp::HandleRegistry<const dsp::M5ExportSnapshot> m5ExportSnapshots;
 
 std::string copyString(JNIEnv *env, jstring value) {
     if (value == nullptr || env->ExceptionCheck())
@@ -344,6 +345,84 @@ Java_com_daw_audio_AudioEngineBridge_nativePublishM5ProjectContext(JNIEnv *env, 
     return JNI_FALSE;
 } catch (...) {
     return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetM5Configuration(
+    JNIEnv *, jobject, jlong handle, jboolean enabled, jboolean requireModulation,
+    jboolean requireHarmonic, jboolean keysTailEnabled, jint sampleRate, jint version) try {
+    if ((enabled != JNI_TRUE && enabled != JNI_FALSE) ||
+        (requireModulation != JNI_TRUE && requireModulation != JNI_FALSE) ||
+        (requireHarmonic != JNI_TRUE && requireHarmonic != JNI_FALSE) ||
+        (keysTailEnabled != JNI_TRUE && keysTailEnabled != JNI_FALSE) || version <= 0)
+        return JNI_FALSE;
+    const auto engine = fromHandle(handle);
+    if (!engine)
+        return JNI_FALSE;
+    dsp::m5::M5SignalPathConfig config;
+    config.enabled = enabled == JNI_TRUE;
+    config.requireModulation = requireModulation == JNI_TRUE;
+    config.requireHarmonic = requireHarmonic == JNI_TRUE;
+    config.requireTunedBass = true;
+    config.keysTailEnabled = keysTailEnabled == JNI_TRUE;
+    config.sampleRate = sampleRate;
+    return engine->setM5Configuration(config, static_cast<std::uint32_t>(version)) ? JNI_TRUE
+                                                                                   : JNI_FALSE;
+} catch (...) {
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSubmitM5Preparation(
+    JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jint vocalTrack,
+    jint requiredStreams, jstring cacheRoot) try {
+    if (projectId == nullptr || cacheRoot == nullptr || generation <= 0 ||
+        !validTrack(vocalTrack) || requiredStreams <= 0 || env->GetStringLength(projectId) > 128 ||
+        env->GetStringLength(cacheRoot) > 4095)
+        return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::Invalid);
+    const auto engine = fromHandle(handle);
+    if (!engine)
+        return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::Stale);
+    const auto project = copyString(env, projectId);
+    const auto root = copyString(env, cacheRoot);
+    if (project.empty() || root.empty() || project.find('\0') != project.npos ||
+        root.find('\0') != root.npos)
+        return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::Invalid);
+    const auto result = engine->submitCurrentM5Preparation(
+        project, static_cast<std::uint64_t>(generation),
+        static_cast<std::uint32_t>(requiredStreams), static_cast<std::size_t>(vocalTrack),
+        std::filesystem::path(root));
+    return static_cast<jint>(result);
+} catch (...) {
+    return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::ResourceLimited);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCancelM5Preparation(
+    JNIEnv *, jobject, jlong handle) try {
+    if (const auto engine = fromHandle(handle))
+        engine->cancelM5Preparation();
+} catch (...) {
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, jobject,
+                                                                jlong handle) try {
+    const auto engine = fromHandle(handle);
+    if (!engine)
+        return nullptr;
+    const auto status = engine->advanceM5Preparation();
+    const jlong values[] = {
+        static_cast<jlong>(status.state),
+        static_cast<jlong>(status.selection),
+        static_cast<jlong>(status.declaredLatencySamples),
+        static_cast<jlong>(status.effectiveLatencySamples),
+        status.requestedIdentity ? static_cast<jlong>(status.requestedIdentity->request) : 0,
+        status.ready ? 1 : 0,
+        status.active ? 1 : 0};
+    auto result = env->NewLongArray(static_cast<jsize>(std::size(values)));
+    if (result != nullptr)
+        env->SetLongArrayRegion(result, 0, static_cast<jsize>(std::size(values)), values);
+    return env->ExceptionCheck() ? nullptr : result;
+} catch (...) {
+    return nullptr;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartRecording(
@@ -1298,15 +1377,36 @@ Java_com_daw_audio_AudioEngineBridge_nativeReleaseExportStyle(JNIEnv *, jobject,
 } catch (...) {
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeCaptureM5ExportSnapshot(JNIEnv *, jobject,
+                                                                   jlong handle) try {
+    const auto engine = fromHandle(handle);
+    if (!engine)
+        return 0;
+    auto snapshot = engine->captureM5ExportSnapshot();
+    return snapshot ? static_cast<jlong>(m5ExportSnapshots.insert(
+                          std::make_shared<const dsp::M5ExportSnapshot>(std::move(*snapshot))))
+                    : 0;
+} catch (...) {
+    return 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeReleaseM5ExportSnapshot(JNIEnv *, jobject,
+                                                                   jlong token) try {
+    m5ExportSnapshots.erase(static_cast<std::uint64_t>(token));
+} catch (...) {
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeExportMixToWav(
-    JNIEnv *env, jobject, jlong styleToken, jobjectArray wavPaths, jlongArray startFrames,
-    jlongArray trimStartFrames, jlongArray lengthFrames, jfloatArray gains, jfloatArray pans,
-    jbooleanArray muted, jbooleanArray solo, jfloat masterGain, jstring outputWavPath,
-    jint formatId, jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled, jfloatArray eqHpfFreqHz,
-    jfloatArray eqLowGainDb, jfloatArray eqMidGainDb, jfloatArray eqMidFreqHz,
-    jfloatArray eqHighGainDb, jboolean limiterEnabled, jfloat limiterCeilingDb,
-    jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles, jintArray trackIndices,
-    jlong exportStartFrame, jlong exportEndFrame, jboolean autoRange) try {
+    JNIEnv *env, jobject, jlong styleToken, jlong m5SnapshotToken, jobjectArray wavPaths,
+    jlongArray startFrames, jlongArray trimStartFrames, jlongArray lengthFrames, jfloatArray gains,
+    jfloatArray pans, jbooleanArray muted, jbooleanArray solo, jfloat masterGain,
+    jstring outputWavPath, jint formatId, jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled,
+    jfloatArray eqHpfFreqHz, jfloatArray eqLowGainDb, jfloatArray eqMidGainDb,
+    jfloatArray eqMidFreqHz, jfloatArray eqHighGainDb, jboolean limiterEnabled,
+    jfloat limiterCeilingDb, jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles,
+    jintArray trackIndices, jlong exportStartFrame, jlong exportEndFrame, jboolean autoRange) try {
     const auto jniError = [env](const std::string &message) -> jstring {
         return env->ExceptionCheck() ? nullptr : env->NewStringUTF(("ERROR|" + message).c_str());
     };
@@ -1327,6 +1427,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     const auto style = exportStyles.acquire(static_cast<std::uint64_t>(styleToken));
     if (!style)
         return jniError("Export snapshot is unavailable");
+    const auto m5Snapshot =
+        m5SnapshotToken == 0
+            ? std::shared_ptr<const dsp::M5ExportSnapshot>{}
+            : m5ExportSnapshots.acquire(static_cast<std::uint64_t>(m5SnapshotToken));
+    if (m5SnapshotToken != 0 && !m5Snapshot)
+        return jniError("M5 export snapshot is unavailable");
 
     const jsize count = arrayLength(env, wavPaths);
     constexpr auto maxClips = dsp::kMaxTracks * daw::AudioEngine::kMaxClipsPerTrack;
@@ -1518,7 +1624,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         const dsp::MixdownResult result =
             dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024, limiterParams,
                                 smartReverbParams.masterReverb, range, smartReverbParams,
-                                style->intensity, style->bypass, 48'000);
+                                style->intensity, style->bypass, 48'000, m5Snapshot.get());
         if (!result.ok) {
             return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
         }

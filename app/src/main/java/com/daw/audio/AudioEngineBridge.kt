@@ -55,6 +55,25 @@ object AudioEngineBridge {
     external fun nativeBeginM5ResourceUpdate(handle: Long): Boolean
     external fun nativeFinishM5ResourceUpdate(handle: Long, coherent: Boolean, replacedProject: Boolean)
     external fun nativePublishM5ProjectContext(handle: Long, projectId: String, sessionGeneration: Long): Boolean
+    external fun nativeSetM5Configuration(
+        handle: Long,
+        enabled: Boolean,
+        requireModulation: Boolean,
+        requireHarmonic: Boolean,
+        keysTailEnabled: Boolean,
+        sampleRate: Int,
+        version: Int,
+    ): Boolean
+    external fun nativeSubmitM5Preparation(
+        handle: Long,
+        projectId: String,
+        sessionGeneration: Long,
+        vocalTrack: Int,
+        requiredStreams: Int,
+        cacheRoot: String,
+    ): Int
+    external fun nativeCancelM5Preparation(handle: Long)
+    external fun nativeAdvanceM5Preparation(handle: Long): LongArray?
     external fun nativeStartRecording(
         handle: Long,
         filePath: String,
@@ -291,8 +310,11 @@ object AudioEngineBridge {
 
     external fun nativeCaptureExportStyle(handle: Long): Long
     external fun nativeReleaseExportStyle(token: Long)
+    external fun nativeCaptureM5ExportSnapshot(handle: Long): Long
+    external fun nativeReleaseM5ExportSnapshot(token: Long)
     external fun nativeExportMixToWav(
         styleToken: Long,
+        m5SnapshotToken: Long,
         wavPaths: Array<String>,
         startFrames: LongArray,
         trimStartFrames: LongArray,

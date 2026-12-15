@@ -2,6 +2,10 @@
 
 #include "dsp/SignalPath.h"
 #include "dsp/WavFile.h"
+#include "dsp/m5/M5RenderBundle.h"
+#include "dsp/m5/M5SignalPath.h"
+
+#include <memory>
 
 #include <cstdint>
 #include <span>
@@ -72,6 +76,19 @@ struct ExportRange {
     std::int64_t endFrame = 0;
 };
 
+// Immutable owner handles captured from one Ready native bundle. Offline export
+// binds these resources to its own SignalPath and state; Live can invalidate its
+// coordinator entry without changing or destroying an in-flight export snapshot.
+struct M5ExportSnapshot {
+    m5::M5SignalPathConfig config{};
+    std::array<std::shared_ptr<const m5::M5FinalizedResource>, 4> resources{};
+    m5::M5RenderIdentity identity{};
+    std::uint64_t generation = 0;
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    bool valid = false;
+};
+
 // The master limiter parameter (Spec 007), the master reverb parameters
 // (Spec 009) and the style intensity (Spec 014, 0..2) default to disabled,
 // so every existing call site stays source-compatible. The export range
@@ -84,6 +101,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const MasterLimiterParams &masterLimiter = {},
                              const ReverbParams &reverb = {}, const ExportRange &range = {},
                              const SmartReverbParams &smartReverb = {}, float styleIntensity = 1.0f,
-                             bool styleBypass = false, std::uint32_t expectedSampleRate = 0);
+                             bool styleBypass = false, std::uint32_t expectedSampleRate = 0,
+                             const M5ExportSnapshot *m5Snapshot = nullptr);
 
 } // namespace dsp

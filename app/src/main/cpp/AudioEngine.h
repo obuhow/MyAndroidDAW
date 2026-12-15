@@ -281,6 +281,12 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
     // Native control only. The engine binds all PCM/control sources and time coordinates.
     bool setM5Configuration(dsp::m5::M5SignalPathConfig, std::uint32_t version);
+    // Canonical production request: identity and range are derived from the committed
+    // native project snapshot. Only scalar context and the private cache root cross JNI.
+    dsp::m5::M5RenderCoordinator::RequestResult
+    submitCurrentM5Preparation(std::string_view projectId, std::uint64_t sessionGeneration,
+                               std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
+                               std::filesystem::path cacheRoot);
     // Controlled native entry point. The engine assigns identity.request; the other
     // identity fields and the exact caller context must describe the current project.
     dsp::m5::M5RenderCoordinator::RequestResult
@@ -308,6 +314,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                    dsp::SmartReverbParams &reverb) const noexcept;
     };
     [[nodiscard]] ExportStyle exportStyle() const noexcept;
+    [[nodiscard]] std::optional<dsp::M5ExportSnapshot> captureM5ExportSnapshot();
 
   private:
     static constexpr std::size_t kMaxCallbackFrames = 4096;
@@ -548,6 +555,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::shared_ptr<StreamCallback> inputCallback_;
     std::shared_ptr<StreamCallback> outputCallback_;
     dsp::m5::M5SignalPathConfig m5RequestedConfig_{};
+    dsp::m5::M5Quota m5Quota_{dsp::m5::M5RenderBudget::kDiskCache};
     dsp::m5::M5PathStatus m5Selection_ = dsp::m5::M5PathStatus::Disabled;
     std::int64_t m5DeclaredLatency_ = 0;
     static constexpr int kNoM5Block = -1;

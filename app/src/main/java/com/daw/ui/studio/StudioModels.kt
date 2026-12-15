@@ -90,9 +90,31 @@ enum class TrackInput(val label: String) {
 /** Role of a track in the mix (Spec 014). Drives the role-based buses and unmasking. */
 enum class TrackRole(val label: String, val nativeValue: Int) {
     VOCAL("Vocal", 0),
+    BASS("Bass", 2),
     KEYS("Keys", 5),
     OTHER("Other", 6),
 }
+
+/** Versioned transient M5 configuration. Persistence and UI belong to M5-T8. */
+data class M5SessionConfiguration(
+    val enabled: Boolean = false,
+    val requireModulation: Boolean = true,
+    val requireHarmonic: Boolean = true,
+    val keysTailEnabled: Boolean = false,
+) {
+    val requiredStreams: Int
+        get() = M5_PCM_STREAM or
+            (if (requireModulation) M5_MODULATION_STREAM else 0) or
+            (if (requireHarmonic) M5_HARMONIC_STREAM else 0) or
+            (if (keysTailEnabled) M5_KEYS_WET_STREAM else 0)
+}
+
+internal const val M5_CONFIGURATION_VERSION = 1
+internal const val M5_PCM_STREAM = 1
+internal const val M5_MODULATION_STREAM = 2
+internal const val M5_HARMONIC_STREAM = 4
+internal const val M5_KEYS_WET_STREAM = 8
+internal const val M5_STATE_STALE = 8L
 
 data class TimeSignatureUi(val numerator: Int, val denominator: Int) {
     val label: String get() = "$numerator/$denominator"

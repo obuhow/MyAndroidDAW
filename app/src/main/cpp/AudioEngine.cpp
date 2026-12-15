@@ -237,7 +237,7 @@ bool trackIsAudible(const dsp::TrackMixParams &params, bool anySolo) noexcept {
 }
 } // namespace
 
-AudioEngine::AudioEngine() : m5EngineEpoch_(allocateM5EngineEpoch()) {
+AudioEngine::AudioEngine() : m5EngineEpoch_(allocateM5EngineEpoch()), m5Coordinator_(&m5Quota_) {
     for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
         trackGain_[track].store(1.0F, std::memory_order_relaxed);
         trackPan_[track].store(0.0F, std::memory_order_relaxed);
@@ -1371,8 +1371,7 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     if (m5UnavailableState_ == M5RenderCoordinator::State::Shutdown)
         return false;
     stopActiveM5Locked(lock);
-    if (m5DeferredPreparation_)
-        invalidateM5PreparationLocked();
+    bumpM5SettingsRevisionLocked();
     config.projectSample = 0;
     config.modulationRevision = config.harmonicRevision = 0;
     config.modulation = nullptr;
@@ -1384,6 +1383,94 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     m5RequestedConfig_ = config.enabled ? config : M5SignalPathConfig{};
     m5Selection_ = config.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
     return true;
+}
+
+dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparation(
+    std::string_view projectId, std::uint64_t sessionGeneration, std::uint32_t requiredStreams,
+    std::optional<std::size_t> vocalTrack, std::filesystem::path cacheRoot) {
+    using namespace dsp::m5;
+    using Result = M5RenderCoordinator::RequestResult;
+    if (!vocalTrack)
+        return Result::Invalid;
+
+    M5RenderIdentity identity;
+    std::uint64_t engineEpoch = 0;
+    {
+        const std::lock_guard lock(controlMutex_);
+        if (!hasM5ProjectContextLocked() || !m5RequestedConfig_.enabled ||
+            projectId != m5ProjectContext_.projectId ||
+            sessionGeneration != m5ProjectContext_.sessionGeneration ||
+            *vocalTrack >= dsp::kMaxTracks)
+            return Result::Invalid;
+
+        const std::uint32_t expectedStreams =
+            M5PcmStream | (m5RequestedConfig_.requireModulation ? M5ModulationStream : 0U) |
+            (m5RequestedConfig_.requireHarmonic ? M5HarmonicStream : 0U) |
+            (m5RequestedConfig_.keysTailEnabled ? M5KeysWetStream : 0U);
+        if (requiredStreams != expectedStreams)
+            return Result::Invalid;
+
+        constexpr std::uint64_t offset = 14695981039346656037ULL;
+        const auto append = [](std::uint64_t hash, std::uint64_t value) noexcept {
+            constexpr std::uint64_t multiplier = 1099511628211ULL;
+            for (unsigned byte = 0; byte < sizeof(value); ++byte) {
+                hash ^= (value >> (byte * 8U)) & 0xFFU;
+                hash *= multiplier;
+            }
+            return hash;
+        };
+        std::uint64_t geometry = offset;
+        std::uint64_t roles = offset;
+        std::int64_t start = std::numeric_limits<std::int64_t>::max();
+        std::int64_t end = 0;
+        for (std::size_t track = 0; track < trackClips_.size(); ++track) {
+            const auto role = trackRole_[track].load(std::memory_order_relaxed);
+            roles = append(append(roles, track), role);
+            for (const auto &slot : trackClips_[track]) {
+                if (!slot.owner || slot.controlDescriptor.length <= 0)
+                    continue;
+                const auto &clip = slot.controlDescriptor;
+                if (clip.start < 0 ||
+                    clip.length > std::numeric_limits<std::int64_t>::max() - clip.start)
+                    return Result::Invalid;
+                const auto clipEnd = clip.start + clip.length;
+                start = std::min(start, clip.start);
+                end = std::max(end, clipEnd);
+                geometry = append(geometry, track);
+                geometry = append(geometry, static_cast<std::uint64_t>(slot.clipId));
+                geometry = append(geometry, static_cast<std::uint64_t>(clip.start));
+                geometry = append(geometry, static_cast<std::uint64_t>(clip.trim));
+                geometry = append(geometry, static_cast<std::uint64_t>(clip.length));
+            }
+        }
+        if (start == std::numeric_limits<std::int64_t>::max() || start >= end)
+            return Result::Invalid;
+
+        const auto nonzero = [](std::uint64_t value) noexcept { return value == 0 ? 1 : value; };
+        identity.project = m5ProjectContext_.projectKey;
+        identity.sourceRevision = m5ProjectContext_.sourceRevision;
+        identity.settingsRevision = m5ProjectContext_.settingsRevision;
+        identity.request = 0; // submitM5Preparation assigns the monotonic request serial.
+        identity.sampleRate = M5RenderPreparation::kSampleRate;
+        // The transport and auto-export timeline begin at project sample zero,
+        // including leading silence before the first clip.
+        identity.startSample = 0;
+        identity.endSample = end;
+        identity.sourcePcm = nonzero(append(offset, identity.sourceRevision));
+        identity.clipGeometry = nonzero(geometry);
+        identity.roles = nonzero(roles);
+        identity.leadVocal = *vocalTrack + 1U;
+        identity.modulation = nonzero(append(offset, identity.sourceRevision));
+        identity.harmonic = nonzero(append(identity.modulation, identity.settingsRevision));
+        identity.microTuner = nonzero(append(offset, identity.settingsRevision));
+        identity.reverb = identity.microTuner;
+        identity.tail = identity.microTuner;
+        identity.algorithm = kM5ConfigurationVersion;
+        identity.cacheFormat = M5PcmStore::kFormatVersion;
+        engineEpoch = m5EngineEpoch_;
+    }
+    return submitM5Preparation(identity, projectId, sessionGeneration, engineEpoch, requiredStreams,
+                               vocalTrack, std::move(cacheRoot));
 }
 
 void AudioEngine::stopActiveM5Locked(ControlLock &lock) {
@@ -2209,6 +2296,60 @@ void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
 AudioEngine::ExportStyle AudioEngine::exportStyle() const noexcept {
     const std::lock_guard lock(controlMutex_);
     return {currentStyleSnapshot_, styleIntensity(), styleBypass()};
+}
+
+std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot() {
+    using namespace dsp::m5;
+    const std::lock_guard preparation(m5OperationMutex_);
+    const std::lock_guard streamOperation(streamOperationMutex_);
+    const std::lock_guard lock(controlMutex_);
+    if (!m5RequestedConfig_.enabled || !currentM5PreparationIsFreshLocked())
+        return std::nullopt;
+    const auto *published = m5Coordinator_.requestedBundle();
+    const auto *resources = m5Coordinator_.readyResources();
+    if (!published || !resources) {
+        published = m5Coordinator_.activeBundle();
+        resources = m5Coordinator_.activeResources();
+    }
+    if (!published || !resources || published->identity != m5CurrentPreparation_->identity ||
+        published->generation != m5CurrentPreparation_->generation ||
+        !resources->matches(published->identity) ||
+        resources->completedMask() != resources->requiredStreams())
+        return std::nullopt;
+
+    auto config = m5RequestedConfig_;
+    config.projectSample = published->identity.startSample;
+    const auto *pcm = resources->pcmResource();
+    const auto *modulation = resources->timelineResource(M5RenderStream::Modulation);
+    const auto *harmonic = resources->timelineResource(M5RenderStream::Harmonic);
+    const auto *wet = resources->wetResource();
+    const std::uint32_t required = M5PcmStream |
+                                   (config.requireModulation ? M5ModulationStream : 0U) |
+                                   (config.requireHarmonic ? M5HarmonicStream : 0U) |
+                                   (config.keysTailEnabled ? M5KeysWetStream : 0U);
+    if (resources->requiredStreams() != required || !pcm ||
+        (config.requireModulation && !modulation) || (config.requireHarmonic && !harmonic) ||
+        (config.keysTailEnabled && !wet))
+        return std::nullopt;
+    config.tunedBass = bindM5Pcm(*pcm);
+    if (wet)
+        config.keysTail = bindM5Pcm(*wet);
+    config.modulationRevision = published->identity.modulation;
+    config.harmonicRevision = published->identity.harmonic;
+    config.modulation = modulation ? modulation->modulationProvider() : nullptr;
+    config.harmonic = harmonic ? harmonic->harmonicProvider() : nullptr;
+
+    dsp::M5ExportSnapshot snapshot;
+    snapshot.config = config;
+    for (const auto stream : {M5RenderStream::Pcm, M5RenderStream::Modulation,
+                              M5RenderStream::Harmonic, M5RenderStream::KeysWet})
+        snapshot.resources[static_cast<std::size_t>(stream)] = resources->sharedResource(stream);
+    snapshot.identity = published->identity;
+    snapshot.generation = published->generation;
+    snapshot.startSample = resources->startSample();
+    snapshot.endSample = resources->endSample();
+    snapshot.valid = true;
+    return snapshot;
 }
 
 void AudioEngine::ExportStyle::apply(std::span<dsp::MixdownTrackSpec> tracks,

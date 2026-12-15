@@ -216,6 +216,8 @@ class M5RenderBundle {
     std::int64_t startSample() const noexcept { return start_; }
     std::int64_t endSample() const noexcept { return end_; }
     const M5FinalizedResource *resource(M5RenderStream stream) const noexcept;
+    [[nodiscard]] std::shared_ptr<const M5FinalizedResource>
+    sharedResource(M5RenderStream stream) const noexcept;
     const M5PcmResource *pcmResource() const noexcept;
     const M5TimelineResource *timelineResource() const noexcept;
     const M5TimelineResource *timelineResource(M5RenderStream stream) const noexcept;
@@ -243,7 +245,7 @@ class M5RenderBundle {
     static constexpr std::size_t resourceIndex(M5RenderStream stream) noexcept {
         return static_cast<std::size_t>(stream);
     }
-    std::array<std::unique_ptr<M5FinalizedResource>, kResourceSlots> resources_{};
+    std::array<std::shared_ptr<const M5FinalizedResource>, kResourceSlots> resources_{};
     std::array<std::optional<M5MemoryResource>, kResourceSlots> compatibilityResources_{};
 };
 

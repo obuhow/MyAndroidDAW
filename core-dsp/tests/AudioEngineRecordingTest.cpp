@@ -325,6 +325,39 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsMissingProjectContext) {
     EXPECT_FALSE(engine->m5ProjectContext());
 }
 
+TEST_F(AudioEngineRecording, M5ProductionRequestBuildsCanonicalIdentityAndRejectsStaleContext) {
+    using namespace dsp::m5;
+    const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    constexpr std::int64_t preparedFrames = 3168;
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, preparedFrames));
+    ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 10, 0, preparedFrames));
+    ASSERT_TRUE(commitM5Project(*engine));
+    M5SignalPathConfig config{
+        .enabled = true, .requireModulation = false, .requireHarmonic = false};
+    ASSERT_TRUE(engine->setM5Configuration(config, daw::AudioEngine::kM5ConfigurationVersion));
+
+    const auto context = engine->m5ProjectContext().value();
+    const auto result = engine->submitCurrentM5Preparation(
+        context.projectId, context.sessionGeneration, M5PcmStream, 1,
+        std::filesystem::temp_directory_path() / "android-daw-m5-production-test");
+    EXPECT_EQ(result, M5RenderCoordinator::RequestResult::Accepted);
+    const auto status = engine->m5PreparationStatus();
+    ASSERT_TRUE(status.requestedIdentity);
+    EXPECT_EQ(status.requestedIdentity->project, context.projectKey);
+    EXPECT_EQ(status.requestedIdentity->sourceRevision, context.sourceRevision);
+    EXPECT_EQ(status.requestedIdentity->settingsRevision, context.settingsRevision);
+    EXPECT_EQ(status.requestedIdentity->startSample, 0);
+    EXPECT_EQ(status.requestedIdentity->endSample, 10 + preparedFrames);
+    EXPECT_EQ(status.requestedIdentity->leadVocal, 2U);
+    EXPECT_NE(status.requestedIdentity->clipGeometry, 0U);
+    EXPECT_EQ(engine->submitCurrentM5Preparation("stale", context.sessionGeneration, M5PcmStream, 1,
+                                                 std::filesystem::temp_directory_path()),
+              M5RenderCoordinator::RequestResult::Invalid);
+    EXPECT_TRUE(engine->cancelM5Preparation());
+}
+
 TEST_F(AudioEngineRecording, M5CaptureRejectsStaleSourceRevision) {
     using namespace dsp::m5;
     const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
@@ -1235,6 +1268,25 @@ TEST_F(AudioEngineM5Transition, EquivalentReadyPreservesPcmUntilNextStoppedStart
     EXPECT_EQ(activated.effectiveLatencySamples, 0);
 }
 
+TEST_F(AudioEngineM5Transition, ExportSnapshotPinsReadyResourcesAcrossInvalidation) {
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    ASSERT_TRUE(prepare());
+    const auto before = engine->m5PreparationStatus();
+    ASSERT_TRUE(before.ready);
+
+    auto snapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(snapshot);
+    ASSERT_TRUE(snapshot->valid);
+    EXPECT_EQ(snapshot->identity, before.ready->identity);
+    EXPECT_EQ(snapshot->generation, before.ready->generation);
+    EXPECT_EQ(snapshot->startSample, before.ready->startSample);
+    EXPECT_EQ(snapshot->endSample, before.ready->endSample);
+    EXPECT_NE(snapshot->resources[static_cast<std::size_t>(dsp::m5::M5RenderStream::Pcm)], nullptr);
+
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    EXPECT_TRUE(snapshot->resources[static_cast<std::size_t>(dsp::m5::M5RenderStream::Pcm)]);
+}
+
 TEST_F(AudioEngineM5Transition, FailedRefreshKeepsActiveAndItsLatency) {
     ASSERT_NO_FATAL_FAILURE(startActive(true));
     block(16);
@@ -1271,10 +1323,14 @@ TEST_F(AudioEngineM5Transition, GlueConfigurationChangeCannotKeepOldActive) {
     const auto stream = Streams::output;
     const auto context = engine->m5ProjectContext().value();
     ASSERT_TRUE(engine->setM5Configuration(configuration(false), version));
-    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, context.settingsRevision);
+    const auto updatedContext = engine->m5ProjectContext().value();
+    EXPECT_GT(updatedContext.settingsRevision, context.settingsRevision);
     EXPECT_FALSE(stream->started);
     EXPECT_FALSE(engine->m5PreparationStatus().active);
-    ASSERT_EQ(submitWithIdentity(active.active->identity, context, {}, {}), Result::Accepted);
+    EXPECT_EQ(submitWithIdentity(active.active->identity, context, {}, {}), Result::Invalid);
+    auto replacementIdentity = snapshotIdentity(*engine);
+    replacementIdentity.endSample = firstSample + 64;
+    ASSERT_EQ(submitWithIdentity(replacementIdentity, updatedContext, {}, {}), Result::Accepted);
     before.entered.acquire();
     EXPECT_FALSE(engine->m5PreparationStatus().active);
     before.resume.release();

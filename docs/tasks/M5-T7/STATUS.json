@@ -190,7 +190,7 @@
   "t7_3b_2_checkpoint_b_sha": "5f269b2193bcb36b0e0429cb9df10110008d3618",
   "t7_3b_2_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B2.md",
   "t7_3b_2_next_task": "T7.3b.3 — Seek/PDC architecture investigation",
-  "t7_3b_3_status": "R1_CANDIDATE_PENDING_EXACT_SHA_CI_AND_FOCUSED_INDEPENDENT_REAUDIT",
+  "t7_3b_3_status": "R2_CANDIDATE_PENDING_EXACT_SHA_CI_AND_FOCUSED_INDEPENDENT_REAUDIT",
   "t7_3b_3_checkpoint_a_sha": "4c11f5d8d818ea20ac728eff82111b9b574eda88",
   "t7_3b_3_checkpoint_b_sha": "ed171be25f1ae0fe8c7073f697abaa10d5b7c384",
   "t7_3b_3_handoff": "docs/handoff/HANDOFF-T7.3B3-B3.md",
@@ -200,5 +200,8 @@
   "t7_3b_3_rejected_sha": "5a4864502761853bb6f3a84add267477d3edd101",
   "t7_3b_3_r1_handoff": "docs/handoff/HANDOFF-T7.3B3-R1.md",
   "t7_3b_3_r1_local_ctest": "769/769 PASS (82.13 s); all 766 baseline names preserved",
-  "next_action": "T7.3b.3-R1 — verify exact-SHA CI and submit for focused independent re-audit"
+  "t7_3b_3_r1_rejected_sha": "04a6378d7295c755a493bb0ffaa6c408d83ca62e",
+  "t7_3b_3_r2_handoff": "docs/handoff/HANDOFF-T7.3B3-R2.md",
+  "t7_3b_3_r2_local_ctest": "770/770 PASS (80.03 s); all 769 R1 baseline names preserved; +1 endpoint witness",
+  "next_action": "T7.3b.3-R2 — verify exact-SHA CI and submit for focused independent re-audit"
 }

@@ -325,8 +325,16 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
             center.reliable = (modulation.validFlags & ModulationFrame::ValidPitch) != 0;
             selector_.updateVocal(modulation, sample, 512, center);
         }
-        if (harmonic.frameIndex == sample)
-            selector_.updateContext(harmonic, sample, sample + 512);
+        if (harmonic.frameIndex == sample) {
+            // Keep the exclusive harmonic validity end inside the representable
+            // int64 project domain. KeysTailControl::kMaxProjectSample
+            // (INT32_MAX) is only a prepared-tail coordinate bound; the general
+            // project domain may address up to INT64_MAX, so the effective hop
+            // is limited by the interval that remains after this sample.
+            const auto remaining = std::numeric_limits<std::int64_t>::max() - sample;
+            const auto hop = std::min<std::int64_t>(512, remaining);
+            selector_.updateContext(harmonic, sample, sample + hop);
+        }
         wetLeft_[i] = 0.0F;
         wetRight_[i] = 0.0F;
         resonator_.process(vocalKeyL_.data() + i, vocalKeyR_.data() + i, wetLeft_.data() + i,

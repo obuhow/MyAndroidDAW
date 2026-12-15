@@ -586,6 +586,13 @@ latch, contradicting B02. It also found a W06 numerical evidence defect.
 [R1](../../handoff/HANDOFF-T7.3B3-R1.md) supersedes the original classification
 and W06 evidence and records the targeted reconciliation and regression results.
 The R1 candidate requires exact-SHA CI and focused independent re-audit.
+[R2](../../handoff/HANDOFF-T7.3B3-R2.md) addresses the focused re-audit
+findings: the harmonic exclusive end is clamped to the remaining int64 project
+interval (with a regression witness at the representable endpoint), the
+rejected-coordinate fixture now observes Tap, style and project position
+against an uninterrupted reference, and the R1 Stale restoration metric is
+corrected to the measured `1.49012e-8`. Local strict Release: 770/770. The R2
+candidate requires exact-SHA CI and focused independent re-audit.
 Integration requires architect acceptance. The initial emergency
 effective-latency transition from L to zero is
 an accepted limitation; automatic recovery is suppressed until valid stopped

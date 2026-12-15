@@ -32,6 +32,7 @@ struct ConstantPcm {
 struct IndexedPcm {
     std::span<const float> samples{};
     std::size_t reads = 0;
+    std::int64_t lastSample = -1;
     M5PcmStatus status = M5PcmStatus::Ready;
 };
 
@@ -58,6 +59,7 @@ M5PcmStatus indexedPcm(void *context, std::int64_t sample, std::span<float> outp
     if (source == nullptr || sample < 0)
         return M5PcmStatus::Invalid;
     ++source->reads;
+    source->lastSample = sample;
     if (source->status != M5PcmStatus::Ready)
         return source->status;
     const auto start = static_cast<std::size_t>(sample);
@@ -919,23 +921,42 @@ TEST(M5SignalPathTest, BlockGateCannotCreateOrClearResourceFailureLatch) {
 TEST(M5SignalPathTest, InvalidCoordinateDoesNotLatchResourceFallback) {
     constexpr std::size_t frames = 64;
     constexpr auto maxFrame = std::numeric_limits<std::int64_t>::max();
-    std::array<float, 2 * 512> pcm{};
-    for (std::size_t i = 0; i < pcm.size(); ++i)
+    std::array<float, 2 * 512> pcm{}, keysPcm{};
+    for (std::size_t i = 0; i < pcm.size(); ++i) {
         pcm[i] = static_cast<float>(i % 23) * 0.03F - 0.32F;
+        keysPcm[i] = static_cast<float>(0.2 * std::sin(i * 0.051));
+    }
     IndexedPcm source{pcm}, referenceSource{pcm};
     dsp::SignalPath candidate, reference;
     candidate.prepare(48000);
     reference.prepare(48000);
     ASSERT_TRUE(candidate.configureM5(activeConfig(source, 48000, false, true)));
     ASSERT_TRUE(reference.configureM5(activeConfig(referenceSource, 48000, false, true)));
-    const dsp::SignalPathTrack track{
-        .data = pcm.data(), .numFrames = frames, .role = dsp::TrackRole::Bass};
-    std::array<float, 2 * frames> actual{}, expected{};
-    const auto compareValid = [&](std::int64_t start, std::size_t reads) {
+    dsp::SignalPathTrack track{.data = pcm.data(),
+                               .numFrames = frames,
+                               .role = dsp::TrackRole::Bass,
+                               .sourceTrackIndex = 3,
+                               .reverbSend = 0.5F};
+    // A Keys preset cut makes the smoothed style amount audible through the
+    // SmartReverb return and observable through styleAmount().
+    dsp::SignalPathTrack keys{.data = keysPcm.data(),
+                              .numFrames = frames,
+                              .role = dsp::TrackRole::Keys,
+                              .reverbSend = 0.5F};
+    keys.staticCarveBands[0] = {.frequencyHz = 1200.0F, .gainDb = -9.0F, .q = 2.0F};
+    keys.staticCarveBandCount = 1;
+    const std::array tracks{track, keys};
+    dsp::SmartReverbParams reverb{};
+    reverb.enabled = true;
+    reverb.masterReverb.enabled = true;
+    std::array<float, 2 * frames> tap{}, referenceTap{}, actual{}, expected{};
+    candidate.setTapBuffer(tap.data(), 3);
+    reference.setTapBuffer(referenceTap.data(), 3);
+    const auto compareValid = [&](std::int64_t start, std::size_t reads, float intensity = 1.0F) {
         candidate.setM5ProjectSample(start);
         reference.setM5ProjectSample(start);
-        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, {});
-        reference.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, {});
+        candidate.process(tracks, actual.data(), frames, 1.0F, {}, reverb, intensity, false);
+        reference.process(tracks, expected.data(), frames, 1.0F, {}, reverb, intensity, false);
         float candidatePeak = 0.0F, referencePeak = 0.0F, maxAbs = 0.0F;
         std::size_t nonFinite = 0;
         for (std::size_t i = 0; i < actual.size(); ++i) {
@@ -947,32 +968,63 @@ TEST(M5SignalPathTest, InvalidCoordinateDoesNotLatchResourceFallback) {
         EXPECT_EQ(candidate.m5Status(), M5PathStatus::Ready);
         EXPECT_EQ(source.reads, reads);
         EXPECT_EQ(referenceSource.reads, reads);
+        EXPECT_EQ(source.lastSample, start);
         EXPECT_EQ(candidate.m5LatencySamples(), 47);
         EXPECT_EQ(nonFinite, 0U);
         EXPECT_GT(referencePeak, 1.0e-3F);
         EXPECT_LE(maxAbs, 2.0e-6F);
+        EXPECT_FLOAT_EQ(candidate.styleAmount(), reference.styleAmount());
+        EXPECT_EQ(candidate.tappedFrames(), frames);
+        EXPECT_EQ(reference.tappedFrames(), frames);
+        for (std::size_t i = 0; i < tap.size(); ++i)
+            EXPECT_FLOAT_EQ(tap[i], referenceTap[i]) << i;
         std::cout << "R1 valid start=" << start << " reads=" << source.reads
                   << " status=" << static_cast<int>(candidate.m5Status())
                   << " declaredLatency=" << candidate.m5LatencySamples()
                   << " candidatePeak=" << candidatePeak << " referencePeak=" << referencePeak
-                  << " maxAbs=" << maxAbs << " nonFinite=" << nonFinite << '\n';
+                  << " maxAbs=" << maxAbs << " nonFinite=" << nonFinite
+                  << " style=" << candidate.styleAmount() << " tapped=" << candidate.tappedFrames()
+                  << '\n';
     };
     compareValid(0, 1);
     // The independent uninterrupted reference never sees these calls.
     for (const auto malformed : {maxFrame, maxFrame - 63, std::int64_t{-1}}) {
         SCOPED_TRACE(malformed);
+        const auto tapSnapshot = tap;
+        const auto styleSnapshot = candidate.styleAmount();
         candidate.setM5ProjectSample(malformed);
         actual.fill(1.0F);
-        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, {}, 0.0F, true);
+        candidate.process(tracks, actual.data(), frames, 1.0F, {}, reverb, 0.0F, true);
         EXPECT_EQ(0, std::count_if(actual.begin(), actual.end(), [](float v) { return v != 0; }));
         EXPECT_EQ(source.reads, 1U);
         EXPECT_EQ(candidate.m5Status(), M5PathStatus::Ready);
         EXPECT_EQ(candidate.m5LatencySamples(), 47);
+        // A rejected call leaves every observable state untouched.
+        EXPECT_EQ(tap, tapSnapshot);
+        EXPECT_EQ(candidate.tappedFrames(), frames);
+        EXPECT_FLOAT_EQ(candidate.styleAmount(), styleSnapshot);
         std::cout << "R1 malformed start=" << malformed << " reads=" << source.reads
                   << " status=" << static_cast<int>(candidate.m5Status())
-                  << " declaredLatency=" << candidate.m5LatencySamples() << '\n';
+                  << " declaredLatency=" << candidate.m5LatencySamples()
+                  << " style=" << candidate.styleAmount() << " tapped=" << candidate.tappedFrames()
+                  << '\n';
     }
+    // No project interval was consumed: the coordinate is still the last
+    // malformed -1, so a second call without resetting is rejected again. A
+    // consumed interval would have advanced it to frames-1 and this call would
+    // be accepted.
+    actual.fill(1.0F);
+    candidate.process(tracks, actual.data(), frames, 1.0F, {}, reverb, 0.0F, true);
+    EXPECT_EQ(0, std::count_if(actual.begin(), actual.end(), [](float v) { return v != 0; }));
+    EXPECT_EQ(source.reads, 1U);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Ready);
+
     compareValid(frames, 2);
+    // The next accepted block continues the reference after the rejected
+    // calls. Intensity 0.25 starts a style ramp in both graphs: had a rejected
+    // call advanced the smoothing, the carved/reverb return would differ.
+    compareValid(2 * frames, 3, 0.25F);
+    compareValid(3 * frames, 4, 0.0F);
 }
 
 TEST(M5SignalPathTest, PreparedRangeBoundariesAreAtomicAndLatchSuppressesFurtherReads) {
@@ -1427,6 +1479,191 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
     }
     for (std::size_t i = 0; i < output.size(); ++i)
         ASSERT_NEAR(output[i], expected[i], 2e-6F) << "sample " << i;
+}
+
+// Control sources for the representable-endpoint witness. Frames are constant
+// over a hop window, like a real timeline, and the grid is anchored to
+// [origin] so the last accepted vocal hop ends exactly at INT64_MAX.
+struct EndpointModulationProvider final : dsp::m5::ModulationControlProvider {
+    std::uint64_t revision = 0;
+    std::int64_t origin = 0;
+    std::int32_t rate = 48000;
+    mutable std::size_t lookups = 0;
+    std::uint64_t identity() const noexcept override { return revision; }
+    std::int64_t sourceRange() const noexcept override {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    std::int32_t sampleRate() const noexcept override { return rate; }
+    std::int32_t windowSize() const noexcept override { return 8192; }
+    std::int32_t hopSize() const noexcept override { return 512; }
+    std::uint64_t frameCount() const noexcept override { return 1; }
+    dsp::m5::M5ControlStatus lookupAtSample(std::int64_t sample,
+                                            dsp::m5::ModulationFrame &out) const noexcept override {
+        ++lookups;
+        out = dsp::m5::ModulationFrame::neutral();
+        if (sample >= origin)
+            return dsp::m5::M5ControlStatus::Neutral;
+        const auto distance = origin - 1 - sample;
+        const auto aligned = sample - (distance % 512 == 0 ? 0 : 512 - distance % 512);
+        if (aligned < origin - 9728)
+            return dsp::m5::M5ControlStatus::Neutral;
+        out.frameIndex = aligned;
+        out.revision = revision;
+        out.validFlags =
+            dsp::m5::ModulationFrame::ValidPitch | dsp::m5::ModulationFrame::ValidEnvelope;
+        out.voiced = true;
+        out.freqHz = 261.6256F;
+        out.midiNote = 60;
+        out.pitchConfidence = 1.0F;
+        out.vocalEnvelope = 0.6F;
+        return dsp::m5::M5ControlStatus::Valid;
+    }
+    dsp::m5::M5ControlStatus
+    readFrameByIndex(std::uint64_t, dsp::m5::ModulationFrame &out) const noexcept override {
+        out = dsp::m5::ModulationFrame::neutral();
+        return dsp::m5::M5ControlStatus::Neutral;
+    }
+};
+
+struct EndpointHarmonicProvider final : dsp::m5::HarmonicControlProvider {
+    std::uint64_t revision = 0;
+    std::int64_t origin = 0;
+    std::int32_t rate = 48000;
+    mutable std::size_t lookups = 0;
+    std::uint64_t identity() const noexcept override { return revision; }
+    std::int64_t sourceRange() const noexcept override {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    std::int32_t sampleRate() const noexcept override { return rate; }
+    std::int32_t windowSize() const noexcept override { return 8192; }
+    std::int32_t hopSize() const noexcept override { return 512; }
+    std::uint64_t frameCount() const noexcept override { return 1; }
+    dsp::m5::M5ControlStatus
+    lookupAtSample(std::int64_t sample,
+                   dsp::m5::HarmonicContextFrame &out) const noexcept override {
+        ++lookups;
+        out = {};
+        std::int64_t aligned = origin;
+        if (sample < origin) {
+            const auto distance = origin - sample;
+            aligned = sample - (distance % 512 == 0 ? 0 : 512 - distance % 512);
+            if (aligned < origin - 9728)
+                return dsp::m5::M5ControlStatus::Neutral;
+        }
+        out.frameIndex = aligned;
+        out.revision = revision;
+        out.validFlags = dsp::m5::HarmonicContextFrame::ValidBass |
+                         dsp::m5::HarmonicContextFrame::ValidActiveNotes |
+                         dsp::m5::HarmonicContextFrame::ValidKey;
+        out.bassMidiNote = 48;
+        out.keyRoot = 0;
+        out.scale = dsp::m5::Scale::Major;
+        out.activeNoteCount = 1;
+        out.activeNotes[0] = {48, 1.0F, 0, std::numeric_limits<std::int64_t>::max()};
+        return dsp::m5::M5ControlStatus::Valid;
+    }
+    dsp::m5::M5ControlStatus
+    readFrameByIndex(std::uint64_t, dsp::m5::HarmonicContextFrame &out) const noexcept override {
+        out = {};
+        return dsp::m5::M5ControlStatus::Neutral;
+    }
+};
+
+// The harmonic validity interval must stay inside the representable project
+// domain: with one hop left before INT64_MAX the effective hop is clamped, so
+// the endpoint block keeps the accepted context instead of overflowing the
+// exclusive end. The same relative sequence at ordinary coordinates is the
+// independent reference: if the interval wrapped, the selector would withdraw
+// at the endpoint and the primed ghost harmony would release, which this
+// sample-exact comparison rejects.
+TEST(M5SignalPathTest, HarmonicValidityClampsAtRepresentableProjectEndpoint) {
+    using namespace dsp::m5;
+    constexpr int rate = 48000;
+    constexpr std::int64_t maxSample = std::numeric_limits<std::int64_t>::max();
+    constexpr std::uint64_t revision = 7;
+    constexpr std::size_t block = 512;
+    constexpr std::size_t primeBlocks = 19;
+    constexpr std::size_t primeFrames = primeBlocks * block;
+    constexpr std::size_t tailFrames = 511; // [origin, INT64_MAX)
+    constexpr std::size_t totalFrames = primeFrames + tailFrames;
+    std::vector<float> vocal(2 * totalFrames);
+    for (std::size_t i = 0; i < totalFrames; ++i) {
+        vocal[2 * i] = static_cast<float>(0.4 * std::sin(i * 0.0685));
+        vocal[2 * i + 1] = -0.5F * vocal[2 * i];
+    }
+
+    const auto run = [&](std::int64_t origin, bool ghostEnabled, std::vector<float> &output) {
+        EndpointModulationProvider modulation;
+        modulation.revision = revision;
+        modulation.origin = origin;
+        EndpointHarmonicProvider harmony;
+        harmony.revision = revision;
+        harmony.origin = origin;
+        M5SignalPathConfig config{};
+        config.enabled = true;
+        config.requireTunedBass = false;
+        config.projectSample = origin - static_cast<std::int64_t>(primeFrames);
+        config.modulationRevision = config.harmonicRevision = revision;
+        config.modulation = &modulation;
+        config.harmonic = &harmony;
+        config.resonator.enabled = true;
+        config.ghost.enabled = ghostEnabled;
+        config.microDetune = {.enabled = true, .amplitudeMs = 0.0};
+        dsp::SignalPath path;
+        path.prepare(rate);
+        ASSERT_TRUE(path.configureM5(config));
+        output.assign(2 * totalFrames, 0.0F);
+        for (std::size_t b = 0; b < primeBlocks; ++b) {
+            const dsp::SignalPathTrack track{.data = vocal.data() + 2 * b * block,
+                                             .numFrames = block,
+                                             .role = dsp::TrackRole::Vocal};
+            path.process(std::span(&track, 1), output.data() + 2 * b * block, block, 1.0F, {}, {});
+            ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
+        }
+        const dsp::SignalPathTrack tail{.data = vocal.data() + 2 * primeFrames,
+                                        .numFrames = tailFrames,
+                                        .role = dsp::TrackRole::Vocal};
+        path.process(std::span(&tail, 1), output.data() + 2 * primeFrames, tailFrames, 1.0F, {},
+                     {});
+        EXPECT_TRUE(path.m5Applied());
+        EXPECT_EQ(path.m5Status(), M5PathStatus::Ready);
+        EXPECT_GT(modulation.lookups, 0U);
+        EXPECT_GT(harmony.lookups, 0U);
+        if (origin + static_cast<std::int64_t>(tailFrames) == maxSample) {
+            // The block just processed ended exactly at INT64_MAX: the next one
+            // is outside the project domain, so it is rejected before any lookup.
+            const auto lookups = harmony.lookups;
+            std::vector<float> dummy(2 * block);
+            std::array<float, 2 * block> rejected{};
+            rejected.fill(1.0F);
+            const dsp::SignalPathTrack next{
+                .data = dummy.data(), .numFrames = block, .role = dsp::TrackRole::Vocal};
+            path.process(std::span(&next, 1), rejected.data(), block, 1.0F, {}, {});
+            EXPECT_TRUE(std::all_of(rejected.begin(), rejected.end(),
+                                    [](float value) { return value == 0.0F; }));
+            EXPECT_EQ(harmony.lookups, lookups);
+        }
+    };
+
+    std::vector<float> endpoint, reference, ghostBypassed;
+    run(maxSample - 511, true, endpoint);
+    run(10240, true, reference);
+    run(maxSample - 511, false, ghostBypassed);
+
+    float maxAbs = 0.0F, ghostContribution = 0.0F, peak = 0.0F;
+    std::size_t nonFinite = 0;
+    for (std::size_t i = 0; i < endpoint.size(); ++i) {
+        maxAbs = std::max(maxAbs, std::abs(endpoint[i] - reference[i]));
+        ghostContribution = std::max(ghostContribution, std::abs(endpoint[i] - ghostBypassed[i]));
+        peak = std::max(peak, std::abs(reference[i]));
+        nonFinite += !std::isfinite(endpoint[i]) || !std::isfinite(reference[i]);
+    }
+    EXPECT_EQ(nonFinite, 0U);
+    EXPECT_GT(peak, 1.0e-3F);
+    // The selector really produced harmony: bypassing the ghost output changes
+    // the endpoint block.
+    EXPECT_GT(ghostContribution, 2.0e-6F);
+    EXPECT_LE(maxAbs, 2.0e-6F);
 }
 
 TEST(M5SignalPathTest, StoppedResetAndSeekClearPdcAndReadFromTheNewSample) {

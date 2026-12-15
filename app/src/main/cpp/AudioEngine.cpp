@@ -39,6 +39,7 @@ void (*afterM5WorkerDelivery)() = nullptr;
 void (*insideM5PublicationLock)() = nullptr;
 void (*afterM5ShutdownInvalidation)() = nullptr;
 void (*afterTransportCommandPublication)() = nullptr;
+void (*afterRunningSeekPublication)() = nullptr;
 } // namespace test
 #endif
 
@@ -729,14 +730,22 @@ void AudioEngine::setPlayheadFrames(std::int64_t frame) {
     std::lock_guard<std::mutex> lock(controlMutex_);
     const auto position = std::max<std::int64_t>(0, frame);
     if (isTransportActive()) {
+        // Running seek: the consumed seek event itself establishes the required DSP reset,
+        // so no additional seek-associated FX reset is published here.
         pendingSeekFrame_.store(position, std::memory_order_release);
+#ifdef AUDIO_ENGINE_HOST_TEST
+        // Deterministic interleaving point: a callback may consume the published seek
+        // before this command returns. Host tests use it to observe the exact ordering.
+        if (test::afterRunningSeekPublication)
+            test::afterRunningSeekPublication();
+#endif
     } else {
         playheadFrames_.store(position, std::memory_order_relaxed);
+        // Stopped seek: there is no callback to derive a reset from; publish an FX reset
+        // so the graph is fresh when playback starts again.
+        requestFxReset();
     }
     invalidateAlignment();
-    // Spec 008: a seek must not leave a filter/limiter tail ringing from the old
-    // position; the reset itself happens on the audio thread at the next block.
-    requestFxReset();
     requestSpectrumReset();
 }
 
@@ -799,13 +808,13 @@ void AudioEngine::stopTransportLocked(ControlLock &lock) {
 void AudioEngine::rewindTransportLocked() {
     // The clips stay prepared in memory, so rewinding is just a transport-clock reset.
     if (isTransportActive()) {
+        // Running rewind is a seek to zero: the consumed seek event establishes the reset.
         pendingSeekFrame_.store(0, std::memory_order_release);
     } else {
         playheadFrames_.store(0, std::memory_order_relaxed);
+        requestFxReset();
     }
     invalidateAlignment();
-    // Spec 008: drop the EQ/limiter tails on the next audio block.
-    requestFxReset();
     // Spec 014 T4: clear stale spectrum data on rewind.
     requestSpectrumReset();
 }
@@ -2711,7 +2720,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
 
         // Spec 008: consume a pending FX reset at the block boundary. All DSP objects live
         // on this thread, so the reset is lock-free flag exchange only (no locks, no I/O).
-        if (fxResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+        // Seek coherence: a consumed seek establishes its own DSP reset; an independent
+        // FX reset request is consumed separately and never lost to short-circuiting.
+        const bool independentFxReset =
+            fxResetRequested_.exchange(false, std::memory_order_acq_rel);
+        if (seek >= 0 || independentFxReset) {
             masterLimiter_.reset();
             // Spec 009: no reverb tail survives a stop/rewind/seek/project switch.
             signalPath_.reset();

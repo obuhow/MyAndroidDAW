@@ -181,14 +181,20 @@ void M5SignalPath::reset() noexcept {
 
 std::size_t M5SignalPath::preparedBytes() const noexcept { return sizeof(*this); }
 
-M5PathStatus M5SignalPath::preflight(std::int64_t sample, std::size_t frames) const noexcept {
+bool M5SignalPath::hasValidBlockCoordinates(std::size_t frames) const noexcept {
+    return frames > 0 && frames <= kMaxFrames && projectSample_ >= 0 &&
+           projectSample_ <=
+               std::numeric_limits<std::int64_t>::max() - static_cast<std::int64_t>(frames);
+}
+
+M5PathStatus M5SignalPath::preflight(std::size_t frames) const noexcept {
     if (!prepared_ || !enabled_)
         return M5PathStatus::Disabled;
     if (status_ != M5PathStatus::Ready)
         return status_;
-    if (frames == 0 || frames > kMaxFrames || sample < 0 ||
-        sample > std::numeric_limits<std::int64_t>::max() - static_cast<std::int64_t>(frames))
+    if (!hasValidBlockCoordinates(frames))
         return M5PathStatus::Invalid;
+    const auto sample = projectSample_;
     const auto end = sample + static_cast<std::int64_t>(frames);
     if (requireTunedBass_ && (sample < tunedBass_.startSample || end > tunedBass_.endSample))
         return M5PathStatus::Missing;
@@ -213,7 +219,7 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                                    const float *vocalKeyR, float *otherL, float *otherR,
                                    float *wetL, float *wetR, float *masterL, float *masterR,
                                    std::size_t frames) noexcept {
-    const auto initial = preflight(projectSample_, frames);
+    const auto initial = preflight(frames);
     if (initial != M5PathStatus::Ready)
         return initial;
     if (bassL == nullptr || bassR == nullptr || riffL == nullptr || riffR == nullptr ||
@@ -397,7 +403,7 @@ M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const fl
     if (frames > kMaxFrames || bass == nullptr || riff == nullptr || vocal == nullptr ||
         vocalKey == nullptr || other == nullptr || wet == nullptr || master == nullptr)
         return M5PathStatus::Invalid;
-    const auto initial = preflight(projectSample_, frames);
+    const auto initial = preflight(frames);
     if (initial != M5PathStatus::Ready)
         return initial;
     for (std::size_t i = 0; i < frames; ++i) {

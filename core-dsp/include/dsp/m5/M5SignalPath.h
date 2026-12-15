@@ -73,6 +73,7 @@ class M5SignalPath {
     void reset() noexcept;
     void setEnabled(bool enabled) noexcept { enabled_ = enabled; }
     void setProjectSample(std::int64_t sample) noexcept { projectSample_ = sample; }
+    [[nodiscard]] bool hasValidBlockCoordinates(std::size_t frames) const noexcept;
     M5PathStatus status() const noexcept { return status_; }
     std::int64_t latencySamples() const noexcept { return totalLatency_; }
     bool keysTailEnabled() const noexcept { return keysTailEnabled_; }
@@ -94,7 +95,7 @@ class M5SignalPath {
     void alignReverbReturn(float *stereo, std::size_t frames) noexcept;
 
   private:
-    M5PathStatus preflight(std::int64_t sample, std::size_t frames) const noexcept;
+    M5PathStatus preflight(std::size_t frames) const noexcept;
     bool prepared_ = false;
     bool enabled_ = false;
     M5PathStatus status_ = M5PathStatus::Disabled;

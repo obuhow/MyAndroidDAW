@@ -137,6 +137,8 @@ class SignalPath {
     // отключает SmartReverb, оставляя доступным обычный мастер-реверб.
     // Требует prepare(). Пустой [tracks] или нулевые посылы не прерывают хвост
     // активной реверберации.
+    // With M5 enabled, an invalid project interval yields silence, consumes no
+    // project frames and leaves the DSP state and last processing status intact.
     void process(std::span<const SignalPathTrack> tracks, float *outStereo, std::size_t numFrames,
                  float masterGain, const MasterLimiterParams &limiterParams,
                  const SmartReverbParams &reverbParams, float styleIntensity = 1.0f,

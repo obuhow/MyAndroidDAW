@@ -2586,6 +2586,111 @@ class AudioEngineM5Seek : public AudioEngineM5Transition {
     std::size_t preparedReadCount = 0;
 };
 
+TEST_F(AudioEngineM5Seek, InvalidSeekDoesNotPublishOrInterruptM5History) {
+    constexpr auto invalid = std::numeric_limits<std::int64_t>::max();
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    ASSERT_TRUE(prepareWindow(*engine, directory.path() / "m5"));
+    const auto reference = buildReference(firstSample);
+    const auto afterSeek = buildReference(seekTarget);
+    ASSERT_TRUE(reference);
+    ASSERT_TRUE(afterSeek);
+    engine->setPlayheadFrames(firstSample);
+    engine->setPlayheadFrames(invalid);
+    EXPECT_EQ(engine->playheadFrames(), firstSample);
+    ASSERT_TRUE(startAt()); // Re-establish the starting point on RED, too.
+    ASSERT_TRUE(engine->m5PreparationStatus().active);
+    daw::test::beforeM5PcmRead = &AudioEngineM5Seek::countPreparedRead;
+    compareBlocks(block(blockFrames), reference->first, "before-invalid-seek", 47);
+    ASSERT_EQ(preparedReadCount, 1U);
+
+    deferSeekConsumption = true;
+    daw::test::afterRunningSeekPublication = &AudioEngineM5Seek::processPublishedSeekBlock;
+    engine->setPlayheadFrames(invalid);
+    EXPECT_FALSE(publicationObserved);
+    EXPECT_EQ(engine->playheadFrames(), firstSample + blockFrames);
+    EXPECT_EQ(preparedReadCount, 1U);
+
+    Block continued{};
+    const auto stream = Streams::output;
+    const auto counts = dsp::test::measureCppAllocations(
+        [&] { stream->callback->onAudioReady(stream.get(), continued.data(), blockFrames); });
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.blockResult, PathStatus::Ready);
+    EXPECT_EQ(status.effectiveLatencySamples, 47);
+    EXPECT_EQ(engine->playheadFrames(), firstSample + 2 * blockFrames);
+    EXPECT_EQ(preparedReadCount, 2U);
+    EXPECT_EQ(counts[0], 0U);
+    EXPECT_EQ(counts[1], 0U);
+    std::cout << "R1 rejected seek=" << invalid << " position=" << engine->playheadFrames()
+              << " reads=" << preparedReadCount
+              << " effectiveLatency=" << status.effectiveLatencySamples
+              << " allocations=" << counts[0] << " frees=" << counts[1] << '\n';
+    compareBlocks(continued, reference->second, "continuation-after-rejected-command",
+                  status.effectiveLatencySamples);
+
+    engine->setPlayheadFrames(seekTarget);
+    publicationObserved = false;
+    engine->setPlayheadFrames(invalid);
+    EXPECT_FALSE(publicationObserved);
+    EXPECT_EQ(engine->playheadFrames(), seekTarget);
+    const auto resumed = block(blockFrames);
+    EXPECT_EQ(engine->playheadFrames(), seekTarget + blockFrames);
+    EXPECT_EQ(engine->m5PreparationStatus().blockResult, PathStatus::Ready);
+    EXPECT_EQ(preparedReadCount, 3U);
+    compareBlocks(resumed, afterSeek->first, "preserved-pending-valid-seek", 47);
+}
+
+TEST_F(AudioEngineM5Seek, CallbackRendersOnlyRepresentableProjectFrames) {
+    constexpr auto end = std::numeric_limits<std::int64_t>::max();
+    constexpr auto start = end - blockFrames;
+    const auto reference = buildM4Reference(firstSample);
+    ASSERT_TRUE(reference);
+    const auto pcm = source.lock();
+    ASSERT_TRUE(pcm);
+    for (int track = 0; track < 2; ++track)
+        ASSERT_TRUE(engine->addPreparedClip(track, track + 10, pcm, start, 0, blockFrames));
+    engine->setPlayheadFrames(start);
+    ASSERT_EQ(engine->playheadFrames(), start);
+    ASSERT_TRUE(engine->startTransport());
+    compareBlocks(block(blockFrames), *reference, "exact-int64-exclusive-end-fit", 0);
+    EXPECT_EQ(engine->playheadFrames(), end);
+
+    // Seek one frame back from the exhausted cursor. Compare the last legal
+    // stereo frame and require silence in the unrepresentable device suffix.
+    engine->setPlayheadFrames(end - 1);
+    EXPECT_EQ(engine->playheadFrames(), end - 1);
+    Block clipped{}, exhausted{};
+    const auto stream = Streams::output;
+    const auto counts = dsp::test::measureCppAllocations([&] {
+        stream->callback->onAudioReady(stream.get(), clipped.data(), blockFrames);
+        stream->callback->onAudioReady(stream.get(), exhausted.data(), blockFrames);
+    });
+    Block expected{};
+    std::copy_n(reference->end() - 2, 2, expected.begin());
+    compareBlocks(clipped, expected, "one-project-frame-before-int64-exclusive-end", 0);
+    EXPECT_EQ(exhausted, Block{});
+    EXPECT_EQ(engine->playheadFrames(), end);
+    EXPECT_EQ(counts[0], 0U);
+    EXPECT_EQ(counts[1], 0U);
+    std::cout << "R1 endpoint=" << engine->playheadFrames() << " clippedPeak=" << peakOf(clipped)
+              << " exhaustedPeak=" << peakOf(exhausted) << " allocations=" << counts[0]
+              << " frees=" << counts[1] << '\n';
+
+    // The device suffix beyond the end must not fill a spectrum window.
+    engine->setSpectrumTrackIndex(0);
+    engine->setPlayheadFrames(end - 1);
+    std::array<float, daw::AudioEngine::spectrumFrameSamples()> deviceBlock{};
+    const auto spectrumBefore = engine->analysisCounters()[0];
+    stream->process(deviceBlock.data(), static_cast<std::int32_t>(deviceBlock.size() / 2));
+    const auto spectrumDelta = engine->analysisCounters()[0] - spectrumBefore;
+    EXPECT_EQ(spectrumDelta, 0);
+    std::cout << "R1 endpoint spectrum publications=" << spectrumDelta << '\n';
+
+    engine->setPlayheadFrames(firstSample);
+    compareBlocks(block(blockFrames), *reference, "return-from-int64-exclusive-end", 0);
+    EXPECT_EQ(engine->playheadFrames(), firstSample + blockFrames);
+}
+
 TEST_F(AudioEngineM5Seek, RunningSeekResetsDspAtConsumedTarget) {
     ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
     ASSERT_TRUE(prepareWindow(*engine, directory.path() / "m5"));

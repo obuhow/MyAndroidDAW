@@ -177,7 +177,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         numFrames = kMaxFrames;
     }
     const std::size_t sampleCount = 2 * numFrames;
-    if (!prepared_) {
+    if (!prepared_ || (m5Configured_ && !m5Path_->hasValidBlockCoordinates(numFrames))) {
         std::fill_n(outStereo, sampleCount, 0.0f);
         return;
     }
@@ -571,7 +571,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             lastMasterGainReductionDb_ = limiter_.lastGainReductionDb();
             return;
         }
-        m5FallbackLatched_ = true;
+        // The block shape and coordinate were validated before touching the
+        // graph. Invalid here, like Missing/Stale/Unavailable, is a resource failure.
+        m5FallbackLatched_ = m5Status_ != m5::M5PathStatus::Disabled;
         // The M4 fallback still owns the unified Keys bus. The split buses are
         // only an adaptive input and must not make a failed bundle partial.
     }

@@ -725,6 +725,9 @@ void AudioEngine::rewindTransport() {
 }
 
 void AudioEngine::setPlayheadFrames(std::int64_t frame) {
+    // The maximum coordinate is an exclusive end, not a playable frame.
+    if (frame == std::numeric_limits<std::int64_t>::max())
+        return;
     const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
     std::lock_guard<std::mutex> lock(controlMutex_);
@@ -2781,13 +2784,14 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
         // (and never touches the freed payload).
         audioReaders_.fetch_add(1, std::memory_order_seq_cst);
         const auto styleSnapshot = styleSnapshot_.load();
-        while (offset < totalFrames) {
-            const std::size_t chunkFrames = std::min(kMaxCallbackFrames, totalFrames - offset);
+        // Render only the representable project prefix. The rest of the
+        // device buffer is already silent and must not advance the graph.
+        const auto projectFrames = static_cast<std::size_t>(std::min<std::int64_t>(
+            numFrames, std::numeric_limits<std::int64_t>::max() - currentPlayhead));
+        while (offset < projectFrames) {
+            const std::size_t chunkFrames = std::min(kMaxCallbackFrames, projectFrames - offset);
             float *chunkOutput = output + offset * 2;
-            const std::int64_t blockEnd =
-                currentPlayhead +
-                std::min(static_cast<std::int64_t>(chunkFrames),
-                         std::numeric_limits<std::int64_t>::max() - currentPlayhead);
+            const std::int64_t blockEnd = currentPlayhead + static_cast<std::int64_t>(chunkFrames);
             std::size_t activeTracks = 0;
             std::uint64_t tappedGeneration = 0;
 

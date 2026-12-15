@@ -579,12 +579,15 @@ Full M5 not accepted. Next task: T7.3b.3 — Seek/PDC architecture investigation
   [B3](../../handoff/HANDOFF-T7.3B3-B3.md) records B01–B12, the integrated
   reconciliation, PDC, RT instrumentation, and genuine historical PCM parity.
 
-A01–A16 and B01–B12 pass at the internal gates. Integrated strict Release:
-766/766, no skipped or disabled tests, zero missing names from the 750/758/765
-baselines. Full CI-scope formatting passed with clang-format 18.1.8. The
-candidate is pending
-exact-SHA CI and independent acceptance audit. Integration requires architect
-acceptance. The initial emergency effective-latency transition from L to zero is
+The original candidate `5a4864502761853bb6f3a84add267477d3edd101` passed its
+766-test Release run and internal gates. The independent audit rejected it on
+I04/I16: a malformed coordinate incorrectly established an M5 resource-failure
+latch, contradicting B02. It also found a W06 numerical evidence defect.
+[R1](../../handoff/HANDOFF-T7.3B3-R1.md) supersedes the original classification
+and W06 evidence and records the targeted reconciliation and regression results.
+The R1 candidate requires exact-SHA CI and focused independent re-audit.
+Integration requires architect acceptance. The initial emergency
+effective-latency transition from L to zero is
 an accepted limitation; automatic recovery is suppressed until valid stopped
 activation. Physical PDC witnesses are host PCM evidence; aggregate resource
 measurements stay in T7.4. Full M5 acceptance remains open.

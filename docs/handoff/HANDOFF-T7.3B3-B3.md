@@ -193,3 +193,62 @@ selected these eight exact names; 25/25 per witness, 200 total, exit 0, 7.19 s
 
 The accepted 100 A repetitions are reused. No new synchronization mechanism
 or sleep-based stress case was introduced.
+
+## Checkpoint C — Integrated candidate
+
+Production and tests are exactly those of checkpoint B
+`ed171be25f1ae0fe8c7073f697abaa10d5b7c384` (tree
+`bf278ba5c2a2e66b7fe79f17575082c01fa99a1a`); C records evidence only.
+A remains `4c11f5d8d818ea20ac728eff82111b9b574eda88`.
+
+| A gate | Integrated reconciliation | Disposition |
+| --- | --- | --- |
+| A01 | Accepted D1 RED/GREEN; unchanged running seek witness | PASS |
+| A02 | Accepted duplicate-reset negative variant detects 0.870775 on continuation; candidate remains coherent | PASS |
+| A03 | Latest seek target 100 wins, two blocks exact | PASS |
+| A04 | Independent FX reset survives before/after publication/consumption | PASS |
+| A05 | Stopped seek at 300 uses the absolute prepared coordinate | PASS |
+| A06 | Running seek first block and continuation use fresh DSP, maxAbs 0 | PASS |
+| A07 | Seek and close/restart agree with fresh PDC history | PASS |
+| A08 | Standalone Glue matches at the exact stopped coordinate; wrong-offset contrast | PASS |
+| A09 | Physical onset 0/12/47/59 at 48 kHz for the tested topologies | PASS |
+| A10 | Glue and MicroDetune bypass retain physical alignment | PASS |
+| A11 | Three seek partitions match; standalone partition sweep retained | PASS |
+| A12 | Pending seek consumed on close, no replay; restarted PCM exact | PASS |
+| A13 | Stop/close/replacement/provisional and seek arbitration preserved | PASS |
+| A14 | Recording/overdub stream identities and start counts preserved | PASS |
+| A15 | New historical rerun: 245760 finite samples, maxAbs 0, bitwise identical | PASS |
+| A16 | Two seek-specific callbacks; measured 0 C++ allocations and 0 frees | PASS |
+
+Exact A witness names and accepted inputs are in [A §8](HANDOFF-T7.3B3-A.md#8-final-a01a16-acceptance-matrix).
+B01–B12 use the final matrix above. The lifecycle and physical evidence is
+applicable to the integrated candidate; accepted RED and duplicate-reset
+variants were not rebuilt.
+
+The candidate has 766 unique CTest registrations. Exact set comparison found
+0 missing from the 750 pre-A, 758 accepted-A, or 765 B2 names (16, 8, or 1
+candidate additions relative to those sets). B2 came from a pre-edit CTest JSON
+capture. Pre-A and A were reconstructed from exact tracked `TEST`/`TEST_F`
+declarations at their SHAs in the two changed test files and the retained
+unchanged registrations; parameterized declarations and CMake registration
+rules did not change. Sorted lists and raw manifests are in `/tmp/opencode/t733`.
+CI-format scope (`core-dsp` and `app/src/main/cpp`, all `.h` and `.cpp`) passed
+with clang-format 18.1.8. `git diff --check` passed.
+
+`cmake --build build/m5-t7/release -j2` passed using C++20 Release and
+`-Wall -Wextra -Wpedantic -Werror`. `ctest --test-dir build/m5-t7/release -j1
+--output-on-failure --output-junit /tmp/opencode/t733/native-release.xml` exited
+0: **766/766 PASS, 83.56 s, 0 skipped, 0 disabled**. The inspected local
+JUnit has exactly the candidate CTest names, 0 failures, and SHA-256
+`5ada05b721597ccd67f16c145d2bbbfed285f36673962be876149480b5dbe568`.
+
+The verification push uses a tree-identical `[verify-no-storage]` marker per
+[T7.3b.2-C](HANDOFF-T7.3B2-C.md). On this branch it enables the exact-SHA Release,
+ASan+UBSan, TSan and Android/Kotlin jobs in addition to clang-format. Extended
+CI uses smoke; its aggregate evidence report is tracked separately from the job
+conclusions. Candidate audit and integration remain pending.
+
+Remaining limitations and open risks: the initial emergency L→0 transition,
+host fixture rather than hardware acceptance, T7.4 aggregate measurement,
+`M5-RT-CALLBACK-SERIALIZATION-01`, `M5-TRANSPORT-PROVISIONAL-AUDIO-01`,
+and `QA-INFRA-ASAN-EVIDENCE-01`.

@@ -567,3 +567,27 @@ CI run: https://github.com/obuhow/MyAndroidDAW/actions/runs/49249091307 (5/5 PAS
 Open risks preserved: `M5-RT-CALLBACK-SERIALIZATION-01`,
 `M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`.
 Full M5 not accepted. Next task: T7.3b.3 — Seek/PDC architecture investigation.
+
+## T7.3b.3 — Seek and Policy C fallback candidate
+
+- Accepted checkpoint A: `4c11f5d8d818ea20ac728eff82111b9b574eda88`.
+- Internally accepted checkpoint B: `ed171be25f1ae0fe8c7073f697abaa10d5b7c384`.
+- [A handoff](../../handoff/HANDOFF-T7.3B3-A.md) records the architect's
+  checkpoint decision, A01–A16 matrix, and the accepted negative variants.
+- [B1](../../handoff/HANDOFF-T7.3B3-B1.md) records RED/GREEN;
+  [B2](../../handoff/HANDOFF-T7.3B3-B2.md) records lifecycle and compatibility;
+  [B3](../../handoff/HANDOFF-T7.3B3-B3.md) records B01–B12, the integrated
+  reconciliation, PDC, RT instrumentation, and genuine historical PCM parity.
+
+A01–A16 and B01–B12 pass at the internal gates. Integrated strict Release:
+766/766, no skipped or disabled tests, zero missing names from the 750/758/765
+baselines. Full CI-scope formatting passed with clang-format 18.1.8. The
+candidate is pending
+exact-SHA CI and independent acceptance audit. Integration requires architect
+acceptance. The initial emergency effective-latency transition from L to zero is
+an accepted limitation; automatic recovery is suppressed until valid stopped
+activation. Physical PDC witnesses are host PCM evidence; aggregate resource
+measurements stay in T7.4. Full M5 acceptance remains open.
+
+Open risks: `M5-RT-CALLBACK-SERIALIZATION-01`,
+`M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`.

@@ -190,5 +190,12 @@
   "t7_3b_2_checkpoint_b_sha": "5f269b2193bcb36b0e0429cb9df10110008d3618",
   "t7_3b_2_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B2.md",
   "t7_3b_2_next_task": "T7.3b.3 — Seek/PDC architecture investigation",
-  "next_action": "T7.3b.3 — Seek/PDC architecture investigation (not started)"
+  "t7_3b_3_status": "CANDIDATE_PENDING_EXACT_SHA_CI_AND_INDEPENDENT_AUDIT",
+  "t7_3b_3_checkpoint_a_sha": "4c11f5d8d818ea20ac728eff82111b9b574eda88",
+  "t7_3b_3_checkpoint_b_sha": "ed171be25f1ae0fe8c7073f697abaa10d5b7c384",
+  "t7_3b_3_handoff": "docs/handoff/HANDOFF-T7.3B3-B3.md",
+  "t7_3b_3_internal_matrices": "A01–A16 PASS; B01–B12 PASS",
+  "t7_3b_3_local_ctest": "766/766 PASS (83.56 s); 0 skipped, 0 disabled",
+  "t7_3b_3_local_clang_format": "PASS (full CI scope, 18.1.8)",
+  "next_action": "T7.3b.3 — verify exact-SHA CI and submit evidence for independent acceptance audit"
 }

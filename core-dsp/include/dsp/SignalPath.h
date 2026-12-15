@@ -213,6 +213,7 @@ class SignalPath {
     std::size_t vocalKeyFrames_ = 0;
     std::unique_ptr<m5::M5SignalPath> m5Path_{};
     bool m5Configured_ = false;
+    bool m5FallbackLatched_ = false;
     m5::M5PathStatus m5Status_ = m5::M5PathStatus::Disabled;
 
     // Spec 014: mute/solo gate. The target is computed once per block and approached

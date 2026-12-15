@@ -2451,17 +2451,18 @@ class AudioEngineM5Seek : public AudioEngineM5Transition {
 
     void TearDown() override {
         daw::test::afterRunningSeekPublication = nullptr;
+        daw::test::beforeM5PcmRead = nullptr;
         seekTest = nullptr;
         AudioEngineM5Transition::TearDown();
     }
 
-    // Prepares a resident M5 graph that covers the whole witness window for any engine.
-    bool prepareWindow(daw::AudioEngine &subject, const std::filesystem::path &cacheRoot) {
+    bool prepareRange(daw::AudioEngine &subject, const std::filesystem::path &cacheRoot,
+                      std::int64_t start, std::int64_t end) {
         auto id = snapshotIdentity(subject);
         id.algorithm = 1;
         id.cacheFormat = 1;
-        id.startSample = clipStart;
-        id.endSample = clipStart + clipFrames;
+        id.startSample = start;
+        id.endSample = end;
         const auto context = subject.m5ProjectContext().value();
         const auto result = subject.submitM5Preparation(
             id, context.projectId, context.sessionGeneration, context.engineEpoch,
@@ -2477,6 +2478,33 @@ class AudioEngineM5Seek : public AudioEngineM5Transition {
         const auto published = subject.advanceM5Preparation();
         EXPECT_TRUE(published.ready);
         return published.ready.has_value();
+    }
+
+    // Prepares a resident M5 graph that covers the whole witness window for any engine.
+    bool prepareWindow(daw::AudioEngine &subject, const std::filesystem::path &cacheRoot) {
+        return prepareRange(subject, cacheRoot, clipStart, clipStart + clipFrames);
+    }
+
+    std::optional<Block> buildM4Reference(std::int64_t target) {
+        const auto mainOutput = Streams::output;
+        auto reference = std::make_unique<daw::AudioEngine>();
+        const auto pcm = source.lock();
+        if (!pcm)
+            return std::nullopt;
+        reference->setTrackRole(0, dsp::TrackRole::Bass);
+        reference->setTrackRole(1, dsp::TrackRole::Vocal);
+        if (!reference->addPreparedClip(0, 1, pcm, clipStart, 0, clipFrames) ||
+            !reference->addPreparedClip(1, 2, pcm, clipStart, 0, clipFrames))
+            return std::nullopt;
+        reference->setPlayheadFrames(target);
+        if (!reference->startTransport())
+            return std::nullopt;
+        Block result{};
+        Streams::output->process(result.data(), blockFrames);
+        reference->stopTransport();
+        reference.reset();
+        Streams::output = mainOutput;
+        return result;
     }
 
     // Builds an independent fresh graph at the same coordinate and renders two blocks.
@@ -2545,6 +2573,8 @@ class AudioEngineM5Seek : public AudioEngineM5Transition {
         self.publishedPlayhead = self.engine->playheadFrames();
     }
 
+    static void countPreparedRead() { ++seekTest->preparedReadCount; }
+
     static inline AudioEngineM5Seek *seekTest = nullptr;
     Block published{};
     std::int64_t publishedPlayhead = -1;
@@ -2553,6 +2583,7 @@ class AudioEngineM5Seek : public AudioEngineM5Transition {
     bool deferSeekConsumption = false;
     std::int64_t clipStart = firstSample;
     unsigned referenceIndex = 0;
+    std::size_t preparedReadCount = 0;
 };
 
 TEST_F(AudioEngineM5Seek, RunningSeekResetsDspAtConsumedTarget) {
@@ -2595,6 +2626,169 @@ TEST_F(AudioEngineM5Seek, RunningSeekResetsDspAtConsumedTarget) {
     std::cout << "D1 seek witness: target=" << seekTarget
               << " firstMaxAbs=" << firstComparison.maxAbs
               << " continuationMaxAbs=" << continuationComparison.maxAbs << '\n';
+}
+
+TEST_F(AudioEngineM5Seek, FailedActivationStaysCompleteM4AcrossSeekFxResetAndRewind) {
+    const std::int64_t residentEnd = clipStart + 256;
+    const std::int64_t failureTarget = residentEnd - blockFrames / 2;
+    constexpr std::int64_t restoredTarget = 100;
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    ASSERT_TRUE(
+        prepareRange(*engine, directory.path() / "m5-b2-lifecycle", clipStart, residentEnd));
+    ASSERT_TRUE(startAt());
+    ASSERT_TRUE(engine->m5PreparationStatus().active);
+    daw::test::beforeM5PcmRead = &AudioEngineM5Seek::countPreparedRead;
+
+    const auto stream = Streams::output;
+    ASSERT_TRUE(stream && stream->callback);
+    const auto measureBlock = [&](std::int64_t start, PathStatus expected, const char *phase) {
+        Block pcm{};
+        auto result = oboe::DataCallbackResult::Stop;
+        EXPECT_EQ(engine->playheadFrames(), start);
+        const auto counts = dsp::test::measureCppAllocations([&] {
+            result = stream->callback->onAudioReady(stream.get(), pcm.data(), blockFrames);
+        });
+        EXPECT_EQ(result, oboe::DataCallbackResult::Continue);
+        EXPECT_EQ(engine->playheadFrames(), start + blockFrames);
+        const auto status = engine->m5PreparationStatus();
+        EXPECT_EQ(status.blockResult, expected);
+        EXPECT_EQ(status.declaredLatencySamples, 47);
+        EXPECT_EQ(status.effectiveLatencySamples, expected == PathStatus::Ready ? 47 : 0);
+        EXPECT_EQ(counts[0], 0U);
+        EXPECT_EQ(counts[1], 0U);
+        std::cout << "B3 RT " << phase << " callbacks=1 frames=" << blockFrames << " range=["
+                  << start << ',' << start + blockFrames << ") status="
+                  << static_cast<int>(status.blockResult.value_or(PathStatus::Disabled))
+                  << " effective=" << status.effectiveLatencySamples << " allocations=" << counts[0]
+                  << " frees=" << counts[1] << '\n';
+        return pcm;
+    };
+
+    const auto primeA = measureBlock(clipStart, PathStatus::Ready, "healthy");
+    const auto primeB = measureBlock(clipStart + blockFrames, PathStatus::Ready, "healthy");
+    EXPECT_GT(std::max(peakOf(primeA), peakOf(primeB)), 0.0F);
+    ASSERT_EQ(preparedReadCount, 2U);
+    const auto healthy = engine->m5PreparationStatus();
+    ASSERT_EQ(healthy.blockResult, PathStatus::Ready);
+    ASSERT_EQ(healthy.declaredLatencySamples, 47);
+    ASSERT_EQ(healthy.effectiveLatencySamples, 47);
+
+    engine->setPlayheadFrames(failureTarget);
+    const auto failedPcm = measureBlock(failureTarget, PathStatus::Missing, "first failure");
+    const auto failedReference = buildM4Reference(failureTarget);
+    ASSERT_TRUE(failedReference);
+    const auto failed = engine->m5PreparationStatus();
+    ASSERT_TRUE(failed.active);
+    EXPECT_EQ(failed.selection, PathStatus::Ready);
+    EXPECT_EQ(failed.blockResult, PathStatus::Missing);
+    EXPECT_EQ(failed.declaredLatencySamples, 47);
+    EXPECT_EQ(failed.effectiveLatencySamples, 0);
+    EXPECT_EQ(preparedReadCount, 2U); // Range preflight fails before the resident read.
+    compareBlocks(failedPcm, *failedReference, "B2-fallback-crossing-range", 0);
+
+    measureBlock(failureTarget + blockFrames, PathStatus::Missing, "latched continuation");
+    EXPECT_EQ(preparedReadCount, 2U);
+    engine->setPlayheadFrames(restoredTarget);
+    const auto restoredPcm = measureBlock(restoredTarget, PathStatus::Missing, "resident again");
+    const auto restoredReference = buildM4Reference(restoredTarget);
+    ASSERT_TRUE(restoredReference);
+    auto status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.blockResult, PathStatus::Missing);
+    EXPECT_EQ(status.declaredLatencySamples, 47);
+    EXPECT_EQ(status.effectiveLatencySamples, 0);
+    EXPECT_EQ(preparedReadCount, 2U);
+    compareBlocks(restoredPcm, *restoredReference, "B2-latched-after-running-seek", 0);
+
+    engine->requestFxReset();
+    const auto fxStart = restoredTarget + blockFrames;
+    const auto fxResetPcm = block(blockFrames);
+    const auto fxResetReference = buildM4Reference(fxStart);
+    ASSERT_TRUE(fxResetReference);
+    status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.blockResult, PathStatus::Missing);
+    EXPECT_EQ(status.effectiveLatencySamples, 0);
+    EXPECT_EQ(preparedReadCount, 2U);
+    compareBlocks(fxResetPcm, *fxResetReference, "B2-latched-after-independent-fx-reset", 0);
+
+    engine->rewindTransport();
+    const auto rewindPcm = block(blockFrames);
+    const auto rewindReference = buildM4Reference(0);
+    ASSERT_TRUE(rewindReference);
+    status = engine->m5PreparationStatus();
+    EXPECT_EQ(engine->playheadFrames(), blockFrames);
+    EXPECT_EQ(status.blockResult, PathStatus::Missing);
+    EXPECT_EQ(status.declaredLatencySamples, 47);
+    EXPECT_EQ(status.effectiveLatencySamples, 0);
+    EXPECT_EQ(preparedReadCount, 2U);
+    compareBlocks(rewindPcm, *rewindReference, "B2-latched-after-running-rewind", 0);
+
+    std::cout << "W02 AudioEngine lifecycle: resident=[" << clipStart << ',' << residentEnd
+              << ") failure=[" << failureTarget << ',' << failureTarget + blockFrames
+              << ") restored=[" << restoredTarget << ',' << restoredTarget + blockFrames
+              << ") fxReset=[" << fxStart << ',' << fxStart + blockFrames << ") rewind=[0,"
+              << blockFrames << ") frames=" << blockFrames
+              << " interleavedSamples=" << 2 * blockFrames << " declaredLatency=47"
+              << " effectiveLatency=0 preparedReads=" << preparedReadCount << '\n';
+}
+
+TEST_F(AudioEngineM5Seek, ValidStoppedActivationClearsFallbackAndStartsWithFreshHistory) {
+    const std::int64_t residentEnd = clipStart + 256;
+    const std::int64_t failureTarget = residentEnd - blockFrames / 2;
+    constexpr std::int64_t activationTarget = 100;
+    ASSERT_TRUE(engine->setM5Configuration(configuration(true), version));
+    ASSERT_TRUE(
+        prepareRange(*engine, directory.path() / "m5-b2-reactivation", clipStart, residentEnd));
+    ASSERT_TRUE(startAt());
+    daw::test::beforeM5PcmRead = &AudioEngineM5Seek::countPreparedRead;
+    block(blockFrames);
+    block(blockFrames);
+    ASSERT_EQ(preparedReadCount, 2U);
+
+    engine->setPlayheadFrames(failureTarget);
+    block(blockFrames);
+    auto failed = engine->m5PreparationStatus();
+    ASSERT_EQ(failed.blockResult, PathStatus::Missing);
+    ASSERT_EQ(failed.effectiveLatencySamples, 0);
+    ASSERT_EQ(preparedReadCount, 2U);
+    engine->setPlayheadFrames(activationTarget);
+    const auto stillLatched = block(blockFrames);
+    const auto m4Reference = buildM4Reference(activationTarget);
+    ASSERT_TRUE(m4Reference);
+    compareBlocks(stillLatched, *m4Reference, "B2-before-stopped-activation", 0);
+    ASSERT_EQ(preparedReadCount, 2U);
+
+    engine->stopTransport();
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    engine->setPlayheadFrames(activationTarget);
+    ASSERT_TRUE(engine->startTransport());
+    const auto selected = engine->m5PreparationStatus();
+    ASSERT_TRUE(selected.active);
+    EXPECT_FALSE(selected.blockResult);
+    EXPECT_EQ(selected.declaredLatencySamples, 47);
+    EXPECT_EQ(selected.effectiveLatencySamples, 0);
+
+    daw::test::beforeM5PcmRead = nullptr; // The independent oracle has its own reads.
+    const auto reference = buildReference(activationTarget);
+    daw::test::beforeM5PcmRead = &AudioEngineM5Seek::countPreparedRead;
+    ASSERT_TRUE(reference);
+    const auto first = block(blockFrames);
+    const auto second = block(blockFrames);
+    const auto active = engine->m5PreparationStatus();
+    ASSERT_EQ(active.blockResult, PathStatus::Ready);
+    EXPECT_EQ(active.declaredLatencySamples, 47);
+    EXPECT_EQ(active.effectiveLatencySamples, 47);
+    EXPECT_EQ(preparedReadCount, 4U);
+    const auto firstComparison =
+        compareBlocks(first, reference->first, "B2-valid-activation-first", 47);
+    const auto secondComparison =
+        compareBlocks(second, reference->second, "B2-valid-activation-continuation", 47);
+    std::cout << "W03 stopped activation: target=" << activationTarget
+              << " firstEnd=" << activationTarget + blockFrames
+              << " continuationEnd=" << activationTarget + 2 * blockFrames
+              << " frames=" << 2 * blockFrames << " interleavedSamples=" << 4 * blockFrames
+              << " declaredLatency=47 effectiveLatency=47 preparedReads=" << preparedReadCount
+              << " firstMaxAbs=" << firstComparison.maxAbs
+              << " continuationMaxAbs=" << secondComparison.maxAbs << '\n';
 }
 
 // W02 — two distinct seek targets are published before any callback consumes them.

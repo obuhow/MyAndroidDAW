@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -30,6 +31,7 @@ struct ConstantPcm {
 struct IndexedPcm {
     std::span<const float> samples{};
     std::size_t reads = 0;
+    M5PcmStatus status = M5PcmStatus::Ready;
 };
 
 M5PcmStatus readyPcm(void *context, std::int64_t, std::span<float> output) noexcept {
@@ -55,6 +57,8 @@ M5PcmStatus indexedPcm(void *context, std::int64_t sample, std::span<float> outp
     if (source == nullptr || sample < 0)
         return M5PcmStatus::Invalid;
     ++source->reads;
+    if (source->status != M5PcmStatus::Ready)
+        return source->status;
     const auto start = static_cast<std::size_t>(sample);
     if (start > source->samples.size() / 2 || output.size() > source->samples.size() - 2 * start)
         return M5PcmStatus::Missing;
@@ -159,6 +163,9 @@ TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
 
     for (int block = 0; block < 24; ++block) {
         const bool success = block % 3 == 0;
+        if (block != 0) {
+            ASSERT_TRUE(path.configureM5(config)); // Each case is an independent activation.
+        }
         constexpr std::array failures{M5PcmStatus::Missing, M5PcmStatus::Stale,
                                       M5PcmStatus::Invalid, M5PcmStatus::Unavailable};
         tail.status = success ? M5PcmStatus::Ready : failures[block / 3 % failures.size()];
@@ -385,6 +392,9 @@ TEST(M5SignalPathTest, ActiveSignalPathRoutesPreparedBassAndLeavesRiffAdaptiveIn
 }
 
 TEST(M5SignalPathTest, FailedPreparedReadFallsBackAtomicallyAndRecovers) {
+    // Legacy registration name retained from the pre-Policy-C behavior. Recovery of the
+    // resource no longer resumes M5 within the failed activation; only a new valid
+    // stopped-boundary activation may clear the fallback latch.
     ConstantPcm preparedBass{.value = 0.25F};
     M5SignalPathConfig config{};
     config.enabled = true;
@@ -435,7 +445,557 @@ TEST(M5SignalPathTest, FailedPreparedReadFallsBackAtomicallyAndRecovers) {
     path.process(std::span<const dsp::SignalPathTrack>(&track, 1), output.data(), frames, 1.0F,
                  limiter, reverb);
     for (const float sample : output)
-        EXPECT_NEAR(sample, expected, 1.0e-6F);
+        EXPECT_NEAR(sample, 0.75F * std::sqrt(0.5F), 1.0e-6F);
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Unavailable);
+}
+
+TEST(M5SignalPathTest, ResourceRecoveryDoesNotResumeLatchedM5History) {
+    constexpr std::size_t frames = 64;
+    constexpr std::size_t blocks = 6;
+    constexpr std::int64_t failureStart = 3 * frames;
+    constexpr std::int64_t restorationStart = 4 * frames;
+    std::array<float, 2 * frames * blocks> liveBass{}, preparedBass{};
+    for (std::size_t frame = 0; frame < frames * blocks; ++frame) {
+        const auto phase = static_cast<float>(frame % 53) / 53.0F;
+        liveBass[2 * frame] = 0.18F + 0.21F * phase;
+        liveBass[2 * frame + 1] = -0.16F + 0.13F * phase;
+        preparedBass[2 * frame] = -0.31F + 0.17F * phase;
+        preparedBass[2 * frame + 1] = 0.27F - 0.11F * phase;
+    }
+
+    IndexedPcm source{preparedBass};
+    auto config = activeConfig(source, 48000, false, true);
+    config.glue.mix = 0.65;
+    dsp::SignalPath candidate, m4Reference;
+    candidate.prepare(48000.0);
+    m4Reference.prepare(48000.0);
+    ASSERT_TRUE(candidate.configureM5(config));
+    ASSERT_TRUE(candidate.m5Applied());
+    const auto declaredLatency = candidate.m5LatencySamples();
+    ASSERT_EQ(declaredLatency, 47);
+
+    const dsp::SmartReverbParams reverb{.masterReverb = {.enabled = true, .returnGain = 0.35F}};
+    std::array<float, 2 * frames> actual{}, expected{};
+    struct Metrics {
+        float referencePeak = 0.0F;
+        float candidatePeak = 0.0F;
+        float maxAbs = 0.0F;
+        std::size_t nonFinite = 0;
+    };
+    const auto processBlock = [&](std::size_t block, bool available) {
+        const auto start = static_cast<std::int64_t>(block * frames);
+        source.status = available ? M5PcmStatus::Ready : M5PcmStatus::Unavailable;
+        const dsp::SignalPathTrack track{.data = liveBass.data() + 2 * block * frames,
+                                         .numFrames = frames,
+                                         .trackIndex = 0,
+                                         .trackId = 1,
+                                         .role = dsp::TrackRole::Bass,
+                                         .reverbSend = 0.4F};
+        m4Reference.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, reverb);
+        candidate.setM5ProjectSample(start);
+        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, reverb);
+
+        Metrics metrics{};
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || !std::isfinite(expected[i])) {
+                ++metrics.nonFinite;
+                continue;
+            }
+            metrics.referencePeak = std::max(metrics.referencePeak, std::abs(expected[i]));
+            metrics.candidatePeak = std::max(metrics.candidatePeak, std::abs(actual[i]));
+            metrics.maxAbs = std::max(metrics.maxAbs, std::abs(actual[i] - expected[i]));
+        }
+        const auto result = candidate.m5Status();
+        const auto effectiveLatency = result == M5PathStatus::Ready ? declaredLatency : 0;
+        std::cout << "D2 block=[" << start << ',' << start + static_cast<std::int64_t>(frames)
+                  << ") resource=" << (available ? "ready" : "unavailable")
+                  << " requested=Glue applied=Glue result=" << static_cast<int>(result)
+                  << " declaredLatency=" << declaredLatency
+                  << " effectiveLatency=" << effectiveLatency << " frames=" << frames
+                  << " interleavedSamples=" << actual.size()
+                  << " referencePeak=" << metrics.referencePeak
+                  << " candidatePeak=" << metrics.candidatePeak << " maxAbs=" << metrics.maxAbs
+                  << " nonFinite=" << metrics.nonFinite << '\n';
+        return std::pair{metrics, effectiveLatency};
+    };
+
+    std::pair<Metrics, std::int64_t> primed{};
+    for (std::size_t block = 0; block < 3; ++block)
+        primed = processBlock(block, true);
+    EXPECT_EQ(primed.second, declaredLatency);
+    EXPECT_GT(primed.first.maxAbs, 1.0e-3F); // M5 is active and distinguishable from M4.
+
+    const auto failed = processBlock(3, false);
+    EXPECT_EQ(failureStart, 192);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Unavailable);
+    EXPECT_EQ(failed.second, 0);
+    EXPECT_EQ(failed.first.nonFinite, 0U);
+    EXPECT_GT(failed.first.referencePeak, 1.0e-3F);
+    EXPECT_LE(failed.first.maxAbs, 2.0e-6F);
+
+    const auto restored = processBlock(4, true);
+    EXPECT_EQ(restorationStart, 256);
+    EXPECT_EQ(source.status, M5PcmStatus::Ready);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Unavailable);
+    EXPECT_EQ(restored.second, 0);
+    EXPECT_EQ(restored.first.nonFinite, 0U);
+    EXPECT_GT(restored.first.referencePeak, 1.0e-3F);
+    EXPECT_LE(restored.first.maxAbs, 2.0e-6F);
+
+    const auto continuation = processBlock(5, true);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Unavailable);
+    EXPECT_EQ(continuation.second, 0);
+    EXPECT_EQ(continuation.first.nonFinite, 0U);
+    EXPECT_GT(continuation.first.referencePeak, 1.0e-3F);
+    EXPECT_LE(continuation.first.maxAbs, 2.0e-6F);
+}
+
+TEST(M5SignalPathTest, LatchedFallbackMatchesContinuousM4WithAudibleWetReturn) {
+    constexpr std::size_t frames = 64;
+    constexpr std::size_t warmupBlocks = 24; // Beyond the master reverb's first comb delay.
+    std::array<float, 2 * frames> live{}, actual{}, expected{}, dry{};
+    std::array<float, 2 * frames *(warmupBlocks + 3)> prepared{};
+    live.fill(0.3F);
+    prepared.fill(-0.2F);
+    IndexedPcm source{prepared};
+    dsp::SignalPath candidate, m4, dryOnly;
+    for (auto *path : {&candidate, &m4, &dryOnly})
+        path->prepare(48000);
+    ASSERT_TRUE(candidate.configureM5(activeConfig(source, 48000, false, true)));
+    ASSERT_EQ(candidate.m5LatencySamples(), 47);
+    const dsp::SmartReverbParams reverb{.masterReverb = {.enabled = true, .returnGain = 0.35F}};
+    const dsp::SignalPathTrack track{.data = live.data(),
+                                     .numFrames = frames,
+                                     .trackId = 1,
+                                     .role = dsp::TrackRole::Bass,
+                                     .reverbSend = 0.4F};
+    for (std::size_t block = 0; block < warmupBlocks + 3; ++block) {
+        const auto start = static_cast<std::int64_t>(block * frames);
+        source.status = block == warmupBlocks ? M5PcmStatus::Unavailable : M5PcmStatus::Ready;
+        candidate.setM5ProjectSample(start);
+        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, reverb);
+        m4.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, reverb);
+        dryOnly.process(std::span(&track, 1), dry.data(), frames, 1.0F, {}, {});
+        if (block < warmupBlocks) {
+            ASSERT_EQ(candidate.m5Status(), M5PathStatus::Ready);
+            continue;
+        }
+
+        SCOPED_TRACE(start);
+        EXPECT_EQ(candidate.m5Status(), M5PathStatus::Unavailable);
+        EXPECT_EQ(candidate.m5LatencySamples(), 47);
+        EXPECT_EQ(source.reads, warmupBlocks + 1);
+        float dryPeak = 0.0F;
+        float wetPeak = 0.0F;
+        float maxAbs = 0.0F;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(actual[i]) && std::isfinite(expected[i]) &&
+                        std::isfinite(dry[i]));
+            dryPeak = std::max(dryPeak, std::abs(dry[i]));
+            wetPeak = std::max(wetPeak, std::abs(expected[i] - dry[i]));
+            maxAbs = std::max(maxAbs, std::abs(actual[i] - expected[i]));
+        }
+        EXPECT_GT(dryPeak, 1e-3F);
+        EXPECT_GT(wetPeak, 1e-4F);
+        EXPECT_LE(maxAbs, 2e-6F);
+        std::cout << "B3 dry/wet: start=" << start << " dryPeak=" << dryPeak
+                  << " wetPeak=" << wetPeak << " maxAbs=" << maxAbs << '\n';
+    }
+}
+
+TEST(M5SignalPathTest, OrdinaryResetPreservesLatchedCompleteM4Fallback) {
+    constexpr std::size_t frames = 64;
+    constexpr std::size_t blocks = 3;
+    std::array<float, 2 * frames * blocks> liveBass{}, preparedBass{};
+    for (std::size_t frame = 0; frame < frames * blocks; ++frame) {
+        const auto phase = static_cast<float>(frame % 41) / 41.0F;
+        liveBass[2 * frame] = 0.13F + 0.19F * phase;
+        liveBass[2 * frame + 1] = -0.21F + 0.14F * phase;
+        preparedBass[2 * frame] = -0.28F + 0.16F * phase;
+        preparedBass[2 * frame + 1] = 0.24F - 0.09F * phase;
+    }
+
+    IndexedPcm source{preparedBass};
+    auto config = activeConfig(source, 48000, false, true);
+    config.glue.mix = 0.65;
+    dsp::SignalPath candidate, m4Reference;
+    candidate.prepare(48000.0);
+    m4Reference.prepare(48000.0);
+    ASSERT_TRUE(candidate.configureM5(config));
+    const auto declaredLatency = candidate.m5LatencySamples();
+    ASSERT_EQ(declaredLatency, 47);
+    const dsp::SmartReverbParams reverb{.masterReverb = {.enabled = true, .returnGain = 0.35F}};
+    std::array<float, 2 * frames> actual{}, expected{};
+
+    const auto processBlock = [&](std::size_t block) {
+        const auto start = static_cast<std::int64_t>(block * frames);
+        const dsp::SignalPathTrack track{.data = liveBass.data() + 2 * block * frames,
+                                         .numFrames = frames,
+                                         .trackIndex = 0,
+                                         .trackId = 1,
+                                         .role = dsp::TrackRole::Bass,
+                                         .reverbSend = 0.4F};
+        m4Reference.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, reverb);
+        candidate.setM5ProjectSample(start);
+        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, reverb);
+
+        float referencePeak = 0.0F, candidatePeak = 0.0F, maxAbs = 0.0F;
+        std::size_t nonFinite = 0;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || !std::isfinite(expected[i])) {
+                ++nonFinite;
+                continue;
+            }
+            referencePeak = std::max(referencePeak, std::abs(expected[i]));
+            candidatePeak = std::max(candidatePeak, std::abs(actual[i]));
+            maxAbs = std::max(maxAbs, std::abs(actual[i] - expected[i]));
+        }
+        const auto result = candidate.m5Status();
+        const auto effectiveLatency = result == M5PathStatus::Ready ? declaredLatency : 0;
+        std::cout << "W01 block=[" << start << ',' << start + static_cast<std::int64_t>(frames)
+                  << ") resource="
+                  << (source.status == M5PcmStatus::Ready ? "ready" : "unavailable")
+                  << " result=" << static_cast<int>(result)
+                  << " declaredLatency=" << declaredLatency
+                  << " effectiveLatency=" << effectiveLatency << " frames=" << frames
+                  << " interleavedSamples=" << actual.size() << " referencePeak=" << referencePeak
+                  << " candidatePeak=" << candidatePeak << " maxAbs=" << maxAbs
+                  << " nonFinite=" << nonFinite << " preparedReads=" << source.reads << '\n';
+        return std::array{referencePeak, candidatePeak, maxAbs, static_cast<float>(nonFinite),
+                          static_cast<float>(effectiveLatency)};
+    };
+
+    const auto primed = processBlock(0);
+    EXPECT_EQ(primed[4], static_cast<float>(declaredLatency));
+    EXPECT_GT(primed[2], 1.0e-3F);
+
+    source.status = M5PcmStatus::Unavailable;
+    const auto failed = processBlock(1);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Unavailable);
+    EXPECT_EQ(failed[4], 0.0F);
+    EXPECT_GT(failed[0], 1.0e-3F);
+    EXPECT_EQ(failed[3], 0.0F);
+    EXPECT_LE(failed[2], 2.0e-6F);
+    ASSERT_EQ(source.reads, 2U);
+
+    source.status = M5PcmStatus::Ready;
+    candidate.reset();
+    m4Reference.reset();
+    const auto afterReset = processBlock(2);
+    EXPECT_TRUE(candidate.m5Applied());
+    EXPECT_EQ(candidate.m5LatencySamples(), declaredLatency);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Unavailable);
+    EXPECT_EQ(afterReset[4], 0.0F);
+    EXPECT_GT(afterReset[0], 1.0e-3F);
+    EXPECT_EQ(afterReset[3], 0.0F);
+    EXPECT_LE(afterReset[2], 2.0e-6F);
+    EXPECT_EQ(source.reads, 2U);
+}
+
+TEST(M5SignalPathTest, InvalidAndDetachedGraphsHideObsoleteFallbackStatusUntilValidActivation) {
+    constexpr std::size_t frames = 64;
+    std::array<float, 4 * frames> liveBass{}, preparedBass{};
+    for (std::size_t i = 0; i < liveBass.size(); ++i) {
+        liveBass[i] = 0.17F + static_cast<float>(i % 19) / 100.0F;
+        preparedBass[i] = -0.23F + static_cast<float>(i % 17) / 90.0F;
+    }
+    const dsp::SignalPathTrack firstTrack{
+        .data = liveBass.data(), .numFrames = frames, .role = dsp::TrackRole::Bass};
+    const dsp::SignalPathTrack secondTrack{
+        .data = liveBass.data() + 2 * frames, .numFrames = frames, .role = dsp::TrackRole::Bass};
+    IndexedPcm source{preparedBass};
+    auto valid = activeConfig(source, 48000, false, true);
+    valid.glue.mix = 0.65;
+    dsp::SignalPath path, m4Reference;
+    path.prepare(48000);
+    m4Reference.prepare(48000);
+    ASSERT_TRUE(path.configureM5(valid));
+
+    std::array<float, 2 * frames> actual{}, expected{};
+    path.process(std::span(&firstTrack, 1), actual.data(), frames, 1.0F, {}, {});
+    ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
+    ASSERT_EQ(source.reads, 1U);
+    source.status = M5PcmStatus::Unavailable;
+    path.setM5ProjectSample(frames);
+    path.process(std::span(&secondTrack, 1), actual.data(), frames, 1.0F, {}, {});
+    ASSERT_EQ(path.m5Status(), M5PathStatus::Unavailable);
+    ASSERT_EQ(source.reads, 2U);
+
+    auto invalid = valid;
+    invalid.glue.oversampling = 3;
+    EXPECT_FALSE(path.configureM5(invalid));
+    EXPECT_FALSE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Invalid);
+    EXPECT_EQ(path.m5LatencySamples(), 0);
+    source.status = M5PcmStatus::Ready;
+    m4Reference.process(std::span(&secondTrack, 1), expected.data(), frames, 1.0F, {}, {});
+    path.process(std::span(&secondTrack, 1), actual.data(), frames, 1.0F, {}, {});
+    EXPECT_EQ(source.reads, 2U); // The invalid graph cannot retain or read the old borrow.
+    float invalidReferencePeak = 0.0F, invalidCandidatePeak = 0.0F, invalidMaxAbs = 0.0F;
+    std::size_t invalidNonFinite = 0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        invalidReferencePeak = std::max(invalidReferencePeak, std::abs(expected[i]));
+        invalidCandidatePeak = std::max(invalidCandidatePeak, std::abs(actual[i]));
+        invalidMaxAbs = std::max(invalidMaxAbs, std::abs(actual[i] - expected[i]));
+        invalidNonFinite += !std::isfinite(actual[i]) || !std::isfinite(expected[i]);
+        EXPECT_NEAR(actual[i], expected[i], 2e-6F) << "invalid sample " << i;
+    }
+    EXPECT_GT(invalidReferencePeak, 1.0e-3F);
+    EXPECT_EQ(invalidNonFinite, 0U);
+
+    path.detachM5();
+    EXPECT_FALSE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Disabled);
+    EXPECT_EQ(path.m5LatencySamples(), 0);
+    path.setM5BlockEnabled(true);
+    EXPECT_FALSE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Disabled);
+    EXPECT_EQ(path.m5LatencySamples(), 0);
+
+    ASSERT_TRUE(path.configureM5(M5SignalPathConfig{}));
+    EXPECT_FALSE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Disabled);
+    EXPECT_EQ(path.m5LatencySamples(), 0);
+
+    IndexedPcm freshSource{preparedBass};
+    auto freshConfig = activeConfig(freshSource, 48000, false, true);
+    freshConfig.glue.mix = 0.65;
+    dsp::SignalPath freshReference;
+    freshReference.prepare(48000);
+    ASSERT_TRUE(path.configureM5(valid));
+    ASSERT_TRUE(freshReference.configureM5(freshConfig));
+    path.setM5ProjectSample(0);
+    freshReference.setM5ProjectSample(0);
+    path.process(std::span(&firstTrack, 1), actual.data(), frames, 1.0F, {}, {});
+    freshReference.process(std::span(&firstTrack, 1), expected.data(), frames, 1.0F, {}, {});
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Ready);
+    EXPECT_EQ(path.m5LatencySamples(), 47);
+    EXPECT_EQ(source.reads, 3U);
+    EXPECT_EQ(freshSource.reads, 1U);
+    float activeReferencePeak = 0.0F, activeCandidatePeak = 0.0F, activeMaxAbs = 0.0F;
+    std::size_t activeNonFinite = 0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        activeReferencePeak = std::max(activeReferencePeak, std::abs(expected[i]));
+        activeCandidatePeak = std::max(activeCandidatePeak, std::abs(actual[i]));
+        activeMaxAbs = std::max(activeMaxAbs, std::abs(actual[i] - expected[i]));
+        activeNonFinite += !std::isfinite(actual[i]) || !std::isfinite(expected[i]);
+        EXPECT_NEAR(actual[i], expected[i], 2e-6F) << "reactivation sample " << i;
+    }
+    EXPECT_GT(activeReferencePeak, 1.0e-3F);
+    EXPECT_EQ(activeNonFinite, 0U);
+    std::cout << "W04 invalid block=[64,128) result=" << static_cast<int>(M5PathStatus::Invalid)
+              << " declaredLatency=0 effectiveLatency=0 frames=" << frames
+              << " interleavedSamples=" << actual.size()
+              << " referencePeak=" << invalidReferencePeak
+              << " candidatePeak=" << invalidCandidatePeak << " maxAbs=" << invalidMaxAbs
+              << " nonFinite=" << invalidNonFinite << " preparedReads=" << 2 << '\n'
+              << "W04 valid-reactivation block=[0,64) result="
+              << static_cast<int>(M5PathStatus::Ready)
+              << " declaredLatency=47 effectiveLatency=47 frames=" << frames
+              << " interleavedSamples=" << actual.size() << " referencePeak=" << activeReferencePeak
+              << " candidatePeak=" << activeCandidatePeak << " maxAbs=" << activeMaxAbs
+              << " nonFinite=" << activeNonFinite << " preparedReads=" << source.reads << '\n';
+}
+
+TEST(M5SignalPathTest, BlockGateCannotCreateOrClearResourceFailureLatch) {
+    constexpr std::size_t frames = 32;
+    std::array<float, 6 * frames> liveBass{}, preparedBass{};
+    liveBass.fill(0.31F);
+    preparedBass.fill(-0.27F);
+    IndexedPcm source{preparedBass};
+    auto config = activeConfig(source, 48000, false, true);
+    config.glue.mix = 0.65;
+    dsp::SignalPath path, m4Reference;
+    path.prepare(48000);
+    m4Reference.prepare(48000);
+    ASSERT_TRUE(path.configureM5(config));
+    const auto declaredLatency = path.m5LatencySamples();
+    ASSERT_EQ(declaredLatency, 47);
+    const dsp::SignalPathTrack track{
+        .data = liveBass.data(), .numFrames = frames, .role = dsp::TrackRole::Bass};
+    std::array<float, 2 * frames> output{}, expected{};
+
+    const auto compareM4 = [&] {
+        m4Reference.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, {});
+        float referencePeak = 0.0F, candidatePeak = 0.0F, maxAbs = 0.0F;
+        std::size_t nonFinite = 0;
+        for (std::size_t i = 0; i < output.size(); ++i) {
+            referencePeak = std::max(referencePeak, std::abs(expected[i]));
+            candidatePeak = std::max(candidatePeak, std::abs(output[i]));
+            maxAbs = std::max(maxAbs, std::abs(output[i] - expected[i]));
+            nonFinite += !std::isfinite(output[i]) || !std::isfinite(expected[i]);
+        }
+        EXPECT_GT(referencePeak, 1.0e-3F);
+        EXPECT_EQ(nonFinite, 0U);
+        EXPECT_LE(maxAbs, 2.0e-6F);
+        return std::array{referencePeak, candidatePeak, maxAbs, static_cast<float>(nonFinite)};
+    };
+
+    path.setM5BlockEnabled(false);
+    EXPECT_FALSE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Disabled);
+    EXPECT_EQ(path.m5LatencySamples(), 0);
+    path.process(std::span(&track, 1), output.data(), frames, 1.0F, {}, {});
+    EXPECT_EQ(source.reads, 0U);
+    const auto gated = compareM4();
+    path.setM5BlockEnabled(true);
+    ASSERT_TRUE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Ready);
+    EXPECT_EQ(path.m5LatencySamples(), declaredLatency);
+    path.process(std::span(&track, 1), output.data(), frames, 1.0F, {}, {});
+    ASSERT_EQ(source.reads, 1U);
+    ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
+
+    source.status = M5PcmStatus::Unavailable;
+    path.setM5ProjectSample(frames);
+    path.process(std::span(&track, 1), output.data(), frames, 1.0F, {}, {});
+    ASSERT_EQ(source.reads, 2U);
+    ASSERT_EQ(path.m5Status(), M5PathStatus::Unavailable);
+    const auto failed = compareM4();
+    source.status = M5PcmStatus::Ready;
+    path.setM5BlockEnabled(false);
+    EXPECT_FALSE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Unavailable);
+    EXPECT_EQ(path.m5LatencySamples(), 0);
+    path.setM5BlockEnabled(true);
+    EXPECT_TRUE(path.m5Applied());
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Unavailable);
+    EXPECT_EQ(path.m5LatencySamples(), declaredLatency);
+    path.setM5ProjectSample(2 * frames);
+    path.process(std::span(&track, 1), output.data(), frames, 1.0F, {}, {});
+    EXPECT_EQ(source.reads, 2U);
+    EXPECT_EQ(path.m5Status(), M5PathStatus::Unavailable);
+    const auto toggled = compareM4();
+    std::cout << "W05 healthy-gate block=[0,32) result=" << static_cast<int>(M5PathStatus::Disabled)
+              << " declaredLatency=47 effectiveLatency=0 frames=" << frames
+              << " interleavedSamples=" << output.size() << " referencePeak=" << gated[0]
+              << " candidatePeak=" << gated[1] << " maxAbs=" << gated[2]
+              << " nonFinite=" << gated[3] << " preparedReads=0\n"
+              << "W05 failed block=[32,64) result=" << static_cast<int>(M5PathStatus::Unavailable)
+              << " declaredLatency=47 effectiveLatency=0 frames=" << frames
+              << " interleavedSamples=" << output.size() << " referencePeak=" << failed[0]
+              << " candidatePeak=" << failed[1] << " maxAbs=" << failed[2]
+              << " nonFinite=" << failed[3] << " preparedReads=2\n"
+              << "W05 toggled-latch block=[64,96) result="
+              << static_cast<int>(M5PathStatus::Unavailable)
+              << " declaredLatency=47 effectiveLatency=0 frames=" << frames
+              << " interleavedSamples=" << output.size() << " referencePeak=" << toggled[0]
+              << " candidatePeak=" << toggled[1] << " maxAbs=" << toggled[2]
+              << " nonFinite=" << toggled[3] << " preparedReads=" << source.reads << '\n';
+}
+
+TEST(M5SignalPathTest, PreparedRangeBoundariesAreAtomicAndLatchSuppressesFurtherReads) {
+    constexpr std::size_t frames = 32;
+    constexpr std::int64_t renderStart = 64;
+    constexpr std::int64_t renderEnd = 192;
+    std::array<float, 2 * 256> liveBass{}, preparedBass{};
+    for (std::size_t frame = 0; frame < 256; ++frame) {
+        const auto phase = static_cast<float>(frame % 29) / 29.0F;
+        liveBass[2 * frame] = 0.11F + 0.23F * phase;
+        liveBass[2 * frame + 1] = -0.19F + 0.17F * phase;
+        preparedBass[2 * frame] = -0.25F + 0.13F * phase;
+        preparedBass[2 * frame + 1] = 0.22F - 0.08F * phase;
+    }
+
+    struct Scenario {
+        const char *name;
+        std::int64_t start;
+        M5PathStatus result;
+        std::size_t reads;
+    };
+    constexpr std::array scenarios{
+        Scenario{"contained", 64, M5PathStatus::Ready, 1},
+        Scenario{"ends-at-exclusive-end", 160, M5PathStatus::Ready, 1},
+        Scenario{"starts-at-exclusive-end", 192, M5PathStatus::Missing, 0},
+        Scenario{"crosses-exclusive-end", 176, M5PathStatus::Missing, 0},
+        Scenario{"before-render-start", 32, M5PathStatus::Missing, 0},
+    };
+    for (const auto &scenario : scenarios) {
+        SCOPED_TRACE(scenario.name);
+        IndexedPcm source{preparedBass};
+        auto config = activeConfig(source, 48000, false, true);
+        config.tunedBass.startSample = renderStart;
+        config.tunedBass.endSample = renderEnd;
+        config.glue.mix = 0.65;
+        dsp::SignalPath candidate, m4Reference;
+        candidate.prepare(48000);
+        m4Reference.prepare(48000);
+        ASSERT_TRUE(candidate.configureM5(config));
+        const dsp::SignalPathTrack track{.data = liveBass.data() + 2 * scenario.start,
+                                         .numFrames = frames,
+                                         .role = dsp::TrackRole::Bass};
+        std::array<float, 2 * frames> actual{}, expected{};
+        m4Reference.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, {});
+        candidate.setM5ProjectSample(scenario.start);
+        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, {});
+        EXPECT_EQ(candidate.m5Status(), scenario.result);
+        EXPECT_EQ(source.reads, scenario.reads);
+        float referencePeak = 0.0F, candidatePeak = 0.0F, maxAbs = 0.0F;
+        std::size_t nonFinite = 0;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || !std::isfinite(expected[i]))
+                ++nonFinite;
+            referencePeak = std::max(referencePeak, std::abs(expected[i]));
+            candidatePeak = std::max(candidatePeak, std::abs(actual[i]));
+            maxAbs = std::max(maxAbs, std::abs(actual[i] - expected[i]));
+        }
+        const auto effective = scenario.result == M5PathStatus::Ready ? 47 : 0;
+        std::cout << "W06 scenario=" << scenario.name << " block=[" << scenario.start << ','
+                  << scenario.start + static_cast<std::int64_t>(frames)
+                  << ") result=" << static_cast<int>(scenario.result)
+                  << " declaredLatency=47 effectiveLatency=" << effective << " frames=" << frames
+                  << " interleavedSamples=" << actual.size() << " referencePeak=" << referencePeak
+                  << " candidatePeak=" << candidatePeak << " maxAbs=" << maxAbs
+                  << " nonFinite=" << nonFinite << " preparedReads=" << source.reads << '\n';
+        EXPECT_EQ(nonFinite, 0U);
+        EXPECT_GT(referencePeak, 1.0e-3F);
+        if (scenario.result != M5PathStatus::Ready)
+            EXPECT_LE(maxAbs, 2.0e-6F);
+        else
+            EXPECT_GT(maxAbs, 1.0e-3F);
+    }
+
+    IndexedPcm source{preparedBass};
+    auto config = activeConfig(source, 48000, false, true);
+    config.tunedBass.startSample = renderStart;
+    config.tunedBass.endSample = renderEnd;
+    config.glue.mix = 0.65;
+    dsp::SignalPath candidate, m4Reference;
+    candidate.prepare(48000);
+    m4Reference.prepare(48000);
+    ASSERT_TRUE(candidate.configureM5(config));
+    std::array<float, 2 * frames> actual{}, expected{};
+    const auto process = [&](std::int64_t start) {
+        const dsp::SignalPathTrack track{
+            .data = liveBass.data() + 2 * start, .numFrames = frames, .role = dsp::TrackRole::Bass};
+        m4Reference.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, {});
+        candidate.setM5ProjectSample(start);
+        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, {});
+        float peak = 0.0F, maxAbs = 0.0F;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            peak = std::max(peak, std::abs(expected[i]));
+            maxAbs = std::max(maxAbs, std::abs(actual[i] - expected[i]));
+        }
+        return std::pair{peak, maxAbs};
+    };
+    EXPECT_GT(process(renderStart).second, 1.0e-3F);
+    ASSERT_EQ(source.reads, 1U);
+    const auto crossing = process(renderEnd - frames / 2);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Missing);
+    EXPECT_GT(crossing.first, 1.0e-3F);
+    EXPECT_LE(crossing.second, 2.0e-6F);
+    EXPECT_EQ(source.reads, 1U);
+    const auto returned = process(renderStart + frames);
+    EXPECT_EQ(candidate.m5Status(), M5PathStatus::Missing);
+    EXPECT_GT(returned.first, 1.0e-3F);
+    EXPECT_LE(returned.second, 2.0e-6F);
+    EXPECT_EQ(source.reads, 1U);
+    std::cout << "W06 sticky-range failure=[176,208) return=[96,128) result="
+              << static_cast<int>(M5PathStatus::Missing)
+              << " declaredLatency=47 effectiveLatency=0 frames=" << frames
+              << " interleavedSamples=" << actual.size() << " referencePeak=" << returned.first
+              << " candidatePeak=" << returned.first << " maxAbs=" << returned.second
+              << " nonFinite=0 preparedReads=" << source.reads << '\n';
 }
 
 TEST(M5SignalPathTest, ActiveSignalPathPhysicallyAlignsParallelImpulseAtBothRates) {

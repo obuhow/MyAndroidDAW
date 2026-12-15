@@ -102,6 +102,8 @@ bool SignalPath::configureM5(const m5::M5SignalPathConfig &config) {
     const bool prepared = m5Path_->prepare(config);
     m5Status_ = m5Path_->status();
     m5Configured_ = prepared && m5Status_ == m5::M5PathStatus::Ready;
+    if (m5Configured_)
+        m5FallbackLatched_ = false;
     return prepared;
 }
 
@@ -114,7 +116,8 @@ void SignalPath::detachM5() noexcept {
 
 void SignalPath::setM5BlockEnabled(bool enabled) noexcept {
     m5Configured_ = enabled && m5Path_ != nullptr && m5Path_->status() == m5::M5PathStatus::Ready;
-    m5Status_ = m5Configured_ ? m5::M5PathStatus::Ready : m5::M5PathStatus::Disabled;
+    if (!m5FallbackLatched_)
+        m5Status_ = m5Configured_ ? m5::M5PathStatus::Ready : m5::M5PathStatus::Disabled;
     if (m5Path_ != nullptr)
         m5Path_->setEnabled(m5Configured_);
 }
@@ -523,7 +526,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     // M5 is a coherent opt-in replacement for the adaptive dry graph. If any
     // prepared dependency is unavailable, the original M4 buses below remain
     // authoritative and no partial adaptive contribution is mixed.
-    if (m5Configured_ && m5Path_ != nullptr) {
+    if (m5Configured_ && !m5FallbackLatched_ && m5Path_ != nullptr) {
         m5Status_ = m5Path_->processInterleaved(
             keysBassBus_.data(), keysRiffBus_.data(), vocalBus_.data(), vocalKey_.data(),
             m5OtherBus_.data(), m5WetBuffer_.data(), outStereo, numFrames);
@@ -568,6 +571,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             lastMasterGainReductionDb_ = limiter_.lastGainReductionDb();
             return;
         }
+        m5FallbackLatched_ = true;
         // The M4 fallback still owns the unified Keys bus. The split buses are
         // only an adaptive input and must not make a failed bundle partial.
     }

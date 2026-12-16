@@ -29,7 +29,7 @@ internal class StylePresetStore(
             val id = file.nameWithoutExtension
             if (!file.isFile || file.extension != "json" || !isStylePresetId(id) || id in FACTORY_IDS) return@mapNotNull null
             runCatching {
-                val preset = file.bufferedReader().use { StylePresetParser.parse(readDocument(it)).getOrThrow() }
+                val preset = file.bufferedReader().use { StylePresetParser.parseStored(readDocument(it)).getOrThrow() }
                 StoredStylePreset(id, preset)
             }.getOrNull()
         }.sortedBy { nameKey(it.preset.presetName) }
@@ -40,9 +40,13 @@ internal class StylePresetStore(
         return list().firstOrNull { if (id != null) it.id == id else it.factory && it.preset.presetName == legacyName }
     }
 
+    @Synchronized
     fun resolveProjectStyle(state: ProjectSnapshot): ProjectSnapshot? {
-        val entry = resolve(state.presetId, state.stylePresetName)
-        if (state.presetId != null && entry == null) return state.withoutStylePreset()
+        if (state.presetId?.let { deletedFile(it).isFile } == true) return state.withoutStylePreset()
+        val entry = runCatching { resolve(state.presetId, state.stylePresetName) }.getOrNull()
+        if (state.presetId != null && entry == null) {
+            return state.takeIf { it.stylePreset != null || it.stylePresetName == null }
+        }
         val preset = state.stylePreset ?: entry?.preset
         if (preset == null) return state.takeIf { it.stylePresetName == null }
         val name = entry?.preset?.presetName ?: preset.presetName
@@ -50,11 +54,14 @@ internal class StylePresetStore(
     }
 
     @Synchronized
-    fun create(name: String, preset: StylePreset): StoredStylePreset = insert(preset.copy(
-        presetName = name.trim(),
-        createdAt = Instant.now().toString(),
-        presetOrigin = if (preset.presetOrigin == "measured") "measured" else "user",
-    ))
+    fun create(name: String, preset: StylePreset): StoredStylePreset {
+        require(StylePresetParser.validate(preset)) { "Проверьте значения пресета перед сохранением в библиотеку" }
+        return insert(preset.copy(
+            presetName = name.trim(),
+            createdAt = Instant.now().toString(),
+            presetOrigin = if (preset.presetOrigin == "measured") "measured" else "user",
+        ))
+    }
 
     @Synchronized
     fun import(reader: Reader): Pair<StoredStylePreset, List<String>> {
@@ -76,9 +83,12 @@ internal class StylePresetStore(
     }
 
     @Synchronized
-    fun delete(id: String) {
+    fun delete(id: String, appliedId: String? = null) {
+        require(id != appliedId) { "Сначала снимите применённый пресет. Удаление активного пресета пока недоступно." }
         userEntry(id)
-        Files.delete(file(id).toPath())
+        // The same atomic rename retires the entry and records explicit deletion for
+        // projects that have not been opened or saved since it was applied.
+        Files.move(file(id).toPath(), deletedFile(id).toPath(), StandardCopyOption.ATOMIC_MOVE)
     }
 
     @Synchronized
@@ -106,7 +116,7 @@ internal class StylePresetStore(
     }
 
     private fun write(id: String, preset: StylePreset) {
-        val text = StylePresetSerializer.serializeToString(preset)
+        val text = StylePresetSerializer.serializeStored(preset).toString()
         require(text.length <= MAX_DOCUMENT_CHARS) { "Файл пресета слишком большой" }
         Files.createDirectories(directory.toPath())
         val temporary = Files.createTempFile(directory.toPath(), "preset-", ".tmp").toFile()
@@ -122,6 +132,10 @@ internal class StylePresetStore(
     }
 
     private fun file(id: String) = File(directory, "$id.json")
+    private fun deletedFile(id: String): File {
+        require(isStylePresetId(id))
+        return File(directory, "$id.deleted")
+    }
 
     private fun nameKey(name: String) = name.trim().lowercase(Locale.ROOT)
 

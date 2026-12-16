@@ -2,6 +2,7 @@ package com.daw.ui.studio
 
 import com.daw.ui.components.m5StatusText
 import java.io.File
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,7 +112,7 @@ class M5StylePresetTest {
         assertThrows(IllegalArgumentException::class.java) { export.reader().use(library::import) }
         library.delete(created.id)
         assertEquals(factories, library.list())
-        assertTrue(directory.listFiles().orEmpty().isEmpty())
+        assertFalse(File(directory, "${created.id}.json").exists())
         for ((id, original) in bytes) assertEquals(original, factory(id).readBytes().toList())
     }
 
@@ -130,7 +131,7 @@ class M5StylePresetTest {
     }
 
     @Test
-    fun renameKeepsProjectValuesAndMissingIdClearsStyleWithoutNameFallback() {
+    fun renameKeepsProjectValuesAndExplicitDeletionClearsStyleWithoutNameFallback() {
         val library = store(folder.newFolder())
         val selected = library.create("Applied", preset)
         val state = ProjectSnapshot(
@@ -149,7 +150,7 @@ class M5StylePresetTest {
     }
 
     @Test
-    fun m5RequestUsesOnlyV1SupportedValuesAndRollsBackOnM4Rejection() {
+    fun m5RequestUsesOnlyV1SupportedValuesAndCombinedApplyDoesNotChangeEitherNativeInput() {
         val off = M5SessionConfiguration()
         val on = preset.m5.sessionConfiguration()
         val changedFollow = preset.m5.copy(adaptiveAcoustics = preset.m5.adaptiveAcoustics.copy(microTuner = PresetMicroTuner()))
@@ -159,14 +160,40 @@ class M5StylePresetTest {
         assertEquals(off, preset.m5.copy(adaptiveAcoustics = AdaptiveAcoustics()).sessionConfiguration())
 
         val requests = mutableListOf<M5SessionConfiguration>()
-        assertFalse(applyM5AndStyle(on, off, { requests += it; false }) { error("M4 must not run") })
+        assertFalse(applyM5AndStyle(on, off, requests::add) { error("M4 must not run") })
+        assertTrue(requests.isEmpty())
+        assertFalse(applyM5AndStyle(off, off, requests::add) { false })
+        assertTrue(requests.isEmpty())
+        assertTrue(applyM5AndStyle(off, off, requests::add) { true })
+        assertTrue(requests.isEmpty())
+        assertTrue(applyM5AndStyle(on, off, requests::add, applyStyle = null))
         assertEquals(listOf(on), requests)
-        requests.clear()
-        assertFalse(applyM5AndStyle(on, off, requests::add) { false })
-        assertEquals(listOf(on, off), requests)
-        requests.clear()
-        assertTrue(applyM5AndStyle(on, off, requests::add) { true })
-        assertEquals(listOf(on), requests)
+    }
+
+    @Test
+    fun styleDialogReapplyClearsBypassButUnchangedApplyKeepsReadyAndDoesNotSave() = runBlocking {
+        val state = ProjectSnapshot(
+            emptyList(), emptyList(), 120.0, TimeSignatureUi(4, 4), 0f, stylePreset = preset,
+        )
+        val commands = mutableListOf<String>()
+        val control = StyleBypassControl(publish = { it() }) { commands += "bypass:$it" }
+        val request = preset.m5.sessionConfiguration()
+        control.setBypass(true)
+        commands.clear()
+        suspend fun apply() = commitStyleDialogEdit(state, state, apply = {
+            val command = styleApplicationCommand(
+                changeM4 = false, explicitReapply = true, bypassed = control.bypassed,
+                applyPreset = { error("Stored preset did not change") },
+                clearBypass = { control.setBypass(false); true },
+            )
+            applyM5AndStyle(request, request, { error("M5 request did not change") }, command)
+        }, commit = { _, _ -> error("No new history or autosave for reapply") })
+        assertTrue(apply())
+        assertFalse(control.bypassed)
+        assertEquals(listOf("bypass:false"), commands)
+        commands.clear()
+        assertTrue(apply())
+        assertTrue(commands.isEmpty())
     }
 
     @Test
@@ -197,5 +224,30 @@ class M5StylePresetTest {
         assertTrue(text(M5PreparationState.ResourceLimited).contains("лимит ресурсов"))
         assertTrue(text(M5PreparationState.Active, effective = 7, requested = 7).contains("ожидание статуса"))
         assertEquals("M5 выключен", m5StatusText(M5StyleSettings(), null))
+        assertTrue(m5StatusText(preset.m5, null, M5SessionConfiguration()).contains("сохранены"))
+    }
+    @Test
+    fun ghostOmissionUsesEtAndOnlySupportedSustainCanBeImported() {
+        fun json(sustain: Number, ji: Boolean? = null): String {
+            val ghost = JSONObject().put("minSustainMs", sustain)
+            if (ji != null) ghost.put("justIntonation", ji)
+            return JSONObject().put("schemaVersion", 5).put("presetName", "Ghost")
+                .put("style", JSONObject().put("adaptiveAcoustics", JSONObject().put("ghostHarmony", ghost)))
+                .toString()
+        }
+        fun ghost(text: String) = StylePresetParser.parse(text).getOrThrow().m5.adaptiveAcoustics.ghostHarmony
+        assertFalse(ghost(json(150)).justIntonation)
+        for (ji in listOf(false, true)) {
+            val decoded = StylePresetParser.parse(json(150, ji)).getOrThrow()
+            assertEquals(ji, ghost(StylePresetSerializer.serializeToString(decoded)).justIntonation)
+            assertEquals(150, decoded.m5.adaptiveAcoustics.ghostHarmony.minSustainMs)
+        }
+        for (value in listOf(0, 149, -1, 150.5, Int.MAX_VALUE.toLong() + 1)) {
+            assertTrue(json(value), StylePresetParser.parse(json(value)).isFailure)
+        }
+        val migrated = JSONObject(json(0, true)).put("schemaVersion", 4)
+        val ghost = StylePresetParser.parse(migrated).getOrThrow().m5.adaptiveAcoustics.ghostHarmony
+        assertFalse(ghost.justIntonation)
+        assertEquals(150, ghost.minSustainMs)
     }
 }

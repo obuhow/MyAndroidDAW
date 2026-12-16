@@ -234,7 +234,9 @@ object StylePresetParser {
         else -> v::class.simpleName ?: "unknown"
     }
 
-    fun parse(json: JSONObject): StylePresetParseResult {
+    fun parse(json: JSONObject): StylePresetParseResult = parseStored(json, stored = false)
+
+    internal fun parseStored(json: JSONObject, stored: Boolean = true): StylePresetParseResult {
         val errors = mutableListOf<String>()
         val path = ""
 
@@ -316,7 +318,7 @@ object StylePresetParser {
         val warnings = mutableListOf<String>()
         val legacy = schemaVersion == 4
         val m5 = if (!legacy && styleObj != null) {
-            runCatching { AdaptiveAcousticsJson.read(styleObj, warnings) }.getOrElse {
+            runCatching { AdaptiveAcousticsJson.read(styleObj, warnings, stored) }.getOrElse {
                 errors += it.message ?: "style: invalid M5 settings"
                 M5StyleSettings()
             }
@@ -350,17 +352,19 @@ object StylePresetParser {
             m5 = m5,
             presetOrigin = origin,
         )
-        return if (validate(preset)) StylePresetParseResult(preset, warnings = warnings)
+        return if (validate(preset, stored)) StylePresetParseResult(preset, warnings = warnings)
         else StylePresetParseResult(null, listOf("style: preset values failed validation"))
     }
 
-    fun parse(jsonText: String): StylePresetParseResult {
+    fun parse(jsonText: String): StylePresetParseResult = parseStored(jsonText, stored = false)
+
+    internal fun parseStored(jsonText: String, stored: Boolean = true): StylePresetParseResult {
         return try {
             val tokens = JSONTokener(jsonText)
             val json = JSONObject(tokens)
             if (tokens.nextClean() != '\u0000') {
                 StylePresetParseResult(null, listOf("JSON parse error: unexpected trailing content"))
-            } else parse(json)
+            } else parseStored(json, stored)
         } catch (e: Exception) {
             StylePresetParseResult(null, listOf("JSON parse error: ${e.message ?: e::class.simpleName}"))
         }
@@ -369,9 +373,13 @@ object StylePresetParser {
     fun parseOrNull(json: JSONObject): StylePreset? = parse(json).preset
     fun parseOrNull(jsonText: String): StylePreset? = parse(jsonText).preset
 
-    fun validate(preset: StylePreset): Boolean {
+    fun validate(preset: StylePreset): Boolean = validate(preset, stored = false)
+
+    internal fun validate(preset: StylePreset, stored: Boolean): Boolean {
         if (preset.schemaVersion != STYLE_PRESET_SCHEMA_VERSION) return false
-        if (preset.presetOrigin !in setOf("factory", "user", "measured") || !AdaptiveAcousticsJson.validate(preset.m5)) return false
+        if (preset.presetOrigin !in setOf("factory", "user", "measured") ||
+            !AdaptiveAcousticsJson.validate(preset.m5, stored)
+        ) return false
         if (preset.presetName.isBlank()) return false
         if (preset.unmaskingMode !in UNMASK_MODES) return false
         if (preset.vocalDynamicEqBands.size > 8 || preset.unmaskingBands.size > 6) return false
@@ -705,10 +713,14 @@ object StylePresetSerializer {
     fun validate(preset: StylePreset): Boolean = StylePresetParser.validate(preset)
 
     fun serialize(preset: StylePreset): JSONObject {
-        if (!StylePresetParser.validate(preset)) {
+        return serializeStored(preset, stored = false)
+    }
+
+    internal fun serializeStored(preset: StylePreset, stored: Boolean = true): JSONObject {
+        if (!StylePresetParser.validate(preset, stored)) {
             throw IllegalArgumentException("Invalid StylePreset: cannot serialize")
         }
-        return toJsonUnchecked(preset)
+        return toJsonUnchecked(preset, stored)
     }
 
     fun serializeOrNull(preset: StylePreset): JSONObject? =
@@ -774,7 +786,7 @@ object StylePresetSerializer {
             .put("wetGainDb", sr.wetGainDb.toDouble())
             .put("dryGainDb", sr.dryGainDb.toDouble())
 
-    private fun toJsonUnchecked(preset: StylePreset): JSONObject {
+    private fun toJsonUnchecked(preset: StylePreset, stored: Boolean = false): JSONObject {
         val vde = JSONObject()
             .put("enabled", preset.vocalDynamicEqEnabled)
             .put("bands", dynamicBandsJson(preset.vocalDynamicEqBands))
@@ -788,7 +800,7 @@ object StylePresetSerializer {
             .put("synthUnmasking", unmasking)
             .put("smartReverb", reverbJson(preset.smartReverb))
             .put("presetOrigin", preset.presetOrigin)
-        AdaptiveAcousticsJson.writeInto(style, preset.m5)
+        AdaptiveAcousticsJson.writeInto(style, preset.m5, stored)
 
         return JSONObject()
             .put("schemaVersion", preset.schemaVersion)

@@ -24,21 +24,24 @@ internal class ProjectOperationCoordinator(
     private val deletedProjects = mutableSetOf<String>()
     var generation by mutableLongStateOf(0L)
         private set
-    var replacingResources = false
-        private set
-
     interface Editor {
         fun beginResourceUpdate(): Boolean
         fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean)
         fun publishProjectContext(projectId: String, generation: Long): Boolean
         fun snapshot(): ProjectSnapshot
         suspend fun prepare(file: ProjectFile): ProjectFile?
+        fun canReplace(snapshot: ProjectSnapshot): Boolean = true
         suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean
         /** Stages engine parameters without publishing the editor snapshot. */
         suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean
         suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean = applyParameters(snapshot)
         fun publish(file: ProjectFile, replacing: Boolean)
         fun status(message: String)
+    }
+
+    /** Queued editor callbacks belong to the project visible when the user acted. */
+    suspend fun edit(expectedGeneration: Long, operation: suspend () -> Unit) = commitMutex.withLock {
+        if (expectedGeneration == generation) operation()
     }
 
     fun begin(): Long = ++requestId
@@ -126,7 +129,6 @@ internal class ProjectOperationCoordinator(
             val began = editor.beginResourceUpdate()
             var handedOff = false
             try {
-                // Live mixer edits can happen while the copy is on the IO dispatcher.
                 val current = editor.snapshot()
                 publish(file.copy(snapshot = current), editor, replacing = false)
                 handedOff = began && editor.publishProjectContext(activeProjectId, generation)
@@ -184,13 +186,12 @@ internal class ProjectOperationCoordinator(
         editor: Editor,
         accepted: () -> Unit,
     ): Boolean {
-        if (request != requestId) return false
         val caller = currentCoroutineContext()
+        if (!caller.isActive || request != requestId || !editor.canReplace(candidate.snapshot)) return false
         // JNI may already have retired tracks when cancellation or a newer open arrives.
         // Keep the commit lock until the old timeline is restored in that case.
         return withContext(NonCancellable) {
             if (!editor.beginResourceUpdate()) return@withContext false
-            replacingResources = true
             val before = editor.snapshot()
             var committed = false
             var restored = false
@@ -218,7 +219,6 @@ internal class ProjectOperationCoordinator(
                         restored = tracksRestored && parametersRestored
                     }
                 } finally {
-                    replacingResources = false
                     editor.finishResourceUpdate(handedOff || restored, replacedProject = handedOff)
                 }
             }

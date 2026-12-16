@@ -55,12 +55,14 @@ data class PresetGlue(
     val oversample2x: Boolean = true,
 )
 
+internal const val MIN_GHOST_SUSTAIN_MS = 150
+
 data class PresetGhostHarmony(
     val enabled: Boolean = true,
     val levelDb: Float = -27f,
     val lpfHz: Float = 3000f,
-    val minSustainMs: Int = 150,
-    val justIntonation: Boolean = true,
+    val minSustainMs: Int = MIN_GHOST_SUSTAIN_MS,
+    val justIntonation: Boolean = false,
     val allowSixths: Boolean = true,
 )
 
@@ -103,6 +105,9 @@ data class M5StyleSettings(
     val keysRoles: PresetKeysRoles = PresetKeysRoles(),
     val keysTailReturn: PresetKeysTailReturn = PresetKeysTailReturn(),
 ) {
+    internal fun supportsGhostActivation(configuration: M5SessionConfiguration): Boolean =
+        !configuration.enabled || adaptiveAcoustics.ghostHarmony.minSustainMs >= MIN_GHOST_SUSTAIN_MS
+
     /** V1 can request the native baseline and wet stream. The flags are not module settings. */
     internal fun sessionConfiguration() = if (adaptiveAcoustics.enabled) {
         M5SessionConfiguration(enabled = true, keysTailEnabled = keysTailReturn.enabled)

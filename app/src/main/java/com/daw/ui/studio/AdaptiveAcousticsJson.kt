@@ -7,18 +7,22 @@ import org.json.JSONObject
 internal object AdaptiveAcousticsJson {
     val keys = setOf("adaptiveAcoustics", "voiceProfile", "keysRoles", "keysTailReturn")
 
-    fun read(json: JSONObject, warnings: MutableList<String> = mutableListOf()): M5StyleSettings =
-        Fields(json, "style", warnings).settings(M5StyleSettings())
+    fun read(
+        json: JSONObject,
+        warnings: MutableList<String> = mutableListOf(),
+        stored: Boolean = false,
+    ): M5StyleSettings =
+        Fields(json, "style", warnings).settings(M5StyleSettings(), stored)
 
-    fun writeInto(json: JSONObject, settings: M5StyleSettings) {
-        Fields(json, "style").settings(settings)
+    fun writeInto(json: JSONObject, settings: M5StyleSettings, stored: Boolean = false) {
+        Fields(json, "style").settings(settings, stored)
     }
 
-    fun validate(settings: M5StyleSettings): Boolean =
-        runCatching { writeInto(JSONObject(), settings) }.isSuccess
+    fun validate(settings: M5StyleSettings, stored: Boolean = false): Boolean =
+        runCatching { writeInto(JSONObject(), settings, stored) }.isSuccess
 
-    private fun Fields.settings(value: M5StyleSettings) = M5StyleSettings(
-        adaptiveAcoustics = section("adaptiveAcoustics") { adaptive(value.adaptiveAcoustics) },
+    private fun Fields.settings(value: M5StyleSettings, stored: Boolean) = M5StyleSettings(
+        adaptiveAcoustics = section("adaptiveAcoustics") { adaptive(value.adaptiveAcoustics, stored) },
         voiceProfile = section("voiceProfile") { voiceProfiles(value.voiceProfile) },
         keysRoles = section("keysRoles") {
             val roles = value.keysRoles
@@ -38,7 +42,7 @@ internal object AdaptiveAcousticsJson {
         },
     )
 
-    private fun Fields.adaptive(value: AdaptiveAcoustics) = AdaptiveAcoustics(
+    private fun Fields.adaptive(value: AdaptiveAcoustics, stored: Boolean) = AdaptiveAcoustics(
         enabled = bool("enabled", value.enabled),
         microTuner = section("microTuner") {
             val tuner = value.microTuner
@@ -87,9 +91,12 @@ internal object AdaptiveAcousticsJson {
         },
         ghostHarmony = section("ghostHarmony") {
             val ghost = value.ghostHarmony
+            // Retain values written by the old codec only on the persistence path.
+            val minimum = if (stored) 0 else MIN_GHOST_SUSTAIN_MS
             PresetGhostHarmony(
                 bool("enabled", ghost.enabled), number("levelDb", ghost.levelDb, -30f..-24f),
-                number("lpfHz", ghost.lpfHz, 2500f..4000f), integer("minSustainMs", ghost.minSustainMs, 0..Int.MAX_VALUE),
+                number("lpfHz", ghost.lpfHz, 2500f..4000f),
+                integer("minSustainMs", ghost.minSustainMs, minimum..Int.MAX_VALUE),
                 bool("justIntonation", ghost.justIntonation), bool("allowSixths", ghost.allowSixths),
             )
         },
@@ -173,9 +180,13 @@ internal object AdaptiveAcousticsJson {
         fun integer(key: String, default: Int, values: Set<Int>) = integer(key, default) { it in values }
 
         private fun integer(key: String, default: Int, supported: (Int) -> Boolean): Int {
-            val number = (field(key, default) as? Number)?.toDouble() ?: invalid(key, "integer")
-            val int = number.toInt()
-            if (number != int.toDouble() || !supported(int)) invalid(key, "supported integer")
+            val number = field(key, default) as? Number ?: invalid(key, "integer")
+            val int = try {
+                number.toString().toBigDecimalOrNull()?.intValueExact() ?: invalid(key, "integer")
+            } catch (_: ArithmeticException) {
+                invalid(key, "integer")
+            }
+            if (!supported(int)) invalid(key, "supported integer")
             return int
         }
 

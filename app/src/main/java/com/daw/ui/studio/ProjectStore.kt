@@ -240,8 +240,12 @@ class ProjectStore internal constructor(
             }
         }
         val signature = json.optJSONObject("timeSignature")
-        val preset = if (json.has("appliedStyle")) StylePresetParser.parse(json.getJSONObject("appliedStyle")).getOrThrow() else null
-        val m5 = if (json.has("m5")) AdaptiveAcousticsJson.read(json.getJSONObject("m5")) else M5StyleSettings()
+        val preset = if (json.has("appliedStyle")) {
+            StylePresetParser.parseStored(json.getJSONObject("appliedStyle")).getOrThrow()
+        } else null
+        val m5 = if (json.has("m5")) {
+            AdaptiveAcousticsJson.read(json.getJSONObject("m5"), stored = true)
+        } else M5StyleSettings()
         return ProjectFile(
             projectId = json.optString("projectId", file.parentFile?.name.orEmpty()),
             name = json.optString("name", "Untitled"),
@@ -323,8 +327,8 @@ class ProjectStore internal constructor(
             require(isStylePresetId(it))
             json.put("presetId", it)
         }
-        snapshot.stylePreset?.let { json.put("appliedStyle", StylePresetSerializer.serialize(it)) }
-        json.put("m5", JSONObject().also { AdaptiveAcousticsJson.writeInto(it, snapshot.m5) })
+        snapshot.stylePreset?.let { json.put("appliedStyle", StylePresetSerializer.serializeStored(it)) }
+        json.put("m5", JSONObject().also { AdaptiveAcousticsJson.writeInto(it, snapshot.m5, stored = true) })
         json.writeStyleIntensity(snapshot.styleIntensity)
         // Spec 014: the measured vocal analysis travels with the project.
         snapshot.voiceAnalysis?.let { analysis ->

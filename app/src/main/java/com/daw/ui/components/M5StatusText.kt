@@ -3,10 +3,15 @@ package com.daw.ui.components
 import com.daw.ui.studio.M5PathStatus
 import com.daw.ui.studio.M5PreparationState
 import com.daw.ui.studio.M5PreparationStatus
+import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
 
-internal fun m5StatusText(settings: M5StyleSettings, status: M5PreparationStatus?): String {
-    val request = settings.sessionConfiguration()
+internal fun m5StatusText(
+    settings: M5StyleSettings,
+    status: M5PreparationStatus?,
+    request: M5SessionConfiguration = settings.sessionConfiguration(),
+): String {
+    if (request != settings.sessionConfiguration()) return "Настройки M5 сохранены · сохранённый запрос не активирован"
     if (!request.enabled) return "M5 выключен"
     if (status == null || status.requestedStreams != request.requiredStreams) return "M5 запрошен · ожидание статуса движка"
     return when (status.state) {

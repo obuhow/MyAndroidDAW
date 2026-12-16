@@ -29,6 +29,12 @@ internal class ExportPublication(
 
     fun isCurrent(): Boolean = lifecycle.readyToken() != 0L && isCurrentProject()
 
+    /** Capture the editor and native inputs at the same committed project boundary. */
+    suspend fun <Input> capture(input: () -> Input): Input? = projectMutex.withLock {
+        owner.ensureActive()
+        if (isCurrent()) input() else null
+    }
+
     /** The pending provider entry is owned by this attempt until it is published or discarded. */
     suspend fun <Pending> publishPending(
         create: () -> Pending,

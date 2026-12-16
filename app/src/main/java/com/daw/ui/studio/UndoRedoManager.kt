@@ -73,10 +73,19 @@ class UndoRedoManager<T>(val maxSteps: Int = DEFAULT_MAX_STEPS) {
         return next
     }
 
+    internal fun target(undo: Boolean): T? = (if (undo) past else future).lastOrNull()
+
     internal suspend fun restore(current: T, undo: Boolean, apply: suspend (T) -> Boolean): T? {
-        val target = (if (undo) past else future).lastOrNull() ?: return null
+        // Production callers serialize mutations across apply's suspension.
+        val source = if (undo) past else future
+        val destination = if (undo) future else past
+        val target = source.lastOrNull() ?: return null
         if (!apply(target)) return null
-        return if (undo) undo(current) else redo(current)
+        check(source.lastOrNull() === target) { "History changed during restore" }
+        source.removeLast()
+        destination.addLast(current)
+        if (destination.size > maxSteps) destination.removeFirst()
+        return target
     }
 
     internal fun rewrite(transform: (T) -> T) {

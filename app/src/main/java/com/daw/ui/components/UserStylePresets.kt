@@ -41,7 +41,7 @@ internal fun UserStylePresets(
     currentStyle: () -> StylePreset,
     canMeasure: Boolean,
     measure: suspend (StylePreset) -> StylePreset?,
-    apply: suspend (StoredStylePreset) -> Boolean,
+    apply: suspend (StoredStylePreset) -> Unit,
     delete: suspend (StoredStylePreset) -> Unit,
     rename: suspend (StoredStylePreset, String) -> StoredStylePreset,
     refresh: suspend () -> Unit,
@@ -106,7 +106,7 @@ internal fun UserStylePresets(
 
     Column(Modifier.fillMaxWidth().testTag("m5_user_presets")) {
         Text("Мои пресеты", style = StudioText.Mono)
-        Text("Сохраняются применённые настройки стиля и M5.")
+        Text("Библиотека хранит настройки стиля и M5. Импорт и сохранение не меняют звук.")
         entries.forEach { entry ->
             val pick = { selectedId = entry.id }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -141,13 +141,14 @@ internal fun UserStylePresets(
         if (selected != null) {
             Row {
                 TextButton(onClick = {
-                    runOperation { check(apply(selected)) { "Пресет не применён. Проверьте состояние транспорта." } }
+                    runOperation { apply(selected) }
                 }, enabled = !busy, modifier = Modifier.testTag("m5_apply_user_preset")) { Text("Применить") }
                 TextButton(onClick = { openName(PresetNameAction.Rename, selected.preset.presetName) }, enabled = !busy) {
                     Text("Переименовать")
                 }
-                TextButton(onClick = { deleting = selected }, enabled = !busy) { Text("Удалить") }
+                TextButton(onClick = { deleting = selected }, enabled = !busy && selected.id != appliedId) { Text("Удалить") }
             }
+            if (selected.id == appliedId) Text("Перед удалением снимите применённый пресет.")
         }
         message?.let { Text(it, Modifier.testTag("m5_preset_message")) }
     }

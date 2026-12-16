@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.daw.ui.studio.M5PreparationStatus
+import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
 import com.daw.ui.studio.VoiceProfile
 import com.daw.ui.theme.StudioText
@@ -32,6 +33,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun M5Panel(
     settings: M5StyleSettings,
+    acceptedConfiguration: M5SessionConfiguration,
     status: M5PreparationStatus?,
     transportRunning: Boolean,
     applying: Boolean,
@@ -45,7 +47,7 @@ internal fun M5Panel(
     val roles = draft.keysRoles
     Column(Modifier.fillMaxWidth().testTag("m5_panel"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
-        Text(m5StatusText(settings, status), Modifier.testTag("m5_status"))
+        Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
         Text(
             "Движок (JNI v1) принимает запрос базового M5 и включение подготовленного хвоста. " +
                 "Остальные настройки сохраняются в проекте и пресете; в этой версии они не меняют звук.",
@@ -55,7 +57,8 @@ internal fun M5Panel(
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(enabled = it))
         }
 
-        M5Slider("Слежение голоса", "Насколько высота басовой партии следует за голосом.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
+        Text("Сохраняемые настройки · пока не влияют на звук", style = StudioText.Mono)
+        M5Slider("Слежение за голосом", "MicroTuner подстраивает клавиши относительно вокальной опоры.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(followAmount01 = it)))
         }
         Text("Профиль голоса · набор формант и полос для выбранного регистра")
@@ -89,22 +92,25 @@ internal fun M5Panel(
             Column(Modifier.testTag("m5_advanced"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Регистр · — (движок не передаёт данные)", Modifier.testTag("m5_register_meter"))
                 M5AdvancedSettings(draft) { draft = it }
-                M5Switch("Хвост клавиш · добавить подготовленный возврат", tail.enabled, "m5_keys_tail_enabled") {
-                    draft = draft.copy(keysTailReturn = tail.copy(enabled = it))
-                }
                 M5Slider("Уровень хвоста", "Громкость подготовленного возврата.", tail.returnLevelDb, -24f..0f, "m5_keys_tail_level", ::decibels) {
                     draft = draft.copy(keysTailReturn = tail.copy(returnLevelDb = it))
                 }
             }
+            M5Switch("Запрос движку · подготовленный хвост клавиш", tail.enabled, "m5_keys_tail_enabled") {
+                draft = draft.copy(keysTailReturn = tail.copy(enabled = it))
+            }
         }
-        val requestChanged = settings.sessionConfiguration() != draft.sessionConfiguration()
+        val requestChanged = acceptedConfiguration != draft.sessionConfiguration()
+        val unsupportedGhost = !draft.supportsGhostActivation(draft.sessionConfiguration())
+        if (unsupportedGhost) Text("Длительность Ghost Harmony меньше 150 мс. Значение сохранено; запрос M5 недоступен.")
         if (transportRunning && requestChanged) Text("Остановите транспорт, чтобы изменить запрос M5.")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { onApply(draft) },
-                enabled = !applying && draft != settings && !(transportRunning && requestChanged),
+                enabled = !applying && !unsupportedGhost && (draft != settings || requestChanged) &&
+                    !(transportRunning && requestChanged),
                 modifier = Modifier.testTag("m5_apply"),
-            ) { Text("Применить M5") }
+            ) { Text(if (requestChanged) "Отправить запрос M5" else "Сохранить настройки M5") }
             if (draft != settings) TextButton(onClick = { draft = settings }) { Text("Отменить правки") }
         }
     }

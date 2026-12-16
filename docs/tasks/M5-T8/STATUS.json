@@ -1,0 +1,13 @@
+{
+  "task_id": "M5-T8-R1",
+  "branch": "feat/m5-spec021-t8-persistence-ui",
+  "parent_sha": "13774999637e987f77dff6ffd01469170d20e8ec",
+  "candidate": "commit containing this status",
+  "checkpoint": "PENDING_EXACT_SHA_CI_AND_ARCHITECT_REVIEW",
+  "full_t8": "OPEN",
+  "integration": "NO_GO",
+  "handoff": "docs/handoff/HANDOFF-M5-T8.md",
+  "required_workflow": ".github/workflows/ci.yml",
+  "required_jobs": ["clang-format", "core-dsp Release", "ASan+UBSan", "TSan", "Android APK + Kotlin"],
+  "open_dependencies": ["T7.4 acceptance", "architect-selected combined base", "T8.1a atomic native transaction", "combined verification", "T9 device and HIL"]
+}

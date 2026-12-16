@@ -1,9 +1,10 @@
-# M5-T7.3c-R3 export publication checkpoint
+# M5-T7.3c-R3.1 export publication checkpoint
 
 **CI PENDING — independent acceptance BLOCKED. Do not claim acceptance.**
 
-- Task branch: `feat/m5-spec021-t7.3c-production-integration`. The R3 production commit containing this document is the candidate; resolve its full SHA with Git. The feature push triggers `.github/workflows/ci.yml`.
+- Task branch: `feat/m5-spec021-t7.3c-production-integration`. The commit containing this R3.1 handoff is the candidate; resolve its full SHA with Git. The feature push triggers `.github/workflows/ci.yml`.
 - Integration boundary: `feat/m5-adaptive-acoustics` at `33b0a3429979d711ea3e38b1b4f1084346df7a4e`.
+- Rejected R3 base `cb97f5b50531054864824bb350cf9149e0ebef10`: [CI run 49712817737](https://github.com/obuhow/MyAndroidDAW/actions/runs/49712817737), **4/5 PASS**. Recovered job logs confirm formatting, 778/778 each in Release, ASan+UBSan and TSan, and 10/10 focused repetitions. APK build and Kotlin compilation passed; JUnit records 214/215 passed with one failure and zero skipped.
 - R2 base `dccb8d9fef245097c570a79736337dac0e6778d9`: [CI run 49709099574](https://github.com/obuhow/MyAndroidDAW/actions/runs/49709099574), **5/5 PASS; independent acceptance BLOCKED**. Raw test counts, sanitizer/repetition logs, JUnit and APK contents were not independently verified.
 - Original candidate `27a836a2a1d79b2ec52ac64e436a5610e345d816`: blocked by independent audit despite [historical 5/5 CI](https://github.com/obuhow/MyAndroidDAW/actions/runs/49545944919).
 - R1 / R2 base `60fa8782984f0fa37cdc8476d78cc2ab1363892e`: [CI run 49693893033](https://github.com/obuhow/MyAndroidDAW/actions/runs/49693893033), 4/5 jobs passed. Release and TSan each passed 777/777. Formatting and Android passed. [ASan+UBSan job 153074192963](https://github.com/obuhow/MyAndroidDAW/actions/runs/49693893033/job/153074192963) failed at Test: 776/777, CTest exit 8, registration 290. The recovered archive is `logs_134331715293.zip`.
@@ -35,9 +36,11 @@ The targeted worker review found the native path unchanged: `nativeReleaseExport
 
 `ProjectStoreRevisionTest` adds cancellation, retirement and replacement before authorization; cancellation and retirement after authorization; provider failure; cancellation after success before dispatcher return; and duplicate attempts. These use the production authorization and pending-entry cleanup helper, fake provider callbacks and controlled barriers. R2 historical behavioral RED for publication is **UNVERIFIED**; the defect was independently confirmed in source.
 
+**R3.1 provider-failure regression.** [Diagnostics artifact 16960271888](https://github.com/obuhow/MyAndroidDAW/actions/runs/49712817737/artifacts/16960271888) identifies `ProjectStoreRevisionTest.providerFailureAfterAuthorizationIsRecordedAndDiscardsPendingExport`: the `assertEquals(failure, export.await().exceptionOrNull())` at R3 line 643 compared distinct `IOException` objects, both with message `Provider rejected publication`. Line 638 is the enclosing test entry. kotlinx.coroutines stack-trace recovery can deliver a same-type exception copy with the original as its cause across `withContext`. R3.1 checks the delivered type, message and original identity (directly or as the cause). It still requires the original instance in `Failed`, one provider call, both temporary files reclaimed, and the existing destination preserved. No production code changes. The other seven scenarios passed on R3; all eight await exact-SHA R3.1 results.
+
 ## Original acceptance matrix
 
-The checkpoint evidence column tracks R2 coverage and the targeted R3 additions. R2 CI conclusions passed; exact-SHA R3 verification remains pending.
+The checkpoint evidence column tracks R2 coverage and the targeted R3 additions. R3.1 exact-SHA verification remains pending.
 
 | ID | Original definition | Existing evidence | Checkpoint evidence | Remaining gap / responsible gate | Status |
 |---|---|---|---|---|---|
@@ -64,4 +67,5 @@ The E2E-C1–C15 charters in `docs/E2E_SESSIONS.md` remain separate; Android run
 - Resource Guard denied R2 local execution. Recheck at 03:17 UTC on 2026-12-16: 2.49 GiB available against a 5 GiB minimum, 99.97% swap used against an 80% limit. No R2 local RED/GREEN or repetitions were executed.
 - The source retains all 777 C++ and 205 Kotlin registrations and adds one C++ and two Kotlin tests (778 C++ and 207 Kotlin expected). Verify the discovered and executed counts on the candidate.
 - R3 adds eight Kotlin tests (215 source test declarations; 778 C++ still expected). Resource Guard denied local build admission (3.40 GiB available vs 5.50 GiB effective floor; 99.7% swap vs 80% limit). No local R3 tests ran.
+- R3.1 retains all 215 Kotlin declarations and the 778 C++ registrations. Resource Guard denied local build admission (4.04 GiB available vs 5.50 GiB effective floor; 99.7% swap vs 80% limit). No local R3.1 tests ran. Full production Live/Export parity, aggregate memory, production quota, non-zero stopped-seek reconstruction, Android runtime and HIL remain mandatory obligations.
 - Verify clang-format, strict core-dsp Release, ASan+UBSan, TSan, and Android debug APK/Kotlin on the same pushed SHA. Inspect `core-dsp-asan-ubsan-evidence`, `core-dsp-asan-ubsan-stopped-boundary`, `app-debug-apk`, and `kotlin-junit-xml`. The ASan job saves the full suite evidence first, then runs up to ten focused iterations, stopping on the first failure. These iterations do not substitute for the suite.

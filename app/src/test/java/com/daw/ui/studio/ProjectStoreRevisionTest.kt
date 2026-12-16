@@ -22,6 +22,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -640,7 +641,11 @@ class ProjectStoreRevisionTest {
         files.engine.initialize()
         val failure = IOException("Provider rejected publication")
         val export = files.start(this, beforeUpdate = { throw failure })
-        assertEquals(failure, export.await().exceptionOrNull())
+        val delivered = export.await().exceptionOrNull()
+        assertEquals(IOException::class.java, delivered?.javaClass)
+        assertEquals(failure.message, delivered?.message)
+        // Stack-trace recovery can copy the exception at the dispatcher boundary.
+        assertSame(failure, delivered?.cause ?: delivered)
         assertEquals(ExportPublication.State.Failed(failure), files.operation.await().state)
         assertEquals(1, files.providerCalls)
         files.assertFiles("previous")

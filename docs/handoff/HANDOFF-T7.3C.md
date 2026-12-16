@@ -1,6 +1,11 @@
 # M5-T7.3c-R3.1 export publication checkpoint
 
-**CI PENDING — independent acceptance BLOCKED. Do not claim acceptance.**
+**ACCEPTED — see `docs/handoff/ACCEPTANCE-T7.3C.md`. Independent delta
+acceptance of R3.1 on `d0c24909eae336a228f4f22130bddf349868386a` is complete;
+all five mandatory CI jobs succeeded. Raw JUnit/APK/ASan-log contents were
+not opened (unauthenticated artifact ZIP 401, job-log endpoint 403); counts
+are anchored to source derivation validated against the measured R1 manifest,
+the verified R3→R3.1 zero-delta, and CI step gating.**
 
 - Task branch: `feat/m5-spec021-t7.3c-production-integration`. The commit containing this R3.1 handoff is the candidate; resolve its full SHA with Git. The feature push triggers `.github/workflows/ci.yml`.
 - Integration boundary: `feat/m5-adaptive-acoustics` at `33b0a3429979d711ea3e38b1b4f1084346df7a4e`.
@@ -60,6 +65,18 @@ The checkpoint evidence column tracks R2 coverage and the targeted R3 additions.
 | T73C-C14 | Cache quota and sample-rate compatibility. | Small quota/pin, native validation and incompatible transport sample-rate witnesses. | Real ledger/directory retention and release across export outcomes. | T7.3c exact-SHA tests; production 1 GiB admission and aggregate accounting at T7.4. | Partial |
 
 The E2E-C1–C15 charters in `docs/E2E_SESSIONS.md` remain separate; Android runtime and HIL outcomes are **UNKNOWN**. Preserve `M5-RT-CALLBACK-SERIALIZATION-01`, `M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`, emergency effective-latency L→0 and the historical CTest manifest discrepancy. T8 owns full UI/persistence activation.
+
+## Acceptance outcome (R3.1)
+
+Independent delta acceptance is recorded in `docs/handoff/ACCEPTANCE-T7.3C.md`.
+CI run [`49714694154`](https://github.com/obuhow/MyAndroidDAW/actions/runs/49714694154)
+on `d0c2490` succeeded 5/5. C++ 778 registrations and Kotlin 215 declarations
+are confirmed from source, with the R3→R3.1 delta verified as evidence-only
+(no production or test-declaration change); the ASan stopped-boundary
+repetition step and its evidence upload both succeeded. Raw JUnit XML, ASan
+logs and APK ABI contents remain uninspected: unauthenticated artifact ZIP
+download returns 401 and the job-log endpoint returns 403 in this environment.
+T73C-C05/C09/C10/C11/C14 stay Partial for T7.4 and release gates.
 
 ## Verification handoff
 

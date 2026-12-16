@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3C_R3_1_CI_PENDING",
+  "current_stage": "T7_3C_ACCEPTED_AND_INTEGRATED",
   "branch": "feat/m5-spec021-t7.3c-production-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -47,7 +47,8 @@
     "t7_3c_r1_linux_ci": "49693893033",
     "t7_3c_r2_linux_ci": "49709099574",
     "t7_3c_r3_linux_ci": "49712817737",
-    "t7_3c_r3_kotlin_diagnostics": "16960271888"
+    "t7_3c_r3_kotlin_diagnostics": "16960271888",
+    "t7_3c_linux_ci": "49714694154"
   },
   "completed_criteria": [
     "checkpoint_commit",
@@ -186,7 +187,7 @@
   "t7_3b_1_next_action": "Integrated into feat/m5-adaptive-acoustics via fast-forward; T7.3b.2/T7.3b.3/T7.3c and later tasks remain open.",
   "t7_3b_1_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B1.md",
   "t7_3b_1_acceptance_documentation_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (this gate; see final report)",
-  "t7_3b_1_independent_audit_verdict": "ACCEPTED \u2014 T7.3b.1",
+  "t7_3b_1_independent_audit_verdict": "ACCEPTED — T7.3b.1",
   "t7_3b_1_mandatory_scenarios_result": "13/13 PASS",
   "t7_3b_1_full_ctest": "714/714 PASS (63.95 s)",
   "t7_3b_1_exact_sha_ci_jobs": "5/5 PASS",
@@ -221,7 +222,7 @@
   "t7_3b_3_exact_sha_ci_jobs": "5/5 PASS (run 49486074752)",
   "t7_3b_3_artifact_contents": "NOT INSPECTED; metadata verified",
   "t7_3b_3_extended_ci": "substantive jobs PASS; Aggregate report FAIL at Generate report; preserve QA-INFRA-ASAN-EVIDENCE-01 and T7.4",
-  "t7_3c_status": "ORIGINAL_CANDIDATE_BLOCKED_BY_INDEPENDENT_AUDIT",
+  "t7_3c_status": "ACCEPTED_AND_INTEGRATED",
   "t7_3c_branch": "feat/m5-spec021-t7.3c-production-integration",
   "t7_3c_original_base_sha": "33b0a3429979d711ea3e38b1b4f1084346df7a4e",
   "t7_3c_original_candidate_sha": "27a836a2a1d79b2ec52ac64e436a5610e345d816",
@@ -238,10 +239,10 @@
   "t7_3c_r3_exact_sha_ci": "49712817737: 4/5 PASS; formatting PASS; Release, ASan+UBSan and TSan each 778/778; focused sanitizer repetitions 10/10; APK build and Kotlin compilation PASS; Kotlin tests 214/215 PASS, 0 skipped",
   "t7_3c_r3_failing_test": "ProjectStoreRevisionTest.providerFailureAfterAuthorizationIsRecordedAndDiscardsPendingExport: R3 line 643 compared exception identity across a dispatcher boundary where coroutine stack-trace recovery can deliver a copy with the original as its cause",
   "t7_3c_r3_publication": "One-shot authorization checks the original caller Job under the project generation and lifecycle guards; synchronous provider success or failure is recorded before dispatcher return, and unpublished pending entries are discarded",
-  "t7_3c_r3_1_status": "CI_PENDING; independent acceptance not performed",
+  "t7_3c_r3_1_status": "ACCEPTED on d0c24909eae336a228f4f22130bddf349868386a; CI 5/5 PASS",
   "t7_3c_r3_1_correction": "Check the delivered IOException type, message and original cause while retaining original identity in the Failed record and preserving cleanup, destination and one-shot assertions; production code unchanged",
   "t7_3c_base_sha": "27a836a2a1d79b2ec52ac64e436a5610e345d816",
-  "t7_3c_candidate_sha": "Git-derived: resolve the R3.1 commit containing this status",
+  "t7_3c_candidate_sha": "d0c24909eae336a228f4f22130bddf349868386a",
   "t7_3c_handoff": "docs/handoff/HANDOFF-T7.3C.md",
   "t7_3c_r1_local_release": "777/777 PASS; all 772 original registrations retained",
   "t7_3c_r1_local_android": "205/205 Kotlin tests PASS; debug APK built for arm64-v8a and x86_64",
@@ -253,5 +254,15 @@
     "M5-TRANSPORT-PROVISIONAL-AUDIO-01",
     "QA-INFRA-ASAN-EVIDENCE-01"
   ],
-  "next_action": "Verify the pushed R3.1 SHA against all five CI jobs, the eight Kotlin publication witnesses, and the ASan evidence, case repetition, Kotlin JUnit XML, and APK. Independent acceptance and integration remain gated; preserve full production parity, aggregate memory, production quota, stopped-seek reconstruction, Android runtime and HIL obligations."
+  "next_action": "T7.3c is accepted and integrated. T7.4 remains gated on production Live/Export parity, production 1 GiB quota admission, aggregate memory accounting, non-zero stopped-seek reconstruction, Android MediaStore runtime and HIL. T8 owns full UI/persistence activation. Main merge, release and tags require separate authorization. Preserve M5-RT-CALLBACK-SERIALIZATION-01, M5-TRANSPORT-PROVISIONAL-AUDIO-01 and QA-INFRA-ASAN-EVIDENCE-01.",
+  "t7_3c_accepted_sha": "d0c24909eae336a228f4f22130bddf349868386a",
+  "t7_3c_accepted_tree": "b59c937842faf582d6a1bdb882fc9f339c84612e",
+  "t7_3c_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3C.md",
+  "t7_3c_acceptance_documentation_sha": "ACCEPTANCE_DOCUMENTATION_COMMIT (direct child of the accepted implementation; see final report)",
+  "t7_3c_integration_base_sha": "33b0a3429979d711ea3e38b1b4f1084346df7a4e",
+  "t7_3c_r3_1_exact_sha_ci": "49714694154: 5/5 PASS; clang-format, core-dsp Release, core-dsp TSan, core-dsp ASan + UBSan, Android debug APK all success; Kotlin unit-test step success and \"Fail if Kotlin tests failed\" skipped; ASan stopped-boundary repeat-until-fail:10 step and its evidence upload both success",
+  "t7_3c_r3_1_conclusions": "C++ 778 registrations (739 plain + 39 parameterized instances from 7 TEST_P); Kotlin 215 @Test declarations; R3->R3.1 delta is evidence-only with no production or test-declaration change",
+  "t7_3c_r3_1_publication_contract": "One-shot compareAndSet claims the pending attempt; authorization reads the original caller Job under projectMutex and EngineLifecycle.publish as the linearization point; no suspension between authorization, synchronous provider update and outcome recording; failed/aborted attempts discard the pending row, publication retains it; the R3.1 test correction relaxes only the coroutine-return channel identity, not the Failed(original)/one-call/discard/destination contract",
+  "t7_3c_r3_1_scenarios": "A-H all PASS: cancellation/retirement/replacement before authorization, authorization before cancellation/retirement, provider failure after authorization, cancellation before dispatcher return, duplicate authorization attempt",
+  "t7_3c_r3_1_artifact_contents": "NOT INSPECTED: unauthenticated artifact ZIP download returns 401 and job-logs endpoint returns 403; metadata verified for app-debug-apk 16960819818 (11477907 B), kotlin-junit-xml 16959969788 (16733 B), core-dsp-asan-ubsan-evidence 16962320325 (93046 B), core-dsp-asan-ubsan-stopped-boundary 16962280956 (1428 B), all unexpired"
 }

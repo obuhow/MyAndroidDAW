@@ -20,6 +20,8 @@ data class VoiceAnalysisUi(
     val boom: Boolean = false,
     val resonance: Boolean = false,
     val sibilance: Boolean = false,
+    val vocalBands: List<StyleBand> = emptyList(),
+    val keysBands: List<StyleUnmaskBand> = emptyList(),
 ) {
     val hasFormants: Boolean get() = formants.isNotEmpty()
 
@@ -42,8 +44,7 @@ object VoiceAnalysisParser {
     /** Parses the native document; returns null when it is malformed or empty. */
     fun parse(json: String?): VoiceAnalysisUi? {
         if (json.isNullOrBlank()) return null
-        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return null
-        return parse(obj)
+        return runCatching { parse(JSONObject(json)) }.getOrNull()
     }
 
     /** Parses an already decoded document. */
@@ -63,6 +64,8 @@ object VoiceAnalysisParser {
             boom = zones?.optBoolean("boom", false) ?: false,
             resonance = zones?.optBoolean("resonance", false) ?: false,
             sibilance = zones?.optBoolean("sibilance", false) ?: false,
+            vocalBands = obj.optJSONArray("dynamicBands")?.let(StylePresetParser::readProfileVocalBands).orEmpty(),
+            keysBands = obj.optJSONArray("sidechainBands")?.let(StylePresetParser::readProfileKeysBands).orEmpty(),
         )
     }
 

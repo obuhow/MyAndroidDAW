@@ -95,7 +95,7 @@ enum class TrackRole(val label: String, val nativeValue: Int) {
     OTHER("Other", 6),
 }
 
-/** Versioned transient M5 configuration. Persistence and UI belong to M5-T8. */
+/** Native M5 request. The project stores authored settings, not stream or cache state. */
 data class M5SessionConfiguration(
     val enabled: Boolean = false,
     val requireModulation: Boolean = true,
@@ -338,6 +338,10 @@ data class ProjectSnapshot(
     val styleIntensity: Float = 1.0f,
     /** Spec 014: the measured vocal analysis (formants + problem zones) of the project. */
     val voiceAnalysis: VoiceAnalysisUi? = null,
+    val presetId: String? = null,
+    /** Independent of the library: project open and history replay the applied M4 values. */
+    val stylePreset: StylePreset? = null,
+    val m5: M5StyleSettings = M5StyleSettings(),
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */

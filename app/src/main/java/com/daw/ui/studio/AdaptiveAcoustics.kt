@@ -1,0 +1,110 @@
+package com.daw.ui.studio
+
+data class AdaptiveAcoustics(
+    val enabled: Boolean = false,
+    val microTuner: PresetMicroTuner = PresetMicroTuner(),
+    val timbralMirror: PresetTimbralMirror = PresetTimbralMirror(),
+    val sympatheticResonator: PresetResonator = PresetResonator(),
+    val breathGroove: PresetBreathGroove = PresetBreathGroove(),
+    val glue: PresetGlue = PresetGlue(),
+    val ghostHarmony: PresetGhostHarmony = PresetGhostHarmony(),
+)
+
+data class PresetMicroTuner(
+    val enabled: Boolean = true,
+    val followAmount01: Float = 1f,
+    val fusionFrictionCents: Float = 0f,
+    val maxShiftCents: Float = 50f,
+    val slewCentsPerSec: Float = 40f,
+    val justIntonation: Boolean = false,
+    val jiScope: String = "track_global",
+)
+
+data class PresetTimbralMirror(
+    val enabled: Boolean = true,
+    val deepLowMaxDb: Float = 3f,
+    val airMaxDb: Float = 2.5f,
+    val lowerMidMaxCutDb: Float = 3.5f,
+    val articulationMaxDb: Float = 2f,
+    val smoothingMs: Float = 15f,
+)
+
+data class PresetResonator(
+    val enabled: Boolean = true,
+    val maxVoices: Int = 8,
+    val mode: String = "modal_biquad",
+    val q: Float = 160f,
+    val wetGainDb: Float = -18f,
+)
+
+data class PresetBreathGroove(
+    val enabled: Boolean = true,
+    val maxDuckDb: Float = 1.5f,
+    val bellowsPolarity: Boolean = false,
+    val tremoloDepth: Float = 0.35f,
+    val tremoloDivision: Int = 2,
+    val stereoPhaseDeg: Int = 90,
+    val microDetuneMs: Float = 0.10f,
+)
+
+data class PresetGlue(
+    val enabled: Boolean = true,
+    val driveDb: Float = 6f,
+    val bias: Float = 0.08f,
+    val mix: Float = 1f,
+    val oversample2x: Boolean = true,
+)
+
+data class PresetGhostHarmony(
+    val enabled: Boolean = true,
+    val levelDb: Float = -27f,
+    val lpfHz: Float = 3000f,
+    val minSustainMs: Int = 150,
+    val justIntonation: Boolean = true,
+    val allowSixths: Boolean = true,
+)
+
+data class VoiceProfile(
+    val id: String,
+    val name: String,
+    val formantsHz: List<Float> = emptyList(),
+    val boom: Boolean = false,
+    val resonance: Boolean = false,
+    val sibilance: Boolean = false,
+    val vocalBands: List<StyleBand> = emptyList(),
+    val keysBands: List<StyleUnmaskBand> = emptyList(),
+    val measuredFromClipId: String = "",
+)
+
+data class PresetVoiceProfiles(
+    val active: String? = null,
+    val profiles: List<VoiceProfile> = emptyList(),
+)
+
+data class PresetKeysRoles(
+    val enabled: Boolean = true,
+    val bassProtect01: Float = 1f,
+    val riffMaxCutDb: Float = 6f,
+    val riffDuckDb: Float = 2f,
+    val defaultRole: String = "riff",
+)
+
+data class PresetKeysTailReturn(
+    val enabled: Boolean = false,
+    val followAmount01: Float = 0.8f,
+    val maxShiftCents: Float = 30f,
+    val holdMs: Int = 400,
+    val returnLevelDb: Float = -6f,
+)
+
+data class M5StyleSettings(
+    val adaptiveAcoustics: AdaptiveAcoustics = AdaptiveAcoustics(),
+    val voiceProfile: PresetVoiceProfiles = PresetVoiceProfiles(),
+    val keysRoles: PresetKeysRoles = PresetKeysRoles(),
+    val keysTailReturn: PresetKeysTailReturn = PresetKeysTailReturn(),
+) {
+    /** V1 can request the native baseline and wet stream. The flags are not module settings. */
+    internal fun sessionConfiguration() = if (adaptiveAcoustics.enabled) {
+        M5SessionConfiguration(enabled = true, keysTailEnabled = keysTailReturn.enabled)
+    } else M5SessionConfiguration()
+}

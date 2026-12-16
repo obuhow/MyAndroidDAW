@@ -18,6 +18,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -71,6 +72,7 @@ class ProjectStoreRevisionTest {
         var failTrackName: String? = null
         var failParameters = false
         var afterTracks: suspend (String) -> Unit = {}
+        var afterParameters: suspend () -> Unit = {}
         val commands = mutableListOf<String>()
         val messages = mutableListOf<String>()
         private var updatingResources = false
@@ -93,8 +95,6 @@ class ProjectStoreRevisionTest {
 
         override fun publishProjectContext(projectId: String, generation: Long): Boolean {
             check(updatingResources)
-            assertEquals(current.projectId, projectId)
-            assertEquals(current.snapshot, native)
             if (rejectHandoff) return false
             projectContext = Triple(projectId, generation, native)
             return true
@@ -110,10 +110,11 @@ class ProjectStoreRevisionTest {
             return name != failTrackName
         }
 
-        override fun applyParameters(snapshot: ProjectSnapshot): Boolean {
+        override suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean {
             commands += "parameters:${snapshot.bpm}"
             if (failParameters) return false
             native = snapshot
+            afterParameters()
             return true
         }
 
@@ -192,6 +193,83 @@ class ProjectStoreRevisionTest {
         assertEquals(1L, operations.generation)
         assertTrue(history.canUndo)
         assertEquals("X", store.lastProjectId())
+    }
+
+    @Test
+    fun m5ProjectRoundTripsThroughSaveAndNewStoreWithoutPreparedData() {
+        val store = store()
+        val preset = authoredM5Preset()
+        val state = snapshot("Vocal").copy(
+            presetId = "stable-id", stylePresetName = preset.presetName, stylePreset = preset,
+            m5 = preset.m5.copy(keysTailReturn = preset.m5.keysTailReturn.copy(enabled = false)),
+            styleIntensity = 1.4f,
+        )
+        assertTrue(store.save("A", "Adaptive", state))
+        val reopened = requireNotNull(store().load("A"))
+        assertEquals(state, reopened.snapshot)
+        val manifest = JSONObject(File(folder.root, "A/project.json").readText())
+        assertEquals(1, manifest.getInt("schemaVersion"))
+        assertEquals(AdaptiveAcousticsJson.keys, manifest.getJSONObject("m5").keys().asSequence().toSet())
+        for (key in listOf("m5Status", "requestId", "bundle", "effectiveStreams", "effectiveLatencySamples", "cachePath")) {
+            assertFalse(manifest.has(key))
+            assertFalse(manifest.getJSONObject("m5").has(key))
+        }
+        manifest.getJSONObject("m5").getJSONObject("keysTailReturn").put("holdMs", 42)
+        File(folder.root, "A/project.json").writeText(manifest.toString())
+        assertNull(store().load("A"))
+    }
+
+    @Test
+    fun rejectedM5ProjectHandoffDoesNotPublishOrClearHistory() = runBlocking {
+        val store = store()
+        val initial = ProjectFile("X", "X", 0, snapshot("X"))
+        val editor = Editor(initial)
+        val history = UndoRedoManager<ProjectSnapshot>().apply { push(initial.snapshot) }
+        val operations = ProjectOperationCoordinator(store, Mutex(), history, "X")
+        operations.publishInitialProject(editor)
+        store.setLastProjectId(initial.projectId)
+        val preset = authoredM5Preset()
+        assertTrue(store.save("A", "Adaptive", snapshot("A").copy(m5 = preset.m5, stylePreset = preset)))
+        editor.rejectHandoff = true
+        assertFalse(operations.open(operations.begin(), "A", store::load, editor))
+        assertEquals(initial, editor.current)
+        assertEquals(initial.snapshot, editor.native)
+        assertEquals(Triple("X", 1L, initial.snapshot), editor.captureContext())
+        assertEquals("X", store.lastProjectId())
+        assertTrue(history.canUndo)
+    }
+
+    @Test
+    fun m5ReplacementRollsBackWhenCancelledAfterNativeAcknowledgement() = runBlocking {
+        val store = store()
+        val initial = ProjectFile("X", "X", 0, snapshot("X"))
+        val editor = Editor(initial)
+        val history = UndoRedoManager<ProjectSnapshot>().apply { push(initial.snapshot) }
+        val operations = ProjectOperationCoordinator(store, Mutex(), history, "X")
+        operations.publishInitialProject(editor)
+        store.setLastProjectId(initial.projectId)
+        val preset = authoredM5Preset()
+        assertTrue(store.save("A", "Adaptive", snapshot("A").copy(m5 = preset.m5, stylePreset = preset)))
+        val acknowledged = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        editor.afterParameters = {
+            if (editor.native.m5.adaptiveAcoustics.enabled) {
+                acknowledged.complete(Unit)
+                resume.await()
+            }
+        }
+        val request = operations.begin()
+        val open = launch { operations.open(request, "A", store::load, editor) }
+        acknowledged.await()
+        assertEquals(initial, editor.current)
+        open.cancel()
+        resume.complete(Unit)
+        open.join()
+        assertEquals(initial, editor.current)
+        assertEquals(initial.snapshot, editor.native)
+        assertEquals(Triple("X", 1L, initial.snapshot), editor.captureContext())
+        assertEquals("X", store.lastProjectId())
+        assertTrue(history.canUndo)
     }
 
     @Test

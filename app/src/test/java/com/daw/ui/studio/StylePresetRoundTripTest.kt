@@ -65,8 +65,11 @@ class StylePresetRoundTripTest {
     @Test
     fun factoryPresetsRoundTrip() {
         for (file in listOf("dry_punchy", "intimate_vocal", "vintage_warmth", "wide_ambient")) {
-            val (original, _) = assertFullRoundTrip(readPreset(file))
-            assertTrue("$file must be a v4 preset", original.schemaVersion == 4)
+            val fixture = readPreset(file)
+            assertEquals(4, JSONObject(fixture).getInt("schemaVersion"))
+            val (original, _) = assertFullRoundTrip(fixture)
+            assertEquals(STYLE_PRESET_SCHEMA_VERSION, original.schemaVersion)
+            assertEquals(M5StyleSettings(), original.m5)
             assertTrue("$file presetName", original.presetName.isNotBlank())
         }
     }
@@ -235,7 +238,7 @@ class StylePresetRoundTripTest {
     fun invalidModelRejected() {
         val invalidModels = listOf(
             StylePreset(presetName = "", schemaVersion = 3),
-            StylePreset(presetName = "x", schemaVersion = 5),
+            StylePreset(presetName = "x", schemaVersion = 6),
             StylePreset(presetName = "x", smartReverb = StyleSmartReverb(wetGainDb = Float.NaN)),
             StylePreset(presetName = "x", vocalDynamicEqBands = listOf(StyleBand(frequencyHz = 10f))),
             StylePreset(presetName = "x", unmaskingBands = listOf(StyleUnmaskBand(maxReductionDb = 5f))),

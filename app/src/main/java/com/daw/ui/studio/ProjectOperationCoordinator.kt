@@ -34,8 +34,9 @@ internal class ProjectOperationCoordinator(
         fun snapshot(): ProjectSnapshot
         suspend fun prepare(file: ProjectFile): ProjectFile?
         suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean
-        /** Applies style atomically, then the infallible master controls. */
-        fun applyParameters(snapshot: ProjectSnapshot): Boolean
+        /** Stages engine parameters without publishing the editor snapshot. */
+        suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean
+        suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean = applyParameters(snapshot)
         fun publish(file: ProjectFile, replacing: Boolean)
         fun status(message: String)
     }
@@ -76,9 +77,9 @@ internal class ProjectOperationCoordinator(
             editor.status("The project file could not be read")
             return false
         }
-        val candidate = editor.prepare(file) ?: return false
         return commitMutex.withLock {
-            if (id in deletedProjects) return@withLock false
+            if (request != requestId || id in deletedProjects) return@withLock false
+            val candidate = editor.prepare(file) ?: return@withLock false
             replace(request, candidate, editor) {
                 store.setLastProjectId(candidate.projectId)
                 editor.status("Project opened: ${candidate.name}")
@@ -190,28 +191,37 @@ internal class ProjectOperationCoordinator(
         return withContext(NonCancellable) {
             if (!editor.beginResourceUpdate()) return@withContext false
             replacingResources = true
+            val before = editor.snapshot()
             var committed = false
             var restored = false
             var handedOff = false
+            var parametersApplied = false
             try {
                 if (editor.replaceTracks(candidate.snapshot) &&
-                    caller.isActive && request == requestId &&
-                    editor.applyParameters(candidate.snapshot)
+                    caller.isActive && request == requestId
                 ) {
-                    publish(candidate, editor, replacing = true)
-                    committed = true
-                    handedOff = editor.publishProjectContext(activeProjectId, generation)
-                    accepted()
+                    parametersApplied = editor.applyParameters(candidate.snapshot)
+                    if (parametersApplied && caller.isActive && request == requestId) {
+                        handedOff = editor.publishProjectContext(candidate.projectId, generation + 1)
+                        if (handedOff) {
+                            publish(candidate, editor, replacing = true)
+                            committed = true
+                            accepted()
+                        }
+                    }
                 }
             } finally {
                 try {
-                    if (!committed) restored = editor.replaceTracks(editor.snapshot())
+                    if (!committed) {
+                        val tracksRestored = editor.replaceTracks(before)
+                        val parametersRestored = !parametersApplied || editor.rollbackParameters(before)
+                        restored = tracksRestored && parametersRestored
+                    }
                 } finally {
                     replacingResources = false
                     editor.finishResourceUpdate(handedOff || restored, replacedProject = handedOff)
                 }
             }
-            if (committed && !handedOff) editor.status("Audio preparation context could not be published")
             if (!committed && caller.isActive && request == requestId) {
                 editor.status(
                     if (restored) "The project could not be applied"

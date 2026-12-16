@@ -180,22 +180,39 @@ class StudioSession(context: Context) {
     internal fun publishM5ProjectContext(projectId: String, generation: Long): Boolean =
         engineCommand { AudioEngineBridge.nativePublishM5ProjectContext(it, projectId, generation) } == true
 
-    /** Applies one complete native configuration. T8 will own persistence and UI. */
+    /** The single publication path for the accepted native M5 request. */
     suspend fun updateM5Configuration(configuration: M5SessionConfiguration): Boolean =
+        updateM5Configuration(configuration, requireStopped = true, style = null, applyM4 = false)
+
+    private var acceptedM5Configuration = M5SessionConfiguration()
+
+    internal suspend fun updateM5Configuration(
+        configuration: M5SessionConfiguration,
+        requireStopped: Boolean,
+        style: StylePreset?,
+        applyM4: Boolean,
+    ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
                 engineCommand { handle ->
-                    val accepted = AudioEngineBridge.nativeSetM5Configuration(
-                        handle,
-                        configuration.enabled,
-                        configuration.requireModulation,
-                        configuration.requireHarmonic,
-                        configuration.keysTailEnabled,
-                        PROJECT_SAMPLE_RATE,
-                        M5_CONFIGURATION_VERSION,
-                    )
-                    if (accepted) invalidateM5ObservationLocked()
-                    if (accepted && !configuration.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
+                    if (requireStopped && (AudioEngineBridge.nativeIsTransportActive(handle) ||
+                            AudioEngineBridge.nativeIsPlaybackActive(handle) ||
+                            AudioEngineBridge.nativeIsRecordingActive(handle))
+                    ) return@engineCommand false
+                    if (applyM4 && style != null && !StylePresetParser.validate(style)) return@engineCommand false
+                    fun publish(config: M5SessionConfiguration): Boolean {
+                        val accepted = AudioEngineBridge.nativeSetM5Configuration(
+                            handle, config.enabled, config.requireModulation, config.requireHarmonic,
+                            config.keysTailEnabled, PROJECT_SAMPLE_RATE, M5_CONFIGURATION_VERSION,
+                        )
+                        if (accepted) invalidateM5ObservationLocked()
+                        if (accepted && !config.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
+                        return accepted
+                    }
+                    val accepted = applyM5AndStyle(configuration, acceptedM5Configuration, ::publish) {
+                        !applyM4 || applyStylePresetLocked(handle, style)
+                    }
+                    if (accepted) acceptedM5Configuration = configuration
                     accepted
                 } ?: false
             }
@@ -437,12 +454,13 @@ class StudioSession(context: Context) {
         Unit
     }
 
-    /** Prepares every UI track clip and mixes into the native engine before transport. */
+    /** Rebuilds native lanes for project replacement, history or explicit recovery. */
     suspend fun syncTracks(
         tracks: List<TrackUi>,
         clips: List<ClipUi>,
         replaceProject: Boolean = false,
         rejectUnreadableAudio: Boolean = false,
+        resourceUpdateOwned: Boolean = replaceProject,
     ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
@@ -474,7 +492,7 @@ class StudioSession(context: Context) {
                         allClipsAccepted
                     }
                     // The coordinator already owns the gate and may restore the old project.
-                    val accepted = if (replaceProject) sync() else withM5ResourceUpdate(sync)
+                    val accepted = if (resourceUpdateOwned) sync() else withM5ResourceUpdate(sync)
                     accepted || !rejectUnreadableAudio
                 } ?: false
             }
@@ -953,14 +971,19 @@ class StudioSession(context: Context) {
     /** Applies one already parsed and validated author-style model. */
     fun applyStylePreset(preset: StylePreset?): Boolean = engineCommand { engineHandle ->
         if (preset != null && !StylePresetParser.validate(preset)) return@engineCommand false
+        applyStylePresetLocked(engineHandle, preset)
+    } ?: false
+
+    private fun applyStylePresetLocked(engineHandle: Long, preset: StylePreset?): Boolean {
         val payload = stylePresetPayload(preset)
         val applied = AudioEngineBridge.nativeApplyStylePreset(
             engineHandle, payload.dynamicBands, payload.unmaskBands, payload.reverb,
             payload.dynamicEnabled, payload.unmaskEnabled, payload.unmaskMode, payload.reverbEnabled,
         )
         if (applied) styleBypassControl.applyPreset { }
-        applied
-    } ?: false
+        if (applied) invalidateM5ObservationLocked()
+        return applied
+    }
 
     /** Compatibility entry point; JSON is parsed once before native state can change. */
     fun applyStylePreset(presetJson: String): Boolean {

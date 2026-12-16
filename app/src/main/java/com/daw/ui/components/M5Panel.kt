@@ -1,0 +1,184 @@
+package com.daw.ui.components
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.daw.ui.studio.M5PreparationStatus
+import com.daw.ui.studio.M5StyleSettings
+import com.daw.ui.studio.VoiceProfile
+import com.daw.ui.theme.StudioText
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+@Composable
+internal fun M5Panel(
+    settings: M5StyleSettings,
+    status: M5PreparationStatus?,
+    transportRunning: Boolean,
+    applying: Boolean,
+    onApply: (M5StyleSettings) -> Unit,
+) {
+    var draft by remember(settings) { mutableStateOf(settings) }
+    var advanced by remember { mutableStateOf(false) }
+    val acoustics = draft.adaptiveAcoustics
+    val tuner = acoustics.microTuner
+    val tail = draft.keysTailReturn
+    val roles = draft.keysRoles
+    Column(Modifier.fillMaxWidth().testTag("m5_panel"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Адаптивная акустика · M5", style = StudioText.Mono)
+        Text(m5StatusText(settings, status), Modifier.testTag("m5_status"))
+        Text(
+            "Движок (JNI v1) принимает запрос базового M5 и включение подготовленного хвоста. " +
+                "Остальные настройки сохраняются в проекте и пресете; в этой версии они не меняют звук.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        M5Switch("Запросить M5", acoustics.enabled, "m5_enabled") {
+            draft = draft.copy(adaptiveAcoustics = acoustics.copy(enabled = it))
+        }
+
+        M5Slider("Слежение голоса", "Насколько высота басовой партии следует за голосом.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
+            draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(followAmount01 = it)))
+        }
+        Text("Профиль голоса · набор формант и полос для выбранного регистра")
+        Row(Modifier.testTag("m5_voice_profile"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("chest" to "Грудной", "falsetto" to "Фальцет").forEach { (id, label) ->
+                FilterChip(
+                    selected = (draft.voiceProfile.active ?: "chest") == id,
+                    onClick = {
+                        val profiles = draft.voiceProfile.profiles
+                        val selected = if (profiles.any { it.id == id }) profiles else profiles + VoiceProfile(id, label)
+                        draft = draft.copy(voiceProfile = draft.voiceProfile.copy(active = id, profiles = selected))
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    label = { Text(label) },
+                )
+            }
+        }
+        M5Slider("Бас", "Защищает басовую ноту от приглушения голосом.", roles.bassProtect01, 0f..1f, "m5_bass", ::percent) {
+            draft = draft.copy(keysRoles = roles.copy(bassProtect01 = it))
+        }
+        M5Slider("Рисунок", "Насколько арпеджио уступает место голосу.", roles.riffDuckDb / 6f, 0f..1f, "m5_riff", ::percent) {
+            draft = draft.copy(keysRoles = roles.copy(riffDuckDb = it * 6f))
+        }
+        M5Slider("Хвост клавиш", "Насколько высота хвоста реверберации следует за голосом.", tail.followAmount01, 0f..1f, "m5_keys_tail", ::percent) {
+            draft = draft.copy(keysTailReturn = tail.copy(followAmount01 = it))
+        }
+        TextButton(onClick = { advanced = !advanced }, modifier = Modifier.testTag("m5_advanced_toggle")) {
+            Text(if (advanced) "Скрыть расширенные настройки" else "Расширенно")
+        }
+        if (advanced) {
+            Column(Modifier.testTag("m5_advanced"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Регистр · — (движок не передаёт данные)", Modifier.testTag("m5_register_meter"))
+                M5AdvancedSettings(draft) { draft = it }
+                M5Switch("Хвост клавиш · добавить подготовленный возврат", tail.enabled, "m5_keys_tail_enabled") {
+                    draft = draft.copy(keysTailReturn = tail.copy(enabled = it))
+                }
+                M5Slider("Уровень хвоста", "Громкость подготовленного возврата.", tail.returnLevelDb, -24f..0f, "m5_keys_tail_level", ::decibels) {
+                    draft = draft.copy(keysTailReturn = tail.copy(returnLevelDb = it))
+                }
+            }
+        }
+        val requestChanged = settings.sessionConfiguration() != draft.sessionConfiguration()
+        if (transportRunning && requestChanged) Text("Остановите транспорт, чтобы изменить запрос M5.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { onApply(draft) },
+                enabled = !applying && draft != settings && !(transportRunning && requestChanged),
+                modifier = Modifier.testTag("m5_apply"),
+            ) { Text("Применить M5") }
+            if (draft != settings) TextButton(onClick = { draft = settings }) { Text("Отменить правки") }
+        }
+    }
+}
+
+@Composable
+private fun M5AdvancedSettings(settings: M5StyleSettings, change: (M5StyleSettings) -> Unit) {
+    val a = settings.adaptiveAcoustics
+    fun edit(value: com.daw.ui.studio.AdaptiveAcoustics) = change(settings.copy(adaptiveAcoustics = value))
+    M5Slider("Fusion ↔ Friction · 0 / 6 / 12 ¢", "От точного слияния до лёгких биений.", a.microTuner.fusionFrictionCents, 0f..12f, "m5_fusion_friction", { "${decimal(it)} ¢" }, snap = { value ->
+        listOf(0f, 6f, 12f).firstOrNull { abs(it - value) < 0.35f } ?: value
+    }) { edit(a.copy(microTuner = a.microTuner.copy(fusionFrictionCents = it))) }
+    M5Switch("Резонанс · голос возбуждает ноты клавиш", a.sympatheticResonator.enabled, "m5_sympathetic") {
+        edit(a.copy(sympatheticResonator = a.sympatheticResonator.copy(enabled = it)))
+    }
+    M5Slider("Глубина резонанса", "Уровень отклика клавиш на голос.", a.sympatheticResonator.wetGainDb, -24f..-12f, "m5_sympathetic_depth", ::decibels) {
+        edit(a.copy(sympatheticResonator = a.sympatheticResonator.copy(wetGainDb = it)))
+    }
+    M5Switch("Дыхание · клавиши освобождают место голосу", a.breathGroove.enabled, "m5_breath_groove") {
+        edit(a.copy(breathGroove = a.breathGroove.copy(enabled = it)))
+    }
+    M5Slider("Глубина дыхания", "Максимальное приглушение клавиш.", a.breathGroove.maxDuckDb, 0f..2.5f, "m5_breath_depth", ::decibels) {
+        edit(a.copy(breathGroove = a.breathGroove.copy(maxDuckDb = it)))
+    }
+    M5Switch("Призрачная гармония · тихий второй голос", a.ghostHarmony.enabled, "m5_ghost_harmony") {
+        edit(a.copy(ghostHarmony = a.ghostHarmony.copy(enabled = it)))
+    }
+    M5Slider("Уровень гармонии", "Громкость второго голоса.", a.ghostHarmony.levelDb, -30f..-24f, "m5_ghost_level", ::decibels) {
+        edit(a.copy(ghostHarmony = a.ghostHarmony.copy(levelDb = it)))
+    }
+    M5Switch("Чистый строй · интервалы по простым отношениям частот", a.microTuner.justIntonation, "m5_just_intonation") {
+        edit(a.copy(microTuner = a.microTuner.copy(justIntonation = it)))
+    }
+    M5Slider("Насыщение · Drive", "Добавляет гармоники и уплотняет микс.", a.glue.driveDb, 0f..12f, "m5_glue_drive", ::decibels) {
+        edit(a.copy(glue = a.glue.copy(driveDb = it)))
+    }
+    M5Slider("Насыщение · Mix", "Доля обработанного сигнала.", a.glue.mix, 0f..1f, "m5_glue_mix", ::percent) {
+        edit(a.copy(glue = a.glue.copy(mix = it)))
+    }
+}
+
+@Composable
+private fun M5Slider(
+    label: String,
+    explanation: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    tag: String,
+    format: (Float) -> String,
+    snap: (Float) -> Float = { it },
+    change: (Float) -> Unit,
+) {
+    Column {
+        Text("$label · ${format(value)}", style = StudioText.Mono)
+        Text(explanation, style = MaterialTheme.typography.bodySmall)
+        var dragging by remember(value) { mutableStateOf<Float?>(null) }
+        Slider(
+            value = dragging ?: value,
+            onValueChange = { dragging = it },
+            onValueChangeFinished = { dragging?.let { change(snap(it)) }; dragging = null },
+            valueRange = range,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag),
+        )
+    }
+}
+
+@Composable
+private fun M5Switch(label: String, checked: Boolean, tag: String, change: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f))
+        Switch(checked, change, Modifier.heightIn(min = 48.dp).testTag(tag))
+    }
+}
+
+private fun percent(value: Float) = "${(value * 100).roundToInt()} %"
+private fun decimal(value: Float) = String.format(Locale.ROOT, "%.1f", value)
+private fun decibels(value: Float) = "${decimal(value)} dB"

@@ -73,6 +73,17 @@ class UndoRedoManager<T>(val maxSteps: Int = DEFAULT_MAX_STEPS) {
         return next
     }
 
+    internal suspend fun restore(current: T, undo: Boolean, apply: suspend (T) -> Boolean): T? {
+        val target = (if (undo) past else future).lastOrNull() ?: return null
+        if (!apply(target)) return null
+        return if (undo) undo(current) else redo(current)
+    }
+
+    internal fun rewrite(transform: (T) -> T) {
+        for (index in past.indices) past[index] = transform(past[index])
+        for (index in future.indices) future[index] = transform(future[index])
+    }
+
     /** Drops the whole history (used when a different project is opened). */
     fun clear() {
         past.clear()

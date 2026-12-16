@@ -3,6 +3,7 @@ package com.daw.ui.studio
 import com.daw.ui.restoreHistory
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -21,6 +22,7 @@ class StudioHistoryRestoreTest {
         val commands = mutableListOf<String>()
         var updating = false
         var rejectRole: TrackRole? = null
+        var rejectParameters = false
         var nativeRole = after.tracks.single().role
 
         suspend fun restore(undo: Boolean) {
@@ -31,8 +33,8 @@ class StudioHistoryRestoreTest {
                 applySnapshot = {
                     assertTrue(updating)
                     assertEquals(nativeRole, it.tracks.single().role)
-                    current = it
-                    true
+                    if (!rejectParameters) current = it
+                    !rejectParameters
                 },
                 withResourceUpdate = { update ->
                     commands += "begin"
@@ -91,6 +93,28 @@ class StudioHistoryRestoreTest {
                 "begin", "mix:-6.0", "published", "finish"),
             editor.commands,
         )
+    }
+
+    @Test
+    fun m5UndoRestoresOldGeometryOnRejectionWithoutConsumingHistory() = runBlocking {
+        val preset = authoredM5Preset()
+        val edited = original.copy(
+            clips = original.clips.map { it.copy(startFrame = 11) },
+            m5 = preset.m5, presetId = "preset-1", stylePreset = preset,
+        )
+        val editor = Editor(original, edited)
+        editor.rejectParameters = true
+        editor.restore(undo = true)
+        assertEquals(edited, editor.current)
+        assertTrue(editor.history.canUndo)
+        assertFalse(editor.history.canRedo)
+        assertEquals(listOf("begin", "geometry:10", "geometry:11", "finish"), editor.commands)
+
+        editor.rejectParameters = false
+        editor.restore(undo = true)
+        assertEquals(original, editor.current)
+        editor.restore(undo = false)
+        assertEquals(edited, editor.current)
     }
 
     @Test

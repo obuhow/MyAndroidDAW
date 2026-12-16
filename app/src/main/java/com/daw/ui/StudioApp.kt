@@ -59,6 +59,8 @@ import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.MasterLimiterDialog
 import com.daw.ui.components.MasterReverbDialog
+import com.daw.ui.components.M5Panel
+import com.daw.ui.components.UserStylePresets
 import com.daw.ui.components.NumericInputDialog
 import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
@@ -78,6 +80,8 @@ import com.daw.ui.studio.evaluateClipTrackMove
 import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
+import com.daw.ui.studio.AdaptiveAcousticsJson
+import com.daw.ui.studio.M5StyleSettings
 import com.daw.ui.studio.ProjectFile
 import com.daw.ui.studio.ProjectOperationCoordinator
 import com.daw.ui.studio.ProjectSnapshot
@@ -92,13 +96,20 @@ import com.daw.ui.studio.TrackUi
 import com.daw.ui.studio.UndoRedoManager
 import com.daw.ui.studio.UsbStatusUi
 import com.daw.ui.studio.parseStreamTelemetry
-import com.daw.ui.studio.restoreProjectStyle
+import com.daw.ui.studio.StoredStylePreset
+import com.daw.ui.studio.StylePreset
+import com.daw.ui.studio.StylePresetStore
+import com.daw.ui.studio.hasSameM4Settings
+import com.daw.ui.studio.styleForSave
+import com.daw.ui.studio.withMeasuredVoice
+import com.daw.ui.studio.withoutStylePreset
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import java.io.File
 import java.util.Locale
 import kotlin.math.log10
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.channels.Channel
@@ -109,24 +120,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Built-in author style presets (Spec 014). */
-private val STYLE_PRESET_FILES = listOf(
-    "intimate_vocal",
-    "wide_ambient",
-    "dry_punchy",
-    "vintage_warmth",
-)
-
 internal suspend fun restoreHistory(
     undo: Boolean,
     history: UndoRedoManager<ProjectSnapshot>,
     snapshot: () -> ProjectSnapshot,
-    applySnapshot: (ProjectSnapshot) -> Boolean,
+    applySnapshot: suspend (ProjectSnapshot) -> Boolean,
     withResourceUpdate: suspend (suspend () -> Boolean) -> Unit,
     syncTracks: suspend (List<TrackUi>, List<ClipUi>) -> Boolean,
     updateTrackMix: (TrackUi) -> Boolean,
     onRestored: () -> Unit,
 ) {
+    if (undo && !history.canUndo || !undo && !history.canRedo) return
     // Only audio geometry and source paths require reloading the lanes.
     fun audioClips(items: List<ClipUi>) = items.map {
         it.copy(name = "", waveformPeaks = emptyList(), totalFrames = 0)
@@ -134,10 +138,9 @@ internal suspend fun restoreHistory(
 
     withResourceUpdate {
         val before = snapshot()
-        var reload = false
         var coherent = true
-        fun restore(target: ProjectSnapshot): Boolean {
-            reload = audioClips(before.clips) != audioClips(target.clips) ||
+        val restored = history.restore(before, undo) { target ->
+            val reload = audioClips(before.clips) != audioClips(target.clips) ||
                 before.tracks.map { it.id } != target.tracks.map { it.id }
             if (!reload) {
                 val previousById = before.tracks.associateBy { it.id }
@@ -146,17 +149,15 @@ internal suspend fun restoreHistory(
                     // A rejected strip leaves the editor and history on the old snapshot.
                     // Restore every changed strip, including any already acknowledged.
                     coherent = changed.map { updateTrackMix(previousById.getValue(it.id)) }.all { it }
-                    return false
+                    return@restore false
                 }
-                return true
+                return@restore true
             }
-            coherent = applySnapshot(target)
-            return coherent
+            if (syncTracks(target.tracks, target.clips) && applySnapshot(target)) return@restore true
+            coherent = syncTracks(before.tracks, before.clips)
+            false
         }
-        val restored = if (undo) history.undo(before, ::restore) else history.redo(before, ::restore)
-        if (restored == null) return@withResourceUpdate coherent
-        if (reload) coherent = syncTracks(restored.tracks, restored.clips)
-        if (coherent) onRestored()
+        if (restored != null) onRestored()
         coherent
     }
 }
@@ -189,6 +190,11 @@ fun StudioApp() {
     }
     val snapshot = session.snapshot
     val projectStore = remember { ProjectStore(context) }
+    val presetStore = remember(context) {
+        StylePresetStore(File(context.filesDir, "presets/style")) { id ->
+            context.assets.open("presets/style/$id.json").bufferedReader().use { it.readText() }
+        }
+    }
     val undoRedo = remember { UndoRedoManager<ProjectSnapshot>(UndoRedoManager.DEFAULT_MAX_STEPS) }
 
     var selectedTab by remember { mutableStateOf(StudioTab.TIMELINE) }
@@ -207,6 +213,7 @@ fun StudioApp() {
         mutableStateOf(listOf(TrackUi(id = 1, name = "Track 1", armed = true)))
     }
     var clips by remember { mutableStateOf(emptyList<ClipUi>()) }
+    var timelineNeedsSync by remember { mutableStateOf(false) }
     val clipOperations = remember { ClipOperations() }
     val clipCommitMutex = remember { Mutex() }
     // Bumped after every history change, so the Undo / Redo buttons follow the stack.
@@ -235,8 +242,11 @@ fun StudioApp() {
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
     var styleDialogOpen by remember { mutableStateOf(false) }
-    var appliedStylePresetName by remember { mutableStateOf<String?>(null) }
-    var appliedStylePreset by remember { mutableStateOf<com.daw.ui.studio.StylePreset?>(null) }
+    var presetEntries by remember { mutableStateOf(emptyList<StoredStylePreset>()) }
+    var appliedPresetId by remember { mutableStateOf<String?>(null) }
+    var appliedStylePreset by remember { mutableStateOf<StylePreset?>(null) }
+    var m5Settings by remember { mutableStateOf(M5StyleSettings()) }
+    val appliedStylePresetName = appliedStylePreset?.presetName
     // Spec 014: the measured vocal analysis (formants + problem zones). It is produced
     // by the native analyser on Dispatchers.IO and stored with the project.
     var voiceAnalysis by remember { mutableStateOf<com.daw.ui.studio.VoiceAnalysisUi?>(null) }
@@ -341,41 +351,37 @@ fun StudioApp() {
         masterLimiter = session.masterLimiter,
         // Spec 009: the reverb participates in Undo / Redo and in the JSON save.
         masterReverb = session.masterReverb,
-        // Spec 014: the style preset is restored from its name on project open.
-        stylePresetName = appliedStylePresetName,
+        stylePresetName = appliedStylePreset?.presetName,
         styleIntensity = session.styleIntensity,
         // Spec 014: the measured vocal analysis travels with the project.
         voiceAnalysis = voiceAnalysis,
+        presetId = appliedPresetId,
+        stylePreset = appliedStylePreset,
+        m5 = m5Settings,
     )
 
-    /** Loads a built-in style preset by display name; does asset I/O. */
-    fun loadStylePreset(name: String): com.daw.ui.studio.StylePreset? {
-        STYLE_PRESET_FILES.forEach { file ->
-            val json = runCatching {
-                context.assets.open("presets/style/$file.json")
-                    .bufferedReader().use { it.readText() }
-            }.getOrNull() ?: return@forEach
-            val parsed = com.daw.ui.studio.StylePresetParser.parse(json).preset
-                ?: return@forEach
-            if (parsed.presetName == name) return parsed
+    suspend fun applyStyleParameters(state: ProjectSnapshot, replacing: Boolean = false): Boolean {
+        if (!AdaptiveAcousticsJson.validate(state.m5)) return false
+        val previous = m5Settings.sessionConfiguration()
+        val requested = state.m5.sessionConfiguration()
+        val styleChanged = replacing || !state.stylePreset.hasSameM4Settings(appliedStylePreset)
+        if (styleChanged || previous != requested) {
+            val accepted = session.updateM5Configuration(
+                requested,
+                requireStopped = !replacing && previous != requested,
+                style = state.stylePreset,
+                applyM4 = styleChanged,
+            )
+            if (!accepted) return false
         }
-        return null
-    }
+        return true
+        }
 
-    /** Restores a saved style preset (Spec 014), or clears style-only DSP state. */
-    fun restoreStylePreset(name: String?, intensity: Float = session.styleIntensity): Boolean {
-        var restored = false
-        session.withM5ResourceUpdate {
-            restored = restoreProjectStyle(
-                name, intensity, ::loadStylePreset, session::applyStylePreset, session::updateStyleIntensity,
-            ) {
-                appliedStylePresetName = it?.presetName
-                appliedStylePreset = it
-            }
-            true // A rejected preset leaves the previous settings in place.
-        }
-        if (!restored) session.updateStatus("The project style could not be restored")
-        return restored
+    fun publishStyle(state: ProjectSnapshot) {
+        if (session.styleIntensity != state.styleIntensity) session.updateStyleIntensity(state.styleIntensity)
+        appliedStylePreset = state.stylePreset
+        appliedPresetId = state.presetId
+        m5Settings = state.m5
     }
 
     /** Records the state before an action, so the action can be undone. */
@@ -521,12 +527,12 @@ fun StudioApp() {
     }
 
     /** Applies a snapshot from the undo history to the UI and to the engine. */
-    fun applySnapshot(state: ProjectSnapshot): Boolean {
-        if (state.stylePresetName != appliedStylePresetName) {
-            if (!restoreStylePreset(state.stylePresetName, state.styleIntensity)) return false
-        } else {
-            session.updateStyleIntensity(state.styleIntensity)
+    suspend fun applySnapshot(state: ProjectSnapshot): Boolean {
+        if (!applyStyleParameters(state)) {
+            session.updateStatus("Не удалось восстановить стиль. Для изменения запроса M5 остановите транспорт.")
+            return false
         }
+        publishStyle(state)
         voiceAnalysisOperation.invalidate()
         pitchLoader.cancel()
         tracks = state.tracks
@@ -559,14 +565,87 @@ fun StudioApp() {
         }
     }
 
+    suspend fun commitStyleEdit(change: (ProjectSnapshot) -> ProjectSnapshot): Boolean {
+        val generation = projectOperations.generation
+        return clipCommitMutex.withLock {
+            if (generation != projectOperations.generation) return@withLock false
+            withContext(NonCancellable) {
+                val previous = currentSnapshot()
+                val next = change(previous)
+                if (previous == next) return@withContext true
+                if (!applyStyleParameters(next)) {
+                    session.updateStatus("Стиль не применён. Для изменения запроса M5 остановите транспорт.")
+                    return@withContext false
+                }
+                undoRedo.push(currentSnapshot())
+                publishStyle(next)
+                historyState += 1
+                persistProject()
+                true
+            }
+        }
+    }
+
+    suspend fun refreshStylePresets() {
+        presetEntries = withContext(Dispatchers.IO) { presetStore.list() }
+    }
+
+    suspend fun applyLibraryPreset(entry: StoredStylePreset): Boolean = commitStyleEdit {
+        it.copy(presetId = entry.id, stylePresetName = entry.preset.presetName, stylePreset = entry.preset, m5 = entry.preset.m5)
+    }
+
+    suspend fun renameStylePreset(entry: StoredStylePreset, name: String): StoredStylePreset = clipCommitMutex.withLock {
+        withContext(NonCancellable) {
+            val renamed = withContext(Dispatchers.IO) { presetStore.rename(entry.id, name) }
+            val newName = renamed.preset.presetName
+            fun update(state: ProjectSnapshot) = if (state.presetId == entry.id) {
+                state.copy(stylePresetName = newName, stylePreset = state.stylePreset?.copy(presetName = newName))
+            } else state
+            undoRedo.rewrite(::update)
+            if (appliedPresetId == entry.id) {
+                publishStyle(update(currentSnapshot()))
+                persistProject()
+            }
+            renamed
+        }
+    }
+
+    suspend fun deleteStylePreset(entry: StoredStylePreset) = clipCommitMutex.withLock {
+        withContext(NonCancellable) {
+            val before = currentSnapshot()
+            val wasApplied = before.presetId == entry.id
+            val cleared = before.withoutStylePreset()
+            val wasBypassed = session.styleBypass
+            if (wasApplied) check(applyStyleParameters(cleared)) {
+                "Не удалось снять стиль. Остановите транспорт и повторите."
+            }
+            try {
+                withContext(Dispatchers.IO) { presetStore.delete(entry.id) }
+            } catch (error: Exception) {
+                if (wasApplied) {
+                    check(applyStyleParameters(before, replacing = true)) { "Не удалось восстановить стиль" }
+                    if (wasBypassed != session.styleBypass) session.toggleStyleBypass()
+                }
+                throw error
+            }
+            undoRedo.rewrite { if (it.presetId == entry.id) it.withoutStylePreset() else it }
+            if (wasApplied) {
+                publishStyle(cleared)
+                persistProject()
+            }
+        }
+    }
+
     fun restoreHistory(undo: Boolean) = editTimeline {
         restoreHistory(
             undo = undo,
             history = undoRedo,
             snapshot = ::currentSnapshot,
             applySnapshot = ::applySnapshot,
-            withResourceUpdate = { update -> session.withM5ResourceUpdate { update() } },
-            syncTracks = { tracks, clips -> session.syncTracks(tracks, clips, rejectUnreadableAudio = true) },
+            withResourceUpdate = { update -> withContext(NonCancellable) { session.withM5ResourceUpdate { update() } } },
+            syncTracks = { tracks, clips ->
+                session.syncTracks(tracks, clips, rejectUnreadableAudio = true, resourceUpdateOwned = true)
+            },
             updateTrackMix = session::updateTrackMix,
             onRestored = {
                 historyState += 1
@@ -588,7 +667,12 @@ fun StudioApp() {
     }
 
     val projectEditor = object : ProjectOperationCoordinator.Editor {
-        override fun beginResourceUpdate() = session.beginM5ResourceUpdate()
+        private var previousBypass = false
+
+        override fun beginResourceUpdate(): Boolean {
+            previousBypass = session.styleBypass
+            return session.beginM5ResourceUpdate()
+        }
 
         override fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean) =
             session.finishM5ResourceUpdate(coherent, replacedProject)
@@ -601,13 +685,13 @@ fun StudioApp() {
         override suspend fun prepare(file: ProjectFile): ProjectFile? {
             val state = file.snapshot
             if (!session.validateTimelineRates(state.clips)) return null
-            val restoredClips = withContext(Dispatchers.IO) {
-                state.clips.map { it.copy(waveformPeaks = session.loadClipPeaks(it)) }
+            return withContext(Dispatchers.IO) {
+                val resolved = presetStore.resolveProjectStyle(state) ?: return@withContext null
+                file.copy(snapshot = resolved.copy(
+                    tracks = state.tracks.ifEmpty { listOf(ProjectOperationCoordinator.defaultTrack()) },
+                    clips = state.clips.map { it.copy(waveformPeaks = session.loadClipPeaks(it)) },
+                ))
             }
-            return file.copy(snapshot = state.copy(
-                tracks = state.tracks.ifEmpty { listOf(ProjectOperationCoordinator.defaultTrack()) },
-                clips = restoredClips,
-            ))
         }
 
         override suspend fun replaceTracks(snapshot: ProjectSnapshot) = session.syncTracks(
@@ -617,17 +701,27 @@ fun StudioApp() {
             rejectUnreadableAudio = true,
         )
 
-        override fun applyParameters(snapshot: ProjectSnapshot): Boolean {
-            if (!restoreStylePreset(snapshot.stylePresetName, snapshot.styleIntensity)) return false
-            session.updateBpm(snapshot.bpm)
-            session.updateTimeSignature(snapshot.timeSignature.numerator, snapshot.timeSignature.denominator)
-            session.updateMasterGainDb(snapshot.masterGainDb)
-            session.updateMasterLimiter(snapshot.masterLimiter)
-            session.updateMasterReverb(snapshot.masterReverb)
+        override suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean {
+            return applyStyleParameters(snapshot, replacing = true)
+        }
+
+        override suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean {
+            if (!applyParameters(snapshot)) return false
+            if (previousBypass != session.styleBypass) session.toggleStyleBypass()
             return true
         }
 
         override fun publish(file: ProjectFile, replacing: Boolean) {
+            if (replacing) {
+                val snapshot = file.snapshot
+                publishStyle(snapshot)
+                session.updateBpm(snapshot.bpm)
+                session.updateTimeSignature(snapshot.timeSignature.numerator, snapshot.timeSignature.denominator)
+                session.updateMasterGainDb(snapshot.masterGainDb)
+                session.updateMasterLimiter(snapshot.masterLimiter)
+                session.updateMasterReverb(snapshot.masterReverb)
+                timelineNeedsSync = false
+            }
             pitchLoader.cancel()
             projectId = file.projectId
             projectName = file.name
@@ -798,9 +892,11 @@ fun StudioApp() {
             session.updateStatus("Track limit reached: $MAX_TRACKS tracks")
             return
         }
-        pushUndoStep()
         val nextId = (tracks.maxOfOrNull { it.id } ?: 0) + 1
-        tracks = tracks + TrackUi(id = nextId, name = "Track $nextId")
+        val track = TrackUi(id = nextId, name = "Track $nextId")
+        if (!session.updateTrackMix(track)) return
+        pushUndoStep()
+        tracks = tracks + track
         persistProject()
     }
 
@@ -825,9 +921,9 @@ fun StudioApp() {
             lengthFrames = lengthFrames,
         )
         clips = clips.map { if (it.id == clipId) updated else it }
-        session.withM5ResourceUpdate {
+        if (!session.withM5ResourceUpdate {
             session.updateTrackClipGeometry(updated.trackId, updated)
-        }
+        }) timelineNeedsSync = true
         persistProject()
     }
 
@@ -870,11 +966,11 @@ fun StudioApp() {
         clips = clips.map { if (it.id == clipId) moved else it }
         selectedClipId = clipId
         // D7: both affected lanes resync with the engine outside the audio callback.
-        session.withM5ResourceUpdate {
+        if (!session.withM5ResourceUpdate {
             val source = session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
             val target = session.syncTrackClips(targetTrackId, clips.filter { it.trackId == targetTrackId })
             source && target
-        }
+        }) timelineNeedsSync = true
         persistProject()
         session.updateStatus("Клип перенесён на дорожку $targetTrackId")
     }
@@ -913,7 +1009,7 @@ fun StudioApp() {
             add(index + 1, right)
         }
         selectedClipId = right.id
-        session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+        if (!session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })) timelineNeedsSync = true
         persistProject()
         session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
     }
@@ -928,9 +1024,17 @@ fun StudioApp() {
         pushUndoStep()
         clips = clips.filterNot { it.id == clip.id }
         selectedClipId = null
-        session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
+        if (!session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })) timelineNeedsSync = true
         persistProject()
         session.updateStatus("Clip deleted")
+    }
+
+    suspend fun syncTimelineIfNeeded(): Boolean {
+        // A normal Play must preserve the Ready bundle.
+        if (!timelineNeedsSync) return true
+        if (!session.syncTracks(tracks, clips)) return false
+        timelineNeedsSync = false
+        return true
     }
 
     val usbStatus = remember(snapshot, session.availableInputs, session.selectedDeviceId) {
@@ -974,10 +1078,11 @@ fun StudioApp() {
                 onRewind = { scope.launch { session.rewindTransport() } },
                 onPlay = {
                     scope.launch {
-                        val synced = clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
-                        if (!synced) return@launch
-                        if (snapshot.transportActive) session.stopTransport()
-                        session.startTransport()
+                        clipCommitMutex.withLock {
+                            if (!syncTimelineIfNeeded()) return@withLock
+                            if (session.snapshot.transportActive) session.stopTransport()
+                            session.startTransport()
+                        }
                     }
                 },
                 onStop = { scope.launch { session.stopTransport() } },
@@ -1016,6 +1121,7 @@ fun StudioApp() {
                                     return@withLock
                                 }
                                 if (!session.syncTracks(tracks, clips)) return@withLock
+                                timelineNeedsSync = false
                                 session.startRecording(target.id, target.input.toInputSource(), identity)
                             }
                         }
@@ -1421,23 +1527,42 @@ fun StudioApp() {
     }
 
     if (styleDialogOpen) {
-        val context = androidx.compose.ui.platform.LocalContext.current
-        val presetFiles = STYLE_PRESET_FILES
-        val parsedPresets = remember {
-            presetFiles.mapNotNull { file ->
-                runCatching {
-                    val json = context.assets.open("presets/style/$file.json")
-                        .bufferedReader().use { it.readText() }
-                    com.daw.ui.studio.StylePresetParser.parse(json).preset?.let { it to file }
-                }.getOrNull()
+        var error by remember { mutableStateOf<String?>(null) }
+        var applying by remember { mutableStateOf(false) }
+        val styleDialogScope = rememberCoroutineScope()
+        val m5Status by session.m5Status.collectAsState()
+        val factoryPresets = presetEntries.filter { it.factory }
+        val selectedVocal = clips.firstOrNull { clip ->
+            clip.id == selectedClipId && !clip.wavPath.isNullOrBlank() &&
+                tracks.any { it.id == clip.trackId && it.role == com.daw.ui.studio.TrackRole.VOCAL }
+        }
+        LaunchedEffect(presetStore) {
+            try {
+                refreshStylePresets()
+            } catch (failure: java.io.IOException) {
+                error = failure.message ?: "Не удалось загрузить пресеты"
+            } catch (failure: IllegalArgumentException) {
+                error = failure.message ?: "Не удалось загрузить пресеты"
             }
         }
-        var error by remember { mutableStateOf<String?>(null) }
+        fun applyStyle(closeOnSuccess: Boolean = false, edit: suspend () -> Boolean) {
+            if (applying) return
+            applying = true
+            error = null
+            styleDialogScope.launch {
+                try {
+                    if (!edit()) error = "Стиль не применён. Проверьте состояние транспорта."
+                    else if (closeOnSuccess) styleDialogOpen = false
+                } finally {
+                    applying = false
+                }
+            }
+        }
         val hasKeys = tracks.any { it.role == com.daw.ui.studio.TrackRole.KEYS }
         // Spec 014: the preset whose expected formants fit the measured voice best.
         val recommendedPreset = com.daw.ui.studio.matchStylePreset(
             voiceAnalysis,
-            parsedPresets.map { it.first },
+            factoryPresets.map { it.preset },
         )
         // Spec 014: the dialog is a custom surface instead of an AlertDialog: the
         // Material alert clips its content on a tablet in landscape, so the presets
@@ -1488,15 +1613,9 @@ fun StudioApp() {
                 ) {
                     androidx.compose.material3.TextButton(
                         onClick = {
-                            val previous = currentSnapshot()
-                            if (restoreStylePreset(null)) {
-                                undoRedo.push(previous)
-                                historyState += 1
-                                persistProject()
-                                styleDialogOpen = false
-                            }
+                            applyStyle(closeOnSuccess = true) { commitStyleEdit { it.withoutStylePreset() } }
                         },
-                        enabled = appliedStylePreset != null,
+                        enabled = !applying && (appliedStylePreset != null || m5Settings != M5StyleSettings()),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("style_clear"),
@@ -1553,44 +1672,29 @@ fun StudioApp() {
                             modifier = Modifier.testTag("style_error"),
                         )
                     }
-                    parsedPresets.forEach { (preset, file) ->
-                        val isApplied = appliedStylePresetName == preset.presetName
-                        androidx.compose.material3.TextButton(
-                            onClick = {
-                                try {
-                                    val json = context.assets.open("presets/style/$file.json")
-                                        .bufferedReader().use { it.readText() }
-                                    val result = com.daw.ui.studio.StylePresetParser.parse(json)
-                                    val parsed = result.preset
-                                    val attemptedName = runCatching {
-                                        org.json.JSONObject(json).optString("presetName", file)
-                                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: file
-                                    if (parsed == null) {
-                                        val reason = result.errors.firstOrNull() ?: "невалидный пресет"
-                                        error = "Пресет не применён: $attemptedName. $reason"
-                                    } else {
-                                        val accepted =
-                                            com.daw.ui.studio.applyStylePresetIfNativeAccepted(
-                                                { session.applyStylePreset(parsed) },
-                                            ) {
-                                                pushUndoStep()
-                                                appliedStylePresetName = parsed.presetName
-                                                appliedStylePreset = parsed
-                                                persistProject()
-                                                error = null
-                                                styleDialogOpen = false
-                                            }
-                                        if (!accepted) {
-                                            error = "Пресет не применён: $attemptedName. Native validation failed"
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    error = e.message ?: "Ошибка"
+                    M5Panel(
+                        settings = m5Settings,
+                        status = m5Status,
+                        transportRunning = snapshot.transportActive || snapshot.recordingActive,
+                        applying = applying,
+                        onApply = { settings ->
+                            applyStyle {
+                                commitStyleEdit { before ->
+                                    val updated = before.copy(m5 = settings)
+                                    updated.copy(stylePreset = before.stylePreset?.let { updated.styleForSave() })
                                 }
-                            },
+                            }
+                        },
+                    )
+                    factoryPresets.forEach { entry ->
+                        val preset = entry.preset
+                        val isApplied = appliedPresetId == entry.id
+                        androidx.compose.material3.TextButton(
+                            onClick = { applyStyle(closeOnSuccess = true) { applyLibraryPreset(entry) } },
+                            enabled = !applying,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("style_preset_$file"),
+                                .testTag("style_preset_${entry.id}"),
                         ) {
                             androidx.compose.foundation.layout.Column {
                                 androidx.compose.material3.Text(
@@ -1615,6 +1719,27 @@ fun StudioApp() {
                             }
                         }
                     }
+                    UserStylePresets(
+                        store = presetStore,
+                        entries = presetEntries.filterNot { it.factory },
+                        appliedId = appliedPresetId,
+                        currentStyle = { currentSnapshot().styleForSave() },
+                        canMeasure = selectedVocal != null && !voiceAnalysisBusy,
+                        measure = { style ->
+                            val run = selectedVocal?.let(voiceAnalysisOperation::start)
+                            var measured: StylePreset? = null
+                            if (run != null) {
+                                voiceAnalysisOperation.analyze(run, { clips }, { analysis ->
+                                    if (analysis?.hasFormants == true) measured = style.withMeasuredVoice(analysis)
+                                }, autosave = {})
+                            }
+                            measured
+                        },
+                        apply = ::applyLibraryPreset,
+                        delete = ::deleteStylePreset,
+                        rename = ::renameStylePreset,
+                        refresh = ::refreshStylePresets,
+                    )
                 }
             }
         }
@@ -1807,12 +1932,13 @@ fun StudioApp() {
                 playheadFrames = snapshot.playheadFrames,
                 onTogglePlayClip = { startFrame ->
                     scope.launch {
-                        if (snapshot.transportActive) {
-                            session.stopTransport()
-                        } else {
-                            clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
-                            session.seekToFrame(startFrame)
-                            session.startTransport()
+                        clipCommitMutex.withLock {
+                            if (session.snapshot.transportActive) {
+                                session.stopTransport()
+                            } else if (syncTimelineIfNeeded()) {
+                                session.seekToFrame(startFrame)
+                                session.startTransport()
+                            }
                         }
                     }
                 },

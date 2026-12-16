@@ -5,7 +5,10 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -189,6 +192,50 @@ TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeExportPinsAcrossCoordinator
     RecordProperty("production_disk_limit_bytes", std::to_string(M5RenderBudget::kDiskCache));
     RecordProperty("peak_reserved_bytes", std::to_string(replacement.memoryUsage().peakAggregate));
     EXPECT_EQ(replacement.diskCacheBytes(), 0u);
+}
+
+TEST(M5RenderCoordinatorTest, FailedCacheRemovalRetainsQuotaUntilRetrySucceeds) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() /
+                      ("m5-cleanup-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(fs::create_directory(root));
+    struct RemoveRoot {
+        fs::path path;
+        ~RemoveRoot() {
+            std::error_code ignored;
+            fs::remove_all(path, ignored);
+        }
+    } cleanup{root};
+
+    const auto parent = root / "cache";
+    const auto hidden = root / "temporarily-unreachable";
+    ASSERT_TRUE(fs::create_directory(parent));
+    const auto ledger = std::make_shared<M5DiskReservation::Ledger>(0);
+    auto reservation =
+        M5DiskReservation::acquire(ledger, M5RenderBudget::kDiskCache, M5RenderBudget::kDiskCache);
+    ASSERT_TRUE(reservation);
+    auto directory = std::make_unique<M5CacheDirectory>(parent / "generation", reservation);
+    ASSERT_TRUE(directory->create());
+    ASSERT_TRUE(std::ofstream(directory->path() / "stream") << "cache payload");
+    fs::rename(parent, hidden);
+    // A loop in a parent component makes removal fail independently of file permissions.
+    fs::create_directory_symlink(parent.filename(), parent);
+    directory.reset();
+    reservation.reset();
+
+    EXPECT_TRUE(fs::is_regular_file(hidden / "generation" / "stream"));
+    M5RenderCoordinator replacement(nullptr, 2, 1, {}, ledger);
+    auto next = request(1);
+    next.diskCacheBytes = 1;
+    EXPECT_EQ(replacement.request(next), M5RenderCoordinator::RequestResult::ResourceLimited);
+    EXPECT_EQ(replacement.diskCacheBytes(), M5RenderBudget::kDiskCache);
+
+    ASSERT_TRUE(fs::remove(parent));
+    fs::rename(hidden, parent);
+    EXPECT_EQ(replacement.request(next), M5RenderCoordinator::RequestResult::Accepted);
+    EXPECT_FALSE(fs::exists(parent / "generation"));
+    EXPECT_EQ(replacement.diskCacheBytes(), 1u);
 }
 
 TEST(M5RenderCoordinatorTest, C_StaleGenerationCannotCompleteReusedIdentity) {

@@ -23,9 +23,20 @@ bool initialPagesResident(const M5PagePool &pool, std::uint64_t generation,
 }
 } // namespace
 
+bool M5CacheDirectory::create() {
+    std::error_code error;
+    if (!created_)
+        created_ = std::filesystem::create_directory(path_, error);
+    return created_;
+}
+
 M5CacheDirectory::~M5CacheDirectory() {
+    if (!created_)
+        return;
     std::error_code error;
     std::filesystem::remove_all(path_, error);
+    if (error && diskReservation_)
+        diskReservation_->deferCleanup(std::move(path_));
 }
 
 bool M5PcmResource::initialWindowResident() const noexcept {

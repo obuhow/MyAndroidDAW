@@ -5,7 +5,9 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -85,8 +87,26 @@ class M5Quota {
 // One reservation per render, shared by the entry, worker and finalized files.
 // Export can release the final owner on a different non-RT thread.
 class M5DiskReservation final {
+    struct Cleanup {
+        std::uint64_t bytes = 0;
+        std::filesystem::path path;
+    };
+
   public:
-    using Ledger = std::atomic<std::uint64_t>;
+    class Ledger {
+      public:
+        explicit Ledger(std::uint64_t bytes) noexcept : used_(bytes) {}
+        std::uint64_t load() const noexcept { return used_.load(); }
+
+      private:
+        friend class M5DiskReservation;
+        void retryCleanup();
+
+        std::atomic<std::uint64_t> used_;
+        std::mutex mutex_;
+        std::list<Cleanup> pending_;
+    };
+
     static std::shared_ptr<const M5DiskReservation>
     acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes, std::uint64_t limit);
     ~M5DiskReservation();
@@ -94,9 +114,13 @@ class M5DiskReservation final {
     M5DiskReservation &operator=(const M5DiskReservation &) = delete;
 
   private:
+    friend class M5CacheDirectory;
+    void deferCleanup(std::filesystem::path path) const noexcept;
+
     explicit M5DiskReservation(std::shared_ptr<Ledger> ledger) : ledger_(std::move(ledger)) {}
     std::shared_ptr<Ledger> ledger_;
-    std::uint64_t bytes_ = 0;
+    // Allocate the handoff node before work starts; cleanup failure cannot require an allocation.
+    mutable std::list<Cleanup> cleanup_{Cleanup{}};
 };
 
 enum M5BundleStream : std::uint32_t {

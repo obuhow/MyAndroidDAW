@@ -156,15 +156,8 @@ std::shared_ptr<M5CacheDirectory> makeDirectory(const std::filesystem::path &roo
     const auto name = std::to_string(id.project) + "." + std::to_string(id.request) + ".prep." +
                       std::to_string(::getpid()) + "." + std::to_string(nonce) + "." +
                       std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
-    const auto path = root / name;
-    if (!std::filesystem::create_directory(path, error))
-        return {};
-    try {
-        return std::make_shared<M5CacheDirectory>(path, work.diskReservation);
-    } catch (...) {
-        std::filesystem::remove_all(path, error);
-        throw;
-    }
+    auto directory = std::make_shared<M5CacheDirectory>(root / name, work.diskReservation);
+    return directory->create() ? std::move(directory) : nullptr;
 }
 
 struct TimelineSink {

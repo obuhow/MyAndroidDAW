@@ -9,6 +9,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -1726,18 +1727,23 @@ TEST(M5SignalPathTest, StoppedSeekAnchorsTremoloWithLatestCausalTempo) {
     path.process(tracks, output.data(), block, 1.0F, {}, {});
     ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
 
-    Tremolo reference;
-    ASSERT_TRUE(reference.prepare(config.tremolo));
-    reference.setRevision(revision);
-    reference.updateContext(frames.back());
-    reference.anchorProjectPhase(target);
-    std::array<float, block> left{}, right{};
-    left.fill(0.5F * std::sqrt(0.5F));
-    right = left;
-    reference.process(left.data(), right.data(), left.data(), right.data(), block);
+    // Spec 019: absolute phase uses the target rate, while subsequent samples
+    // integrate the cold rate ramp. Evaluate the gain law without Tremolo's LUTs.
+    constexpr double sampleRate = 48000;
+    constexpr double resetRate = 0.5;
+    const double targetRate = frames.back().bpm / 60.0 * config.tremolo.division;
+    double cycles = target * targetRate / sampleRate;
     for (std::size_t i = 0; i < block; ++i) {
-        ASSERT_NEAR(output[2 * i], left[i], 2e-6F) << i;
-        ASSERT_NEAR(output[2 * i + 1], right[i], 2e-6F) << i;
+        const auto elapsed = static_cast<double>(i + 1) / sampleRate;
+        const auto depth = config.tremolo.depth * config.tremolo.strength * elapsed / 0.020;
+        const auto gain = [&](double phase) {
+            const auto modulation = (1.0 + std::sin(2.0 * std::numbers::pi * phase)) / 2.0;
+            return 0.5 * std::sqrt(0.5) * std::pow(10.0, -1.5 * depth * modulation / 20.0);
+        };
+        ASSERT_NEAR(output[2 * i], gain(cycles), 2e-6) << i;
+        ASSERT_NEAR(output[2 * i + 1], gain(cycles + config.tremolo.stereoPhaseDeg / 360.0), 2e-6)
+            << i;
+        cycles += (resetRate + (targetRate - resetRate) * elapsed / 0.100) / sampleRate;
     }
 }
 

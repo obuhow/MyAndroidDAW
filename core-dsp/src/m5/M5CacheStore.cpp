@@ -310,17 +310,45 @@ void M5Quota::release(std::uint64_t bytes) noexcept { used_ = bytes >= used_ ? 0
 std::shared_ptr<const M5DiskReservation>
 M5DiskReservation::acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes,
                            std::uint64_t limit) {
+    ledger->retryCleanup();
     auto reservation = std::unique_ptr<M5DiskReservation>(new M5DiskReservation(ledger));
-    auto used = ledger->load();
+    auto used = ledger->used_.load();
     do {
         if (used > limit || bytes > limit - used)
             return {};
-    } while (!ledger->compare_exchange_weak(used, used + bytes));
-    reservation->bytes_ = bytes;
+    } while (!ledger->used_.compare_exchange_weak(used, used + bytes));
+    reservation->cleanup_.front().bytes = bytes;
     return reservation;
 }
 
-M5DiskReservation::~M5DiskReservation() { ledger_->fetch_sub(bytes_); }
+void M5DiskReservation::deferCleanup(std::filesystem::path path) const noexcept {
+    cleanup_.front().path = std::move(path);
+}
+
+M5DiskReservation::~M5DiskReservation() {
+    if (cleanup_.front().path.empty()) {
+        ledger_->used_.fetch_sub(cleanup_.front().bytes);
+        return;
+    }
+    const std::lock_guard lock(ledger_->mutex_);
+    ledger_->pending_.splice(ledger_->pending_.end(), cleanup_);
+}
+
+void M5DiskReservation::Ledger::retryCleanup() {
+    const std::lock_guard lock(mutex_);
+    if (pending_.empty())
+        return;
+    // Retry one directory per admission and rotate failures so one path cannot starve the rest.
+    const auto next = pending_.begin();
+    std::error_code error;
+    std::filesystem::remove_all(next->path, error);
+    if (error) {
+        pending_.splice(pending_.end(), pending_, next);
+        return;
+    }
+    used_.fetch_sub(next->bytes);
+    pending_.erase(next);
+}
 
 M5CacheTransaction::~M5CacheTransaction() {
     if (valid_ && !committed_)

@@ -64,11 +64,13 @@ class M5CacheDirectory final {
     ~M5CacheDirectory();
     M5CacheDirectory(const M5CacheDirectory &) = delete;
     M5CacheDirectory &operator=(const M5CacheDirectory &) = delete;
+    bool create();
     const std::filesystem::path &path() const noexcept { return path_; }
 
   private:
     std::filesystem::path path_;
     std::shared_ptr<const M5DiskReservation> diskReservation_;
+    bool created_ = false;
 };
 
 // Small in-memory resource used by control-plane callers and deterministic

@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3C_R2_CI_PENDING",
+  "current_stage": "T7_3C_R3_CI_PENDING",
   "branch": "feat/m5-spec021-t7.3c-production-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -44,7 +44,8 @@
     "t7_3b_3_candidate_linux_ci": "49486074752",
     "t7_3b_3_candidate_extended_ci": "49486074845",
     "t7_3b_3_candidate_fast_feedback_ci": "49486074835",
-    "t7_3c_r1_linux_ci": "49693893033"
+    "t7_3c_r1_linux_ci": "49693893033",
+    "t7_3c_r2_linux_ci": "49709099574"
   },
   "completed_criteria": [
     "checkpoint_commit",
@@ -227,9 +228,13 @@
   "t7_3c_r1_exact_sha_ci": "4/5 PASS; ASan+UBSan job 153074192963: 776/777 PASS, CTest exit 8",
   "t7_3c_r2_base_sha": "60fa8782984f0fa37cdc8476d78cc2ab1363892e",
   "t7_3c_r2_integration_sha": "33b0a3429979d711ea3e38b1b4f1084346df7a4e",
-  "t7_3c_r2_acceptance": "BLOCKED pending 5/5 exact-SHA CI and independent verification",
+  "t7_3c_r2_candidate_sha": "dccb8d9fef245097c570a79736337dac0e6778d9",
+  "t7_3c_r2_exact_sha_ci": "49709099574: 5/5 PASS; raw artifacts and executed counts not independently verified",
+  "t7_3c_r2_acceptance": "BLOCKED: export publication lacked a shared cancellation/ownership authorization decision, the actual provider outcome could be lost on dispatcher return, and raw CI evidence remained unverified",
+  "t7_3c_r3_status": "CI_PENDING; independent acceptance not performed",
+  "t7_3c_r3_publication": "One-shot authorization checks the original caller Job under the project generation and lifecycle guards; synchronous provider success or failure is recorded before dispatcher return, and unpublished pending entries are discarded",
   "t7_3c_base_sha": "27a836a2a1d79b2ec52ac64e436a5610e345d816",
-  "t7_3c_candidate_sha": "Git-derived: resolve the R2 production commit containing this status",
+  "t7_3c_candidate_sha": "Git-derived: resolve the R3 production commit containing this status",
   "t7_3c_handoff": "docs/handoff/HANDOFF-T7.3C.md",
   "t7_3c_r1_local_release": "777/777 PASS; all 772 original registrations retained",
   "t7_3c_r1_local_android": "205/205 Kotlin tests PASS; debug APK built for arm64-v8a and x86_64",
@@ -241,5 +246,5 @@
     "M5-TRANSPORT-PROVISIONAL-AUDIO-01",
     "QA-INFRA-ASAN-EVIDENCE-01"
   ],
-  "next_action": "Verify the pushed R2 SHA against all five CI jobs and inspect the ASan evidence, case repetition, Kotlin JUnit XML, and APK. Keep independent acceptance blocked until required evidence is available."
+  "next_action": "Verify the pushed R3 SHA against all five CI jobs, the eight Kotlin publication witnesses, and the ASan evidence, case repetition, Kotlin JUnit XML, and APK. Independent acceptance and integration remain gated; preserve full production parity, aggregate memory, production quota, stopped-seek reconstruction, Android runtime and HIL obligations."
 }

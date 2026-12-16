@@ -2,6 +2,7 @@ package com.daw.ui.studio
 
 import android.content.SharedPreferences
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -9,7 +10,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -247,7 +251,8 @@ class ProjectStoreRevisionTest {
         )
         val editor = Editor(ProjectFile("A", "A", 0, styled))
         val history = UndoRedoManager<ProjectSnapshot>()
-        val operations = ProjectOperationCoordinator(store, Mutex(), history, "A")
+        val commitMutex = Mutex()
+        val operations = ProjectOperationCoordinator(store, commitMutex, history, "A")
         val pending = mutableListOf<ProjectOperationCoordinator.SaveRequest>()
         val enqueue: (ProjectOperationCoordinator.SaveRequest) -> Unit = { pending.add(it) }
 
@@ -398,18 +403,25 @@ class ProjectStoreRevisionTest {
                 val temp = File(folder.root, "render-$invalidate.wav")
                 val published = File(folder.root, "previous-$invalidate.wav").apply { writeText("previous") }
                 val export = async {
+                    val publication = ExportPublication(engine, flow.commitMutex, {
+                        flow.operations.isCurrent("A", generation)
+                    }, coroutineContext.job)
                     runProjectExport(
                         unavailable = "obsolete",
-                        isCurrent = { flow.operations.isCurrent("A", generation) && engine.readyToken() != 0L },
+                        isCurrent = publication::isCurrent,
                         render = {
                             temp.writeText("rendered PCM")
                             entered.complete(Unit)
                             check(resume.await(5, TimeUnit.SECONDS))
                             temp
                         },
-                        publish = { complete, validate ->
-                            validate()
-                            complete.copyTo(published, overwrite = true)
+                        publish = { complete ->
+                            publication.publishPending(
+                                create = { complete },
+                                copy = {},
+                                publish = { it.copyTo(published, overwrite = true) },
+                                discard = {},
+                            )
                             "published"
                         },
                         cleanup = { temp.delete() },
@@ -449,16 +461,21 @@ class ProjectStoreRevisionTest {
         val engine = EngineLifecycle(create = { 12 }, destroy = {})
         engine.initialize()
         val export = async {
+            val publication = ExportPublication(engine, Mutex(), { true }, coroutineContext.job)
             runCatching {
                 runProjectExport(
                     unavailable = false,
-                    isCurrent = { engine.readyToken() != 0L },
+                    isCurrent = publication::isCurrent,
                     render = { temp },
-                    publish = { rendered, validate ->
+                    publish = { rendered ->
                         atPublication.complete(Unit)
                         resume.await()
-                        validate()
-                        rendered.copyTo(destination, overwrite = true)
+                        publication.publishPending(
+                            create = { rendered },
+                            copy = {},
+                            publish = { it.copyTo(destination, overwrite = true) },
+                            discard = {},
+                        )
                         true
                     },
                     cleanup = { temp.delete() },
@@ -468,9 +485,196 @@ class ProjectStoreRevisionTest {
         atPublication.await()
         engine.release()
         resume.complete(Unit)
-        assertEquals("Export project is no longer active", export.await().exceptionOrNull()?.message)
+        assertEquals("Export session is no longer active", export.await().exceptionOrNull()?.message)
         assertFalse(temp.exists())
         assertEquals("previous", destination.readText())
+    }
+
+    private class ExportGate {
+        val entered = CompletableDeferred<Unit>()
+        val resume = CountDownLatch(1)
+
+        fun pause() {
+            entered.complete(Unit)
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    private inner class PendingExport {
+        val flow = Lifecycle()
+        val engine = EngineLifecycle(create = { 12 }, destroy = {})
+        val operation = CompletableDeferred<ExportPublication>()
+        val rendered = File(folder.root, "rendered.wav")
+        val pending = File(folder.root, "pending.wav")
+        val destination = folder.newFile("destination.wav").apply { writeText("previous") }
+        var providerCalls = 0
+
+        suspend fun publish(
+            publication: ExportPublication,
+            afterCopy: () -> Unit = {},
+            beforeUpdate: () -> Unit = {},
+        ) = publication.publishPending(
+            create = { pending.apply { check(createNewFile()) } },
+            copy = {
+                rendered.copyTo(it, overwrite = true)
+                afterCopy()
+            },
+            publish = {
+                providerCalls++
+                beforeUpdate()
+                it.copyTo(destination, overwrite = true)
+                check(it.delete())
+            },
+            discard = { check(it.delete()) },
+        )
+
+        fun start(
+            scope: CoroutineScope,
+            afterCopy: () -> Unit = {},
+            beforeUpdate: () -> Unit = {},
+            beforeReturn: () -> Unit = {},
+        ) = scope.async {
+            val generation = flow.operations.generation
+            val publication = ExportPublication(engine, flow.commitMutex, {
+                flow.operations.isCurrent("A", generation)
+            }, coroutineContext.job)
+            operation.complete(publication)
+            runCatching {
+                runProjectExport(
+                    unavailable = false,
+                    isCurrent = publication::isCurrent,
+                    render = { rendered.apply { writeText("rendered PCM") } },
+                    publish = {
+                        publish(publication, afterCopy, beforeUpdate)
+                        true
+                    },
+                    cleanup = {
+                        rendered.delete()
+                        beforeReturn()
+                    },
+                )
+            }
+        }
+
+        fun assertFiles(expected: String) {
+            assertFalse(rendered.exists())
+            assertFalse(pending.exists())
+            assertEquals(expected, destination.readText())
+        }
+    }
+
+    private suspend fun assertExportAbortedBeforeAuthorization(invalidate: suspend (PendingExport, Job) -> Unit) =
+        coroutineScope {
+            val files = PendingExport()
+            files.engine.initialize()
+            val copied = ExportGate()
+            val export = files.start(this, afterCopy = copied::pause)
+            try {
+                withTimeout(5_000) { copied.entered.await() }
+                invalidate(files, export)
+            } finally {
+                copied.resume.countDown()
+            }
+            export.join()
+            assertEquals(ExportPublication.State.Aborted, files.operation.await().state)
+            assertEquals(0, files.providerCalls)
+            files.assertFiles("previous")
+            files.engine.release()
+        }
+
+    @Test
+    fun cancellationBeforeAuthorizationDiscardsPendingExport() = runBlocking {
+        assertExportAbortedBeforeAuthorization { _, export -> export.cancel() }
+    }
+
+    @Test
+    fun sessionRetirementBeforeAuthorizationDiscardsPendingExport() = runBlocking {
+        assertExportAbortedBeforeAuthorization { files, _ -> files.engine.release() }
+    }
+
+    @Test
+    fun projectReplacementBeforeAuthorizationDiscardsPendingExport() = runBlocking {
+        assertExportAbortedBeforeAuthorization { files, _ ->
+            assertTrue(files.flow.store.save("B", "B", snapshot("B")))
+            assertTrue(files.flow.open("B"))
+        }
+    }
+
+    private suspend fun assertAuthorizedExportPublishes(interleave: suspend (PendingExport, Job) -> Unit) =
+        coroutineScope {
+            val files = PendingExport()
+            files.engine.initialize()
+            val updating = ExportGate()
+            val export = files.start(this, beforeUpdate = updating::pause)
+            try {
+                withTimeout(5_000) { updating.entered.await() }
+                assertEquals(ExportPublication.State.Authorized, files.operation.await().state)
+                interleave(files, export)
+            } finally {
+                updating.resume.countDown()
+            }
+            export.join()
+            if (!export.isCancelled) assertTrue(export.await().getOrThrow())
+            assertEquals(ExportPublication.State.Published, files.operation.await().state)
+            assertEquals(1, files.providerCalls)
+            files.assertFiles("rendered PCM")
+            files.engine.release()
+        }
+
+    @Test
+    fun authorizationBeforeCancellationRecordsProviderSuccess() = runBlocking {
+        assertAuthorizedExportPublishes { _, export -> export.cancel() }
+    }
+
+    @Test
+    fun authorizationBeforeRetirementPublishesWithoutSessionOwnership() = runBlocking {
+        assertAuthorizedExportPublishes { files, _ ->
+            files.engine.release()
+            assertEquals(0L, files.engine.readyToken())
+        }
+    }
+
+    @Test
+    fun providerFailureAfterAuthorizationIsRecordedAndDiscardsPendingExport() = runBlocking {
+        val files = PendingExport()
+        files.engine.initialize()
+        val failure = IOException("Provider rejected publication")
+        val export = files.start(this, beforeUpdate = { throw failure })
+        assertEquals(failure, export.await().exceptionOrNull())
+        assertEquals(ExportPublication.State.Failed(failure), files.operation.await().state)
+        assertEquals(1, files.providerCalls)
+        files.assertFiles("previous")
+        files.engine.release()
+    }
+
+    @Test
+    fun cancellationBeforeDispatcherReturnDoesNotErasePublishedOutcome() = runBlocking {
+        val files = PendingExport()
+        files.engine.initialize()
+        val returning = ExportGate()
+        val export = files.start(this, beforeReturn = returning::pause)
+        try {
+            withTimeout(5_000) { returning.entered.await() }
+            assertEquals(ExportPublication.State.Published, files.operation.await().state)
+            export.cancel()
+        } finally {
+            returning.resume.countDown()
+        }
+        export.join()
+        assertTrue(export.isCancelled)
+        assertEquals(ExportPublication.State.Published, files.operation.await().state)
+        assertEquals(1, files.providerCalls)
+        files.assertFiles("rendered PCM")
+        files.engine.release()
+    }
+
+    @Test
+    fun duplicateAuthorizationAttemptDoesNotPublishOrDiscardOriginalEntry() = runBlocking {
+        assertAuthorizedExportPublishes { files, _ ->
+            val duplicate = runCatching { files.publish(files.operation.await()) }
+            assertEquals("Export publication has already started", duplicate.exceptionOrNull()?.message)
+            assertTrue(files.pending.exists())
+        }
     }
 
     @Test

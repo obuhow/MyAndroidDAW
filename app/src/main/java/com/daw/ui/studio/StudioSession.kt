@@ -25,6 +25,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -1195,13 +1196,12 @@ class StudioSession(context: Context) {
      * Every clip of the timeline is exported with its own trim (`trimStartFrames` and
      * `lengthFrames`), so the export matches exactly what the timeline plays.
      */
-    suspend fun exportMix(
+    internal suspend fun exportMix(
         tracks: List<TrackUi>,
         clips: List<ClipUi>,
         formatId: Int,
-        exportRange: ExportRangeUi = ExportRangeUi(),
-        isCurrent: () -> Boolean = { true },
-        publicationMutex: Mutex? = null,
+        exportRange: ExportRangeUi,
+        publication: ExportPublication,
     ): WavExportResult = withContext(Dispatchers.IO) {
         var styleToken = 0L
         var m5SnapshotToken = 0L
@@ -1222,7 +1222,7 @@ class StudioSession(context: Context) {
             }
             renderExport(
                 tracks.toList(), clips.toList(), formatId, exportRange.auto,
-                settings, isCurrent, publicationMutex,
+                settings, publication,
             )
         } finally {
             if (styleToken != 0L) AudioEngineBridge.nativeReleaseExportStyle(styleToken)
@@ -1231,6 +1231,9 @@ class StudioSession(context: Context) {
             }
         }
     }
+
+    internal fun exportPublication(owner: Job, projectMutex: Mutex, isCurrentProject: () -> Boolean) =
+        ExportPublication(lifecycle, projectMutex, isCurrentProject, owner)
 
     private data class ExportSettings(
         val masterGain: Float,
@@ -1246,8 +1249,7 @@ class StudioSession(context: Context) {
         formatId: Int,
         autoRange: Boolean,
         settings: ExportSettings,
-        isCurrent: () -> Boolean,
-        publicationMutex: Mutex?,
+        publication: ExportPublication,
     ): WavExportResult {
         val trackById = tracks.associateBy { it.id }
         val exportClips = clips
@@ -1320,7 +1322,7 @@ class StudioSession(context: Context) {
         return try {
             runProjectExport(
                 unavailable = unavailableExport,
-                isCurrent = { isReady && isCurrent() },
+                isCurrent = publication::isCurrent,
                 render = render@ {
                     val started = AudioEngineBridge.nativeStartExportMixToWav(
                         settings.styleToken,
@@ -1357,9 +1359,9 @@ class StudioSession(context: Context) {
                         ?.substringAfter('|')?.toLongOrNull() ?: return@render started
                     try {
                         var response = AudioEngineBridge.nativePollExport(token)
-                        while (response == null && isReady && isCurrent()) {
+                        while (response == null && publication.isCurrent()) {
                             delay(25)
-                            if (!isReady || !isCurrent()) break
+                            if (!publication.isCurrent()) break
                             response = AudioEngineBridge.nativePollExport(token)
                         }
                         response
@@ -1367,7 +1369,7 @@ class StudioSession(context: Context) {
                         AudioEngineBridge.nativeReleaseExport(token)
                     }
                 },
-                publish = publish@ { response, validate ->
+                publish = publish@ { response ->
                     val parts = response.orEmpty().split("|")
                     val processing = ExportProcessingStatus.decode(parts.takeLast(5))
                     if (parts.firstOrNull() != "OK") {
@@ -1381,7 +1383,7 @@ class StudioSession(context: Context) {
                     val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L
                     val peakLinear = parts.getOrNull(2)?.toFloatOrNull() ?: 0.0f
                     val sampleRate = parts.getOrNull(3)?.toIntOrNull()?.takeIf { it > 0 } ?: PROJECT_SAMPLE_RATE
-                    val location = publishToDownloads(temp, fileName, validate, publicationMutex)
+                    val location = publishToDownloads(temp, fileName, publication)
                     WavExportResult(
                         ok = true,
                         fileName = fileName,
@@ -1441,9 +1443,8 @@ class StudioSession(context: Context) {
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     private suspend fun publishToDownloads(
-        source: File, fileName: String, validate: () -> Unit, publicationMutex: Mutex?,
+        source: File, fileName: String, publication: ExportPublication,
     ): String {
-        validate()
         val resolver = appContext.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -1454,25 +1455,24 @@ class StudioSession(context: Context) {
             )
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("MediaStore rejected the export destination")
-        try {
-            resolver.openOutputStream(uri)?.use { output ->
-                source.inputStream().use { input -> input.copyTo(output) }
-            } ?: throw IOException("Could not open the MediaStore output stream")
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            fun commit() {
-                validate()
-                if (resolver.update(uri, values, null, null) != 1) {
+        publication.publishPending(
+            create = {
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IOException("MediaStore rejected the export destination")
+            },
+            copy = { uri ->
+                resolver.openOutputStream(uri)?.use { output ->
+                    source.inputStream().use { input -> input.copyTo(output) }
+                } ?: throw IOException("Could not open the MediaStore output stream")
+            },
+            publish = { uri ->
+                val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                if (resolver.update(uri, published, null, null) != 1) {
                     throw IOException("MediaStore did not publish the export")
                 }
-            }
-            if (publicationMutex == null) commit() else publicationMutex.withLock { commit() }
-        } catch (error: Exception) {
-            resolver.delete(uri, null, null)
-            throw error
-        }
+            },
+            discard = { uri -> resolver.delete(uri, null, null) },
+        )
         return "Downloads/MyAndroidDAW/$fileName"
     }
 }

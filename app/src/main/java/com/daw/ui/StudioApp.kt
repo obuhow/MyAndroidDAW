@@ -103,6 +103,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1698,14 +1699,16 @@ fun StudioApp() {
                 exportInProgress = true
                 exportResultText = null
                 scope.launch {
+                    val publication = session.exportPublication(coroutineContext.job, clipCommitMutex) {
+                        generation == projectOperations.generation
+                    }
                     val result = try {
                         session.exportMix(
                             tracks,
                             clips,
                             format.nativeValue,
                             exportRange,
-                            isCurrent = { generation == projectOperations.generation },
-                            publicationMutex = clipCommitMutex,
+                            publication,
                         )
                     } finally {
                         exportInProgress = false

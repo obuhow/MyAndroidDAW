@@ -151,6 +151,8 @@ void M5RenderWorker::run() {
 
         try {
             CompletionSink sink = [&](M5StreamCompletion completion) {
+                if (completion.resource)
+                    completion.resource->memoryReservation_ = item.request.memoryReservation;
                 std::lock_guard lock(mutex_);
                 if (completions_.size() < completionCapacity_)
                     completions_.push_back(std::move(completion));

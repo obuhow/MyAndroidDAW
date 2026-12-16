@@ -163,7 +163,8 @@ M5PcmStore M5PcmStore::open(const std::filesystem::path &path, std::string *erro
         return r;
     }
     payload = bytes;
-    if (std::filesystem::file_size(path) != payload) {
+    std::error_code fileError;
+    if (std::filesystem::file_size(path, fileError) != payload || fileError) {
         if (error)
             *error = "truncated PCM";
         return r;
@@ -171,6 +172,16 @@ M5PcmStore M5PcmStore::open(const std::filesystem::path &path, std::string *erro
     r.valid_ = true;
     r.finalized_ = true;
     return r;
+}
+
+bool M5PcmStore::backingFileMatches() const {
+    if (!valid_ || !finalized_)
+        return false;
+    const auto stored = open(impl_->path);
+    return stored.valid_ && stored.config_.identity == config_.identity &&
+           stored.config_.channels == config_.channels &&
+           stored.config_.pageFrames == config_.pageFrames &&
+           stored.config_.stream == config_.stream && stored.frameCount_ == frameCount_;
 }
 bool M5PcmStore::append(std::span<const float> data, std::string *error) {
     if (!valid_ || finalized_ || data.empty() || data.size() % config_.channels != 0) {

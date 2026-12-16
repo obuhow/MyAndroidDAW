@@ -28,6 +28,41 @@ struct M5RenderBudget {
     std::uint64_t diskCache = kDiskCache;
 };
 
+// Non-RT ledger shared across coordinators and export-pinned resources. A single
+// admission covers all categories atomically and remains charged through the
+// last reference to that reservation.
+class M5MemoryReservation final {
+  public:
+    class Ledger {
+      public:
+        struct Usage {
+            std::uint64_t worker = 0;
+            std::uint64_t pcm = 0;
+            std::uint64_t timeline = 0;
+            std::uint64_t aggregate = 0;
+            std::uint64_t peakAggregate = 0;
+        };
+        [[nodiscard]] Usage usage() const noexcept;
+
+      private:
+        friend class M5MemoryReservation;
+        mutable std::mutex mutex_;
+        Usage usage_;
+    };
+
+    static std::shared_ptr<const M5MemoryReservation> acquire(const std::shared_ptr<Ledger> &ledger,
+                                                              const Ledger::Usage &requested,
+                                                              const M5RenderBudget &limits);
+    ~M5MemoryReservation();
+    M5MemoryReservation(const M5MemoryReservation &) = delete;
+    M5MemoryReservation &operator=(const M5MemoryReservation &) = delete;
+
+  private:
+    explicit M5MemoryReservation(std::shared_ptr<Ledger> ledger) : ledger_(std::move(ledger)) {}
+    std::shared_ptr<Ledger> ledger_;
+    Ledger::Usage charged_;
+};
+
 struct M5RenderWorkRequest;
 class M5DiskReservation;
 
@@ -65,6 +100,7 @@ struct M5RenderWorkRequest {
     std::uint64_t engineEpoch = 0;
     std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
     std::shared_ptr<const M5DiskReservation> diskReservation{};
+    std::shared_ptr<const M5MemoryReservation> memoryReservation{};
 };
 
 class M5RenderWorker {

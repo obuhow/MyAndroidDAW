@@ -530,6 +530,7 @@ struct RunMetrics {
     std::size_t sourceBytes = 0;
     std::size_t residentBytes = 0;
     std::size_t reservedBytes = 0;
+    std::uint64_t reservedWorker = 0, reservedPcm = 0, reservedTimeline = 0;
     std::size_t m5Peak = 0;
     std::size_t m5After = 0;
     std::size_t m5OwnedPeak = 0;
@@ -549,7 +550,7 @@ struct RunMetrics {
 
 RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames,
                           std::uint32_t streams, std::string_view label,
-                          bool includeRoleSources = false) {
+                          bool includeRoleSources = false, std::size_t generations = 1) {
     const auto runRoot = root / std::string(label);
     std::error_code error;
     std::filesystem::remove_all(runRoot, error);
@@ -574,33 +575,69 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
     metrics.globalBaseline = globalBaseline;
     std::size_t residentBytes = 0;
     {
-        const auto identity = renderIdentity(frames, streams);
-        M5RenderBundle bundle(identity, streams, 0, frames);
-        const M5RenderWorkRequest work{.identity = identity,
-                                       .requestGeneration = 1,
-                                       .requiredStreams = streams,
-                                       .startSample = 0,
-                                       .endSample = frames,
-                                       .sampleRate = static_cast<std::int32_t>(kRate),
-                                       .sourcePcm = source,
-                                       .budget = {},
-                                       .vocalPcm = vocal,
-                                       .keysPcm = keys};
-        const std::atomic_bool cancel{false};
-        M5RenderPreparation::Config config;
-        config.cacheRoot = runRoot;
-        config.partition = 512;
-        config.keysRevision = 16;
-        M5RenderPreparation preparation(std::move(config));
-        preparation.prepare(work, cancel, [&bundle](M5StreamCompletion completion) {
-            static_cast<void>(bundle.accept(std::move(completion)));
-        });
-        metrics.ready = bundle.readiness() == M5RenderBundle::Readiness::Ready;
-        for (const auto stream : {M5RenderStream::Pcm, M5RenderStream::Modulation,
-                                  M5RenderStream::Harmonic, M5RenderStream::KeysWet}) {
-            if (const auto *resource = bundle.resource(stream))
-                residentBytes += resource->metadata().residentBytes;
+        const auto ledger = std::make_shared<M5MemoryReservation::Ledger>();
+        // Pins outlive each coordinator, just as an in-flight export does.
+        std::array<std::array<std::shared_ptr<const M5FinalizedResource>, 4>, 2> pins{};
+        require(generations <= pins.size(), "unsupported witness generation count");
+        for (std::size_t i = 0; i < generations; ++i) {
+            auto identity = renderIdentity(frames, streams);
+            identity.request += i;
+            const M5RenderWorkRequest work{.identity = identity,
+                                           .requestGeneration = 1,
+                                           .requiredStreams = streams,
+                                           .startSample = 0,
+                                           .endSample = frames,
+                                           .sampleRate = static_cast<std::int32_t>(kRate),
+                                           .sourcePcm = source,
+                                           .budget = {},
+                                           .vocalPcm = vocal,
+                                           .keysPcm = keys};
+            M5RenderPreparation::Config config;
+            config.cacheRoot = runRoot;
+            config.partition = 512;
+            config.keysRevision = 16;
+            const auto reserved = M5RenderPreparation::reservation(config, work);
+            M5RenderCoordinator coordinator(nullptr, 2, 1, {}, {}, ledger);
+            const M5RenderCoordinator::Request request{.identity = identity,
+                                                       .requiredStreams = streams,
+                                                       .startSample = 0,
+                                                       .endSample = frames,
+                                                       .workerTempBytes = reserved.workerTemp,
+                                                       .residentPcmBytes = reserved.residentPcm,
+                                                       .residentTimelineBytes =
+                                                           reserved.residentTimeline,
+                                                       .diskCacheBytes = reserved.diskCache,
+                                                       .sourcePcm = {},
+                                                       .renderFunction = {}};
+            require(coordinator.request(request) == M5RenderCoordinator::RequestResult::Accepted &&
+                        coordinator.beginRendering(identity),
+                    "measured coordinator admission");
+            const std::atomic_bool cancel{false};
+            M5RenderPreparation preparation(std::move(config));
+            preparation.prepare(work, cancel, [&coordinator](M5StreamCompletion completion) {
+                require(coordinator.acceptCompletion(std::move(completion)),
+                        "measured coordinator completion");
+            });
+            require(coordinator.acknowledgeWorkerStopped(identity, 1), "measured worker stop");
+            const auto *bundle = coordinator.readyResources();
+            require(bundle != nullptr, "measured bundle did not reach Ready");
+            for (const auto stream : {M5RenderStream::Pcm, M5RenderStream::Modulation,
+                                      M5RenderStream::Harmonic, M5RenderStream::KeysWet}) {
+                auto &pin = pins[i][static_cast<std::size_t>(stream)];
+                pin = bundle->sharedResource(stream);
+                if (pin)
+                    residentBytes += pin->metadata().residentBytes;
+            }
         }
+        metrics.ready = true;
+        const auto usage = ledger->usage();
+        metrics.reservedWorker = usage.worker;
+        metrics.reservedPcm = usage.pcm;
+        metrics.reservedTimeline = usage.timeline;
+        metrics.reservedBytes = usage.peakAggregate;
+        require(usage.aggregate == usage.peakAggregate, "export pin released a reservation early");
+        pins = {};
+        require(ledger->usage().aggregate == 0, "export pin leaked a reservation");
     }
 
     const auto after = liveSnapshot();
@@ -625,7 +662,6 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
 
     metrics.sourceBytes = baseline[categoryIndex(Category::SourcePcm)];
     metrics.residentBytes = residentBytes;
-    metrics.reservedBytes = M5RenderPreparation::kWorkerWorkspaceBytes + residentBytes;
     for (std::size_t index = 0; index < kCategoryCount; ++index) {
         const auto value = static_cast<Category>(index);
         const auto &sample = metrics.categories[index];
@@ -749,7 +785,7 @@ void verifyLengthScaling(const std::filesystem::path &root) {
 void verifyFullPreparation(const std::filesystem::path &root) {
     constexpr std::uint32_t streams =
         M5PcmStream | M5ModulationStream | M5HarmonicStream | M5KeysWetStream;
-    const auto full = runPreparation(root / "full-2s", 2 * kRate, streams, "full-2s", true);
+    const auto full = runPreparation(root / "full-2s", 2 * kRate, streams, "full-2s", true, 2);
     require(full.peak(Category::Analysis) != 0, "incremental analysis category was not measured");
     require(full.peak(Category::MicroTuner) != 0, "MicroTuner category was not measured");
     require(full.peak(Category::KeysTail) != 0, "KeysTail category was not measured");
@@ -761,6 +797,23 @@ void verifyFullPreparation(const std::filesystem::path &root) {
     require(full.peak(Category::Metadata) != 0, "bundle metadata category was not measured");
     require(full.nonPoolOwnedPeak <= M5RenderBudget::kWorkerTemp,
             "measured non-pool preparation peak exceeds worker/temp budget");
+    const auto pcmPeak = full.categories[categoryIndex(Category::PcmPool)].ownedPeakDelta();
+    const auto timelinePeak =
+        full.categories[categoryIndex(Category::TimelinePool)].ownedPeakDelta();
+    require(pcmPeak <= M5RenderBudget::kResidentPcm &&
+                timelinePeak <= M5RenderBudget::kResidentTimeline,
+            "measured page-pool peak exceeds category budget");
+    std::printf("preparation_metrics sample_rate=%lld frames=%lld streams=%u generations=2 "
+                "worker_non_pool_peak_bytes=%zu pcm_pool_peak_bytes=%zu "
+                "timeline_pool_peak_bytes=%zu aggregate_owned_peak_bytes=%zu "
+                "reserved_bytes=%zu reserved_worker_bytes=%llu reserved_pcm_bytes=%llu "
+                "reserved_timeline_bytes=%llu retained_after_bytes=%zu\n",
+                static_cast<long long>(kRate), static_cast<long long>(full.frames),
+                static_cast<unsigned>(full.streams), full.nonPoolOwnedPeak, pcmPeak, timelinePeak,
+                full.m5OwnedPeak, full.reservedBytes,
+                static_cast<unsigned long long>(full.reservedWorker),
+                static_cast<unsigned long long>(full.reservedPcm),
+                static_cast<unsigned long long>(full.reservedTimeline), full.m5OwnedAfter);
     std::printf("worker_workspace declared_bytes=%llu measured_non_pool_payload_peak_bytes=%zu "
                 "measured_non_pool_owned_peak_bytes=%zu "
                 "within_declared=%d reserved_bytes=%zu measured_peak_bytes=%zu "

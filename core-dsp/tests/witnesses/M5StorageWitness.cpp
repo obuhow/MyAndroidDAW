@@ -1009,13 +1009,15 @@ int main(int argc, char **argv) {
                 "renderer lifecycle excitation was not measured");
         require(measuredWetEnergy > 0, "nonzero wet PCM energy required");
         // A second complete full-length stream must use the same aggregate quota.
+        const auto dryReserved = quota.used();
         auto wetTx = M5CacheTransaction::begin(root, "wet-ready", id, M5PcmStream, quota,
                                                wetBytes + 192, &error);
         const bool wetFits = wetTx.valid();
+        require(wetFits, "extended witness quota must admit the wet stream");
         std::printf("aggregate_quota_bytes=%llu dry_reserved_bytes=%llu wet_requested_bytes=%llu "
                     "wet_admitted=%d\n",
                     static_cast<unsigned long long>(witnessQuota),
-                    static_cast<unsigned long long>(quota.used()),
+                    static_cast<unsigned long long>(dryReserved),
                     static_cast<unsigned long long>(wetBytes + 192), wetFits);
         if (wetFits) {
             auto wetPcm = M5PcmStore::create(wetTx.pcmPath(),
@@ -1039,8 +1041,9 @@ int main(int argc, char **argv) {
         const auto analysisPageCapacity =
             2 * 256 * (sizeof(ModulationFrame) + sizeof(HarmonicContextFrame));
         std::printf("measured_pcm_payload_capacity_bytes=%zu analysis_page_capacity_bytes=%zu "
-                    "control_capacity_bytes=%zu maxRSS_KiB=%ld\n",
-                    pcmCapacity, analysisPageCapacity, controlBytes, rss());
+                    "control_capacity_bytes=%zu peak_reserved_disk_bytes=%llu maxRSS_KiB=%ld\n",
+                    pcmCapacity, analysisPageCapacity, controlBytes,
+                    static_cast<unsigned long long>(quota.used()), rss());
         std::puts("STORAGE_WITNESS=PASS; BOUNDED_INCREMENTAL_ANALYSIS=PASS; "
                   "PAGED_PROVIDER_DRY_WET=PASS; GATE_VERDICT_SEPARATE");
         return 0;

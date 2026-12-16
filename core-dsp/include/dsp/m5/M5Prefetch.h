@@ -31,6 +31,9 @@ class M5Prefetch {
     bool pending() const noexcept { return head_ != tail_; }
     bool cancelled() const noexcept { return cancelled_; }
     std::size_t capacity() const noexcept { return capacity_; }
+    static constexpr std::size_t allocationBytes(std::size_t capacity) noexcept {
+        return sizeof(M5Prefetch) + capacity * sizeof(Request);
+    }
     std::int64_t startSample() const noexcept { return start_; }
     std::uint32_t frames() const noexcept { return frames_; }
     M5PrefetchStatus service(const M5PcmStore &store, M5PagePool &pool,

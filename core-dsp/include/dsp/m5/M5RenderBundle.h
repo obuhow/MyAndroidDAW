@@ -18,6 +18,8 @@
 
 namespace dsp::m5 {
 
+class M5MemoryReservation;
+
 enum class M5RenderStream : std::uint8_t { Pcm, Modulation, Harmonic, KeysWet };
 
 enum class M5CompletionStatus : std::uint8_t { Ready, Cancelled, Failed, ResourceLimited };
@@ -46,6 +48,8 @@ class M5FinalizedResource {
 
   private:
     friend class M5RenderCoordinator;
+    friend class M5RenderWorker;
+    std::shared_ptr<const M5MemoryReservation> memoryReservation_;
     std::shared_ptr<const M5DiskReservation> diskReservation_;
     Metadata metadata_;
 };

@@ -174,6 +174,8 @@ void M5SignalPath::reset() noexcept {
     otherDelay_.reset();
     vocalDelay_.reset();
     wetDelay_.reset();
+    modulationFrame_.reset();
+    harmonicFrame_.reset();
     modulationFrames_.fill(ModulationFrame::neutral());
     harmonicFrames_.fill(HarmonicContextFrame{});
     projectSample_ = initialSample_;
@@ -285,7 +287,8 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
     mirror_.setRevision(modulationRevision_);
     for (std::size_t i = 0; i < frames; ++i) {
         const auto &modulation = modulationFrames_[i];
-        if (i == 0 || modulation.frameIndex != modulationFrames_[i - 1].frameIndex) {
+        if (modulationFrame_ != modulation.frameIndex) {
+            modulationFrame_ = modulation.frameIndex;
             breath_.updateContext(modulation);
             tremolo_.updateContext(modulation);
         }
@@ -314,7 +317,8 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         const auto sample = projectSample_ + static_cast<std::int64_t>(i);
         const auto &modulation = modulationFrames_[i];
         const auto &harmonic = harmonicFrames_[i];
-        if (i == 0 || harmonic.frameIndex != harmonicFrames_[i - 1].frameIndex) {
+        if (harmonicFrame_ != harmonic.frameIndex) {
+            harmonicFrame_ = harmonic.frameIndex;
             resonator_.updateContext(harmonic, sample);
         }
         if (modulation.frameIndex == sample) {

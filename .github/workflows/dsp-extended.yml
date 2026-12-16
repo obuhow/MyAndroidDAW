@@ -20,7 +20,7 @@ on:
         type: choice
         options: [none, asan, tsan, both]
   push:
-    branches: ['feat/m5-spec021-signal-path-integration']
+    branches: ['feat/m5-spec021-signal-path-integration', 'feat/m5-spec021-t7.4-resources-parity']
 
 concurrency:
   group: dsp-extended-${{ github.ref }}
@@ -120,7 +120,10 @@ jobs:
         env:
           ASAN_OPTIONS: abort_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1
-        run: setarch "$(uname -m)" -R ctest --test-dir build-asan --output-on-failure
+        run: |
+          mkdir -p build-asan/Testing
+          printf 'ASAN_OPTIONS=%s\nUBSAN_OPTIONS=%s\n' "$ASAN_OPTIONS" "$UBSAN_OPTIONS" > build-asan/Testing/options.txt
+          setarch "$(uname -m)" -R ctest --test-dir build-asan --output-on-failure
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -164,7 +167,7 @@ jobs:
       - name: Build witness
         run: |
           bash scripts/qa/build_release.sh build 2
-          cmake --build build --target m5_storage_witness --parallel 2
+          cmake --build build --target m5_storage_witness m5_preparation_memory_witness --parallel 2
       - name: Generate PCM fixture
         run: |
           python3 scripts/qa/generate_pcm_fixture.py \
@@ -192,6 +195,15 @@ jobs:
         run: |
           bash scripts/qa/run_storage_witness.sh ./build/m5_storage_witness "$WITNESS_ROOT/run-5min" \
              /tmp/scratchpad/keys.wav 300 1073741824 /tmp/scratchpad/vocal.wav /tmp/scratchpad/bass.wav
+      - name: Run preparation memory witness
+        if: ${{ env.PROFILE != 'smoke' }}
+        run: |
+          root="$WITNESS_ROOT/preparation-memory"
+          mkdir -p "$root/logs"
+          ./build/m5_preparation_memory_witness "$root/output" \
+            | tee "$root/logs/preparation-memory-witness.log"
+          python3 scripts/qa/witness_metrics.py preparation "$root/logs/preparation-memory-witness.log" \
+            "$root/metrics/preparation.json" --fixture full-2s
       - name: Run 30-minute witness
         if: ${{ env.PROFILE == 'storage-30min' || env.PROFILE == 'full' }}
         run: |

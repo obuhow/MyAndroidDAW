@@ -39,7 +39,8 @@ struct Layout {
 
 std::uint64_t poolBytes(std::size_t slots, std::uint32_t pageFrames,
                         std::uint64_t frameBytes) noexcept {
-    return slots * (pageFrames * frameBytes + sizeof(M5PagePool::Slot) + sizeof(void *));
+    return sizeof(M5PagePool) + M5Prefetch::allocationBytes(1) +
+           slots * (pageFrames * frameBytes + sizeof(M5PagePool::Slot) + sizeof(void *));
 }
 
 bool describeStreams(const M5RenderWorkRequest &work, Layout &layout) noexcept {

@@ -54,6 +54,7 @@ class M5TimelineStore {
     std::uint64_t revision() const noexcept { return config_.revision; }
     const M5TimelineStoreConfig &config() const noexcept { return config_; }
     std::uint64_t serializedBytes() const noexcept;
+    bool backingFileMatches() const;
     M5ReadStatus read(std::uint64_t index, std::uint64_t expectedRevision,
                       ModulationFrame *out) const noexcept;
     M5ReadStatus read(std::uint64_t index, std::uint64_t expectedRevision,

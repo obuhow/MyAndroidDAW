@@ -254,7 +254,7 @@
     "M5-TRANSPORT-PROVISIONAL-AUDIO-01",
     "QA-INFRA-ASAN-EVIDENCE-01"
   ],
-  "next_action": "T7.3c is accepted and integrated. T7.4 remains gated on production Live/Export parity, production 1 GiB quota admission, aggregate memory accounting, non-zero stopped-seek reconstruction, Android MediaStore runtime and HIL. T8 owns full UI/persistence activation. Main merge, release and tags require separate authorization. Preserve M5-RT-CALLBACK-SERIALIZATION-01, M5-TRANSPORT-PROVISIONAL-AUDIO-01 and QA-INFRA-ASAN-EVIDENCE-01.",
+  "next_action": "Verify the T7.4 implementation checkpoint on the exact SHA of feat/m5-spec021-t7.4-resources-parity. Inspect mandatory CI and full extended witness evidence against docs/handoff/HANDOFF-T7.4.md. Architect acceptance is pending. Android runtime and HIL remain T9; T8 owns full UI/persistence activation. Main merge, release and tags require separate authorization.",
   "t7_3c_accepted_sha": "d0c24909eae336a228f4f22130bddf349868386a",
   "t7_3c_accepted_tree": "b59c937842faf582d6a1bdb882fc9f339c84612e",
   "t7_3c_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3C.md",

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Build SHA-bound metrics from a successfully completed witness log."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+MIB = 1024 ** 2
+GIB = 1024 ** 3
+MEMORY_LIMITS = {"worker": 128 * MIB, "pcm": 64 * MIB,
+                 "timeline": 32 * MIB, "aggregate": 224 * MIB}
+
+
+def fields(text, *names):
+    return {name: int(re.findall(rf"\b{name}=(\d+)\b", text)[-1]) for name in names}
+
+
+def storage_metrics(text, seconds):
+    if not re.search(r"^STORAGE_WITNESS=PASS(?:;|$)", text, re.M):
+        raise ValueError("storage witness did not complete")
+    data = fields(text, "looped_source_frames", "recorded_wav_frames",
+                  "production_quota_bytes", "requested_bytes", "admission",
+                  "aggregate_quota_bytes", "peak_reserved_disk_bytes", "wet_requested_bytes",
+                  "dry_reserved_bytes", "wet_admitted",
+                  "measured_pcm_payload_capacity_bytes", "analysis_page_capacity_bytes",
+                  "control_capacity_bytes", "maxRSS_KiB", "valid_pitch_frames")
+    modulation, harmonic = re.findall(r"incremental_build_frames=(\d+)/(\d+)", text)[-1]
+    data.update(modulation_frames=int(modulation), harmonic_frames=int(harmonic))
+    expected_quota = {300: GIB, 1800: 32 * GIB}.get(seconds)
+    if (data["looped_source_frames"] != seconds * 48000 or
+            data["production_quota_bytes"] != GIB or
+            data["admission"] != int(0 < data["requested_bytes"] <= GIB) or
+            (expected_quota is not None and data["aggregate_quota_bytes"] != expected_quota) or
+            data["aggregate_quota_bytes"] < GIB or
+            data["wet_admitted"] != 1 or
+            data["dry_reserved_bytes"] != data["requested_bytes"] or
+            data["peak_reserved_disk_bytes"] != data["dry_reserved_bytes"] + data["wet_requested_bytes"] or
+            not 0 < data["peak_reserved_disk_bytes"] <= data["aggregate_quota_bytes"] or
+            any(data[key] <= 0 for key in ("requested_bytes", "recorded_wav_frames",
+                                           "modulation_frames", "harmonic_frames", "maxRSS_KiB",
+                                           "wet_requested_bytes", "valid_pitch_frames",
+                                           "measured_pcm_payload_capacity_bytes",
+                                           "analysis_page_capacity_bytes", "control_capacity_bytes"))):
+        raise ValueError("invalid storage witness metrics")
+    return data
+
+
+def preparation_metrics(text):
+    if not re.search(r"^preparation_memory_witness=PASS\b", text, re.M):
+        raise ValueError("preparation witness did not complete")
+    line = re.findall(r"^preparation_metrics .+$", text, re.M)[-1]
+    data = fields(line, "sample_rate", "frames", "streams", "generations", "worker_non_pool_peak_bytes",
+                  "pcm_pool_peak_bytes", "timeline_pool_peak_bytes", "aggregate_owned_peak_bytes",
+                  "reserved_bytes", "reserved_worker_bytes", "reserved_pcm_bytes",
+                  "reserved_timeline_bytes", "retained_after_bytes")
+    data.update(fields(text, "maxrss_kib"))
+    for key, category in (("worker_non_pool_peak_bytes", "worker"),
+                          ("pcm_pool_peak_bytes", "pcm"),
+                          ("timeline_pool_peak_bytes", "timeline"),
+                          ("aggregate_owned_peak_bytes", "aggregate"),
+                          ("reserved_bytes", "aggregate"),
+                          ("reserved_worker_bytes", "worker"),
+                          ("reserved_pcm_bytes", "pcm"),
+                          ("reserved_timeline_bytes", "timeline")):
+        if not 0 < data[key] <= MEMORY_LIMITS[category]:
+            raise ValueError(f"invalid preparation measurement: {key}")
+    if (data["retained_after_bytes"] != 0 or data["maxrss_kib"] <= 0 or
+            data["reserved_bytes"] != sum(data[f"reserved_{key}_bytes"]
+                                          for key in ("worker", "pcm", "timeline")) or
+            (data["sample_rate"], data["frames"], data["streams"], data["generations"]) !=
+            (48000, 96000, 15, 2)):
+        raise ValueError("invalid preparation lifetime or RSS measurement")
+    return data
+
+
+def document(kind, text, sha, fixture, seconds):
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("invalid candidate SHA")
+    if kind == "storage" and type(seconds) is int and seconds > 0:
+        if not re.fullmatch(r"[0-9a-f]{64}(?:,[0-9a-f]{64},[0-9a-f]{64})?", fixture):
+            raise ValueError("invalid storage fixture hashes")
+        measurements = storage_metrics(text, seconds)
+    elif kind == "preparation" and seconds is None and fixture == "full-2s":
+        measurements = preparation_metrics(text)
+    else:
+        raise ValueError("invalid witness kind, duration or fixture")
+    return {"schema_version": 1, "sha": sha, "kind": kind, "verdict": "PASS",
+            "fixture": fixture, "sample_rate_hz": 48000, "seconds": seconds,
+            "log_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "units": {"memory": "bytes", "disk": "bytes", "process_rss": "KiB"},
+            "memory_limits_bytes": MEMORY_LIMITS, "production_disk_limit_bytes": GIB,
+            "measurements": measurements}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("kind", choices=("storage", "preparation"))
+    parser.add_argument("log", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--seconds", type=int)
+    parser.add_argument("--fixture", required=True)
+    args = parser.parse_args()
+    text = args.log.read_text()
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    try:
+        data = document(args.kind, text, sha, args.fixture, args.seconds)
+    except (IndexError, TypeError, ValueError) as failure:
+        parser.error(f"missing or invalid {args.kind} witness metrics: {failure}")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(data, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

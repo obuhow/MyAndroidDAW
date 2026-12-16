@@ -96,7 +96,9 @@ M5TimelineStore M5TimelineStore::open(const std::filesystem::path &path, std::st
         payloadBytes = std::numeric_limits<std::uint64_t>::max();
     else
         payloadBytes = count * payload;
-    if (!checkedAdd(kHeader, payloadBytes, bytes) || std::filesystem::file_size(path) != bytes) {
+    std::error_code fileError;
+    if (!checkedAdd(kHeader, payloadBytes, bytes) ||
+        std::filesystem::file_size(path, fileError) != bytes || fileError) {
         if (error)
             *error = "truncated timeline";
         return result;
@@ -104,6 +106,19 @@ M5TimelineStore M5TimelineStore::open(const std::filesystem::path &path, std::st
     result.valid_ = true;
     result.finalized_ = true;
     return result;
+}
+
+bool M5TimelineStore::backingFileMatches() const {
+    if (!valid_ || !finalized_)
+        return false;
+    const auto stored = open(impl_->path);
+    const auto &config = stored.config_;
+    return stored.valid_ && stored.modulation_ == modulation_ &&
+           stored.frameCount_ == frameCount_ && config.revision == config_.revision &&
+           config.sampleRate == config_.sampleRate && config.windowSize == config_.windowSize &&
+           config.hopSize == config_.hopSize && config.sourceLength == config_.sourceLength &&
+           config.algorithmVersion == config_.algorithmVersion &&
+           config.pageFrames == config_.pageFrames;
 }
 
 bool M5TimelineStore::append(const ModulationFrame &frame, std::string *error) {

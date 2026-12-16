@@ -135,63 +135,64 @@ class ReportTests(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("asan-leak-config", data["missing_evidence"])
 
-    def test_one_witness_full(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            release, asan, tsan = self.base(tmp)
-            wroot = Path(tmp)/"witness"; wroot.mkdir()
-            d5 = wroot/"out-5min"; d5.mkdir()
-            (d5/"w.log").write_text("STORAGE_WITNESS=PASS\nlooped_source_frames=14400000\nmaxRSS_KiB=100\nproduction_quota_bytes=1073741824\naggregate_quota_bytes=1073741824\nincremental_build_frames=28122/28109\n")
-            out = Path(tmp)/"r.json"
-            r = run(["--out", str(out), "--profile", "full", "--release-dir", str(release),
-                     "--asan-dir", str(asan), "--tsan-dir", str(tsan), "--witness-dir", str(wroot)])
-            data = json.loads(out.read_text())
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("witness-30min", data["missing_evidence"])
+    def test_witness_integrity(self):
+        from witness_metrics import document
 
-    def test_wrong_duration(self):
+        sha = "a" * 40
         with tempfile.TemporaryDirectory() as tmp:
             release, asan, tsan = self.base(tmp)
-            wroot = Path(tmp)/"witness"; wroot.mkdir()
-            d5 = wroot/"out-5min"; d5.mkdir()
-            (d5/"w.log").write_text("STORAGE_WITNESS=PASS\nlooped_source_frames=14400000\nmaxRSS_KiB=100\nproduction_quota_bytes=1\naggregate_quota_bytes=1\nincremental_build_frames=1/1\n")
-            d30 = wroot/"out-30min"; d30.mkdir()
-            (d30/"w.log").write_text("STORAGE_WITNESS=PASS\nlooped_source_frames=86448000\nmaxRSS_KiB=100\nproduction_quota_bytes=1\naggregate_quota_bytes=1\nincremental_build_frames=1/1\n")  # wrong duration (should be 86400000)
-            out = Path(tmp)/"r.json"
-            r = run(["--out", str(out), "--profile", "full", "--release-dir", str(release),
-                     "--asan-dir", str(asan), "--tsan-dir", str(tsan), "--witness-dir", str(wroot)])
-            data = json.loads(out.read_text())
-            self.assertNotEqual(r.returncode, 0)
-            self.assertTrue(any("duration" in e for e in data["missing_evidence"]))
+            root = Path(tmp) / "witness"
+            out = Path(tmp) / "report.json"
 
-    def test_missing_memory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            release, asan, tsan = self.base(tmp)
-            wroot = Path(tmp)/"witness"; wroot.mkdir()
-            d5 = wroot/"out-5min"; d5.mkdir()
-            (d5/"w.log").write_text("STORAGE_WITNESS=PASS\nlooped_source_frames=14400000\nproduction_quota_bytes=1\naggregate_quota_bytes=1\nincremental_build_frames=1/1\n")  # no maxRSS
-            out = Path(tmp)/"r.json"
-            r = run(["--out", str(out), "--profile", "storage-5min", "--release-dir", str(release),
-                     "--asan-dir", str(asan), "--tsan-dir", str(tsan), "--witness-dir", str(wroot)])
-            data = json.loads(out.read_text())
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("memory-evidence", data["missing_evidence"])
+            def add(kind, duration, text):
+                folder = root / str(duration)
+                (folder / "logs").mkdir(parents=True)
+                (folder / "metrics").mkdir()
+                storage = kind == "storage"
+                log = folder / "logs" / ("witness.log" if storage else "preparation-memory-witness.log")
+                metrics = folder / "metrics" / ("witness.json" if storage else "preparation.json")
+                log.write_text(text)
+                metrics.write_text(json.dumps(document(kind, text, sha, "b" * 64 if storage else "full-2s", duration)))
+                return log, metrics
 
-    def test_complete_evidence(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            release, asan, tsan = self.base(tmp)
-            wroot = Path(tmp)/"witness"; wroot.mkdir()
-            d5 = wroot/"out-5min"; d5.mkdir()
-            (d5/"w.log").write_text("STORAGE_WITNESS=PASS\nlooped_source_frames=14400000\nmaxRSS_KiB=100\nproduction_quota_bytes=1\naggregate_quota_bytes=1\nincremental_build_frames=1/1\n")
-            d30 = wroot/"out-30min"; d30.mkdir()
-            (d30/"w.log").write_text("STORAGE_WITNESS=PASS\nlooped_source_frames=86400000\nmaxRSS_KiB=200\nproduction_quota_bytes=1\naggregate_quota_bytes=1\nincremental_build_frames=1/1\n")
-            out = Path(tmp)/"r.json"
-            r = run(["--out", str(out), "--profile", "full", "--release-dir", str(release),
-                     "--asan-dir", str(asan), "--tsan-dir", str(tsan), "--witness-dir", str(wroot)])
-            data = json.loads(out.read_text())
-            self.assertEqual(r.returncode, 0)
-            self.assertEqual(data["final_automated_verdict"], "SUBMITTED_FOR_CI") if False else None
-            # status default SUBMITTED_FOR_CI but missing none -> verdict not overwritten? Actually if no missing/failed, stays args.status
-            self.assertEqual(data["final_automated_verdict"], "SUBMITTED_FOR_CI")
+            def check(expected=None, candidate=sha):
+                result = run(["--out", str(out), "--profile", "full", "--candidate-sha", candidate,
+                              "--release-dir", str(release), "--asan-dir", str(asan),
+                              "--tsan-dir", str(tsan), "--witness-dir", str(root)])
+                data = json.loads(out.read_text())
+                self.assertEqual(result.returncode, int(expected is not None), data)
+                if expected:
+                    self.assertIn(expected, data["missing_evidence"])
+                return data
+
+            for duration, quota in ((300, 1073741824), (1800, 34359738368)):
+                log, metrics = add("storage", duration,
+                    f"STORAGE_WITNESS=PASS\nlooped_source_frames={duration * 48000}\n"
+                    "recorded_wav_frames=720000 production_quota_bytes=1073741824 "
+                    "requested_bytes=450 admission=1 wet_admitted=1 peak_reserved_disk_bytes=900 "
+                    "dry_reserved_bytes=450 wet_requested_bytes=450 "
+                    f"aggregate_quota_bytes={quota} measured_pcm_payload_capacity_bytes=32 "
+                    "analysis_page_capacity_bytes=16 control_capacity_bytes=8 maxRSS_KiB=100 "
+                    "valid_pitch_frames=8 incremental_build_frames=16/12\n")
+            check("memory-evidence")
+            add("preparation", None,
+                "preparation_memory_witness=PASS maxrss_kib=200\n"
+                "preparation_metrics sample_rate=48000 frames=96000 streams=15 generations=2 "
+                "worker_non_pool_peak_bytes=40 pcm_pool_peak_bytes=32 timeline_pool_peak_bytes=16 "
+                "aggregate_owned_peak_bytes=80 reserved_bytes=100 retained_after_bytes=0 "
+                "reserved_worker_bytes=45 reserved_pcm_bytes=35 reserved_timeline_bytes=20\n")
+            self.assertEqual(check()["memory_budget_measurements"]["verdict"], "PASS")
+            check("witness-30min-metrics", "c" * 40)
+            original = log.read_text()
+            log.write_text(original.replace("86400000", "86448000"))
+            check("witness-30min-metrics")
+            log.write_text(original)
+            data = json.loads(metrics.read_text())
+            data["measurements"]["production_quota_bytes"] = 1
+            metrics.write_text(json.dumps(data))
+            check("witness-30min-metrics")
+            metrics.unlink()
+            check("witness-30min-metrics")
 
 if __name__ == "__main__":
     unittest.main()

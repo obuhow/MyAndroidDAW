@@ -116,6 +116,9 @@ jobs:
           mkdir -p "$WITNESS_ROOT/run/logs" "$WITNESS_ROOT/run/metrics"
           ./build/m5_preparation_memory_witness "$WITNESS_ROOT/preparation" \
             | tee "$WITNESS_ROOT/run/logs/preparation-memory-witness.log"
+          python3 scripts/qa/witness_metrics.py preparation \
+            "$WITNESS_ROOT/run/logs/preparation-memory-witness.log" \
+            "$WITNESS_ROOT/run/metrics/preparation.json" --fixture full-2s
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4

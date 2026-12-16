@@ -109,6 +109,11 @@ std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> productionM5DiskLedger() {
     return ledger;
 }
 
+std::shared_ptr<dsp::m5::M5MemoryReservation::Ledger> productionM5MemoryLedger() {
+    static const auto ledger = std::make_shared<dsp::m5::M5MemoryReservation::Ledger>();
+    return ledger;
+}
+
 std::uint16_t channelsFor(dsp::InputSource source) noexcept {
     return source == dsp::InputSource::StereoIn12 ? 2 : 1;
 }
@@ -246,7 +251,7 @@ bool trackIsAudible(const dsp::TrackMixParams &params, bool anySolo) noexcept {
 
 AudioEngine::AudioEngine()
     : m5EngineEpoch_(allocateM5EngineEpoch()),
-      m5Coordinator_(&m5Quota_, 2, 1, {}, productionM5DiskLedger()) {
+      m5Coordinator_(&m5Quota_, 2, 1, {}, productionM5DiskLedger(), productionM5MemoryLedger()) {
     for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
         trackGain_[track].store(1.0F, std::memory_order_relaxed);
         trackPan_[track].store(0.0F, std::memory_order_relaxed);
@@ -1699,13 +1704,18 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     // startTransport holds both operation locks: edits cannot invalidate this
     // borrow and the worker pump cannot replace its owner while control is unlocked.
     lock.unlock();
-    const auto window = resources->servicePlaybackWindow(config.projectSample, frames);
+    auto window = M5PrefetchStatus::Missing;
     bool attached = false;
-    if (window == M5PrefetchStatus::Ready) {
-        try {
+    try {
+        // Resident pages can satisfy the complete initial read even if the
+        // backing cache disappeared or its header changed since preparation.
+        if (pcm->store().backingFileMatches() && (!wet || wet->store().backingFileMatches()) &&
+            (!modulation || modulation->store().backingFileMatches()) &&
+            (!harmonic || harmonic->store().backingFileMatches()))
+            window = resources->servicePlaybackWindow(config.projectSample, frames);
+        if (window == M5PrefetchStatus::Ready)
             attached = signalPath_.configureM5(config) && signalPath_.m5Applied();
-        } catch (const std::bad_alloc &) {
-        }
+    } catch (const std::bad_alloc &) {
     }
 #ifdef AUDIO_ENGINE_HOST_TEST
     if (attached && test::beforeM5ActivationCommit)
@@ -2023,6 +2033,10 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
 
 #ifdef AUDIO_ENGINE_HOST_TEST
 std::uint64_t AudioEngine::m5DiskCacheBytesForTest() { return productionM5DiskLedger()->load(); }
+
+dsp::m5::M5MemoryReservation::Ledger::Usage AudioEngine::m5MemoryUsageForTest() {
+    return productionM5MemoryLedger()->usage();
+}
 
 bool AudioEngine::waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity &identity,
                                                 std::uint64_t generation) {

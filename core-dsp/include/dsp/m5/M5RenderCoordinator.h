@@ -81,7 +81,8 @@ class M5RenderCoordinator {
                                  std::uint64_t initialGeneration = 1) noexcept;
     M5RenderCoordinator(M5Quota *quota, std::size_t capacity, std::uint64_t initialGeneration,
                         const ResourceBudget &budget,
-                        std::shared_ptr<M5DiskReservation::Ledger> diskLedger = {}) noexcept;
+                        std::shared_ptr<M5DiskReservation::Ledger> diskLedger = {},
+                        std::shared_ptr<M5MemoryReservation::Ledger> memoryLedger = {}) noexcept;
     ~M5RenderCoordinator();
     M5RenderCoordinator(const M5RenderCoordinator &) = delete;
     M5RenderCoordinator &operator=(const M5RenderCoordinator &) = delete;
@@ -97,6 +98,7 @@ class M5RenderCoordinator {
     // before admitting more work: retired files and pages still occupy resources.
     class Reclamation {
         friend class M5RenderCoordinator;
+        std::array<std::shared_ptr<const M5MemoryReservation>, kMaxEntries> reservations_;
         M5RenderWorker::Events events_;
         std::array<std::unique_ptr<M5RenderBundle>, kMaxEntries> bundles_;
     };
@@ -140,19 +142,23 @@ class M5RenderCoordinator {
     [[nodiscard]] std::uint64_t generation() const noexcept { return nextGeneration_; }
     [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] std::size_t residentBundleCount() const noexcept { return residentCount_; }
-    [[nodiscard]] std::uint64_t reservedBytes() const noexcept { return reservedBytes_; }
-    [[nodiscard]] std::uint64_t workerTempBytes() const noexcept { return workerTempBytes_; }
-    [[nodiscard]] std::uint64_t residentPcmBytes() const noexcept { return residentPcmBytes_; }
+    [[nodiscard]] M5MemoryReservation::Ledger::Usage memoryUsage() const noexcept {
+        return memoryLedger_ ? memoryLedger_->usage() : M5MemoryReservation::Ledger::Usage{};
+    }
+    [[nodiscard]] std::uint64_t reservedBytes() const noexcept { return workerTempBytes(); }
+    [[nodiscard]] std::uint64_t workerTempBytes() const noexcept { return memoryUsage().worker; }
+    [[nodiscard]] std::uint64_t residentPcmBytes() const noexcept { return memoryUsage().pcm; }
     [[nodiscard]] std::uint64_t residentTimelineBytes() const noexcept {
-        return residentTimelineBytes_;
+        return memoryUsage().timeline;
     }
     [[nodiscard]] std::uint64_t diskCacheBytes() const noexcept {
         return diskLedger_ ? diskLedger_->load() : 0;
     }
-    [[nodiscard]] std::uint64_t aggregateBytes() const noexcept { return aggregateBytes_; }
+    [[nodiscard]] std::uint64_t aggregateBytes() const noexcept { return memoryUsage().aggregate; }
 
   private:
     struct Entry {
+        std::shared_ptr<const M5MemoryReservation> memoryReservation;
         std::unique_ptr<M5RenderBundle> bundle;
         PublishedBundle published{};
         State state = State::Disabled;
@@ -190,12 +196,8 @@ class M5RenderCoordinator {
     std::array<Entry, kMaxEntries> entries_{};
     ResourceBudget budget_{};
     std::uint64_t nextGeneration_ = 1;
-    std::uint64_t reservedBytes_ = 0;
-    std::uint64_t workerTempBytes_ = 0;
-    std::uint64_t residentPcmBytes_ = 0;
-    std::uint64_t residentTimelineBytes_ = 0;
-    std::uint64_t aggregateBytes_ = 0;
     std::shared_ptr<M5DiskReservation::Ledger> diskLedger_;
+    std::shared_ptr<M5MemoryReservation::Ledger> memoryLedger_;
     std::size_t residentCount_ = 0;
     std::size_t activeIndex_ = static_cast<std::size_t>(-1);
     std::size_t retiringIndex_ = static_cast<std::size_t>(-1);

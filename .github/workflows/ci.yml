@@ -46,6 +46,21 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Record M5 numerical evidence
+        if: ${{ !cancelled() && github.ref == 'refs/heads/feat/m5-spec021-t7.4-resources-parity' }}
+        run: |
+          git rev-parse HEAD > build/t7.4-tested-sha.txt
+          ./build/core_dsp_tests \
+            --gtest_filter='AudioEngineM5ProductionParity.*:AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity:M5RenderCoordinatorTest.ProductionLimitsIncludeExportPinsAcrossCoordinatorReplacement' \
+            --gtest_output=xml:build/t7.4-numerical.xml
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && github.ref == 'refs/heads/feat/m5-spec021-t7.4-resources-parity' }}
+        with:
+          name: m5-t7.4-numerical-evidence
+          path: |
+            build/t7.4-tested-sha.txt
+            build/t7.4-numerical.xml
+          if-no-files-found: error
 
   core-dsp-asan-ubsan:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}

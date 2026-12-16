@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace dsp::m5 {
@@ -103,6 +104,7 @@ class M5SignalPath {
     std::int64_t projectSample_ = 0;
     std::int64_t initialSample_ = 0;
     std::uint64_t modulationRevision_ = 0, harmonicRevision_ = 0;
+    std::optional<std::int64_t> modulationFrame_, harmonicFrame_;
     const ModulationControlProvider *modulation_ = nullptr;
     const HarmonicControlProvider *harmonic_ = nullptr;
     M5PreparedPcm tunedBass_{}, keysTail_{};

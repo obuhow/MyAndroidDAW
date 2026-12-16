@@ -56,6 +56,7 @@ class M5PcmStore {
     bool finalized() const noexcept { return finalized_; }
     std::uint64_t frameCount() const noexcept { return frameCount_; }
     std::uint64_t serializedBytes() const noexcept;
+    bool backingFileMatches() const;
     const M5PcmConfig &config() const noexcept { return config_; }
 
   private:

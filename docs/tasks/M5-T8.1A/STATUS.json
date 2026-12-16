@@ -1,19 +1,30 @@
 {
   "task": "M5-T8.1a",
-  "status": "BLOCKED",
+  "status": "DOCUMENTS_READY — WAITING_FOR_INTEGRATION_BASE",
   "branch": "feat/m5-t8.1a-atomic-configuration",
-  "accepted_checkpoint_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
+  "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
+  "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
+  "reviewed_documentation_checkpoint_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49740401297",
+  "implementation_base_sha": null,
   "implementation_candidate_sha": null,
+  "design": "docs/tasks/M5-T8.1A/M5-T8.1-DESIGN.md",
+  "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
   "blockers": [
-    "Complete M5-T8.1-DESIGN report unavailable",
-    "Approved M5-T8.1 Decision Record unavailable"
+    "T7.4 resource/parity baseline not accepted",
+    "T8 persistence integration on the accepted T7.4 boundary not accepted",
+    "Architect has not explicitly identified the accepted T8.1a implementation base SHA"
   ],
   "dependency_acceptance": {
-    "T7.3c": "Accepted and integrated; mandatory CI 49721512400 passed on the integration SHA",
+    "T7.3c": "Implementation accepted at d0c24909eae336a228f4f22130bddf349868386a; separate unresolved sanitizer results on the documentation-only integration SHA",
     "T7.4": "Acceptance pending; mandatory CI 49726416555 and extended CI 49726416433 failed on 60c5a1de6d9b64439ef93635f3b989ca7b7560be",
     "T8": "No architect acceptance found; mandatory CI 49728573353 passed on 13774999637e987f77dff6ffd01469170d20e8ec"
   },
+  "unresolved_ci_evidence": {
+    "sha": "0f658a858e58537a32932a4af9256429acae314c",
+    "asan_ubsan_pass_job": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49721512400/job/153165952881",
+    "asan_ubsan_failed_job_test_skipped": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49721450108/job/153165754551"
+  },
   "handoff": "docs/handoff/HANDOFF-T8.1A.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Read the complete design and approved Decision Record; resolve which authored persistence and resource ledger changes may be carried forward with T8 and T7.4 ownership."
+  "next_action": "Obtain architect acceptance of the T7.4 baseline, agree on and accept the T8 persistence integration, then record the explicitly identified implementation base SHA before starting T8.1a."
 }

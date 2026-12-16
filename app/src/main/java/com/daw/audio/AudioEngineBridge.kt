@@ -66,9 +66,9 @@ object AudioEngineBridge {
     ): Boolean
     external fun nativeSubmitM5Preparation(
         handle: Long,
-        projectId: String,
         sessionGeneration: Long,
-        vocalTrack: Int,
+        sourceRevision: Long,
+        settingsRevision: Long,
         requiredStreams: Int,
         cacheRoot: String,
     ): Int
@@ -195,7 +195,7 @@ object AudioEngineBridge {
     )
 
     /** Spec 014: role of a track in the mix (0=Vocal..6=Other). */
-    external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int)
+    external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int): Boolean
 
     /** Spec 014: validate and publish one complete author-style snapshot. */
     external fun nativeApplyStylePreset(
@@ -312,7 +312,7 @@ object AudioEngineBridge {
     external fun nativeReleaseExportStyle(token: Long)
     external fun nativeCaptureM5ExportSnapshot(handle: Long): Long
     external fun nativeReleaseM5ExportSnapshot(token: Long)
-    external fun nativeExportMixToWav(
+    external fun nativeStartExportMixToWav(
         styleToken: Long,
         m5SnapshotToken: Long,
         wavPaths: Array<String>,
@@ -343,6 +343,8 @@ object AudioEngineBridge {
         exportEndFrame: Long,
         autoRange: Boolean,
     ): String?
+    external fun nativePollExport(token: Long): String?
+    external fun nativeReleaseExport(token: Long)
 
     external fun nativeGetRawInputPeakLeft(handle: Long): Float
     external fun nativeGetRawInputPeakRight(handle: Long): Float

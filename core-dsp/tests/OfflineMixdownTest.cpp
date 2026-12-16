@@ -119,6 +119,66 @@ TEST(OfflineMixdownTest, ExportFailsOnUnexpectedShortRead) {
     }
 }
 
+TEST(OfflineMixdownTest, M5RangeStartingAfterSnapshotIsRejectedBeforeResourceLookup) {
+    TemporaryWavFile input;
+    TemporaryWavFile output;
+    const std::vector<float> samples(400, 0.25f);
+    ASSERT_NO_FATAL_FAILURE(writeMonoWav(input.path(), 48000, samples, dsp::WavFormat::Float32));
+    const dsp::MixdownTrackSpec track{input.pathString(), {}};
+    dsp::M5ExportSnapshot snapshot;
+    snapshot.valid = true;
+    snapshot.generation = 1;
+    snapshot.identity.project = snapshot.identity.sourceRevision = snapshot.identity.request = 1;
+    snapshot.identity.endSample = snapshot.endSample = 100;
+    snapshot.config.enabled = true;
+    const auto result =
+        dsp::exportMixToWav(std::span(&track, 1), output.pathString(), dsp::WavFormat::Float32,
+                            1.0f, 64, {}, {}, {false, 200, 300}, {}, 1.0f, false, 48000, &snapshot);
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ(result.error, "Invalid M5 export snapshot");
+    EXPECT_EQ(result.requested, dsp::ExportProcessing::M5);
+    EXPECT_EQ(result.effective, dsp::ExportProcessing::None);
+    EXPECT_EQ(result.fallbackReason, dsp::m5::M5PathStatus::Invalid);
+    EXPECT_FALSE(std::filesystem::exists(output.path()));
+}
+
+TEST(OfflineMixdownTest, M5ExportValidatesHalfOpenWindowAndLeavesExistingDestination) {
+    TemporaryWavFile input;
+    TemporaryWavFile output;
+    const std::vector<float> samples(400, 0.25f);
+    ASSERT_NO_FATAL_FAILURE(writeMonoWav(input.path(), 48000, samples, dsp::WavFormat::Float32));
+    ASSERT_NO_FATAL_FAILURE(writeMonoWav(output.path(), 48000, samples, dsp::WavFormat::Float32));
+    const auto original = readFileBytes(output.path());
+    const dsp::MixdownTrackSpec track{input.pathString(), {}};
+    dsp::M5ExportSnapshot snapshot;
+    snapshot.valid = true;
+    snapshot.generation = 1;
+    snapshot.identity.project = snapshot.identity.sourceRevision = snapshot.identity.request = 1;
+    snapshot.identity.startSample = snapshot.startSample = 20;
+    snapshot.identity.endSample = snapshot.endSample = 100;
+    snapshot.config.enabled = true;
+    using Reason = dsp::m5::M5PathStatus;
+    struct Case {
+        dsp::ExportRange range;
+        Reason reason;
+    };
+    const std::array cases{
+        Case{{false, 19, 99}, Reason::Invalid},  Case{{false, 20, 100}, Reason::Missing},
+        Case{{false, 99, 100}, Reason::Missing}, Case{{false, 100, 101}, Reason::Invalid},
+        Case{{false, 20, 101}, Reason::Invalid}, Case{{false, 20, INT64_MAX}, Reason::Invalid},
+        Case{{true, 0, 0}, Reason::Invalid}};
+    for (const auto &scenario : cases) {
+        SCOPED_TRACE(scenario.range.startFrame);
+        const auto result = dsp::exportMixToWav(std::span(&track, 1), output.pathString(),
+                                                dsp::WavFormat::Float32, 1.0f, 64, {}, {},
+                                                scenario.range, {}, 1.0f, false, 48000, &snapshot);
+        EXPECT_FALSE(result.ok);
+        EXPECT_EQ(result.effective, dsp::ExportProcessing::None);
+        EXPECT_EQ(result.fallbackReason, scenario.reason);
+        EXPECT_EQ(readFileBytes(output.path()), original);
+    }
+}
+
 TEST(OfflineMixdownTest, FailedExportPreservesExistingDestination) {
     TemporaryWavFile input;
     TemporaryWavFile output;

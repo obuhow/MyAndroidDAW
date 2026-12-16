@@ -114,7 +114,6 @@ internal const val M5_PCM_STREAM = 1
 internal const val M5_MODULATION_STREAM = 2
 internal const val M5_HARMONIC_STREAM = 4
 internal const val M5_KEYS_WET_STREAM = 8
-internal const val M5_STATE_STALE = 8L
 
 data class TimeSignatureUi(val numerator: Int, val denominator: Int) {
     val label: String get() = "$numerator/$denominator"
@@ -196,6 +195,29 @@ fun evaluateClipTrackMove(
 }
 
 /** Result of the offline WAV export, ready for the export dialog. */
+enum class ExportProcessing { None, M4, M5 }
+
+data class ExportProcessingStatus(
+    val requested: ExportProcessing,
+    val effective: ExportProcessing,
+    val fallbackReason: M5PathStatus?,
+    val requestId: ULong,
+    val generation: ULong,
+) {
+    companion object {
+        internal fun decode(fields: List<String>): ExportProcessingStatus? {
+            if (fields.size != 5) return null
+            val requested = ExportProcessing.entries.getOrNull(fields[0].toIntOrNull() ?: -1) ?: return null
+            val effective = ExportProcessing.entries.getOrNull(fields[1].toIntOrNull() ?: -1) ?: return null
+            val reason = M5PathStatus.entries.getOrNull(fields[2].toIntOrNull() ?: -1) ?: return null
+            return ExportProcessingStatus(
+                requested, effective, reason.takeUnless { it == M5PathStatus.Disabled },
+                fields[3].toULongOrNull() ?: return null, fields[4].toULongOrNull() ?: return null,
+            )
+        }
+    }
+}
+
 data class WavExportResult(
     val ok: Boolean,
     val fileName: String = "",
@@ -203,6 +225,7 @@ data class WavExportResult(
     val durationSeconds: Double = 0.0,
     val peakLinear: Float = 0.0f,
     val error: String = "",
+    val processing: ExportProcessingStatus? = null,
 )
 
 /**

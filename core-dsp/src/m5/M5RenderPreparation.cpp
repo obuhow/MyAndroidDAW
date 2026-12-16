@@ -144,7 +144,8 @@ Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRe
 }
 
 std::shared_ptr<M5CacheDirectory> makeDirectory(const std::filesystem::path &root,
-                                                const M5RenderIdentity &id) {
+                                                const M5RenderWorkRequest &work) {
+    const auto &id = work.identity;
     std::error_code error;
     std::filesystem::create_directories(root, error);
     if (error)
@@ -158,7 +159,7 @@ std::shared_ptr<M5CacheDirectory> makeDirectory(const std::filesystem::path &roo
     if (!std::filesystem::create_directory(path, error))
         return {};
     try {
-        return std::make_shared<M5CacheDirectory>(path);
+        return std::make_shared<M5CacheDirectory>(path, work.diskReservation);
     } catch (...) {
         std::filesystem::remove_all(path, error);
         throw;
@@ -329,7 +330,7 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
     if (const auto status = preflight(config, work, layout); status != Status::Ready)
         return status;
     const auto &id = work.identity;
-    const auto directory = makeDirectory(config.cacheRoot, id);
+    const auto directory = makeDirectory(config.cacheRoot, work);
     if (!directory)
         return Status::Failed;
     const auto generation =

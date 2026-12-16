@@ -296,6 +296,21 @@ bool M5Quota::reserve(std::uint64_t bytes) noexcept {
 }
 void M5Quota::release(std::uint64_t bytes) noexcept { used_ = bytes >= used_ ? 0 : used_ - bytes; }
 
+std::shared_ptr<const M5DiskReservation>
+M5DiskReservation::acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes,
+                           std::uint64_t limit) {
+    auto reservation = std::unique_ptr<M5DiskReservation>(new M5DiskReservation(ledger));
+    auto used = ledger->load();
+    do {
+        if (used > limit || bytes > limit - used)
+            return {};
+    } while (!ledger->compare_exchange_weak(used, used + bytes));
+    reservation->bytes_ = bytes;
+    return reservation;
+}
+
+M5DiskReservation::~M5DiskReservation() { ledger_->fetch_sub(bytes_); }
+
 M5CacheTransaction::~M5CacheTransaction() {
     if (valid_ && !committed_)
         cancel();

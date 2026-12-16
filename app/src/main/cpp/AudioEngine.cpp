@@ -4,6 +4,7 @@
 #include <oboe/AudioStreamBuilder.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -100,6 +101,11 @@ std::uint64_t allocateM5EngineEpoch() {
     if (const auto epoch = nextM5Serial(lastIssued); epoch != 0)
         return epoch;
     throw std::overflow_error("AudioEngine epochs exhausted");
+}
+
+std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> productionM5DiskLedger() {
+    static const auto ledger = std::make_shared<dsp::m5::M5DiskReservation::Ledger>(0);
+    return ledger;
 }
 
 std::uint16_t channelsFor(dsp::InputSource source) noexcept {
@@ -237,7 +243,9 @@ bool trackIsAudible(const dsp::TrackMixParams &params, bool anySolo) noexcept {
 }
 } // namespace
 
-AudioEngine::AudioEngine() : m5EngineEpoch_(allocateM5EngineEpoch()), m5Coordinator_(&m5Quota_) {
+AudioEngine::AudioEngine()
+    : m5EngineEpoch_(allocateM5EngineEpoch()),
+      m5Coordinator_(&m5Quota_, 2, 1, {}, productionM5DiskLedger()) {
     for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
         trackGain_[track].store(1.0F, std::memory_order_relaxed);
         trackPan_[track].store(0.0F, std::memory_order_relaxed);
@@ -1238,6 +1246,8 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                 anySolo |=
                     !m5RetiredTracks_[track] && trackSolo_[track].load(std::memory_order_relaxed);
             for (std::size_t track = 0; track < trackClips_.size(); ++track) {
+                if (m5RetiredTracks_[track])
+                    continue;
                 const auto role =
                     static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
                 const dsp::TrackMixParams mix{
@@ -1387,20 +1397,24 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
 
 dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparation(
     std::string_view projectId, std::uint64_t sessionGeneration, std::uint32_t requiredStreams,
-    std::optional<std::size_t> vocalTrack, std::filesystem::path cacheRoot) {
+    std::optional<std::size_t> vocalTrack, std::filesystem::path cacheRoot,
+    const M5ProjectContext *expected) {
     using namespace dsp::m5;
     using Result = M5RenderCoordinator::RequestResult;
-    if (!vocalTrack)
-        return Result::Invalid;
-
     M5RenderIdentity identity;
     std::uint64_t engineEpoch = 0;
     {
         const std::lock_guard lock(controlMutex_);
+        if (expected && (!hasM5ProjectContextLocked() || expected->engineEpoch != m5EngineEpoch_ ||
+                         expected->projectId != m5ProjectContext_.projectId ||
+                         expected->sourceRevision != m5ProjectContext_.sourceRevision ||
+                         expected->settingsRevision != m5ProjectContext_.settingsRevision ||
+                         expected->sessionGeneration != m5ProjectContext_.sessionGeneration))
+            return Result::Stale;
         if (!hasM5ProjectContextLocked() || !m5RequestedConfig_.enabled ||
             projectId != m5ProjectContext_.projectId ||
             sessionGeneration != m5ProjectContext_.sessionGeneration ||
-            *vocalTrack >= dsp::kMaxTracks)
+            (vocalTrack && *vocalTrack >= dsp::kMaxTracks))
             return Result::Invalid;
 
         const std::uint32_t expectedStreams =
@@ -1423,12 +1437,30 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         std::uint64_t roles = offset;
         std::int64_t start = std::numeric_limits<std::int64_t>::max();
         std::int64_t end = 0;
+        std::optional<std::size_t> recordedVocal;
+        std::optional<std::size_t> audibleVocal;
+        bool anySolo = false;
+        for (std::size_t track = 0; track < trackSolo_.size(); ++track)
+            anySolo |=
+                !m5RetiredTracks_[track] && trackSolo_[track].load(std::memory_order_relaxed);
         for (std::size_t track = 0; track < trackClips_.size(); ++track) {
+            if (m5RetiredTracks_[track])
+                continue;
             const auto role = trackRole_[track].load(std::memory_order_relaxed);
             roles = append(append(roles, track), role);
             for (const auto &slot : trackClips_[track]) {
                 if (!slot.owner || slot.controlDescriptor.length <= 0)
                     continue;
+                if (!vocalTrack && role == static_cast<std::uint8_t>(dsp::TrackRole::Vocal)) {
+                    if (!recordedVocal)
+                        recordedVocal = track;
+                    const bool audible = anySolo
+                                             ? trackSolo_[track].load(std::memory_order_relaxed)
+                                             : !trackMuted_[track].load(std::memory_order_relaxed);
+                    if (!audibleVocal && audible &&
+                        trackGain_[track].load(std::memory_order_relaxed) > 0.0F)
+                        audibleVocal = track;
+                }
                 const auto &clip = slot.controlDescriptor;
                 if (clip.start < 0 ||
                     clip.length > std::numeric_limits<std::int64_t>::max() - clip.start)
@@ -1443,7 +1475,9 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                 geometry = append(geometry, static_cast<std::uint64_t>(clip.length));
             }
         }
-        if (start == std::numeric_limits<std::int64_t>::max() || start >= end)
+        if (!vocalTrack)
+            vocalTrack = audibleVocal ? audibleVocal : recordedVocal;
+        if (!vocalTrack || start == std::numeric_limits<std::int64_t>::max() || start >= end)
             return Result::Invalid;
 
         const auto nonzero = [](std::uint64_t value) noexcept { return value == 0 ? 1 : value; };
@@ -1469,8 +1503,14 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         identity.cacheFormat = M5PcmStore::kFormatVersion;
         engineEpoch = m5EngineEpoch_;
     }
-    return submitM5Preparation(identity, projectId, sessionGeneration, engineEpoch, requiredStreams,
-                               vocalTrack, std::move(cacheRoot));
+    const auto result = submitM5Preparation(identity, projectId, sessionGeneration, engineEpoch,
+                                            requiredStreams, vocalTrack, std::move(cacheRoot));
+    if (expected && result == Result::Invalid) {
+        const std::lock_guard lock(controlMutex_);
+        if (!matchesM5ContextLocked(identity, projectId, sessionGeneration, engineEpoch))
+            return Result::Stale;
+    }
+    return result;
 }
 
 void AudioEngine::stopActiveM5Locked(ControlLock &lock) {
@@ -1922,11 +1962,27 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
                                .lastTransition = m5LastTransition_};
     if (m5RequestedConfig_.enabled)
         result.requested = m5RequestedConfig_;
+    if (hasM5ProjectContextLocked()) {
+        result.sessionGeneration = m5ProjectContext_.sessionGeneration;
+        result.sourceRevision = m5ProjectContext_.sourceRevision;
+        result.settingsRevision = m5ProjectContext_.settingsRevision;
+    }
     if (const auto *active = m5Coordinator_.activeBundle()) {
         result.active = *active;
         const auto block = m5LastBlock_.load(std::memory_order_relaxed);
         if (block != kNoM5Block)
             result.blockResult = static_cast<M5PathStatus>(block);
+        if (!result.blockResult || result.blockResult == M5PathStatus::Ready) {
+            if (const auto *config = m5Coordinator_.activeConfiguration()) {
+                result.effective = *config;
+                result.effective->modulation = nullptr;
+                result.effective->harmonic = nullptr;
+                result.effective->featuresContext = nullptr;
+                result.effective->readFeatures = nullptr;
+                result.effective->tunedBass = {};
+                result.effective->keysTail = {};
+            }
+        }
         if (result.blockResult == M5PathStatus::Ready && hasLiveOutput())
             result.effectiveLatencySamples = m5DeclaredLatency_;
     }
@@ -1939,9 +1995,13 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
         return result;
     result.state = m5Coordinator_.state();
     if (const auto *bundle = m5Coordinator_.requestedBundle();
-        bundle && bundle->generation == m5CurrentPreparation_->generation &&
-        m5Coordinator_.readyResources())
-        result.ready = *bundle;
+        bundle && bundle->generation == m5CurrentPreparation_->generation) {
+        result.preparationGeneration = bundle->generation;
+        result.completedStreams = bundle->completedStreams;
+        result.requiredStreams = std::popcount(bundle->requiredStreams);
+        if (m5Coordinator_.readyResources())
+            result.ready = *bundle;
+    }
     return result;
 }
 
@@ -2298,11 +2358,13 @@ AudioEngine::ExportStyle AudioEngine::exportStyle() const noexcept {
     return {currentStyleSnapshot_, styleIntensity(), styleBypass()};
 }
 
-std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot() {
+std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *requested) {
     using namespace dsp::m5;
     const std::lock_guard preparation(m5OperationMutex_);
     const std::lock_guard streamOperation(streamOperationMutex_);
     const std::lock_guard lock(controlMutex_);
+    if (requested)
+        *requested = m5RequestedConfig_.enabled;
     if (!m5RequestedConfig_.enabled || !currentM5PreparationIsFreshLocked())
         return std::nullopt;
     const auto *published = m5Coordinator_.requestedBundle();

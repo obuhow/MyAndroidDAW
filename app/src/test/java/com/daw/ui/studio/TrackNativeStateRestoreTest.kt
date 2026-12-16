@@ -36,6 +36,7 @@ class TrackNativeStateRestoreTest {
             setRole = { index, role ->
                 assertEquals(0, index)
                 commands.role = role
+                true
             },
         )
     }

@@ -19,16 +19,17 @@ M5RenderCoordinator::M5RenderCoordinator(M5Quota *quota, std::size_t capacity,
                                          std::uint64_t initialGeneration) noexcept
     : M5RenderCoordinator(quota, capacity, initialGeneration, ResourceBudget{}) {}
 
-M5RenderCoordinator::M5RenderCoordinator(M5Quota *quota, std::size_t capacity,
-                                         std::uint64_t initialGeneration,
-                                         const ResourceBudget &budget) noexcept
+M5RenderCoordinator::M5RenderCoordinator(
+    M5Quota *quota, std::size_t capacity, std::uint64_t initialGeneration,
+    const ResourceBudget &budget, std::shared_ptr<M5DiskReservation::Ledger> diskLedger) noexcept
     : quota_(quota), capacity_(std::min(capacity, kMaxEntries)),
       budget_{std::min(budget.workerTemp, ResourceBudget::kWorkerTemp),
               std::min(budget.residentPcm, ResourceBudget::kResidentPcm),
               std::min(budget.residentTimeline, ResourceBudget::kResidentTimeline),
               std::min(budget.aggregate, ResourceBudget::kAggregate),
               std::min(budget.diskCache, ResourceBudget::kDiskCache)},
-      nextGeneration_(initialGeneration == 0 ? 1 : initialGeneration) {}
+      nextGeneration_(initialGeneration == 0 ? 1 : initialGeneration),
+      diskLedger_(std::move(diskLedger)) {}
 
 M5RenderCoordinator::~M5RenderCoordinator() {
     // The worker owns request snapshots and may still be executing a render
@@ -88,8 +89,6 @@ bool M5RenderCoordinator::releaseEntry(Entry &entry, Reclamation *reclamation) n
                                  : residentTimelineBytes_ - entry.residentTimelineBytes;
     aggregateBytes_ =
         entry.aggregateBytes > aggregateBytes_ ? 0 : aggregateBytes_ - entry.aggregateBytes;
-    diskCacheBytes_ =
-        entry.diskCacheBytes > diskCacheBytes_ ? 0 : diskCacheBytes_ - entry.diskCacheBytes;
     if (reclamation != nullptr)
         reclamation->bundles_[static_cast<std::size_t>(&entry - entries_.data())] =
             std::move(entry.bundle);
@@ -119,12 +118,23 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
         aggregate > budget_.residentPcm ||
         addOverflow(residentTimelineBytes_, request.residentTimelineBytes, aggregate) ||
         aggregate > budget_.residentTimeline ||
-        addOverflow(diskCacheBytes_, request.diskCacheBytes, aggregate) ||
-        aggregate > budget_.diskCache ||
         addOverflow(worker, request.residentPcmBytes, requestAggregate) ||
         addOverflow(requestAggregate, request.residentTimelineBytes, requestAggregate) ||
         addOverflow(aggregateBytes_, requestAggregate, aggregate) || aggregate > budget_.aggregate)
         return false;
+    std::shared_ptr<const M5DiskReservation> diskReservation;
+    if (request.diskCacheBytes != 0) {
+        try {
+            if (!diskLedger_)
+                diskLedger_ = std::make_shared<M5DiskReservation::Ledger>(0);
+            diskReservation =
+                M5DiskReservation::acquire(diskLedger_, request.diskCacheBytes, budget_.diskCache);
+        } catch (...) {
+            return false;
+        }
+        if (!diskReservation)
+            return false;
+    }
     if (quota_ != nullptr && !quota_->reserve(worker))
         return false;
     entry.workerTempBytes = worker;
@@ -132,12 +142,12 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
     entry.residentTimelineBytes = request.residentTimelineBytes;
     entry.aggregateBytes = requestAggregate;
     entry.diskCacheBytes = request.diskCacheBytes;
+    entry.diskReservation = std::move(diskReservation);
     reservedBytes_ += worker;
     workerTempBytes_ += worker;
     residentPcmBytes_ += request.residentPcmBytes;
     residentTimelineBytes_ += request.residentTimelineBytes;
     aggregateBytes_ += entry.aggregateBytes;
-    diskCacheBytes_ += request.diskCacheBytes;
     return true;
 }
 
@@ -233,7 +243,6 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
         residentPcmBytes_ -= entry->residentPcmBytes;
         residentTimelineBytes_ -= entry->residentTimelineBytes;
         aggregateBytes_ -= entry->aggregateBytes;
-        diskCacheBytes_ -= entry->diskCacheBytes;
         *entry = Entry{};
         requested_ = identity;
         state_ = State::ResourceLimited;
@@ -344,7 +353,8 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                              entry.vocalPcm,
                              entry.keysPcm,
                              entry.engineEpoch,
-                             entry.projectProvenance};
+                             entry.projectProvenance,
+                             entry.diskReservation};
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
         return entry.submitted;
@@ -390,8 +400,10 @@ bool M5RenderCoordinator::acceptWorkerCompletion(M5StreamCompletion &completion)
             (timeline && timeline->residentGeneration() != entry->generation))
             return false;
     }
+    auto *resource = completion.resource.get();
     if (!entry->bundle->acceptRetainingRejected(completion))
         return false;
+    resource->diskReservation_ = entry->diskReservation;
     entry->published.completedStreams = entry->bundle->completedStreams();
     if (entry->bundle->readiness() == M5RenderBundle::Readiness::Ready) {
         entry->state = State::Ready;

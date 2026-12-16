@@ -97,6 +97,37 @@ TEST(M5RenderCoordinatorTest, B_DuplicateUnexpectedAndCountOnlyCompletionsAreRej
     EXPECT_FALSE(coordinator.acceptCompletion(completion(id, 1, M5RenderStream::Modulation)));
 }
 
+TEST(M5RenderCoordinatorTest, ExportPinsDiskReservationUntilFinalRelease) {
+    M5RenderCoordinator::ResourceBudget budget;
+    budget.diskCache = 100;
+    const auto ledger = std::make_shared<dsp::m5::M5DiskReservation::Ledger>(0);
+    auto owner = std::make_unique<M5RenderCoordinator>(nullptr, 2, 1, budget, ledger);
+    auto &coordinator = *owner;
+    auto first = request(1);
+    first.diskCacheBytes = 70;
+    ASSERT_EQ(coordinator.request(first), M5RenderCoordinator::RequestResult::Accepted);
+    start(coordinator, first.identity);
+    ASSERT_TRUE(coordinator.acceptCompletion(completion(first.identity, 1, M5RenderStream::Pcm)));
+    ASSERT_TRUE(coordinator.acknowledgeWorkerStopped(first.identity, 1));
+    auto pin = coordinator.readyResources()->sharedResource(M5RenderStream::Pcm);
+    auto secondPin = pin;
+    ASSERT_TRUE(coordinator.invalidateRequested());
+    coordinator.advance();
+    EXPECT_EQ(coordinator.residentBundleCount(), 0u);
+    EXPECT_EQ(coordinator.diskCacheBytes(), 70u);
+    auto next = request(2);
+    next.diskCacheBytes = 40;
+    EXPECT_EQ(coordinator.request(next), M5RenderCoordinator::RequestResult::ResourceLimited);
+    owner.reset();
+    M5RenderCoordinator reopened(nullptr, 2, 1, budget, ledger);
+    EXPECT_EQ(reopened.request(next), M5RenderCoordinator::RequestResult::ResourceLimited);
+    pin.reset();
+    EXPECT_EQ(reopened.diskCacheBytes(), 70u);
+    secondPin.reset();
+    EXPECT_EQ(reopened.diskCacheBytes(), 0u);
+    EXPECT_EQ(reopened.request(next), M5RenderCoordinator::RequestResult::Accepted);
+}
+
 TEST(M5RenderCoordinatorTest, C_StaleGenerationCannotCompleteReusedIdentity) {
     M5Quota quota(1000);
     M5RenderCoordinator coordinator(&quota, 2);

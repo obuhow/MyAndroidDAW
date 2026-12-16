@@ -29,6 +29,7 @@ struct M5RenderBudget {
 };
 
 struct M5RenderWorkRequest;
+class M5DiskReservation;
 
 struct M5RenderProjectProvenance {
     std::string projectId;
@@ -63,6 +64,7 @@ struct M5RenderWorkRequest {
     // Runtime provenance for AudioEngine captures; not part of the cache identity.
     std::uint64_t engineEpoch = 0;
     std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
+    std::shared_ptr<const M5DiskReservation> diskReservation{};
 };
 
 class M5RenderWorker {

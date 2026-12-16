@@ -123,7 +123,7 @@ internal suspend fun restoreHistory(
     applySnapshot: (ProjectSnapshot) -> Boolean,
     withResourceUpdate: suspend (suspend () -> Boolean) -> Unit,
     syncTracks: suspend (List<TrackUi>, List<ClipUi>) -> Boolean,
-    updateTrackMix: (TrackUi) -> Unit,
+    updateTrackMix: (TrackUi) -> Boolean,
     onRestored: () -> Unit,
 ) {
     // Only audio geometry and source paths require reloading the lanes.
@@ -141,10 +141,9 @@ internal suspend fun restoreHistory(
         ) {
             syncTracks(restored.tracks, restored.clips)
         } else {
-            restored.tracks.forEach(updateTrackMix)
-            true
+            restored.tracks.all(updateTrackMix)
         }
-        onRestored()
+        if (coherent) onRestored()
         coherent
     }
 }
@@ -699,17 +698,20 @@ fun StudioApp() {
     }
 
     fun updateTrack(trackId: Int, transform: (TrackUi) -> TrackUi) {
-        fun apply() {
-            tracks = tracks.map { track -> if (track.id == trackId) transform(track) else track }
-            tracks.firstOrNull { it.id == trackId }?.let { session.updateTrackMix(it) }
+        fun apply(persist: Boolean) {
+            val before = tracks.firstOrNull { it.id == trackId } ?: return
+            val after = transform(before)
+            if (after == before || !session.updateTrackMix(after)) return
+            if (after.role != before.role) pushUndoStep()
+            tracks = tracks.map { track -> if (track.id == trackId) after else track }
+            if (persist || after.role != before.role) persistProject()
         }
         if (projectOperations.replacingResources) {
             editTimeline {
-                apply()
-                persistProject()
+                apply(persist = true)
             }
         } else {
-            apply()
+            apply(persist = false)
         }
     }
 
@@ -1151,9 +1153,7 @@ fun StudioApp() {
                             persistProject()
                         },
                         onTrackRoleChange = { trackId, role ->
-                            pushUndoStep()
                             updateTrack(trackId) { it.copy(role = role) }
-                            persistProject()
                         },
                         onToggleArm = { trackId ->
                             pushUndoStep()

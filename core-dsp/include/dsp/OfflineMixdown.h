@@ -55,6 +55,8 @@ struct MixdownTrackSpec {
     std::size_t unmaskBandCount = 0;
 };
 
+enum class ExportProcessing : std::uint8_t { None, M4, M5 };
+
 struct MixdownResult {
     bool ok = false;
     // Frames published to the destination (0 on failure).
@@ -63,6 +65,12 @@ struct MixdownResult {
     std::uint32_t sampleRate = 0;
     float peakLinear = 0.0f;
     std::string error;
+    ExportProcessing requested = ExportProcessing::M4;
+    ExportProcessing effective = ExportProcessing::None;
+    // Filled only for a published M5 WAV. M5 failures never publish M4 PCM.
+    m5::M5RenderIdentity bundleIdentity{};
+    std::uint64_t bundleGeneration = 0;
+    m5::M5PathStatus fallbackReason = m5::M5PathStatus::Disabled;
 };
 
 // Spec 013.1: export range. `autoRange` renders the audible clips only (the

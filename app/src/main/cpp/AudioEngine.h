@@ -276,6 +276,13 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         // Last completed incompatible Active M5 transition, retained across ordinary M4 edits.
         std::optional<M5TransitionOutcome> lastTransition{};
         std::optional<dsp::m5::M5RenderIdentity> requestedIdentity{};
+        std::optional<dsp::m5::M5SignalPathConfig> effective{};
+        std::uint64_t sessionGeneration = 0;
+        std::uint64_t sourceRevision = 0;
+        std::uint64_t settingsRevision = 0;
+        std::uint64_t preparationGeneration = 0;
+        std::uint32_t completedStreams = 0;
+        std::uint32_t requiredStreams = 0;
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
@@ -286,7 +293,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     dsp::m5::M5RenderCoordinator::RequestResult
     submitCurrentM5Preparation(std::string_view projectId, std::uint64_t sessionGeneration,
                                std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
-                               std::filesystem::path cacheRoot);
+                               std::filesystem::path cacheRoot,
+                               const M5ProjectContext *expected = nullptr);
     // Controlled native entry point. The engine assigns identity.request; the other
     // identity fields and the exact caller context must describe the current project.
     dsp::m5::M5RenderCoordinator::RequestResult
@@ -314,7 +322,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                    dsp::SmartReverbParams &reverb) const noexcept;
     };
     [[nodiscard]] ExportStyle exportStyle() const noexcept;
-    [[nodiscard]] std::optional<dsp::M5ExportSnapshot> captureM5ExportSnapshot();
+    [[nodiscard]] std::optional<dsp::M5ExportSnapshot>
+    captureM5ExportSnapshot(bool *requested = nullptr);
 
   private:
     static constexpr std::size_t kMaxCallbackFrames = 4096;

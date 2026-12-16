@@ -26,7 +26,10 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -38,28 +41,17 @@ internal fun applyTrackNativeState(
     setMix: (Int, Float, Float, Boolean, Boolean) -> Unit,
     setEq: (Int, ChannelEqUi) -> Unit,
     setReverbSend: (Int, Float) -> Unit,
-    setRole: (Int, Int) -> Unit,
-) {
+    setRole: (Int, Int) -> Boolean,
+): Boolean {
+    if (!setRole(engineIndex, track.role.nativeValue)) return false
     setMix(engineIndex, dbToLinearGain(track.gainDb), track.pan, track.muted, track.solo)
     setEq(engineIndex, track.eq)
     setReverbSend(engineIndex, track.reverbSend.coerceIn(0f, 1f))
-    setRole(engineIndex, track.role.nativeValue)
+    return true
 }
 
 /** Production M5 data is reproducible and stays under the application's private cache root. */
 internal fun m5DerivedCacheRoot(cacheDir: File): String = File(cacheDir, "m5-derived").absolutePath
-
-/** Runs one non-UI preparation-pump turn and returns whether the next turn must resubmit. */
-internal inline fun pumpM5Preparation(
-    resubmitPending: Boolean,
-    enabled: Boolean,
-    submit: () -> Unit,
-    advance: () -> LongArray?,
-): Boolean {
-    if (resubmitPending) submit()
-    val status = advance()
-    return enabled && status?.getOrNull(0) == M5_STATE_STALE
-}
 
 /**
  * Live peak envelope of the take that is being recorded.
@@ -136,11 +128,13 @@ class StudioSession(context: Context) {
     private val commandMutex = Mutex()
     private var syncedTrackIds: Set<Int> = emptySet()
     private val m5CacheRoot = m5DerivedCacheRoot(appContext.cacheDir)
-    private var m5Configuration = M5SessionConfiguration()
-    private var m5ProjectId: String? = null
-    private var m5ProjectGeneration = 0L
-    private var m5Tracks: List<TrackUi> = emptyList()
-    private var m5ResubmitPending = false
+    // Native control owns all committed M5 inputs; Kotlin holds only an IO pump's
+    // attempted revision and immutable observations. Resource transactions span
+    // suspensions via the native gate, never via the Java monitor.
+    private val m5PumpMutex = Mutex()
+    private val m5Pump = M5PreparationPump()
+    private val mutableM5Status = MutableStateFlow<M5PreparationStatus?>(null)
+    val m5Status = mutableM5Status.asStateFlow()
 
     private val lifecycle = EngineLifecycle(
         create = { AudioEngineBridge.nativeCreate() },
@@ -163,34 +157,15 @@ class StudioSession(context: Context) {
         return synchronized(engineLock) { lifecycle.runReady(operation) }
     }
 
-    internal fun beginM5ResourceUpdate(): Boolean {
-        val began = engineCommand(AudioEngineBridge::nativeBeginM5ResourceUpdate) == true
-        if (began) m5ResubmitPending = true
-        return began
-    }
+    internal fun beginM5ResourceUpdate(): Boolean =
+        engineCommand(AudioEngineBridge::nativeBeginM5ResourceUpdate) == true
 
     internal fun finishM5ResourceUpdate(coherent: Boolean, replacedProject: Boolean = false) {
         engineCommand { AudioEngineBridge.nativeFinishM5ResourceUpdate(it, coherent, replacedProject) }
-        if (!coherent) {
-            m5Tracks = emptyList()
-            m5ResubmitPending = false
-            if (replacedProject) {
-                m5ProjectId = null
-                m5ProjectGeneration = 0L
-            }
-        }
     }
 
-    internal fun publishM5ProjectContext(projectId: String, generation: Long): Boolean {
-        val published =
-            engineCommand { AudioEngineBridge.nativePublishM5ProjectContext(it, projectId, generation) } == true
-        if (published) {
-            m5ProjectId = projectId
-            m5ProjectGeneration = generation
-            m5ResubmitPending = true
-        }
-        return published
-    }
+    internal fun publishM5ProjectContext(projectId: String, generation: Long): Boolean =
+        engineCommand { AudioEngineBridge.nativePublishM5ProjectContext(it, projectId, generation) } == true
 
     /** Applies one complete native configuration. T8 will own persistence and UI. */
     suspend fun updateM5Configuration(configuration: M5SessionConfiguration): Boolean =
@@ -206,33 +181,11 @@ class StudioSession(context: Context) {
                         PROJECT_SAMPLE_RATE,
                         M5_CONFIGURATION_VERSION,
                     )
-                    if (accepted) {
-                        m5Configuration = configuration
-                        m5ResubmitPending = configuration.enabled
-                        if (!configuration.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
-                    }
+                    if (accepted && !configuration.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
                     accepted
                 } ?: false
             }
         }
-
-    private fun submitM5PreparationLocked(handle: Long): Boolean {
-        val projectId = m5ProjectId ?: return false
-        if (!m5Configuration.enabled || m5ProjectGeneration <= 0L) return false
-        val vocalTrack = m5Tracks.firstOrNull { it.role == TrackRole.VOCAL }?.id?.minus(1) ?: return false
-        if (m5Tracks.none { it.role == TrackRole.BASS }) return false
-        val result = AudioEngineBridge.nativeSubmitM5Preparation(
-            handle,
-            projectId,
-            m5ProjectGeneration,
-            vocalTrack,
-            m5Configuration.requiredStreams,
-            m5CacheRoot,
-        )
-        // Accepted and deferred requests are advanced by the IO pump. Other outcomes
-        // remain visible through native status and leave M4 selected.
-        return result == 0 || result == 7
-    }
 
     internal inline fun withM5ResourceUpdate(update: () -> Boolean): Boolean {
         if (!beginM5ResourceUpdate()) return false
@@ -364,13 +317,21 @@ class StudioSession(context: Context) {
 
     /** Polls the engine snapshot (30-60 Hz, outside the audio callback). */
     suspend fun poll() = readyOnIo(Unit) {
+        m5PumpMutex.withLock {
+            // The JNI registry owns in-flight calls even if release() retires
+            // the handle. Do not hold engineLock across native reclamation.
+            lifecycle.runReady { handle ->
+                m5Pump.turn(
+                    advance = { M5PreparationStatus.decode(AudioEngineBridge.nativeAdvanceM5Preparation(handle)) },
+                    submit = { input, streams ->
+                        M5Submission.decode(AudioEngineBridge.nativeSubmitM5Preparation(
+                            handle, input.generation, input.sourceRevision, input.settingsRevision, streams, m5CacheRoot,
+                        ))
+                    },
+                )
+            }.let { status -> lifecycle.publish { mutableM5Status.value = status } }
+        }
         engineCommand { engineHandle ->
-            m5ResubmitPending = pumpM5Preparation(
-                resubmitPending = m5ResubmitPending,
-                enabled = m5Configuration.enabled,
-                submit = { submitM5PreparationLocked(engineHandle) },
-                advance = { AudioEngineBridge.nativeAdvanceM5Preparation(engineHandle) },
-            )
             if (pendingTake != null && !AudioEngineBridge.nativeIsRecordingActive(engineHandle)) {
                 finishRecordingLocked(engineHandle)
             }
@@ -482,22 +443,19 @@ class StudioSession(context: Context) {
                         tracks.forEach { track ->
                             val engineIndex = track.id - 1
                             if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
+                                allClipsAccepted = false
                                 return@forEach
                             }
                             val clipsAccepted = syncTrackClipsLocked(
                                 engineHandle, engineIndex, clips.filter { it.trackId == track.id },
                             )
                             allClipsAccepted = allClipsAccepted && clipsAccepted
-                            applyTrackNativeStateLocked(engineHandle, track)
+                            allClipsAccepted = applyTrackNativeStateLocked(engineHandle, track) && allClipsAccepted
                         }
                         allClipsAccepted
                     }
                     // The coordinator already owns the gate and may restore the old project.
                     val accepted = if (replaceProject) sync() else withM5ResourceUpdate(sync)
-                    if (accepted) {
-                        m5Tracks = tracks.toList()
-                        m5ResubmitPending = true
-                    }
                     accepted || !rejectUnreadableAudio
                 } ?: false
             }
@@ -875,17 +833,16 @@ class StudioSession(context: Context) {
     }
 
     /** Pushes every fader / pan / mute / solo change to the realtime mixer immediately. */
-    fun updateTrackMix(track: TrackUi) {
+    fun updateTrackMix(track: TrackUi): Boolean =
         engineCommand { engineHandle ->
+            if (track.id !in 1..MAX_TRACKS) return@engineCommand false
             withM5ResourceUpdate {
                 applyTrackNativeStateLocked(engineHandle, track)
-                true
             }
-        }
-    }
+        } == true
 
-    private fun applyTrackNativeStateLocked(engineHandle: Long, track: TrackUi) {
-        applyTrackNativeState(
+    private fun applyTrackNativeStateLocked(engineHandle: Long, track: TrackUi): Boolean {
+        return applyTrackNativeState(
             track,
             track.id - 1,
             setMix = { index, gain, pan, muted, solo ->
@@ -1221,7 +1178,7 @@ class StudioSession(context: Context) {
         formatId: Int,
         exportRange: ExportRangeUi = ExportRangeUi(),
         isCurrent: () -> Boolean = { true },
-    ): WavExportResult {
+    ): WavExportResult = withContext(Dispatchers.IO) {
         var styleToken = 0L
         var m5SnapshotToken = 0L
         try {
@@ -1229,23 +1186,25 @@ class StudioSession(context: Context) {
                 val gain = dbToLinearGain(masterGainDb)
                 val range = exportRangeFrames(exportRange, bpm, timeSignature)
                 styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
-                val m5Enabled = m5Configuration.enabled
-                if (m5Enabled) {
-                    m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
-                }
-                ExportSettings(gain, masterLimiter, range, styleToken, m5SnapshotToken, m5Enabled)
-            } ?: return unavailableExport
-            if (styleToken == 0L) return unavailableExport
-            if (settings.m5Enabled && settings.m5SnapshotToken == 0L) {
-                return WavExportResult(ok = false, error = "M5 preparation is not ready for export")
+                m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
+                ExportSettings(gain, masterLimiter, range, styleToken, m5SnapshotToken)
+            } ?: return@withContext unavailableExport
+            if (styleToken == 0L) return@withContext unavailableExport
+            if (m5SnapshotToken == -1L) {
+                return@withContext WavExportResult(
+                    ok = false, error = "M5 preparation is not ready for export",
+                    processing = ExportProcessingStatus(ExportProcessing.M5, ExportProcessing.None, M5PathStatus.Missing, 0u, 0u),
+                )
             }
-            return renderExport(
+            renderExport(
                 tracks.toList(), clips.toList(), formatId, exportRange.auto,
                 settings, isCurrent,
             )
         } finally {
             if (styleToken != 0L) AudioEngineBridge.nativeReleaseExportStyle(styleToken)
-            if (m5SnapshotToken != 0L) AudioEngineBridge.nativeReleaseM5ExportSnapshot(m5SnapshotToken)
+            if (m5SnapshotToken != 0L && m5SnapshotToken != -1L) {
+                AudioEngineBridge.nativeReleaseM5ExportSnapshot(m5SnapshotToken)
+            }
         }
     }
 
@@ -1255,7 +1214,6 @@ class StudioSession(context: Context) {
         val frames: Pair<Long, Long>,
         val styleToken: Long,
         val m5SnapshotToken: Long,
-        val m5Enabled: Boolean,
     )
 
     private suspend fun renderExport(
@@ -1325,7 +1283,7 @@ class StudioSession(context: Context) {
             trackById[exportClips[it].trackId]?.role?.nativeValue ?: TrackRole.OTHER.nativeValue
         }
         val trackIndices = IntArray(exportClips.size) { index ->
-            tracks.indexOfFirst { it.id == exportClips[index].trackId }
+            exportClips[index].trackId - 1
         }
 
         val fileName = "MyAndroidDAW_mix_${timestamp()}.wav"
@@ -1338,8 +1296,8 @@ class StudioSession(context: Context) {
             runProjectExport(
                 unavailable = unavailableExport,
                 isCurrent = { isReady && isCurrent() },
-                render = {
-                    AudioEngineBridge.nativeExportMixToWav(
+                render = render@ {
+                    val started = AudioEngineBridge.nativeStartExportMixToWav(
                         settings.styleToken,
                         settings.m5SnapshotToken,
                         wavPaths,
@@ -1370,18 +1328,33 @@ class StudioSession(context: Context) {
                         rangeEndFrame,
                         autoRange,
                     )
+                    val token = started?.takeIf { it.startsWith("STARTED|") }
+                        ?.substringAfter('|')?.toLongOrNull() ?: return@render started
+                    try {
+                        var response = AudioEngineBridge.nativePollExport(token)
+                        while (response == null && isReady && isCurrent()) {
+                            delay(25)
+                            response = AudioEngineBridge.nativePollExport(token)
+                        }
+                        response
+                    } finally {
+                        AudioEngineBridge.nativeReleaseExport(token)
+                    }
                 },
                 publish = publish@ { response, validate ->
-                    val parts = response.orEmpty().split("|", limit = 5)
+                    val parts = response.orEmpty().split("|")
+                    val processing = ExportProcessingStatus.decode(parts.takeLast(5))
                     if (parts.firstOrNull() != "OK") {
                         return@publish WavExportResult(
                             ok = false,
-                            error = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "Offline mixdown failed",
+                            error = parts.drop(1).dropLast(if (processing == null) 0 else 5)
+                                .joinToString("|").ifBlank { "Offline mixdown failed" },
+                            processing = processing,
                         )
                     }
                     val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L
                     val peakLinear = parts.getOrNull(2)?.toFloatOrNull() ?: 0.0f
-                    val sampleRate = parts.getOrNull(4)?.toIntOrNull()?.takeIf { it > 0 } ?: PROJECT_SAMPLE_RATE
+                    val sampleRate = parts.getOrNull(3)?.toIntOrNull()?.takeIf { it > 0 } ?: PROJECT_SAMPLE_RATE
                     val location = publishToDownloads(temp, fileName, validate)
                     WavExportResult(
                         ok = true,
@@ -1389,6 +1362,7 @@ class StudioSession(context: Context) {
                         location = location,
                         durationSeconds = framesWritten.toDouble() / sampleRate,
                         peakLinear = peakLinear,
+                        processing = processing,
                     )
                 },
                 cleanup = { temp.delete() },
@@ -1406,7 +1380,10 @@ class StudioSession(context: Context) {
     private val unavailableExport = WavExportResult(ok = false, error = "Audio engine is unavailable")
 
     /** Invalidates commands immediately; the registry drains in-flight owners off the UI thread. */
-    fun release() = lifecycle.release()
+    fun release() {
+        lifecycle.release()
+        mutableM5Status.value = null
+    }
 
     private fun uniqueTakePath(trackId: Int): String {
         sessionDir.mkdirs()

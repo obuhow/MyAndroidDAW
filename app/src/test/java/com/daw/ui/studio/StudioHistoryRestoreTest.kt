@@ -50,6 +50,7 @@ class StudioHistoryRestoreTest {
                 updateTrackMix = {
                     assertTrue(updating)
                     commands += "mix:${it.gainDb}"
+                    true
                 },
                 onRestored = { commands += "published" },
             )

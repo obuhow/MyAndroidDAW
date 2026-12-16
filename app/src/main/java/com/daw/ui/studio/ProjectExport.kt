@@ -8,7 +8,7 @@ import kotlinx.coroutines.withContext
 internal suspend fun <Rendered, Result> runProjectExport(
     unavailable: Result,
     isCurrent: () -> Boolean,
-    render: () -> Rendered,
+    render: suspend () -> Rendered,
     publish: (Rendered, validate: () -> Unit) -> Result,
     cleanup: () -> Unit,
 ): Result = withContext(Dispatchers.IO) {

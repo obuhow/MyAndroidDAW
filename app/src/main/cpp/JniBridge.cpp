@@ -14,15 +14,18 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -45,6 +48,58 @@ std::shared_ptr<daw::AudioEngine> fromHandle(jlong handle) noexcept try {
 dsp::HandleRegistry<const daw::AudioEngine::ClipPayload> preparedClips;
 dsp::HandleRegistry<const daw::AudioEngine::ExportStyle> exportStyles;
 dsp::HandleRegistry<const dsp::M5ExportSnapshot> m5ExportSnapshots;
+
+struct ExportJob {
+    explicit ExportJob(std::string path) : outputPath(std::move(path)) {}
+    ~ExportJob() {
+        if (rendered && !claimed) {
+            std::error_code error;
+            std::filesystem::remove(outputPath, error);
+        }
+    }
+    const std::string outputPath;
+    std::mutex mutex;
+    std::string response;
+    bool done = false;
+    bool claimed = false;
+    bool rendered = false;
+};
+
+struct ExportWorker {
+    dsp::HandleRegistry<ExportJob> jobs;
+    std::mutex mutex;
+    std::weak_ptr<ExportJob> active;
+    std::condition_variable wake;
+    std::function<void()> pending;
+    bool stopping = false;
+    std::thread thread{[this] {
+        for (;;) {
+            std::function<void()> work;
+            {
+                std::unique_lock lock(mutex);
+                wake.wait(lock, [this] { return stopping || bool(pending); });
+                if (stopping)
+                    return;
+                work = std::move(pending);
+                pending = nullptr;
+            }
+            work();
+        }
+    }};
+    ~ExportWorker() {
+        {
+            const std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        wake.notify_one();
+        thread.join();
+    }
+};
+
+ExportWorker &exportWorker() {
+    static ExportWorker worker;
+    return worker;
+}
 
 std::string copyString(JNIEnv *env, jstring value) {
     if (value == nullptr || env->ExceptionCheck())
@@ -372,24 +427,24 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSubmitM5Preparation(
-    JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jint vocalTrack,
-    jint requiredStreams, jstring cacheRoot) try {
-    if (projectId == nullptr || cacheRoot == nullptr || generation <= 0 ||
-        !validTrack(vocalTrack) || requiredStreams <= 0 || env->GetStringLength(projectId) > 128 ||
+    JNIEnv *env, jobject, jlong handle, jlong generation, jlong sourceRevision,
+    jlong settingsRevision, jint requiredStreams, jstring cacheRoot) try {
+    using Result = dsp::m5::M5RenderCoordinator::RequestResult;
+    if (cacheRoot == nullptr || generation <= 0 || requiredStreams <= 0 ||
         env->GetStringLength(cacheRoot) > 4095)
-        return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::Invalid);
+        return static_cast<jint>(Result::Invalid);
     const auto engine = fromHandle(handle);
-    if (!engine)
-        return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::Stale);
-    const auto project = copyString(env, projectId);
+    const auto context = engine ? engine->m5ProjectContext() : std::nullopt;
+    if (!context || context->sessionGeneration != static_cast<std::uint64_t>(generation) ||
+        context->sourceRevision != static_cast<std::uint64_t>(sourceRevision) ||
+        context->settingsRevision != static_cast<std::uint64_t>(settingsRevision))
+        return static_cast<jint>(Result::Stale);
     const auto root = copyString(env, cacheRoot);
-    if (project.empty() || root.empty() || project.find('\0') != project.npos ||
-        root.find('\0') != root.npos)
-        return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::Invalid);
+    if (root.empty() || root.find('\0') != root.npos)
+        return static_cast<jint>(Result::Invalid);
     const auto result = engine->submitCurrentM5Preparation(
-        project, static_cast<std::uint64_t>(generation),
-        static_cast<std::uint32_t>(requiredStreams), static_cast<std::size_t>(vocalTrack),
-        std::filesystem::path(root));
+        context->projectId, context->sessionGeneration, static_cast<std::uint32_t>(requiredStreams),
+        std::nullopt, std::filesystem::path(root), &*context);
     return static_cast<jint>(result);
 } catch (...) {
     return static_cast<jint>(dsp::m5::M5RenderCoordinator::RequestResult::ResourceLimited);
@@ -409,14 +464,33 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
     if (!engine)
         return nullptr;
     const auto status = engine->advanceM5Preparation();
+    // V1 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
+    const auto mask = [](const auto &config) -> jlong {
+        using namespace dsp::m5;
+        return config ? M5PcmStream | (config->requireModulation ? M5ModulationStream : 0U) |
+                            (config->requireHarmonic ? M5HarmonicStream : 0U) |
+                            (config->keysTailEnabled ? M5KeysWetStream : 0U)
+                      : 0;
+    };
     const jlong values[] = {
+        1,
         static_cast<jlong>(status.state),
         static_cast<jlong>(status.selection),
+        status.blockResult ? static_cast<jlong>(*status.blockResult) : -1,
         static_cast<jlong>(status.declaredLatencySamples),
         static_cast<jlong>(status.effectiveLatencySamples),
+        static_cast<jlong>(status.sessionGeneration),
+        static_cast<jlong>(status.sourceRevision),
+        static_cast<jlong>(status.settingsRevision),
+        mask(status.requested),
+        mask(status.effective),
         status.requestedIdentity ? static_cast<jlong>(status.requestedIdentity->request) : 0,
+        static_cast<jlong>(status.preparationGeneration),
+        status.completedStreams,
+        status.requiredStreams,
         status.ready ? 1 : 0,
-        status.active ? 1 : 0};
+        status.active ? static_cast<jlong>(status.active->identity.request) : 0,
+        status.active ? static_cast<jlong>(status.active->generation) : 0};
     auto result = env->NewLongArray(static_cast<jsize>(std::size(values)));
     if (result != nullptr)
         env->SetLongArrayRegion(result, 0, static_cast<jsize>(std::size(values)), values);
@@ -997,10 +1071,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackRole(
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackRole(
     JNIEnv *, jobject, jlong handle, jint trackIndex, jint role) {
     if (!validTrack(trackIndex) || !validRole(role))
-        return;
+        return JNI_FALSE;
     if (auto engine = fromHandle(handle)) {
         dsp::TrackRole r = dsp::TrackRole::Other;
         switch (role) {
@@ -1027,7 +1101,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
             break;
         }
         engine->setTrackRole(static_cast<std::int32_t>(trackIndex), r);
+        return JNI_TRUE;
     }
+    return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeApplyStylePreset(
@@ -1383,12 +1459,15 @@ Java_com_daw_audio_AudioEngineBridge_nativeCaptureM5ExportSnapshot(JNIEnv *, job
     const auto engine = fromHandle(handle);
     if (!engine)
         return 0;
-    auto snapshot = engine->captureM5ExportSnapshot();
-    return snapshot ? static_cast<jlong>(m5ExportSnapshots.insert(
-                          std::make_shared<const dsp::M5ExportSnapshot>(std::move(*snapshot))))
-                    : 0;
+    bool requested = false;
+    auto snapshot = engine->captureM5ExportSnapshot(&requested);
+    if (!snapshot)
+        return requested ? -1 : 0;
+    const auto token = m5ExportSnapshots.insert(
+        std::make_shared<const dsp::M5ExportSnapshot>(std::move(*snapshot)));
+    return token != 0 ? static_cast<jlong>(token) : -1;
 } catch (...) {
-    return 0;
+    return -1;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1398,7 +1477,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeReleaseM5ExportSnapshot(JNIEnv *, job
 } catch (...) {
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeExportMixToWav(
+extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartExportMixToWav(
     JNIEnv *env, jobject, jlong styleToken, jlong m5SnapshotToken, jobjectArray wavPaths,
     jlongArray startFrames, jlongArray trimStartFrames, jlongArray lengthFrames, jfloatArray gains,
     jfloatArray pans, jbooleanArray muted, jbooleanArray solo, jfloat masterGain,
@@ -1407,8 +1486,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     jfloatArray eqMidFreqHz, jfloatArray eqHighGainDb, jboolean limiterEnabled,
     jfloat limiterCeilingDb, jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles,
     jintArray trackIndices, jlong exportStartFrame, jlong exportEndFrame, jboolean autoRange) try {
-    const auto jniError = [env](const std::string &message) -> jstring {
-        return env->ExceptionCheck() ? nullptr : env->NewStringUTF(("ERROR|" + message).c_str());
+    const auto jniError = [env, m5SnapshotToken](const std::string &message,
+                                                 dsp::m5::M5PathStatus reason =
+                                                     dsp::m5::M5PathStatus::Invalid) -> jstring {
+        if (env->ExceptionCheck())
+            return nullptr;
+        const auto requested =
+            m5SnapshotToken == 0 ? dsp::ExportProcessing::M4 : dsp::ExportProcessing::M5;
+        const auto response = "ERROR|" + message + "|" +
+                              std::to_string(static_cast<int>(requested)) + "|" +
+                              std::to_string(static_cast<int>(dsp::ExportProcessing::None)) + "|" +
+                              std::to_string(static_cast<int>(reason)) + "|0|0";
+        return env->NewStringUTF(response.c_str());
     };
 
     if (wavPaths == nullptr || startFrames == nullptr || trimStartFrames == nullptr ||
@@ -1432,7 +1521,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
             ? std::shared_ptr<const dsp::M5ExportSnapshot>{}
             : m5ExportSnapshots.acquire(static_cast<std::uint64_t>(m5SnapshotToken));
     if (m5SnapshotToken != 0 && !m5Snapshot)
-        return jniError("M5 export snapshot is unavailable");
+        return jniError("M5 export snapshot is unavailable", dsp::m5::M5PathStatus::Missing);
 
     const jsize count = arrayLength(env, wavPaths);
     constexpr auto maxClips = dsp::kMaxTracks * daw::AudioEngine::kMaxClipsPerTrack;
@@ -1621,21 +1710,80 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         dsp::SmartReverbParams smartReverbParams{};
         style->apply(specs, smartReverbParams);
 
-        const dsp::MixdownResult result =
-            dsp::exportMixToWav(specs, outputPath, format, masterGain, 1024, limiterParams,
-                                smartReverbParams.masterReverb, range, smartReverbParams,
-                                style->intensity, style->bypass, 48'000, m5Snapshot.get());
-        if (!result.ok) {
-            return jniError(result.error.empty() ? "Offline mixdown failed" : result.error);
+        auto &worker = exportWorker();
+        const std::lock_guard lock(worker.mutex);
+        if (!worker.active.expired())
+            return jniError("An export is already in progress");
+        auto job = std::make_shared<ExportJob>(outputPath);
+        const auto token = worker.jobs.insert(job);
+        if (token == 0)
+            return jniError("Could not register export");
+        try {
+            const std::string started = "STARTED|" + std::to_string(token);
+            const auto reply = env->NewStringUTF(started.c_str());
+            if (!reply || env->ExceptionCheck()) {
+                worker.jobs.erase(token);
+                return nullptr;
+            }
+            worker.pending = [job, specs = std::move(specs), format, masterGain, limiterParams,
+                              range, smartReverbParams, style, m5Snapshot] {
+                std::string response;
+                try {
+                    const auto result = dsp::exportMixToWav(
+                        specs, job->outputPath, format, masterGain, 1024, limiterParams,
+                        smartReverbParams.masterReverb, range, smartReverbParams, style->intensity,
+                        style->bypass, 48'000, m5Snapshot.get());
+                    job->rendered = result.ok;
+                    const auto processing =
+                        "|" + std::to_string(static_cast<int>(result.requested)) + "|" +
+                        std::to_string(static_cast<int>(result.effective)) + "|" +
+                        std::to_string(static_cast<int>(result.fallbackReason)) + "|" +
+                        std::to_string(result.bundleIdentity.request) + "|" +
+                        std::to_string(result.bundleGeneration);
+                    response = result.ok ? "OK|" + std::to_string(result.framesWritten) + "|" +
+                                               std::to_string(result.peakLinear) + "|" +
+                                               std::to_string(result.sampleRate) + processing
+                                         : "ERROR|" + result.error + processing;
+                } catch (...) {
+                    // An empty response with done=true is a failed job.
+                }
+                const std::lock_guard done(job->mutex);
+                job->response = std::move(response);
+                job->done = true;
+            };
+            worker.active = job;
+            worker.wake.notify_one();
+            return reply;
+        } catch (...) {
+            worker.jobs.erase(token);
+            throw;
         }
-
-        const std::string response = "OK|" + std::to_string(result.framesWritten) + "|" +
-                                     std::to_string(result.peakLinear) + "|" + outputPath + "|" +
-                                     std::to_string(result.sampleRate);
-        return env->NewStringUTF(response.c_str());
     }
 } catch (...) {
     return env->ExceptionCheck() ? nullptr : env->NewStringUTF("ERROR|Offline mixdown failed");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativePollExport(JNIEnv *env, jobject, jlong token) try {
+    const auto job = exportWorker().jobs.acquire(static_cast<std::uint64_t>(token));
+    if (!job)
+        return env->NewStringUTF("ERROR|Export job is unavailable");
+    const std::lock_guard lock(job->mutex);
+    if (!job->done)
+        return nullptr;
+    const auto response = env->NewStringUTF(job->response.empty() ? "ERROR|Offline mixdown failed"
+                                                                  : job->response.c_str());
+    if (response && !env->ExceptionCheck() && job->response.starts_with("OK|"))
+        job->claimed = true;
+    return response;
+} catch (...) {
+    return env->ExceptionCheck() ? nullptr : env->NewStringUTF("ERROR|Offline mixdown failed");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeReleaseExport(JNIEnv *, jobject, jlong token) try {
+    exportWorker().jobs.erase(static_cast<std::uint64_t>(token));
+} catch (...) {
 }
 
 extern "C" JNIEXPORT jlong JNICALL

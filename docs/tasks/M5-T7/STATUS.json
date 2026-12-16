@@ -1,7 +1,7 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3C_IMPLEMENTATION_CI_PENDING",
-  "branch": "feat/m5-spec021-signal-path-integration",
+  "current_stage": "T7_3C_R1_CI_PENDING",
+  "branch": "feat/m5-spec021-t7.3c-production-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "t7_3a_r1_checkpoint_a_sha": "888bca2402f03631b2a2c7d676e82e2c639f810f",
@@ -163,7 +163,6 @@
     "Historical memory difference (8,903,662 B vs 8,903,622 B): UNVERIFIED; only the 8,903,622 B category sum can be recomputed from the recovered log.",
     "T7.3b.1 integrated via fast-forward (no merge commit)"
   ],
-  "next_action": "Verify T7.3c feature-branch candidate on its exact SHA; independent acceptance required. T7.4 remains separate.",
   "t7_3b_r1_base_sha": "d573091c9d8a61a5937c8ba88eebe838981c1a5a",
   "t7_3b_r1_status": "READY_FOR_IMPLEMENTATION",
   "t7_3b_r1_handoff": "docs/tasks/M5-T7/HANDOFF-T7.3B-R1.md",
@@ -196,8 +195,6 @@
   "t7_3b_2_local_ctest": "750/750 PASS",
   "t7_3b_2_status": "ACCEPTED_AND_INTEGRATED",
   "t7_3b_2_accepted_implementation_sha": "9985d3e02b75bdc855f09249d54d62c5ea288b35",
-  "t7_3b_2_checkpoint_a_sha": "9e3b3737675473b52a29c0e66b6b0b929fe0147b",
-  "t7_3b_2_checkpoint_b_sha": "5f269b2193bcb36b0e0429cb9df10110008d3618",
   "t7_3b_2_acceptance_document": "docs/handoff/ACCEPTANCE-T7.3B2.md",
   "t7_3b_2_next_task": "T7.3b.3 — Seek/PDC architecture investigation",
   "t7_3b_3_status": "ACCEPTED_AND_INTEGRATED",
@@ -220,19 +217,23 @@
   "t7_3b_3_exact_sha_ci_jobs": "5/5 PASS (run 49486074752)",
   "t7_3b_3_artifact_contents": "NOT INSPECTED; metadata verified",
   "t7_3b_3_extended_ci": "substantive jobs PASS; Aggregate report FAIL at Generate report; preserve QA-INFRA-ASAN-EVIDENCE-01 and T7.4",
-  "t7_3c_status": "CI_PENDING",
+  "t7_3c_status": "ORIGINAL_CANDIDATE_BLOCKED_BY_INDEPENDENT_AUDIT",
   "t7_3c_branch": "feat/m5-spec021-t7.3c-production-integration",
-  "t7_3c_base_sha": "33b0a34",
-  "t7_3c_candidate_sha": "Implementation commit containing this status; resolve branch HEAD after push",
+  "t7_3c_original_base_sha": "33b0a3429979d711ea3e38b1b4f1084346df7a4e",
+  "t7_3c_original_candidate_sha": "27a836a2a1d79b2ec52ac64e436a5610e345d816",
+  "t7_3c_r1_status": "CI_PENDING",
+  "t7_3c_base_sha": "27a836a2a1d79b2ec52ac64e436a5610e345d816",
+  "t7_3c_candidate_sha": "R1 commit containing this status; resolve the exact pushed revision",
   "t7_3c_handoff": "docs/handoff/HANDOFF-T7.3C.md",
-  "t7_3c_local_release": "772/772 PASS; baseline 770 registrations preserved",
-  "t7_3c_local_android": "testDebugUnitTest and assembleDebug PASS; five new focused Kotlin cases",
-  "t7_3c_local_format": "PASS full CI C++ scope; git diff --check PASS",
-  "t7_3c_verification_boundary": "Exact-SHA CI, artifact contents, C01-C14 exploratory device charters and independent acceptance remain pending",
+  "t7_3c_r1_local_release": "777/777 PASS; all 772 original registrations retained",
+  "t7_3c_r1_local_android": "205/205 Kotlin tests PASS; debug APK built for arm64-v8a and x86_64",
+  "t7_3c_original_local_release": "772/772 PASS; historical only",
+  "t7_3c_original_ci": "49545944919: 5/5 PASS; historical only",
+  "t7_3c_verification_boundary": "T73C-C01–C14 software criteria are separate from E2E-C1–C15 device charters; independent acceptance remains pending",
   "t7_3c_open_risks": [
     "M5-RT-CALLBACK-SERIALIZATION-01",
     "M5-TRANSPORT-PROVISIONAL-AUDIO-01",
     "QA-INFRA-ASAN-EVIDENCE-01"
   ],
-  "next_action": "Verify T7.3c feature-branch candidate on its exact SHA; independent acceptance required. T7.4 remains separate."
+  "next_action": "Verify exact-SHA T7.3c-R1 CI jobs and artifacts, then submit for independent acceptance. T7.4 remains separate."
 }

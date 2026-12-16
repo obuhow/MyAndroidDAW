@@ -2,6 +2,7 @@
 
 #include "dsp/m5/M5RenderIdentity.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -78,6 +79,23 @@ class M5Quota {
   private:
     std::uint64_t limit_;
     std::uint64_t used_ = 0;
+};
+
+// One reservation per render, shared by the entry, worker and finalized files.
+// Export can release the final owner on a different non-RT thread.
+class M5DiskReservation final {
+  public:
+    using Ledger = std::atomic<std::uint64_t>;
+    static std::shared_ptr<const M5DiskReservation>
+    acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes, std::uint64_t limit);
+    ~M5DiskReservation();
+    M5DiskReservation(const M5DiskReservation &) = delete;
+    M5DiskReservation &operator=(const M5DiskReservation &) = delete;
+
+  private:
+    explicit M5DiskReservation(std::shared_ptr<Ledger> ledger) : ledger_(std::move(ledger)) {}
+    std::shared_ptr<Ledger> ledger_;
+    std::uint64_t bytes_ = 0;
 };
 
 enum M5BundleStream : std::uint32_t {

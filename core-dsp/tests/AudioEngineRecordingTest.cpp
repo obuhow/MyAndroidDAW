@@ -380,6 +380,48 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsStaleSourceRevision) {
                                                     M5PcmStream, 1));
 }
 
+TEST_F(AudioEngineRecording, M5ProductionEligibilityUsesCommittedRolesAndAudibility) {
+    using namespace dsp::m5;
+    using Result = M5RenderCoordinator::RequestResult;
+    const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
+    engine->setTrackRole(0, dsp::TrackRole::Bass);
+    engine->setTrackRole(1, dsp::TrackRole::Vocal); // Empty vocal strip must not win.
+    engine->setTrackRole(2, dsp::TrackRole::Other);
+    engine->setTrackRole(3, dsp::TrackRole::Other);
+    ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 0, 0, 3168));
+    ASSERT_TRUE(engine->addPreparedClip(2, 2, payload, 0, 0, 3168));
+    ASSERT_TRUE(engine->addPreparedClip(3, 3, payload, 0, 0, 3168));
+    ASSERT_TRUE(commitM5Project(*engine));
+    ASSERT_TRUE(engine->setM5Configuration(
+        {.enabled = true, .requireModulation = false, .requireHarmonic = false},
+        daw::AudioEngine::kM5ConfigurationVersion));
+    const auto submit = [&](const auto &context) {
+        return engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
+                                                  M5PcmStream, std::nullopt, directory.path(),
+                                                  &context);
+    };
+    const auto before = engine->m5ProjectContext().value();
+    EXPECT_EQ(submit(before), Result::Invalid);
+    engine->beginM5ResourceUpdate();
+    engine->setTrackRole(2, dsp::TrackRole::Vocal);
+    engine->setTrackRole(3, dsp::TrackRole::Vocal);
+    EXPECT_EQ(submit(before), Result::Stale);
+    EXPECT_EQ(engine->m5PreparationStatus().sessionGeneration, 0u);
+    engine->finishM5ResourceUpdate(true, false);
+    EXPECT_EQ(submit(before), Result::Stale);
+    EXPECT_EQ(submit(engine->m5ProjectContext().value()), Result::Invalid); // Two audible Vocals.
+    engine->setTrackMixParams(2, 1.0F, 0.0F, true, false);
+    ASSERT_EQ(submit(engine->m5ProjectContext().value()), Result::Accepted);
+    const auto status = engine->m5PreparationStatus();
+    ASSERT_TRUE(status.requestedIdentity);
+    EXPECT_EQ(status.requestedIdentity->leadVocal, 4u);
+    engine->setTrackRole(3, dsp::TrackRole::Other);
+    EXPECT_FALSE(engine->m5PreparationStatus().ready);
+    ASSERT_EQ(submit(engine->m5ProjectContext().value()), Result::Accepted);
+    ASSERT_TRUE(engine->m5PreparationStatus().requestedIdentity);
+    EXPECT_EQ(engine->m5PreparationStatus().requestedIdentity->leadVocal, 3u);
+}
+
 TEST_F(AudioEngineRecording, M5CaptureRejectsStaleIdentityGenerationAndSettings) {
     using namespace dsp::m5;
     const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
@@ -1285,6 +1327,79 @@ TEST_F(AudioEngineM5Transition, ExportSnapshotPinsReadyResourcesAcrossInvalidati
 
     ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
     EXPECT_TRUE(snapshot->resources[static_cast<std::size_t>(dsp::m5::M5RenderStream::Pcm)]);
+}
+
+TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity) {
+    using namespace dsp;
+    using namespace dsp::m5;
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    ASSERT_TRUE(prepare());
+    const auto snapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(snapshot);
+    ASSERT_TRUE(startAt());
+    const auto live = block();
+    ASSERT_EQ(engine->m5PreparationStatus().blockResult, M5PathStatus::Ready);
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    engine->advanceM5Preparation();
+
+    const auto path = (directory.path() / "export-input.wav").string();
+    const auto output = (directory.path() / "export-output.wav").string();
+    WavWriter writer;
+    const auto pcm = source.lock();
+    ASSERT_TRUE(pcm);
+    ASSERT_TRUE(writer.open(path, 48000, 2, WavFormat::Float32));
+    ASSERT_TRUE(writer.writeFrames(pcm->samples.data(), 64));
+    ASSERT_TRUE(writer.close());
+    std::array<MixdownTrackSpec, 2> tracks{};
+    tracks[0].role = TrackRole::Bass;
+    tracks[1].role = TrackRole::Vocal;
+    tracks[0].trackIndex = 0;
+    tracks[1].trackIndex = 1;
+    for (auto &track : tracks) {
+        track.wavPath = path;
+        track.startFrame = firstSample;
+    }
+    const auto result =
+        exportMixToWav(tracks, output, WavFormat::Float32, 1.0F, 64, {}, {},
+                       {false, firstSample, firstSample + 64}, {}, 1.0F, false, 48000, &*snapshot);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.requested, ExportProcessing::M5);
+    EXPECT_EQ(result.effective, ExportProcessing::M5);
+    EXPECT_EQ(result.bundleIdentity, snapshot->identity);
+    EXPECT_EQ(result.bundleGeneration, snapshot->generation);
+    WavReader reader;
+    ASSERT_TRUE(reader.open(output));
+    ASSERT_EQ(reader.totalFrames(), 64u);
+    Block offline{};
+    ASSERT_EQ(reader.readFrames(offline.data(), 64), 64u);
+    float maxAbs = 0.0F;
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(live[i]) && std::isfinite(offline[i]));
+        maxAbs = std::max(maxAbs, std::abs(live[i] - offline[i]));
+    }
+    RecordProperty("samples", live.size());
+    RecordProperty("max_abs", std::to_string(maxAbs));
+    EXPECT_LE(maxAbs, 1e-6F);
+
+    std::filesystem::path cachePcm;
+    for (const auto &file : std::filesystem::recursive_directory_iterator(directory.path())) {
+        if (file.path().filename() == "bass.pcm")
+            cachePcm = file.path();
+    }
+    ASSERT_FALSE(cachePcm.empty());
+    ASSERT_TRUE(std::filesystem::remove(cachePcm));
+    const auto failed =
+        exportMixToWav(tracks, output, WavFormat::Float32, 1.0F, 64, {}, {},
+                       {false, firstSample, firstSample + 64}, {}, 1.0F, false, 48000, &*snapshot);
+    EXPECT_FALSE(failed.ok);
+    EXPECT_EQ(failed.requested, ExportProcessing::M5);
+    EXPECT_EQ(failed.effective, ExportProcessing::None);
+    EXPECT_EQ(failed.fallbackReason, M5PathStatus::Invalid);
+    WavReader preserved;
+    ASSERT_TRUE(preserved.open(output));
+    Block unchanged{};
+    ASSERT_EQ(preserved.readFrames(unchanged.data(), 64), 64u);
+    EXPECT_EQ(unchanged, offline);
 }
 
 TEST_F(AudioEngineM5Transition, FailedRefreshKeepsActiveAndItsLatency) {

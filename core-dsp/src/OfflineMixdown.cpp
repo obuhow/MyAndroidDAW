@@ -91,6 +91,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              float styleIntensity, bool styleBypass,
                              std::uint32_t expectedSampleRate, const M5ExportSnapshot *m5Snapshot) {
     MixdownResult result;
+    if (m5Snapshot)
+        result.requested = ExportProcessing::M5;
 
     if (tracks.empty()) {
         result.error = "No tracks provided for mixdown";
@@ -334,15 +336,19 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     std::optional<m5::PagedModulationProvider> m5ModulationProvider;
     std::optional<m5::PagedHarmonicProvider> m5HarmonicProvider;
     if (m5Snapshot != nullptr) {
-        if (!m5Snapshot->valid || !m5Snapshot->identity.valid() || m5Snapshot->generation == 0 ||
-            m5Snapshot->startSample >= m5Snapshot->endSample ||
+        if (!m5Snapshot->valid || !m5Snapshot->config.enabled || !m5Snapshot->identity.valid() ||
+            m5Snapshot->generation == 0 || m5Snapshot->startSample >= m5Snapshot->endSample ||
             m5Snapshot->identity.startSample != m5Snapshot->startSample ||
             m5Snapshot->identity.endSample != m5Snapshot->endSample ||
             m5Snapshot->identity.sampleRate != static_cast<std::int32_t>(commonSampleRate) ||
+            (!range.autoRange &&
+             (range.startFrame < 0 || range.endFrame > m5Snapshot->endSample)) ||
             exportProjectStart < m5Snapshot->startSample ||
+            exportProjectStart >= m5Snapshot->endSample ||
             static_cast<std::uint64_t>(maxFrames) >
                 static_cast<std::uint64_t>(m5Snapshot->endSample - exportProjectStart)) {
             result.error = "Invalid M5 export snapshot";
+            result.fallbackReason = m5::M5PathStatus::Invalid;
             return result;
         }
         auto config = m5Snapshot->config;
@@ -354,14 +360,45 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             m5Snapshot->resources[static_cast<std::size_t>(m5::M5RenderStream::Harmonic)]);
         const auto wet = std::dynamic_pointer_cast<const m5::M5WetResource>(
             m5Snapshot->resources[static_cast<std::size_t>(m5::M5RenderStream::KeysWet)]);
-        if (!pcm || pcm->residentGeneration() != m5Snapshot->generation ||
+        const auto matches = [&](const auto &resource, m5::M5RenderStream stream) {
+            if (!resource || !resource->finalized() ||
+                resource->residentGeneration() != m5Snapshot->generation)
+                return false;
+            const auto &metadata = resource->metadata();
+            return metadata.stream == stream &&
+                   metadata.sampleRate == m5Snapshot->identity.sampleRate &&
+                   metadata.startSample == m5Snapshot->startSample &&
+                   metadata.endSample == m5Snapshot->endSample;
+        };
+        const auto matchesPcm = [&](const auto &resource, m5::M5RenderStream stream) {
+            if (!matches(resource, stream))
+                return false;
+            const auto &stored = resource->store().config();
+            return stored.identity == m5Snapshot->identity && stored.channels == 2 &&
+                   stored.startSample == m5Snapshot->startSample &&
+                   stored.endSample == m5Snapshot->endSample;
+        };
+        const auto matchesTimeline = [&](const auto &resource, m5::M5RenderStream stream,
+                                         std::uint64_t revision) {
+            if (!matches(resource, stream))
+                return false;
+            const auto &store = resource->store();
+            const auto &stored = store.config();
+            return store.isModulation() == (stream == m5::M5RenderStream::Modulation) &&
+                   stored.revision == revision &&
+                   stored.sampleRate == m5Snapshot->identity.sampleRate &&
+                   stored.sourceLength == m5Snapshot->endSample - m5Snapshot->startSample;
+        };
+        if (!matchesPcm(pcm, m5::M5RenderStream::Pcm) ||
+            dynamic_cast<const m5::M5WetResource *>(pcm.get()) ||
             (config.requireModulation &&
-             (!modulation || modulation->residentGeneration() != m5Snapshot->generation)) ||
-            (config.requireHarmonic &&
-             (!harmonic || harmonic->residentGeneration() != m5Snapshot->generation)) ||
-            (config.keysTailEnabled &&
-             (!wet || wet->residentGeneration() != m5Snapshot->generation))) {
+             !matchesTimeline(modulation, m5::M5RenderStream::Modulation,
+                              m5Snapshot->identity.modulation)) ||
+            (config.requireHarmonic && !matchesTimeline(harmonic, m5::M5RenderStream::Harmonic,
+                                                        m5Snapshot->identity.harmonic)) ||
+            (config.keysTailEnabled && !matchesPcm(wet, m5::M5RenderStream::KeysWet))) {
             result.error = "M5 export resources are unavailable";
+            result.fallbackReason = m5::M5PathStatus::Missing;
             return result;
         }
         const auto bind = [](const m5::M5PcmResource &resource) {
@@ -391,13 +428,14 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                 metadata.endSample,
                 true};
         };
-        if (modulation)
+        if (config.requireModulation)
             m5ModulationProvider.emplace(modulation->store(), m5Snapshot->startSample);
-        if (harmonic)
+        if (config.requireHarmonic)
             m5HarmonicProvider.emplace(harmonic->store(), m5Snapshot->startSample);
-        config.projectSample = m5Snapshot->startSample;
+        config.projectSample = exportProjectStart;
         config.tunedBass = bind(*pcm);
-        if (wet)
+        config.keysTail = {};
+        if (config.keysTailEnabled)
             config.keysTail = bind(*wet);
         config.modulation = m5ModulationProvider ? &*m5ModulationProvider : nullptr;
         config.harmonic = m5HarmonicProvider ? &*m5HarmonicProvider : nullptr;
@@ -405,6 +443,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         config.harmonicRevision = m5Snapshot->identity.harmonic;
         if (!signalPath.configureM5(config) || !signalPath.m5Applied()) {
             result.error = "M5 export configuration is invalid";
+            result.fallbackReason = signalPath.m5Status();
             return result;
         }
     }
@@ -550,11 +589,16 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                 spt.unmaskBands[b] = firstReader->unmaskBands[b];
         }
 
-        if (!m5DetachedForTail)
-            signalPath.setM5ProjectSample((m5Snapshot != nullptr ? exportProjectStart : 0) +
+        if (m5Snapshot && !m5DetachedForTail)
+            signalPath.setM5ProjectSample(exportProjectStart +
                                           static_cast<std::int64_t>(framesProcessed));
         signalPath.process(spTracks, outputBuffer.data(), framesThisBlock, masterGain,
                            masterLimiter, smartReverbParams, styleIntensity, styleBypass);
+        if (m5Snapshot && !m5DetachedForTail && signalPath.m5Status() != m5::M5PathStatus::Ready) {
+            result.error = "M5 export lost a prepared resource";
+            result.fallbackReason = signalPath.m5Status();
+            return result;
+        }
 
         // Tail handling: once clips are over, keep rendering until the reverb tail
         // drops below threshold (or the 3 s cap).
@@ -608,6 +652,11 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     result.framesWritten = totalFramesWritten;
     result.sampleRate = commonSampleRate;
     result.peakLinear = peakLinear;
+    result.effective = result.requested;
+    if (m5Snapshot) {
+        result.bundleIdentity = m5Snapshot->identity;
+        result.bundleGeneration = m5Snapshot->generation;
+    }
     return result;
 }
 

@@ -2,8 +2,7 @@ package com.daw.ui.studio
 
 import java.io.File
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class M5SessionIntegrationTest {
@@ -29,59 +28,120 @@ class M5SessionIntegrationTest {
     }
 
     @Test
-    fun preparationPumpSubmitsBeforeAdvancing() {
+    fun preparationPumpReadsCommittedInputBeforeSubmittingAndAdvancing() {
         val calls = mutableListOf<String>()
-
-        val pending = pumpM5Preparation(
-            resubmitPending = true,
-            enabled = true,
-            submit = { calls += "submit" },
+        val status = M5PreparationPump().turn(
+            submit = { input, streams ->
+                assertEquals(M5PreparationInput(1, 2, 3), input)
+                assertEquals(1, streams)
+                calls += "submit"
+                M5Submission.Accepted
+            },
             advance = {
                 calls += "advance"
-                longArrayOf(3L)
+                status(M5PreparationState.Ready)
             },
         )
 
-        assertEquals(listOf("submit", "advance"), calls)
-        assertFalse(pending)
+        assertEquals(listOf("advance", "submit", "advance"), calls)
+        assertEquals(M5PreparationState.Ready, status?.state)
     }
 
     @Test
-    fun staleStatusSchedulesOneResubmissionOnTheNextTurn() {
+    fun changedRevisionSchedulesExactlyOneNewSubmission() {
+        val pump = M5PreparationPump()
         var submissions = 0
-        val stale = pumpM5Preparation(
-            resubmitPending = false,
-            enabled = true,
-            submit = { submissions++ },
-            advance = { longArrayOf(M5_STATE_STALE) },
-        )
-        assertTrue(stale)
-        assertEquals(0, submissions)
-
-        val ready = pumpM5Preparation(
-            resubmitPending = stale,
-            enabled = true,
-            submit = { submissions++ },
-            advance = { longArrayOf(3L) },
-        )
-        assertFalse(ready)
-        assertEquals(1, submissions)
+        for (revision in listOf(2L, 2L, 3L, 3L)) {
+            pump.turn(
+                advance = { status().copy(input = M5PreparationInput(1, revision, 3)) },
+                submit = { _, _ -> submissions++; M5Submission.Stale },
+            )
+        }
+        assertEquals(2, submissions)
     }
 
     @Test
     fun disabledConfigurationNeverResubmitsStaleStatus() {
         var advances = 0
-        val pending = pumpM5Preparation(
-            resubmitPending = false,
-            enabled = false,
-            submit = { error("disabled pump submitted") },
+        M5PreparationPump().turn(
+            submit = { _, _ -> error("disabled pump submitted") },
             advance = {
                 advances++
-                longArrayOf(M5_STATE_STALE)
+                status().copy(requestedStreams = 0)
             },
         )
 
-        assertFalse(pending)
         assertEquals(1, advances)
     }
+
+    @Test
+    fun unchangedStaleRequestCannotKeepSubmitting() {
+        var submissions = 0
+        val pump = M5PreparationPump()
+        repeat(4) {
+            pump.turn(
+                submit = { _, _ -> submissions++; M5Submission.Stale },
+                advance = { status() },
+            )
+        }
+        assertEquals(1, submissions)
+    }
+
+    @Test
+    fun unchangedCommittedInputCanReplaceARevokedNativeRequest() {
+        val pump = M5PreparationPump()
+        var submissions = 0
+        var observed = status()
+        val submit: (M5PreparationInput, Int) -> M5Submission = { _, _ ->
+            submissions++
+            observed = status(M5PreparationState.Pending).copy(requestId = submissions.toLong())
+            M5Submission.Accepted
+        }
+        pump.turn({ observed }, submit)
+        pump.turn({ observed }, submit)
+        observed = status()
+        pump.turn({ observed }, submit)
+        pump.turn({ observed }, submit)
+        assertEquals(2, submissions)
+    }
+
+    @Test
+    fun terminalRejectionRemainsVisibleUntilNextCommittedInput() {
+        val pump = M5PreparationPump()
+        repeat(3) { turn ->
+            val status = pump.turn(
+                advance = { status() },
+                submit = { _, _ ->
+                    assertEquals(0, turn)
+                    M5Submission.ResourceLimited
+                },
+            )
+            assertEquals(M5PreparationState.ResourceLimited, status?.state)
+        }
+    }
+
+    @Test
+    fun openResourceTransactionDoesNotSubmit() {
+        val pump = M5PreparationPump()
+        val status = status().copy(input = null)
+        assertEquals(status, pump.turn({ status }) { _, _ -> error("uncommitted input") })
+    }
+
+    @Test
+    fun statusDecodesReadyIdentityAndRejectsMalformedVersionOrState() {
+        val payload = longArrayOf(1, 3, 2, -1, 2048, 0, 1, 2, 3, 7, 0, 16, 17, 3, 3, 1, 0, 0)
+        val status = checkNotNull(M5PreparationStatus.decode(payload))
+        assertEquals(M5PreparationInput(1, 2, 3), status.input)
+        assertEquals(16L, status.requestId)
+        assertEquals(17L, status.preparationGeneration)
+        assertEquals(M5PathStatus.Missing, status.fallbackReason)
+        assertNull(M5PreparationStatus.decode(payload.copyOf(17)))
+        assertNull(M5PreparationStatus.decode(payload.copyOf().also { it[0] = 2 }))
+        assertNull(M5PreparationStatus.decode(payload.copyOf().also { it[1] = Long.MAX_VALUE }))
+    }
+
+    private fun status(state: M5PreparationState = M5PreparationState.Stale) =
+        checkNotNull(M5PreparationStatus.decode(longArrayOf(
+            1, state.ordinal.toLong(), 2, -1, 2048, 0, 1, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        )))
 }

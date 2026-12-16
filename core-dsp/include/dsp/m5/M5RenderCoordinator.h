@@ -80,7 +80,8 @@ class M5RenderCoordinator {
     explicit M5RenderCoordinator(M5Quota *quota = nullptr, std::size_t capacity = 2,
                                  std::uint64_t initialGeneration = 1) noexcept;
     M5RenderCoordinator(M5Quota *quota, std::size_t capacity, std::uint64_t initialGeneration,
-                        const ResourceBudget &budget) noexcept;
+                        const ResourceBudget &budget,
+                        std::shared_ptr<M5DiskReservation::Ledger> diskLedger = {}) noexcept;
     ~M5RenderCoordinator();
     M5RenderCoordinator(const M5RenderCoordinator &) = delete;
     M5RenderCoordinator &operator=(const M5RenderCoordinator &) = delete;
@@ -145,7 +146,9 @@ class M5RenderCoordinator {
     [[nodiscard]] std::uint64_t residentTimelineBytes() const noexcept {
         return residentTimelineBytes_;
     }
-    [[nodiscard]] std::uint64_t diskCacheBytes() const noexcept { return diskCacheBytes_; }
+    [[nodiscard]] std::uint64_t diskCacheBytes() const noexcept {
+        return diskLedger_ ? diskLedger_->load() : 0;
+    }
     [[nodiscard]] std::uint64_t aggregateBytes() const noexcept { return aggregateBytes_; }
 
   private:
@@ -159,6 +162,7 @@ class M5RenderCoordinator {
         std::uint64_t residentTimelineBytes = 0;
         std::uint64_t aggregateBytes = 0;
         std::uint64_t diskCacheBytes = 0;
+        std::shared_ptr<const M5DiskReservation> diskReservation;
         bool callbackReadOutstanding = false;
         bool workerStopped = true;
         bool submitted = false;
@@ -191,7 +195,7 @@ class M5RenderCoordinator {
     std::uint64_t residentPcmBytes_ = 0;
     std::uint64_t residentTimelineBytes_ = 0;
     std::uint64_t aggregateBytes_ = 0;
-    std::uint64_t diskCacheBytes_ = 0;
+    std::shared_ptr<M5DiskReservation::Ledger> diskLedger_;
     std::size_t residentCount_ = 0;
     std::size_t activeIndex_ = static_cast<std::size_t>(-1);
     std::size_t retiringIndex_ = static_cast<std::size_t>(-1);

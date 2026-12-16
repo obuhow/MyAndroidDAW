@@ -45,6 +45,8 @@ class M5FinalizedResource {
     virtual bool finalized() const noexcept = 0;
 
   private:
+    friend class M5RenderCoordinator;
+    std::shared_ptr<const M5DiskReservation> diskReservation_;
     Metadata metadata_;
 };
 
@@ -52,7 +54,9 @@ class M5FinalizedResource {
 // object alive so that a published bundle cannot outlive its backing files.
 class M5CacheDirectory final {
   public:
-    explicit M5CacheDirectory(std::filesystem::path path) noexcept : path_(std::move(path)) {}
+    explicit M5CacheDirectory(std::filesystem::path path,
+                              std::shared_ptr<const M5DiskReservation> reservation = {}) noexcept
+        : path_(std::move(path)), diskReservation_(std::move(reservation)) {}
     ~M5CacheDirectory();
     M5CacheDirectory(const M5CacheDirectory &) = delete;
     M5CacheDirectory &operator=(const M5CacheDirectory &) = delete;
@@ -60,6 +64,7 @@ class M5CacheDirectory final {
 
   private:
     std::filesystem::path path_;
+    std::shared_ptr<const M5DiskReservation> diskReservation_;
 };
 
 // Small in-memory resource used by control-plane callers and deterministic

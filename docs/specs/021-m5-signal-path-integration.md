@@ -196,6 +196,9 @@ identity.  Live and Offline do not silently choose different configurations.
 
 ## 9. Android/session boundary
 
+See the [M5 authored configuration amendment](M5-AUTHORED-CONFIGURATION-AMENDMENT.md)
+for transaction acknowledgement, immutable capture and version compatibility.
+
 One versioned validated configuration update is submitted atomically at the native
 control layer.  JNI validates all lengths, enums, ranges, revisions, and sample
 rate before changing state.  The UI/session layer observes status and progress,

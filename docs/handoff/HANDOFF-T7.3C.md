@@ -1,71 +1,61 @@
-# M5-T7.3c-R1 production integration checkpoint
+# M5-T7.3c-R2 production integration checkpoint
 
-**CI PENDING — independent acceptance required.**
+**CI PENDING — independent acceptance BLOCKED. Do not claim acceptance.**
 
-- Branch: `feat/m5-spec021-t7.3c-production-integration`.
-- Parent: `27a836a2a1d79b2ec52ac64e436a5610e345d816`, blocked by independent audit despite [5/5 historical CI jobs](https://github.com/obuhow/MyAndroidDAW/actions/runs/49545944919).
-- Candidate: the revision containing this handoff. Feature-branch push triggers `.github/workflows/ci.yml`.
-- Required exact-SHA jobs: clang-format, core-dsp Release, ASan + UBSan, TSan, Android debug APK. Inspect the `app-debug-apk` and `kotlin-junit-xml` artifacts in verification.
+- Task branch: `feat/m5-spec021-t7.3c-production-integration`. The R2 production commit containing this document is the candidate; resolve its full SHA with Git. The feature push triggers `.github/workflows/ci.yml`.
+- Integration boundary: `feat/m5-adaptive-acoustics` at `33b0a3429979d711ea3e38b1b4f1084346df7a4e`.
+- Original candidate `27a836a2a1d79b2ec52ac64e436a5610e345d816`: blocked by independent audit despite [historical 5/5 CI](https://github.com/obuhow/MyAndroidDAW/actions/runs/49545944919).
+- R1 / R2 base `60fa8782984f0fa37cdc8476d78cc2ab1363892e`: [CI run 49693893033](https://github.com/obuhow/MyAndroidDAW/actions/runs/49693893033), 4/5 jobs passed. Release and TSan each passed 777/777. Formatting and Android passed. [ASan+UBSan job 153074192963](https://github.com/obuhow/MyAndroidDAW/actions/runs/49693893033/job/153074192963) failed at Test: 776/777, CTest exit 8, registration 290. The recovered archive is `logs_134331715293.zip`.
 
-## R1 findings
+## P0 — stopped activation and competing edit
 
-| Finding | Correction and evidence |
-|---|---|
-| D1 — production eligibility and role application | Native uses committed roles, recorded clips and audibility. Role edits check native acknowledgement before UI persistence. Host coverage exercises empty Vocal strips, ambiguous audible Vocals and stale/open transactions. |
-| D2 — export range and fallback | Validate the half-open window, snapshot identity and backing stores. Each M5 block must report Ready; failure returns explicit requested/effective processing and leaves the destination intact. |
-| D3 — revision ownership and retries | Native owns committed inputs. The IO pump does not retry an unchanged rejection. A no-op transaction preserves source and settings revisions; if it revoked an accepted request, the pump can replace it when the transaction closes. Deferred slot admission remains native. |
-| D4 — cache quota | Process-wide production disk ledger; worker and resource owners hold the reservation across retirement, export pins and engine replacement. The production limit is 1 GiB. |
-| D5 — observable preparation status | Versioned JNI record reports requested/effective streams, request and active generations, readiness, progress, block result and latency; Kotlin publishes immutable observations. |
-| D6 — export execution and lifetime | JNI starts an owned native worker job and Kotlin reads its result on IO. Native retains the snapshots while rendering. Project generation and coroutine cancellation gate publication. |
-| D7 — status and provenance | `docs/tasks/M5-T7/STATUS.json` names the feature branch, records full SHAs and distinguishes the rejected candidate from R1. |
-| D8 — evidence boundaries | Software criteria, device charters, exact-SHA CI and independent acceptance are accounted for separately. |
+The sole R1 failure was `AudioEngineM5StoppedBoundary.CommitSerializesWithACompetingSettingsEdit`, `AudioEngineRecordingTest.cpp:2204`: `isTransportActive()` was false when true was expected. Test times: Release 0.02 s, TSan 0.08 s, ASan+UBSan 0.09 s; ASan+UBSan suite 237.96 s. The recovered log shows an assertion, with no ASan memory violation or UBSan runtime diagnostic.
 
-## Regression evidence
+This is a timing-sensitive production synchronization defect. `startTransport()` publishes `CompetingTransportCommand` before taking the preparation, stream-operation and control locks. Stopped activation commits the Ready bundle during that operation. On R1, leaving the function released the stream-operation lock before the command destructor retired the intent. A waiting `setTrackReverbSend()` could then own the stream, find the newly active bundle, and see the already-committed Play as a live competitor. `beginM5TransitionLocked()` drains playback and records `Superseded` without granting an M4 restart; the edit still advances the settings revision and invalidates the bundle. The test allowed either side of this retirement window. The command (`9e3b3737`) and operation locks (`dff9658b`) both predate R1; the same destruction order is present on the integration base and original candidate.
 
-| Test | RED at rejected candidate | R1 assertion |
+R2 retains early intent publication and retires it under the operation locks. The original test now gates Play immediately after its operation, applies Send while Play is still in flight to the caller, and checks `RestartedM4`, project sample, revision, second output-open and absence of active M5. `ReadyInvalidatedBeforeStartCannotBecomeActive` checks the reverse order: one M4 start, no stale activation or restart. No waits were lengthened. The test hook is host-only and outside RT.
+
+## D1–D8 checkpoint and evidence
+
+| Finding | R2 correction or retained evidence | Remaining verification |
 |---|---|---|
-| `M5RangeStartingAfterSnapshotIsRejectedBeforeResourceLookup` | Reported missing resources for an invalid coordinate | Returns Invalid before resource lookup |
-| `ExportPinsDiskReservationUntilFinalRelease` | Quota became zero while a pin survived; competing reservation admitted | 70/100 bytes remain charged with two pins, a 40-byte request is rejected even after coordinator replacement, and the final pin returns the ledger to zero, allowing the 40-byte request |
-| `unchangedStaleRequestCannotKeepSubmitting` | Repeated submission for an unchanged stale input | Four pump turns produce one submission |
+| D1 — production role changes and Undo/Redo | Mix-only restore requires native strip acknowledgement before publishing UI/history; replays prior strips on rejection. Native eligibility test adds Other→Bass→Vocal and source-revision checks; Kotlin `roleOnlyUndoRedoKeepsHistoryOnNativeRejectionAndRecovers` covers the editor path. | Exact-SHA tests; JNI call-site behavior on Android. |
+| D2 — export range and explicit outcome | Invalid M5 ranges and unavailable inputs carry a concrete failure reason. `CapturedM5SnapshotExportsFloatPcmWithLiveParity` checks a 17-frame non-zero half-open subrange in 8-frame blocks, bundle identity, failed reads and destination preservation. `M5ExportValidatesHalfOpenWindowAndLeavesExistingDestination` adds empty and negative ranges. | Exact-SHA tests; this does not establish full production parity. |
+| D3 — synchronization and retry ownership | Native owns revisions and admission. Kotlin discards a poll observation across resource/configuration invalidation and lifecycle publication rejects a closed session. Existing no-op, stale retry, project replacement and shutdown witnesses remain registered. | Exact-SHA concurrency tests and Android observation. |
+| D4 — export-pinned quota lifecycle | Existing 100-byte witness retains 70 bytes with two pins, denies 40 bytes across coordinator replacement and admits it after the final pin. The real PCM witness now checks the production ledger and directory across engine replacement, cancellation, failed read, and final export snapshot release. | Exact-SHA execution. Aggregate memory and 1 GiB admission remain mandatory T7.4 evidence. |
+| D5 — JNI status validation | Retains V1/18 fields; adds invalid progress, generation and latency combinations and valid active decoding to `statusDecodesReadyIdentityAndRejectsMalformedVersionOrState`. | Exact-SHA Kotlin tests; real JNI record on Android. |
+| D6 — export worker stabilization | Single native worker observes token cancellation before inputs, between blocks and before file replacement. Admission, completion and result claim are synchronized; abandoned output is deleted by its last owner. Worker exceptions report requested processing with effective None/Unavailable. MediaStore commit uses the project replacement mutex; only the final check and provider update run under it. `CancelledExportStopsBetweenBlocksAndPreservesDestination` adds controlled cancellation; gated Kotlin tests cover invalidation during rendering and after render before publication. | Exact-SHA tests; JNI worker admission/ownership needs direct host or Android runtime coverage. Architect review of provider-call boundary below. |
+| D7 — status and provenance | `docs/tasks/M5-T7/STATUS.json` preserves branch lineage, rejected R1 and the integration SHA. | Verify remote ref and CI SHA. |
+| D8 — evidence boundaries | Original software criteria restored below; exact-SHA verification and device/HIL evidence remain distinct. | Five mandatory job conclusions and artifacts; independent acceptance later. |
 
-All five focused native tests pass, including both native RED cases. The
-Float32 witness compares 128 finite samples from identical live and export
-inputs (`maxAbs` rounds to `0.000000`; threshold `1e-6`). After invalidating live
-preparation, the pinned snapshot still exports. Deleting its backing PCM
-causes an explicit error and preserves the previously exported samples.
+**D6 publication boundary.** Project replacement cannot interleave with the final `IS_PENDING=0` commit. Coroutine cancellation or session retirement may still occur after `validate()` and before the provider commits the already-admitted synchronous `resolver.update()`. The provider offers no conditional update based on app session ownership; there is no rollback guarantee once it commits. Android/architecture review must resolve whether admission is the required linearization point or a stronger storage contract is needed. File copy and render remain outside the project mutex.
 
-## Local verification
+## Original acceptance matrix
 
-- Release CTest with `-Wall -Wextra -Wpedantic -Werror`: **777/777 PASS**.
-  The registration comparison retained all 772 parent tests and added five.
-- `:app:testDebugUnitTest`: **205/205 PASS**, including 10 M5 session tests.
-  `:app:assembleDebug` passed; the APK contains `libdaw_engine.so` for both
-  `arm64-v8a` and `x86_64`.
-- Workflow-scope `clang-format --dry-run --Werror`, `git diff --check`, and
-  duplicate-key JSON validation: PASS.
-- Sanitizers and Android artifact inspection are exact-SHA CI obligations.
+The R2 column identifies source coverage submitted for CI; none of these changes have executable R2 evidence at the checkpoint.
 
-## Software verification scope
+| ID | Original definition | Existing evidence | New R2 evidence | Remaining gap / responsible gate | Status |
+|---|---|---|---|---|---|
+| T73C-C01 | Production M5 activation. | Host stopped activation, typed stream and committed eligibility witnesses. | Role edits and source revision coverage. | Exact-SHA T7.3c software verification; production JNI exercise at Android gate. | Pending |
+| T73C-C02 | Disabled M5 preserves M4. | Host M4 regression and disabled pump tests. | Existing checks retained. | Exact-SHA T7.3c software verification. | Pending |
+| T73C-C03 | Project replacement rejects stale results. | Deferred replacement and revision tests; gated export invalidation. | Poll observation and final export commit gated across replacement. | Exact-SHA T7.3c software verification; Android provider exercise. | Pending |
+| T73C-C04 | Session close/restart ownership. | Registry lifecycle, preparation shutdown and pinned export coverage. | Worker cancellation and cache pin across engine replacement. | Exact-SHA T7.3c software verification and direct JNI runtime verification. | Pending |
+| T73C-C05 | Missing/inaccessible/corrupt cache fallback. | Host complete-M4 and sticky fallback checks. | Real PCM subrange export fails explicitly on loss of cache data. | T7.3c software verification of production cache failure variants. | Partial |
+| T73C-C06 | No automatic recovery during playback. | Sticky fallback and `DetachesBeforePublishingChangeAndNeverHotReplaces`. | Existing checks retained. | Exact-SHA T7.3c software verification. | Pending |
+| T73C-C07 | Valid stopped activation. | Stopped Ready activation and compatible restart tests. | Both edit/Play orderings, including exact M4 restart sample. | Exact-SHA T7.3c software verification and focused sanitizer repetitions. | Pending |
+| T73C-C08 | Invalid transport request preserves valid pending command. | Host invalid seek and transport ownership tests. | Existing checks retained. | Exact-SHA T7.3c software verification. | Pending |
+| T73C-C09 | Production M5 Live/Export numerical parity. | One 64-frame stereo/128-sample PCM-only block, zero declared latency; maxAbs rounded to `0.000000` at `1e-6` threshold. | PCM subrange vs full export slice. | Full modulation/harmonic/Keys-wet, latency, tails and partitions: mandatory release evidence; confirm T7.3c/T7.4 gate with architect. | Partial |
+| T73C-C10 | Production M4 fallback Live/Export parity. | Host live fallback vs M4 and focused M4 live vs export snapshot, separately. | Existing checks retained. | Direct production fallback-to-export parity remains T7.3c software evidence; confirm gate with architect. | Partial |
+| T73C-C11 | PDC, reset, overdub, tail and stopped-seek semantics. | Host transport/seek/overdub and DSP tests. | Edit-triggered M4 restart position assertion. | T7.3c software verification; non-zero stopped-seek reconstruction remains a release obligation; capture overlap at HIL. | Partial |
+| T73C-C12 | Production RT safety. | Historical host callback allocation/free witnesses. | No new RT work; exact-SHA sanitizer checkpoints. | T7.3c host verification and HIL; preserve open RT risks. | Pending |
+| T73C-C13 | Kotlin/JNI lifecycle and configuration validation. | Versioned decode, native validation and lifecycle tests. | Malformed-status coverage and role acknowledgement checks. | T7.3c exact-SHA Kotlin/APK; actual Android JNI runtime acceptance. | Pending |
+| T73C-C14 | Cache quota and sample-rate compatibility. | Small quota/pin, native validation and incompatible transport sample-rate witnesses. | Real ledger/directory retention and release across export outcomes. | T7.3c exact-SHA tests; production 1 GiB admission and aggregate accounting at T7.4. | Partial |
 
-| ID | R1 evidence / remaining verification |
-|---|---|
-| T73C-C01 | Disabled path and M4 regression suite. |
-| T73C-C02 | Committed roles, source geometry, Vocal eligibility and canonical identity host tests. |
-| T73C-C03 | Native revision ownership, stale rejection and IO pump tests. |
-| T73C-C04 | Latest-wins, stopped-boundary publication and reclamation host tests. |
-| T73C-C05 | Versioned status decode and malformed-record rejection; Android runtime observation pending. |
-| T73C-C06 | Pinned disk quota and cross-coordinator release; aggregate memory evidence remains separate. |
-| T73C-C07 | Ready snapshot identity and ownership across invalidation. |
-| T73C-C08 | Invalid half-open ranges, missing resources and destination preservation. |
-| T73C-C09 | Focused Float32 Live/Export parity witness; full production parity remains open. |
-| T73C-C10 | Native export worker and gated publication; Android JNI runtime exercise pending. |
-| T73C-C11 | Existing recording/source-commit tests; capture overlap on device remains open. |
-| T73C-C12 | Existing host callback safety and transport tests; sanitizers required in exact-SHA CI. |
-| T73C-C13 | Release registrations, formatting and Kotlin tests; verify Android artifacts in CI. |
-| T73C-C14 | Branch provenance, CI handoff and independent acceptance. |
+The E2E-C1–C15 charters in `docs/E2E_SESSIONS.md` remain separate; Android runtime and HIL outcomes are **UNKNOWN**. Preserve `M5-RT-CALLBACK-SERIALIZATION-01`, `M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`, emergency effective-latency L→0 and the historical CTest manifest discrepancy. T8 owns full UI/persistence activation.
 
-These software verification rows are separate from the exploratory E2E-C1–C15 charters in `docs/E2E_SESSIONS.md`. Device/HIL outcomes are **UNKNOWN**.
+## Verification handoff
 
-Retain `M5-RT-CALLBACK-SERIALIZATION-01`, `M5-TRANSPORT-PROVISIONAL-AUDIO-01`, `QA-INFRA-ASAN-EVIDENCE-01`, non-zero stopped-seek reconstruction, emergency effective-latency L→0, the historical CTest manifest discrepancy, and aggregate memory obligations.
-
-Verification session: resolve the exact pushed SHA, inspect the five jobs and artifacts, then seek independent acceptance. T7.4 and T8 remain separate.
+- Historical R1 local checks: 777/777 Release C++ and 205/205 Kotlin; debug APK contained arm64-v8a and x86_64. Historical D1–D4 behavioral RED is **UNVERIFIED**; a missing API at the rejected parent is not behavioral evidence.
+- Resource Guard denied R2 local execution. Recheck at 03:17 UTC on 2026-12-16: 2.49 GiB available against a 5 GiB minimum, 99.97% swap used against an 80% limit. No R2 local RED/GREEN or repetitions were executed.
+- The source retains all 777 C++ and 205 Kotlin registrations and adds one C++ and two Kotlin tests (778 C++ and 207 Kotlin expected). Verify the discovered and executed counts on the candidate.
+- Verify clang-format, strict core-dsp Release, ASan+UBSan, TSan, and Android debug APK/Kotlin on the same pushed SHA. Inspect `core-dsp-asan-ubsan-evidence`, `core-dsp-asan-ubsan-stopped-boundary`, `app-debug-apk`, and `kotlin-junit-xml`. The ASan job saves the full suite evidence first, then runs up to ten focused iterations, stopping on the first failure. These iterations do not substitute for the suite.

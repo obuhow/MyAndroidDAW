@@ -44,9 +44,13 @@ data class M5PreparationStatus(
             if ((values[9] != 0L && values[9] !in 1L..15L step 2) ||
                 (values[10] != 0L && values[10] !in 1L..15L step 2)) return null
             if (values[14] !in 0..4 || values[13] !in 0..values[14] || values[15] !in 0..1) return null
+            if (values[12] != 0L && values[11] == 0L) return null
+            if (values[14] != 0L && values[12] == 0L) return null
             if ((values[16] == 0L) != (values[17] == 0L) ||
                 (values[10] != 0L && values[16] == 0L) || (block != null && values[16] == 0L) ||
-                (values[15] == 1L && (values[11] == 0L || values[12] == 0L || values[13] != values[14]))) return null
+                (values[5] != 0L && (values[10] == 0L || block != M5PathStatus.Ready)) ||
+                (values[15] == 1L &&
+                    (values[12] == 0L || values[14] == 0L || values[13] != values[14]))) return null
             return M5PreparationStatus(
                 state, selection, block, values[4], values[5],
                 values[6].takeIf { it != 0L }?.let { M5PreparationInput(it, values[7], values[8]) },

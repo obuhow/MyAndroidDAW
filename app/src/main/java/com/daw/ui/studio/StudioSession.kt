@@ -133,6 +133,7 @@ class StudioSession(context: Context) {
     // suspensions via the native gate, never via the Java monitor.
     private val m5PumpMutex = Mutex()
     private val m5Pump = M5PreparationPump()
+    private var m5ObservationEpoch = 0L // guarded by engineLock
     private val mutableM5Status = MutableStateFlow<M5PreparationStatus?>(null)
     val m5Status = mutableM5Status.asStateFlow()
 
@@ -157,11 +158,22 @@ class StudioSession(context: Context) {
         return synchronized(engineLock) { lifecycle.runReady(operation) }
     }
 
-    internal fun beginM5ResourceUpdate(): Boolean =
-        engineCommand(AudioEngineBridge::nativeBeginM5ResourceUpdate) == true
+    internal fun beginM5ResourceUpdate(): Boolean = engineCommand {
+        AudioEngineBridge.nativeBeginM5ResourceUpdate(it).also { began ->
+            if (began) invalidateM5ObservationLocked()
+        }
+    } == true
 
     internal fun finishM5ResourceUpdate(coherent: Boolean, replacedProject: Boolean = false) {
-        engineCommand { AudioEngineBridge.nativeFinishM5ResourceUpdate(it, coherent, replacedProject) }
+        engineCommand {
+            AudioEngineBridge.nativeFinishM5ResourceUpdate(it, coherent, replacedProject)
+            invalidateM5ObservationLocked()
+        }
+    }
+
+    private fun invalidateM5ObservationLocked() {
+        m5ObservationEpoch++
+        lifecycle.publish { mutableM5Status.value = null }
     }
 
     internal fun publishM5ProjectContext(projectId: String, generation: Long): Boolean =
@@ -181,6 +193,7 @@ class StudioSession(context: Context) {
                         PROJECT_SAMPLE_RATE,
                         M5_CONFIGURATION_VERSION,
                     )
+                    if (accepted) invalidateM5ObservationLocked()
                     if (accepted && !configuration.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
                     accepted
                 } ?: false
@@ -318,6 +331,7 @@ class StudioSession(context: Context) {
     /** Polls the engine snapshot (30-60 Hz, outside the audio callback). */
     suspend fun poll() = readyOnIo(Unit) {
         m5PumpMutex.withLock {
+            val epoch = synchronized(engineLock) { m5ObservationEpoch }
             // The JNI registry owns in-flight calls even if release() retires
             // the handle. Do not hold engineLock across native reclamation.
             lifecycle.runReady { handle ->
@@ -329,7 +343,11 @@ class StudioSession(context: Context) {
                         ))
                     },
                 )
-            }.let { status -> lifecycle.publish { mutableM5Status.value = status } }
+            }.let { status ->
+                synchronized(engineLock) {
+                    if (m5ObservationEpoch == epoch) lifecycle.publish { mutableM5Status.value = status }
+                }
+            }
         }
         engineCommand { engineHandle ->
             if (pendingTake != null && !AudioEngineBridge.nativeIsRecordingActive(engineHandle)) {
@@ -836,8 +854,13 @@ class StudioSession(context: Context) {
     fun updateTrackMix(track: TrackUi): Boolean =
         engineCommand { engineHandle ->
             if (track.id !in 1..MAX_TRACKS) return@engineCommand false
-            withM5ResourceUpdate {
-                applyTrackNativeStateLocked(engineHandle, track)
+            if (!beginM5ResourceUpdate()) return@engineCommand false
+            var coherent = false
+            try {
+                // Role is validated first. Rejection leaves the whole strip unchanged.
+                applyTrackNativeStateLocked(engineHandle, track).also { coherent = true }
+            } finally {
+                finishM5ResourceUpdate(coherent)
             }
         } == true
 
@@ -1178,6 +1201,7 @@ class StudioSession(context: Context) {
         formatId: Int,
         exportRange: ExportRangeUi = ExportRangeUi(),
         isCurrent: () -> Boolean = { true },
+        publicationMutex: Mutex? = null,
     ): WavExportResult = withContext(Dispatchers.IO) {
         var styleToken = 0L
         var m5SnapshotToken = 0L
@@ -1198,7 +1222,7 @@ class StudioSession(context: Context) {
             }
             renderExport(
                 tracks.toList(), clips.toList(), formatId, exportRange.auto,
-                settings, isCurrent,
+                settings, isCurrent, publicationMutex,
             )
         } finally {
             if (styleToken != 0L) AudioEngineBridge.nativeReleaseExportStyle(styleToken)
@@ -1223,6 +1247,7 @@ class StudioSession(context: Context) {
         autoRange: Boolean,
         settings: ExportSettings,
         isCurrent: () -> Boolean,
+        publicationMutex: Mutex?,
     ): WavExportResult {
         val trackById = tracks.associateBy { it.id }
         val exportClips = clips
@@ -1334,6 +1359,7 @@ class StudioSession(context: Context) {
                         var response = AudioEngineBridge.nativePollExport(token)
                         while (response == null && isReady && isCurrent()) {
                             delay(25)
+                            if (!isReady || !isCurrent()) break
                             response = AudioEngineBridge.nativePollExport(token)
                         }
                         response
@@ -1355,7 +1381,7 @@ class StudioSession(context: Context) {
                     val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L
                     val peakLinear = parts.getOrNull(2)?.toFloatOrNull() ?: 0.0f
                     val sampleRate = parts.getOrNull(3)?.toIntOrNull()?.takeIf { it > 0 } ?: PROJECT_SAMPLE_RATE
-                    val location = publishToDownloads(temp, fileName, validate)
+                    val location = publishToDownloads(temp, fileName, validate, publicationMutex)
                     WavExportResult(
                         ok = true,
                         fileName = fileName,
@@ -1414,7 +1440,9 @@ class StudioSession(context: Context) {
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
-    private fun publishToDownloads(source: File, fileName: String, validate: () -> Unit): String {
+    private suspend fun publishToDownloads(
+        source: File, fileName: String, validate: () -> Unit, publicationMutex: Mutex?,
+    ): String {
         validate()
         val resolver = appContext.contentResolver
         val values = ContentValues().apply {
@@ -1434,10 +1462,13 @@ class StudioSession(context: Context) {
             } ?: throw IOException("Could not open the MediaStore output stream")
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            validate()
-            if (resolver.update(uri, values, null, null) != 1) {
-                throw IOException("MediaStore did not publish the export")
+            fun commit() {
+                validate()
+                if (resolver.update(uri, values, null, null) != 1) {
+                    throw IOException("MediaStore did not publish the export")
+                }
             }
+            if (publicationMutex == null) commit() else publicationMutex.withLock { commit() }
         } catch (error: Exception) {
             resolver.delete(uri, null, null)
             throw error

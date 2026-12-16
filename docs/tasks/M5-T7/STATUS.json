@@ -1,6 +1,6 @@
 {
   "task_id": "CI-01",
-  "current_stage": "T7_3C_R1_CI_PENDING",
+  "current_stage": "T7_3C_R2_CI_PENDING",
   "branch": "feat/m5-spec021-t7.3c-production-integration",
   "base_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
   "checkpoint_sha": "6dc0175de7c0a8fe7f31276bd467d0e24b689bc3",
@@ -43,7 +43,8 @@
     "t7_3a_release_manifest_artifact": "16657949704",
     "t7_3b_3_candidate_linux_ci": "49486074752",
     "t7_3b_3_candidate_extended_ci": "49486074845",
-    "t7_3b_3_candidate_fast_feedback_ci": "49486074835"
+    "t7_3b_3_candidate_fast_feedback_ci": "49486074835",
+    "t7_3c_r1_linux_ci": "49693893033"
   },
   "completed_criteria": [
     "checkpoint_commit",
@@ -221,9 +222,14 @@
   "t7_3c_branch": "feat/m5-spec021-t7.3c-production-integration",
   "t7_3c_original_base_sha": "33b0a3429979d711ea3e38b1b4f1084346df7a4e",
   "t7_3c_original_candidate_sha": "27a836a2a1d79b2ec52ac64e436a5610e345d816",
-  "t7_3c_r1_status": "CI_PENDING",
+  "t7_3c_r1_status": "BLOCKED_BY_ASAN_UBSAN_JOB",
+  "t7_3c_r1_rejected_sha": "60fa8782984f0fa37cdc8476d78cc2ab1363892e",
+  "t7_3c_r1_exact_sha_ci": "4/5 PASS; ASan+UBSan job 153074192963: 776/777 PASS, CTest exit 8",
+  "t7_3c_r2_base_sha": "60fa8782984f0fa37cdc8476d78cc2ab1363892e",
+  "t7_3c_r2_integration_sha": "33b0a3429979d711ea3e38b1b4f1084346df7a4e",
+  "t7_3c_r2_acceptance": "BLOCKED pending 5/5 exact-SHA CI and independent verification",
   "t7_3c_base_sha": "27a836a2a1d79b2ec52ac64e436a5610e345d816",
-  "t7_3c_candidate_sha": "R1 commit containing this status; resolve the exact pushed revision",
+  "t7_3c_candidate_sha": "Git-derived: resolve the R2 production commit containing this status",
   "t7_3c_handoff": "docs/handoff/HANDOFF-T7.3C.md",
   "t7_3c_r1_local_release": "777/777 PASS; all 772 original registrations retained",
   "t7_3c_r1_local_android": "205/205 Kotlin tests PASS; debug APK built for arm64-v8a and x86_64",
@@ -235,5 +241,5 @@
     "M5-TRANSPORT-PROVISIONAL-AUDIO-01",
     "QA-INFRA-ASAN-EVIDENCE-01"
   ],
-  "next_action": "Verify exact-SHA T7.3c-R1 CI jobs and artifacts, then submit for independent acceptance. T7.4 remains separate."
+  "next_action": "Verify the pushed R2 SHA against all five CI jobs and inspect the ASan evidence, case repetition, Kotlin JUnit XML, and APK. Keep independent acceptance blocked until required evidence is available."
 }

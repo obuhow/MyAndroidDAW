@@ -166,7 +166,9 @@ TEST(OfflineMixdownTest, M5ExportValidatesHalfOpenWindowAndLeavesExistingDestina
         Case{{false, 19, 99}, Reason::Invalid},  Case{{false, 20, 100}, Reason::Missing},
         Case{{false, 99, 100}, Reason::Missing}, Case{{false, 100, 101}, Reason::Invalid},
         Case{{false, 20, 101}, Reason::Invalid}, Case{{false, 20, INT64_MAX}, Reason::Invalid},
-        Case{{true, 0, 0}, Reason::Invalid}};
+        Case{{true, 0, 0}, Reason::Invalid},     Case{{false, 20, 20}, Reason::Invalid},
+        Case{{false, 20, -1}, Reason::Invalid},  Case{{false, -1, 100}, Reason::Invalid},
+        Case{{false, 400, 0}, Reason::Invalid}};
     for (const auto &scenario : cases) {
         SCOPED_TRACE(scenario.range.startFrame);
         const auto result = dsp::exportMixToWav(std::span(&track, 1), output.pathString(),
@@ -231,6 +233,29 @@ TEST(OfflineMixdownTest, FailedExportPreservesExistingDestination) {
                                 std::filesystem::directory_iterator{}),
                   1);
     }
+}
+
+TEST(OfflineMixdownTest, CancelledExportStopsBetweenBlocksAndPreservesDestination) {
+    TemporaryWavFile input;
+    TemporaryWavFile output;
+    constexpr auto format = dsp::WavFormat::Float32;
+    const std::vector<float> samples(128, 0.25F);
+    ASSERT_NO_FATAL_FAILURE(writeMonoWav(input.path(), 48000, samples, format));
+    ASSERT_NO_FATAL_FAILURE(writeMonoWav(output.path(), 48000, {0.75F}, format));
+    const auto original = readFileBytes(output.path());
+    const dsp::MixdownTrackSpec track{input.pathString(), {}};
+    std::atomic_bool cancelled{false};
+    dsp::test::beforeNextPcmRead = [&] { cancelled.store(true); };
+
+    const auto result =
+        dsp::exportMixToWav(std::span(&track, 1), output.pathString(), format, 1.0F, 64, {}, {}, {},
+                            {}, 1.0F, false, 48000, nullptr, &cancelled);
+
+    EXPECT_TRUE(cancelled.load());
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ(result.error, "Export cancelled");
+    EXPECT_EQ(result.framesWritten, 0U);
+    EXPECT_EQ(readFileBytes(output.path()), original);
 }
 
 TEST(OfflineMixdownTest, EmptyTrackListReturnsError) {

@@ -20,6 +20,8 @@ class StudioHistoryRestoreTest {
         var current = after
         val commands = mutableListOf<String>()
         var updating = false
+        var rejectRole: TrackRole? = null
+        var nativeRole = after.tracks.single().role
 
         suspend fun restore(undo: Boolean) {
             restoreHistory(
@@ -28,6 +30,7 @@ class StudioHistoryRestoreTest {
                 snapshot = { current },
                 applySnapshot = {
                     assertTrue(updating)
+                    assertEquals(nativeRole, it.tracks.single().role)
                     current = it
                     true
                 },
@@ -50,7 +53,10 @@ class StudioHistoryRestoreTest {
                 updateTrackMix = {
                     assertTrue(updating)
                     commands += "mix:${it.gainDb}"
-                    true
+                    if (it.role == rejectRole) false else {
+                        nativeRole = it.role
+                        true
+                    }
                 },
                 onRestored = { commands += "published" },
             )
@@ -85,5 +91,29 @@ class StudioHistoryRestoreTest {
                 "begin", "mix:-6.0", "published", "finish"),
             editor.commands,
         )
+    }
+
+    @Test
+    fun roleOnlyUndoRedoKeepsHistoryOnNativeRejectionAndRecovers() = runBlocking {
+        val other = original.copy(tracks = original.tracks.map { it.copy(role = TrackRole.OTHER) })
+        val bass = original.copy(tracks = original.tracks.map { it.copy(role = TrackRole.BASS) })
+        val editor = Editor(bass, original)
+        editor.rejectRole = TrackRole.BASS
+        editor.restore(undo = true)
+        assertEquals(original, editor.current)
+        assertEquals(TrackRole.VOCAL, editor.nativeRole)
+        assertTrue(editor.history.canUndo)
+        assertEquals(listOf("begin", "mix:0.0", "mix:0.0", "finish"), editor.commands)
+
+        editor.rejectRole = null
+        editor.restore(undo = true)
+        assertEquals(bass, editor.current)
+        editor.restore(undo = false)
+        assertEquals(original, editor.current)
+        val replacement = Editor(other, bass)
+        replacement.restore(undo = true)
+        assertEquals(other, replacement.current)
+        replacement.restore(undo = false)
+        assertEquals(bass, replacement.current)
     }
 }

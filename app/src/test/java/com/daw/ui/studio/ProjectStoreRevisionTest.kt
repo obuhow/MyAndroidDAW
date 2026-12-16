@@ -441,6 +441,39 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
+    fun renderedExportRevalidatesBeforeReplacingDestination() = runBlocking {
+        val temp = folder.newFile("rendered.wav").apply { writeText("rendered PCM") }
+        val destination = folder.newFile("published.wav").apply { writeText("previous") }
+        val atPublication = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val engine = EngineLifecycle(create = { 12 }, destroy = {})
+        engine.initialize()
+        val export = async {
+            runCatching {
+                runProjectExport(
+                    unavailable = false,
+                    isCurrent = { engine.readyToken() != 0L },
+                    render = { temp },
+                    publish = { rendered, validate ->
+                        atPublication.complete(Unit)
+                        resume.await()
+                        validate()
+                        rendered.copyTo(destination, overwrite = true)
+                        true
+                    },
+                    cleanup = { temp.delete() },
+                )
+            }
+        }
+        atPublication.await()
+        engine.release()
+        resume.complete(Unit)
+        assertEquals("Export project is no longer active", export.await().exceptionOrNull()?.message)
+        assertFalse(temp.exists())
+        assertEquals("previous", destination.readText())
+    }
+
+    @Test
     fun styledOpenThenNewSaveAndReopenUsesFreshDefaults() = runBlocking {
         val flow = Lifecycle()
         val prefs = mutableMapOf<String, String>()

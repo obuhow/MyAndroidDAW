@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -103,6 +104,7 @@ struct M5ExportSnapshot {
 // (Spec 013.1) defaults to auto.
 // blockSize is in frames, defaults to 1024, and must be in [1, SignalPath::kMaxFrames].
 // The destination is replaced only after the entire WAV has been written and closed.
+// Cancellation is observed before opening inputs, between blocks and before replacement.
 MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const std::string &outputWavPath, WavFormat outputFormat,
                              float masterGain = 1.0f, std::size_t blockSize = 1024,
@@ -110,6 +112,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const ReverbParams &reverb = {}, const ExportRange &range = {},
                              const SmartReverbParams &smartReverb = {}, float styleIntensity = 1.0f,
                              bool styleBypass = false, std::uint32_t expectedSampleRate = 0,
-                             const M5ExportSnapshot *m5Snapshot = nullptr);
+                             const M5ExportSnapshot *m5Snapshot = nullptr,
+                             const std::atomic_bool *cancel = nullptr);
 
 } // namespace dsp

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -50,7 +51,7 @@ dsp::HandleRegistry<const daw::AudioEngine::ExportStyle> exportStyles;
 dsp::HandleRegistry<const dsp::M5ExportSnapshot> m5ExportSnapshots;
 
 struct ExportJob {
-    explicit ExportJob(std::string path) : outputPath(std::move(path)) {}
+    explicit ExportJob(std::string path, bool m5) : outputPath(std::move(path)), requestedM5(m5) {}
     ~ExportJob() {
         if (rendered && !claimed) {
             std::error_code error;
@@ -58,12 +59,22 @@ struct ExportJob {
         }
     }
     const std::string outputPath;
+    const bool requestedM5;
+    std::atomic_bool cancelled{false};
     std::mutex mutex;
     std::string response;
     bool done = false;
     bool claimed = false;
     bool rendered = false;
 };
+
+std::string exportProcessingFields(const dsp::MixdownResult &result) {
+    return "|" + std::to_string(static_cast<int>(result.requested)) + "|" +
+           std::to_string(static_cast<int>(result.effective)) + "|" +
+           std::to_string(static_cast<int>(result.fallbackReason)) + "|" +
+           std::to_string(result.bundleIdentity.request) + "|" +
+           std::to_string(result.bundleGeneration);
+}
 
 struct ExportWorker {
     dsp::HandleRegistry<ExportJob> jobs;
@@ -90,6 +101,8 @@ struct ExportWorker {
         {
             const std::lock_guard lock(mutex);
             stopping = true;
+            if (const auto job = active.lock())
+                job->cancelled.store(true, std::memory_order_relaxed);
         }
         wake.notify_one();
         thread.join();
@@ -1712,9 +1725,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
 
         auto &worker = exportWorker();
         const std::lock_guard lock(worker.mutex);
-        if (!worker.active.expired())
-            return jniError("An export is already in progress");
-        auto job = std::make_shared<ExportJob>(outputPath);
+        if (const auto active = worker.active.lock()) {
+            const std::lock_guard state(active->mutex);
+            if (!active->done)
+                return jniError("An export is already in progress",
+                                dsp::m5::M5PathStatus::Unavailable);
+        }
+        auto job = std::make_shared<ExportJob>(outputPath, bool(m5Snapshot));
         const auto token = worker.jobs.insert(job);
         if (token == 0)
             return jniError("Could not register export");
@@ -1728,18 +1745,14 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
             worker.pending = [job, specs = std::move(specs), format, masterGain, limiterParams,
                               range, smartReverbParams, style, m5Snapshot] {
                 std::string response;
+                bool rendered = false;
                 try {
                     const auto result = dsp::exportMixToWav(
                         specs, job->outputPath, format, masterGain, 1024, limiterParams,
                         smartReverbParams.masterReverb, range, smartReverbParams, style->intensity,
-                        style->bypass, 48'000, m5Snapshot.get());
-                    job->rendered = result.ok;
-                    const auto processing =
-                        "|" + std::to_string(static_cast<int>(result.requested)) + "|" +
-                        std::to_string(static_cast<int>(result.effective)) + "|" +
-                        std::to_string(static_cast<int>(result.fallbackReason)) + "|" +
-                        std::to_string(result.bundleIdentity.request) + "|" +
-                        std::to_string(result.bundleGeneration);
+                        style->bypass, 48'000, m5Snapshot.get(), &job->cancelled);
+                    rendered = result.ok;
+                    const auto processing = exportProcessingFields(result);
                     response = result.ok ? "OK|" + std::to_string(result.framesWritten) + "|" +
                                                std::to_string(result.peakLinear) + "|" +
                                                std::to_string(result.sampleRate) + processing
@@ -1748,6 +1761,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                     // An empty response with done=true is a failed job.
                 }
                 const std::lock_guard done(job->mutex);
+                job->rendered = rendered;
                 job->response = std::move(response);
                 job->done = true;
             };
@@ -1771,8 +1785,15 @@ Java_com_daw_audio_AudioEngineBridge_nativePollExport(JNIEnv *env, jobject, jlon
     const std::lock_guard lock(job->mutex);
     if (!job->done)
         return nullptr;
-    const auto response = env->NewStringUTF(job->response.empty() ? "ERROR|Offline mixdown failed"
-                                                                  : job->response.c_str());
+    if (job->response.empty() || job->cancelled.load(std::memory_order_relaxed)) {
+        dsp::MixdownResult failure;
+        failure.requested =
+            job->requestedM5 ? dsp::ExportProcessing::M5 : dsp::ExportProcessing::M4;
+        failure.fallbackReason = dsp::m5::M5PathStatus::Unavailable;
+        const auto response = "ERROR|Offline mixdown failed" + exportProcessingFields(failure);
+        return env->NewStringUTF(response.c_str());
+    }
+    const auto response = env->NewStringUTF(job->response.c_str());
     if (response && !env->ExceptionCheck() && job->response.starts_with("OK|"))
         job->claimed = true;
     return response;
@@ -1782,7 +1803,13 @@ Java_com_daw_audio_AudioEngineBridge_nativePollExport(JNIEnv *env, jobject, jlon
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeReleaseExport(JNIEnv *, jobject, jlong token) try {
-    exportWorker().jobs.erase(static_cast<std::uint64_t>(token));
+    auto &jobs = exportWorker().jobs;
+    const auto key = static_cast<std::uint64_t>(token);
+    if (const auto job = jobs.acquire(key)) {
+        const std::lock_guard lock(job->mutex);
+        job->cancelled.store(true, std::memory_order_relaxed);
+    }
+    jobs.erase(key);
 } catch (...) {
 }
 

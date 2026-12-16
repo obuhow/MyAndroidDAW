@@ -31,6 +31,7 @@ void (*beforeOutputTelemetry)() = nullptr;
 void (*beforeM5PcmRead)() = nullptr;
 void (*outputWaitingForReaders)() = nullptr;
 void (*beforeM5ActivationCommit)() = nullptr;
+void (*afterTransportStartOperation)() = nullptr;
 void (*beforeM5Render)(const dsp::m5::M5RenderWorkRequest &, const std::atomic_bool &) = nullptr;
 void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &) = nullptr;
 void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &) = nullptr;
@@ -390,9 +391,11 @@ void AudioEngine::stopRecording() {
 }
 
 bool AudioEngine::startPlayback(const std::string &filePath) {
+    std::unique_lock preparation(m5OperationMutex_, std::defer_lock);
+    std::unique_lock operation(streamOperationMutex_, std::defer_lock);
     const CompetingTransportCommand command(*this);
-    const std::lock_guard preparation(m5OperationMutex_);
-    const std::lock_guard operation(streamOperationMutex_);
+    preparation.lock();
+    operation.lock();
     ControlLock lock(controlMutex_);
     return startPlaybackLocked(lock, filePath);
 }
@@ -711,11 +714,24 @@ std::int64_t AudioEngine::stopPlaybackLocked(ControlLock &lock) {
 }
 
 bool AudioEngine::startTransport() {
-    const CompetingTransportCommand command(*this);
-    const std::lock_guard preparation(m5OperationMutex_);
-    const std::lock_guard operation(streamOperationMutex_);
-    ControlLock lock(controlMutex_);
-    return startTransportLocked(lock);
+    // Publish Play before waiting for either lock, but retire its intent while
+    // still owning the stream. A waiting settings edit must not treat an
+    // already committed Play as a competing command for its M4 restart.
+    bool started;
+    {
+        std::unique_lock preparation(m5OperationMutex_, std::defer_lock);
+        std::unique_lock operation(streamOperationMutex_, std::defer_lock);
+        const CompetingTransportCommand command(*this);
+        preparation.lock();
+        operation.lock();
+        ControlLock lock(controlMutex_);
+        started = startTransportLocked(lock);
+    }
+#ifdef AUDIO_ENGINE_HOST_TEST
+    if (test::afterTransportStartOperation)
+        test::afterTransportStartOperation();
+#endif
+    return started;
 }
 
 void AudioEngine::stopTransport() {
@@ -2006,6 +2022,8 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
 }
 
 #ifdef AUDIO_ENGINE_HOST_TEST
+std::uint64_t AudioEngine::m5DiskCacheBytesForTest() { return productionM5DiskLedger()->load(); }
+
 bool AudioEngine::waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity &identity,
                                                 std::uint64_t generation) {
     const std::lock_guard operation(m5OperationMutex_);

@@ -89,10 +89,29 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                              const MasterLimiterParams &masterLimiter, const ReverbParams &reverb,
                              const ExportRange &range, const SmartReverbParams &smartReverb,
                              float styleIntensity, bool styleBypass,
-                             std::uint32_t expectedSampleRate, const M5ExportSnapshot *m5Snapshot) {
+                             std::uint32_t expectedSampleRate, const M5ExportSnapshot *m5Snapshot,
+                             const std::atomic_bool *cancel) {
     MixdownResult result;
-    if (m5Snapshot)
+    if (m5Snapshot) {
         result.requested = ExportProcessing::M5;
+        result.fallbackReason = m5::M5PathStatus::Invalid;
+    }
+    const auto cancelled = [&] {
+        if (!cancel || !cancel->load(std::memory_order_relaxed))
+            return false;
+        result.error = "Export cancelled";
+        result.fallbackReason = m5::M5PathStatus::Unavailable;
+        return true;
+    };
+    if (cancelled())
+        return result;
+
+    if (m5Snapshot && !range.autoRange &&
+        (range.startFrame < 0 || range.endFrame < 0 ||
+         (range.endFrame > 0 && range.endFrame <= range.startFrame))) {
+        result.error = "Invalid export range: expected a nonempty half-open window";
+        return result;
+    }
 
     if (tracks.empty()) {
         result.error = "No tracks provided for mixdown";
@@ -121,6 +140,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     std::uint32_t commonSampleRate = 0;
 
     for (const auto &spec : tracks) {
+        if (cancelled())
+            return result;
         auto tr = std::make_unique<TrackReader>();
         tr->params = spec.params;
         tr->startFrame = spec.startFrame;
@@ -153,6 +174,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         if (!tr->reader.open(spec.wavPath)) {
             result.error = "Failed to open input file: " + spec.wavPath;
+            if (m5Snapshot)
+                result.fallbackReason = m5::M5PathStatus::Unavailable;
             return result;
         }
         if (expectedSampleRate != 0 && tr->reader.sampleRate() != expectedSampleRate) {
@@ -341,8 +364,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             m5Snapshot->identity.startSample != m5Snapshot->startSample ||
             m5Snapshot->identity.endSample != m5Snapshot->endSample ||
             m5Snapshot->identity.sampleRate != static_cast<std::int32_t>(commonSampleRate) ||
-            (!range.autoRange &&
-             (range.startFrame < 0 || range.endFrame > m5Snapshot->endSample)) ||
+            (!range.autoRange && range.endFrame > m5Snapshot->endSample) ||
             exportProjectStart < m5Snapshot->startSample ||
             exportProjectStart >= m5Snapshot->endSample ||
             static_cast<std::uint64_t>(maxFrames) >
@@ -444,8 +466,11 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         if (!signalPath.configureM5(config) || !signalPath.m5Applied()) {
             result.error = "M5 export configuration is invalid";
             result.fallbackReason = signalPath.m5Status();
+            if (result.fallbackReason == m5::M5PathStatus::Disabled)
+                result.fallbackReason = m5::M5PathStatus::Invalid;
             return result;
         }
+        result.fallbackReason = m5::M5PathStatus::Unavailable;
     }
 
     TemporaryExport temporary;
@@ -477,6 +502,8 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     // Spec 009: hard cap for the tail render, so a slow decay still terminates.
     const std::size_t hardRenderLimit = renderReverbTail ? maxFrames + tailCapFrames : maxFrames;
     while (framesProcessed < hardRenderLimit && (framesProcessed < maxFrames || !tailFinished)) {
+        if (cancelled())
+            return result;
         if (m5Snapshot != nullptr && framesProcessed >= maxFrames && !m5DetachedForTail) {
             // The immutable M5 snapshot covers the project window, not the
             // post-roll of the ordinary send reverb. Detaching preserves that
@@ -640,6 +667,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         return result;
     }
 
+    if (cancelled())
+        return result;
+
     std::error_code publishError;
     std::filesystem::rename(temporary.path(), outputWavPath, publishError);
     if (publishError) {
@@ -654,6 +684,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     result.peakLinear = peakLinear;
     result.effective = result.requested;
     if (m5Snapshot) {
+        result.fallbackReason = m5::M5PathStatus::Disabled;
         result.bundleIdentity = m5Snapshot->identity;
         result.bundleGeneration = m5Snapshot->generation;
     }

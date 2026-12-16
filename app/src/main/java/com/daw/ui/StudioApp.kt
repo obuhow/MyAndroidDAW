@@ -133,16 +133,28 @@ internal suspend fun restoreHistory(
 
     withResourceUpdate {
         val before = snapshot()
-        val restored = if (undo) history.undo(before, applySnapshot)
-            else history.redo(before, applySnapshot)
-        if (restored == null) return@withResourceUpdate true
-        val coherent = if (audioClips(before.clips) != audioClips(restored.clips) ||
-            before.tracks.map { it.id } != restored.tracks.map { it.id }
-        ) {
-            syncTracks(restored.tracks, restored.clips)
-        } else {
-            restored.tracks.all(updateTrackMix)
+        var reload = false
+        var coherent = true
+        fun restore(target: ProjectSnapshot): Boolean {
+            reload = audioClips(before.clips) != audioClips(target.clips) ||
+                before.tracks.map { it.id } != target.tracks.map { it.id }
+            if (!reload) {
+                val previousById = before.tracks.associateBy { it.id }
+                val changed = target.tracks.filter { it != previousById[it.id] }
+                if (!changed.all(updateTrackMix) || !applySnapshot(target)) {
+                    // A rejected strip leaves the editor and history on the old snapshot.
+                    // Restore every changed strip, including any already acknowledged.
+                    coherent = changed.map { updateTrackMix(previousById.getValue(it.id)) }.all { it }
+                    return false
+                }
+                return true
+            }
+            coherent = applySnapshot(target)
+            return coherent
         }
+        val restored = if (undo) history.undo(before, ::restore) else history.redo(before, ::restore)
+        if (restored == null) return@withResourceUpdate coherent
+        if (reload) coherent = syncTracks(restored.tracks, restored.clips)
         if (coherent) onRestored()
         coherent
     }
@@ -1693,6 +1705,7 @@ fun StudioApp() {
                             format.nativeValue,
                             exportRange,
                             isCurrent = { generation == projectOperations.generation },
+                            publicationMutex = clipCommitMutex,
                         )
                     } finally {
                         exportInProgress = false

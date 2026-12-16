@@ -308,6 +308,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] M5PreparationStatus m5PreparationStatus() const;
 #ifdef AUDIO_ENGINE_HOST_TEST
     bool waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity &, std::uint64_t generation);
+    static std::uint64_t m5DiskCacheBytesForTest();
 #endif
     bool addPreparedClip(std::int32_t trackIndex, std::int64_t clipId,
                          std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,

@@ -138,6 +138,23 @@ class M5SessionIntegrationTest {
         assertNull(M5PreparationStatus.decode(payload.copyOf(17)))
         assertNull(M5PreparationStatus.decode(payload.copyOf().also { it[0] = 2 }))
         assertNull(M5PreparationStatus.decode(payload.copyOf().also { it[1] = Long.MAX_VALUE }))
+        for ((index, invalid) in listOf(
+            2 to 6L, 3 to -2L, 4 to -1L, 5 to 2049L, 5 to 1L, 6 to 0L,
+            9 to 2L, 10 to 1L, 11 to 0L, 12 to 0L, 13 to 2L, 14 to 5L,
+            15 to 2L, 16 to 1L, 17 to 1L,
+        )) {
+            assertNull("field $index = $invalid", M5PreparationStatus.decode(payload.copyOf().also {
+                it[index] = invalid
+            }))
+        }
+        val active = payload.copyOf().also {
+            it[3] = M5PathStatus.Ready.ordinal.toLong()
+            it[5] = it[4]
+            it[10] = it[9]
+            it[16] = it[11]
+            it[17] = it[12]
+        }
+        assertEquals(2048L, M5PreparationStatus.decode(active)?.effectiveLatencySamples)
     }
 
     private fun status(state: M5PreparationState = M5PreparationState.Stale) =

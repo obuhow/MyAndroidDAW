@@ -36,6 +36,7 @@ extern void (*beforeOutputTelemetry)();
 extern void (*beforeM5PcmRead)();
 extern void (*outputWaitingForReaders)();
 extern void (*beforeM5ActivationCommit)();
+extern void (*afterTransportStartOperation)();
 extern void (*beforeM5Render)(const dsp::m5::M5RenderWorkRequest &, const std::atomic_bool &);
 extern void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &);
 extern void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &);
@@ -403,11 +404,18 @@ TEST_F(AudioEngineRecording, M5ProductionEligibilityUsesCommittedRolesAndAudibil
     const auto before = engine->m5ProjectContext().value();
     EXPECT_EQ(submit(before), Result::Invalid);
     engine->beginM5ResourceUpdate();
+    engine->setTrackRole(2, dsp::TrackRole::Bass);
+    engine->finishM5ResourceUpdate(true, false);
+    const auto bassEdit = engine->m5ProjectContext().value();
+    EXPECT_EQ(bassEdit.sourceRevision, before.sourceRevision + 1);
+    EXPECT_EQ(submit(bassEdit), Result::Invalid); // Still no audible Vocal.
+    engine->beginM5ResourceUpdate();
     engine->setTrackRole(2, dsp::TrackRole::Vocal);
     engine->setTrackRole(3, dsp::TrackRole::Vocal);
     EXPECT_EQ(submit(before), Result::Stale);
     EXPECT_EQ(engine->m5PreparationStatus().sessionGeneration, 0u);
     engine->finishM5ResourceUpdate(true, false);
+    EXPECT_EQ(engine->m5ProjectContext()->sourceRevision, bassEdit.sourceRevision + 2);
     EXPECT_EQ(submit(before), Result::Stale);
     EXPECT_EQ(submit(engine->m5ProjectContext().value()), Result::Invalid); // Two audible Vocals.
     engine->setTrackMixParams(2, 1.0F, 0.0F, true, false);
@@ -1332,9 +1340,10 @@ TEST_F(AudioEngineM5Transition, ExportSnapshotPinsReadyResourcesAcrossInvalidati
 TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity) {
     using namespace dsp;
     using namespace dsp::m5;
+    const auto diskBefore = daw::AudioEngine::m5DiskCacheBytesForTest();
     ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
     ASSERT_TRUE(prepare());
-    const auto snapshot = engine->captureM5ExportSnapshot();
+    auto snapshot = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(snapshot);
     ASSERT_TRUE(startAt());
     const auto live = block();
@@ -1381,13 +1390,56 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     RecordProperty("max_abs", std::to_string(maxAbs));
     EXPECT_LE(maxAbs, 1e-6F);
 
+    constexpr std::size_t offset = 12;
+    constexpr std::size_t subrangeFrames = 17;
+    const auto subrangeOutput = (directory.path() / "export-subrange.wav").string();
+    constexpr auto subrangeStart = firstSample + static_cast<std::int64_t>(offset);
+    const dsp::ExportRange subrange{false, subrangeStart,
+                                    subrangeStart + static_cast<std::int64_t>(subrangeFrames)};
+    ASSERT_GT(subrange.startFrame, snapshot->startSample);
+    ASSERT_LT(subrange.endFrame, snapshot->endSample);
+    const auto subrangeResult =
+        exportMixToWav(tracks, subrangeOutput, WavFormat::Float32, 1.0F, 8, {}, {}, subrange, {},
+                       1.0F, false, 48000, &*snapshot);
+    ASSERT_TRUE(subrangeResult.ok) << subrangeResult.error;
+    EXPECT_EQ(subrangeResult.effective, ExportProcessing::M5);
+    EXPECT_EQ(subrangeResult.bundleIdentity, snapshot->identity);
+    EXPECT_EQ(subrangeResult.framesWritten, subrangeFrames);
+    WavReader subrangeReader;
+    ASSERT_TRUE(subrangeReader.open(subrangeOutput));
+    ASSERT_EQ(subrangeReader.totalFrames(), subrangeFrames);
+    std::array<float, subrangeFrames * 2> subrangeSamples{};
+    ASSERT_EQ(subrangeReader.readFrames(subrangeSamples.data(), subrangeFrames), subrangeFrames);
+    for (std::size_t i = 0; i < subrangeSamples.size(); ++i)
+        EXPECT_NEAR(subrangeSamples[i], offline[offset * 2 + i], 1e-6F);
+
     std::filesystem::path cachePcm;
     for (const auto &file : std::filesystem::recursive_directory_iterator(directory.path())) {
         if (file.path().filename() == "bass.pcm")
             cachePcm = file.path();
     }
     ASSERT_FALSE(cachePcm.empty());
+    const auto charged = daw::AudioEngine::m5DiskCacheBytesForTest();
+    EXPECT_GT(charged, diskBefore);
+    // Releasing the engine must leave the original reservation owned by the export.
+    engine.reset();
+    engine = std::make_unique<daw::AudioEngine>();
+    EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
+    const std::atomic_bool cancelled{true};
+    const auto cancelledExport =
+        exportMixToWav(tracks, subrangeOutput, WavFormat::Float32, 1.0F, 8, {}, {}, subrange, {},
+                       1.0F, false, 48000, &*snapshot, &cancelled);
+    EXPECT_FALSE(cancelledExport.ok);
+    EXPECT_EQ(cancelledExport.fallbackReason, M5PathStatus::Unavailable);
+    EXPECT_TRUE(std::filesystem::exists(cachePcm));
+    EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
     ASSERT_TRUE(std::filesystem::remove(cachePcm));
+    const auto failedSubrange =
+        exportMixToWav(tracks, subrangeOutput, WavFormat::Float32, 1.0F, 8, {}, {}, subrange, {},
+                       1.0F, false, 48000, &*snapshot);
+    EXPECT_FALSE(failedSubrange.ok);
+    EXPECT_EQ(failedSubrange.effective, ExportProcessing::None);
+    EXPECT_EQ(failedSubrange.fallbackReason, M5PathStatus::Invalid);
     const auto failed =
         exportMixToWav(tracks, output, WavFormat::Float32, 1.0F, 64, {}, {},
                        {false, firstSample, firstSample + 64}, {}, 1.0F, false, 48000, &*snapshot);
@@ -1400,6 +1452,16 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     Block unchanged{};
     ASSERT_EQ(preserved.readFrames(unchanged.data(), 64), 64u);
     EXPECT_EQ(unchanged, offline);
+    WavReader preservedSubrange;
+    ASSERT_TRUE(preservedSubrange.open(subrangeOutput));
+    decltype(subrangeSamples) unchangedSubrange{};
+    ASSERT_EQ(preservedSubrange.readFrames(unchangedSubrange.data(), subrangeFrames),
+              subrangeFrames);
+    EXPECT_EQ(unchangedSubrange, subrangeSamples);
+    EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
+    snapshot.reset();
+    EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), diskBefore);
+    EXPECT_FALSE(std::filesystem::exists(cachePcm.parent_path()));
 }
 
 TEST_F(AudioEngineM5Transition, FailedRefreshKeepsActiveAndItsLatency) {
@@ -2176,6 +2238,9 @@ TEST_F(AudioEngineM5StoppedBoundary, ReadyInvalidatedBeforeStartCannotBecomeActi
     EXPECT_EQ(status.selection, PathStatus::Stale);
     EXPECT_FALSE(status.ready);
     EXPECT_FALSE(status.active);
+    EXPECT_FALSE(status.lastTransition);
+    EXPECT_TRUE(engine->isTransportActive());
+    EXPECT_EQ(Streams::outputOpenAttempts, 1U);
 }
 
 TEST_F(AudioEngineM5StoppedBoundary, CommitSerializesWithACompetingSettingsEdit) {
@@ -2184,27 +2249,34 @@ TEST_F(AudioEngineM5StoppedBoundary, CommitSerializesWithACompetingSettingsEdit)
     const auto context = engine->m5ProjectContext().value();
     engine->setPlayheadFrames(firstSample);
     daw::test::beforeM5ActivationCommit = pausePublication;
+    daw::test::afterTransportStartOperation = pausePublication;
     bool started = false;
     std::thread starter([&] { started = engine->startTransport(); });
     publication.entered.acquire();
     EXPECT_TRUE(engine->m5PreparationStatus().ready);
     EXPECT_FALSE(engine->m5PreparationStatus().active);
     EXPECT_FALSE(Streams::output->started);
-    std::binary_semaphore editorEntered{0};
-    std::thread editor([&] {
-        editorEntered.release();
-        engine->setTrackReverbSend(0, 0.25F);
-    });
-    editorEntered.acquire();
+    // Hold Play at the operation boundary until the entire settings edit finishes.
+    // This catches an intent whose lifetime extends beyond the operation locks.
+    publication.resume.release();
+    publication.entered.acquire();
+    EXPECT_TRUE(engine->m5PreparationStatus().active);
+    engine->setTrackReverbSend(0, 0.25F);
     publication.resume.release();
     starter.join();
-    editor.join();
     daw::test::beforeM5ActivationCommit = nullptr;
+    daw::test::afterTransportStartOperation = nullptr;
     EXPECT_TRUE(started);
     EXPECT_TRUE(engine->isTransportActive());
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, context.settingsRevision + 1);
-    EXPECT_EQ(engine->m5PreparationStatus().state, State::Stale);
-    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    const auto status = engine->m5PreparationStatus();
+    EXPECT_EQ(status.state, State::Stale);
+    EXPECT_FALSE(status.active);
+    EXPECT_EQ(Streams::outputOpenAttempts, 2U);
+    ASSERT_TRUE(status.lastTransition);
+    EXPECT_EQ(status.lastTransition->result, daw::AudioEngine::M5TransitionResult::RestartedM4);
+    EXPECT_EQ(status.lastTransition->projectSample, firstSample);
+    engine->stopTransport();
     ASSERT_TRUE(startAt());
     EXPECT_FALSE(engine->m5PreparationStatus().active);
 }

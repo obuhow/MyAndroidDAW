@@ -20,6 +20,10 @@ class ProjectEditController<T> {
         return previous.takeIf { it != snapshot }
     }
 
+    fun rewrite(transform: (T) -> T) {
+        before = before?.let(transform)
+    }
+
     fun cancel() {
         before = null
     }

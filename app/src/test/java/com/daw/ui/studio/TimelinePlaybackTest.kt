@@ -1,6 +1,8 @@
 package com.daw.ui.studio
 
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,8 +34,10 @@ class TimelinePlaybackTest {
                         load()
                     }
                 },
-                seek = { calls += "seek:$it" },
-                start = { calls += "play" },
+                start = {
+                    if (it != null) calls += "seek:$it"
+                    calls += "play"
+                },
             )
             val transport = if (selected == null) listOf("play") else listOf("seek:$selected", "play")
             play()
@@ -60,7 +64,42 @@ class TimelinePlaybackTest {
             syncTimelineForPlayback(true, { error("Known lane failure requires recovery") }) {
                 audio.loadLane(1, listOf(clip), { false }, errors::add)
             }
-        }, seek = { error("Recovery failed") }, start = { error("Recovery failed") })
+        }, start = { error("Recovery failed") })
         assertEquals(listOf(file.path), errors)
+    }
+
+    @Test
+    fun stopWithdrawsBothPlayRequestsWhileTimelineRecoveryIsSuspended() = runBlocking {
+        for (selected in listOf(null, 48L)) {
+            val requests = TimelinePlaybackRequests()
+            val recoveryStarted = CompletableDeferred<Unit>()
+            val releaseRecovery = CompletableDeferred<Unit>()
+            val started = mutableListOf<Long?>()
+            val revision = requests.capture()
+            val play = launch {
+                playTimeline(false, selected, stop = { error("Already stopped") },
+                    synchronizeIfNeeded = {
+                        recoveryStarted.complete(Unit)
+                        releaseRecovery.await()
+                        true
+                    },
+                    isCurrent = { requests.isCurrent(revision) },
+                    start = { started += it },
+                )
+            }
+            recoveryStarted.await()
+            requests.invalidate()
+            releaseRecovery.complete(Unit)
+            play.join()
+            assertTrue(started.isEmpty())
+
+            val retry = requests.capture()
+            playTimeline(false, selected, stop = { error("Already stopped") },
+                synchronizeIfNeeded = { true },
+                isCurrent = { requests.isCurrent(retry) },
+                start = { started += it },
+            )
+            assertEquals(listOf(selected), started)
+        }
     }
 }

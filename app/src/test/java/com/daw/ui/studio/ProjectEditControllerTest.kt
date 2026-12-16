@@ -44,4 +44,13 @@ class ProjectEditControllerTest {
         edits.cancel()
         assertNull(edits.finish(state(1f)))
     }
+
+    @Test
+    fun deletedStyleDoesNotReturnInHistoryWhenAnEarlierGestureFinishes() {
+        val edits = ProjectEditController<ProjectSnapshot>()
+        val before = state(0f)
+        edits.begin(before.copy(presetId = "deleted"))
+        edits.rewrite { if (it.presetId == "deleted") it.withoutStylePreset() else it }
+        assertEquals(before, edits.finish(state(1f)))
+    }
 }

@@ -1,6 +1,16 @@
 package com.daw.ui.studio
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
+
+/** Stop withdraws Play requests that have not reached the native start boundary. */
+internal class TimelinePlaybackRequests {
+    private val stopRevision = AtomicLong()
+
+    fun capture(): Long = stopRevision.get()
+    fun invalidate() { stopRevision.incrementAndGet() }
+    fun isCurrent(revision: Long): Boolean = stopRevision.get() == revision
+}
 
 /** Updated with the native lanes under the session engine lock. Null paths cannot be retried. */
 internal class MissingTimelineAudio {
@@ -50,14 +60,14 @@ internal suspend fun playTimeline(
     selectedClipStart: Long?,
     stop: suspend () -> Unit,
     synchronizeIfNeeded: suspend () -> Boolean,
-    seek: suspend (Long) -> Unit,
-    start: suspend () -> Unit,
+    isCurrent: () -> Boolean = { true },
+    start: suspend (Long?) -> Unit,
 ) {
+    if (!isCurrent()) return
     if (playing) {
         stop()
         if (selectedClipStart != null) return
     }
-    if (!synchronizeIfNeeded()) return
-    if (selectedClipStart != null) seek(selectedClipStart)
-    start()
+    if (!synchronizeIfNeeded() || !isCurrent()) return
+    start(selectedClipStart)
 }

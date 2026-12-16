@@ -74,14 +74,19 @@ internal class ProjectOperationCoordinator(
         load: suspend (String) -> ProjectFile?,
         editor: Editor,
     ): Boolean {
-        val file = load(id)
         if (request != requestId) return false
-        if (file == null) {
-            editor.status("The project file could not be read")
-            return false
-        }
+        // Reloading the current manifest must observe an admitted editor write.
+        // Keep other projects' reads outside the editor's commit boundary.
+        val opensActiveProject = id == activeProjectId
+        val stagedFile = if (opensActiveProject) null else load(id)
         return commitMutex.withLock {
             if (request != requestId || id in deletedProjects) return@withLock false
+            val file = if (opensActiveProject) load(id) else stagedFile
+            if (request != requestId) return@withLock false
+            if (file == null) {
+                editor.status("The project file could not be read")
+                return@withLock false
+            }
             val candidate = editor.prepare(file) ?: return@withLock false
             replace(request, candidate, editor) {
                 store.setLastProjectId(candidate.projectId)
@@ -171,6 +176,13 @@ internal class ProjectOperationCoordinator(
 
     fun writeSave(request: SaveRequest): Boolean =
         store.commitReservedSave(request.projectId, request.name, request.snapshot, request.revision)
+
+    /** Finish an admitted style edit before a same-project Open can reload its manifest. */
+    suspend fun saveStyleEdit(name: String, snapshot: ProjectSnapshot, status: (String) -> Unit) {
+        val request = reserveSave(name, snapshot)
+        val saved = withContext(Dispatchers.IO) { writeSave(request) }
+        finishSave(request, saved, status)
+    }
 
     fun finishSave(request: SaveRequest, saved: Boolean, status: (String) -> Unit) {
         if (!isCurrent(request.projectId, request.generation) ||

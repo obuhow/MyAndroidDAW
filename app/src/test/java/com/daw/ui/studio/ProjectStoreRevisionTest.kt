@@ -165,6 +165,41 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
+    fun reopeningActiveProjectWaitsForAdmittedStyleClearToSave() = runBlocking {
+        val store = store()
+        val preset = authoredM5Preset()
+        val applied = snapshot("A").copy(stylePresetName = preset.presetName, stylePreset = preset)
+        val cleared = applied.withoutStylePreset()
+        assertTrue(store.save("A", "A", applied))
+        val editor = Editor(ProjectFile("A", "A", 0, applied))
+        val operations = ProjectOperationCoordinator(store, Mutex(), UndoRedoManager(), "A")
+        val clearAdmitted = CompletableDeferred<Unit>()
+        val finishClear = CompletableDeferred<Unit>()
+        val clear = launch {
+            operations.edit(operations.generation) {
+                clearAdmitted.complete(Unit)
+                finishClear.await()
+                operations.saveStyleEdit("A", cleared, editor::status)
+            }
+        }
+        clearAdmitted.await()
+        var read = false
+        val open = async(start = CoroutineStart.UNDISPATCHED) {
+            operations.open(operations.begin(), "A", {
+                read = true
+                store.load(it)
+            }, editor)
+        }
+        val readBeforeClear = read
+        finishClear.complete(Unit)
+        clear.join()
+        assertTrue(open.await())
+        assertFalse(readBeforeClear)
+        assertEquals(cleared, editor.snapshot())
+        assertEquals(cleared, store.load("A")?.snapshot)
+    }
+
+    @Test
     fun failedProjectOpenPreservesCurrentState() = runBlocking {
         val store = store()
         val x = ProjectFile("X", "X", 0, snapshot("X").copy(bpm = 90.0, styleIntensity = 1.6f))
@@ -503,7 +538,7 @@ class ProjectStoreRevisionTest {
                 var played: ProjectSnapshot? = null
                 val play = launch(start = CoroutineStart.UNDISPATCHED) {
                     flow.operations.edit(generation) {
-                        playTimeline(false, null, stop = {}, synchronizeIfNeeded = { true }, seek = {}) {
+                        playTimeline(false, null, stop = {}, synchronizeIfNeeded = { true }) {
                             played = flow.editor.native
                         }
                     }

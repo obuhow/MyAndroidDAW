@@ -717,9 +717,15 @@ class StudioSession(context: Context) {
         return accepted
     }
 
-    /** Play: starts the transport with all prepared track clips and the metronome. */
-    suspend fun startTransport() = readyOnIo(false) {
+    internal val timelinePlaybackRequests = TimelinePlaybackRequests()
+
+    /** Play: seeks if requested and starts the prepared timeline under one engine command. */
+    internal suspend fun startTransport(playbackRevision: Long, selectedClipStart: Long?) = readyOnIo(false) {
         engineCommand { engineHandle ->
+            if (!timelinePlaybackRequests.isCurrent(playbackRevision)) return@engineCommand false
+            if (selectedClipStart != null) {
+                AudioEngineBridge.nativeSetPlayheadFrames(engineHandle, selectedClipStart.coerceAtLeast(0L))
+            }
             val hasTakeResult = pendingTake != null || recordingCompletion.value != null
             if (!AudioEngineBridge.nativeIsTransportActive(engineHandle)) {
                 finishRecordingLocked(engineHandle)

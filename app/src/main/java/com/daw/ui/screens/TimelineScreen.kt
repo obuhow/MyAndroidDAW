@@ -140,9 +140,9 @@ private data class ClipPreview(
  * scroll state, so a bar line of the ruler always sits above the bar line of the canvas.
  *
  * The gestures follow the contract of the mixer faders: the handler lives in
- * `pointerInput(Unit)`, reads the callbacks through `rememberUpdatedState` and consumes
- * every change once the touch slop is passed. A drag therefore never resets on a
- * recomposition and never fights with the horizontal scroll of the canvas.
+ * `pointerInput(projectGeneration)`, reads callbacks through `rememberUpdatedState` and
+ * consumes changes once the touch slop is passed. Ordinary recomposition preserves
+ * the gesture; a project replacement cancels it.
  */
 @Composable
 fun TimelineScreen(
@@ -179,11 +179,12 @@ fun TimelineScreen(
     onToggleMute: (Int) -> Unit,
     onToggleSolo: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    projectGeneration: Long = 0L,
 ) {
     val density = LocalDensity.current
     val scrollState = rememberScrollState()
-    var drag by remember { mutableStateOf<ClipDragState?>(null) }
-    var preview by remember { mutableStateOf<ClipPreview?>(null) }
+    var drag by remember(projectGeneration) { mutableStateOf<ClipDragState?>(null) }
+    var preview by remember(projectGeneration) { mutableStateOf<ClipPreview?>(null) }
 
     val safeBpm = if (bpm > 1.0) bpm else 120.0
     val safeSampleRate = if (sampleRate > 0) sampleRate else 48000
@@ -211,8 +212,7 @@ fun TimelineScreen(
         }
     }
 
-    // The gesture handler is created once (pointerInput(Unit)); every value it needs is
-    // read through a remembered state, so a recomposition never cancels a running drag.
+    // Read changing timeline values without cancelling a drag within the same project.
     val currentFramesPerBeat by rememberUpdatedState(framesPerBeat)
     val currentPixelsPerBeat by rememberUpdatedState(pixelsPerBeat)
     val currentPixelsPerFrame by rememberUpdatedState(pixelsPerFrame)
@@ -591,7 +591,7 @@ fun TimelineScreen(
                             .horizontalScroll(scrollState)
                             .width(canvasWidth)
                             .fillMaxHeight()
-                            .pointerInput(Unit) {
+                            .pointerInput(projectGeneration) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
                                     var exceededSlop = false

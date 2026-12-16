@@ -637,15 +637,18 @@ fun StudioApp() {
             withContext(NonCancellable) {
                 val previous = currentSnapshot()
                 val next = change(previous)
-                commitStyleDialogEdit(
+                val accepted = commitStyleDialogEdit(
                     previous, next,
                     apply = { applyStyleParameters(it, requestM5 = requestM5, reapplyM4 = reapplyM4) },
                 ) { before, after ->
                     undoRedo.push(before)
                     publishStyle(after)
                     historyState += 1
-                    persistProject()
                 }
+                if (accepted && previous != next) {
+                    projectOperations.saveStyleEdit(projectName, currentSnapshot(), session::updateStatus)
+                }
+                accepted
             }
         }
     }
@@ -683,7 +686,11 @@ fun StudioApp() {
         withContext(NonCancellable) {
             val appliedId = appliedPresetId
             withContext(Dispatchers.IO) { presetStore.delete(entry.id, appliedId) }
-            undoRedo.rewrite { if (it.presetId == entry.id) it.withoutStylePreset() else it }
+            fun withoutDeletedStyle(state: ProjectSnapshot) =
+                if (state.presetId == entry.id) state.withoutStylePreset() else state
+            undoRedo.rewrite(::withoutDeletedStyle)
+            projectEditController.rewrite(::withoutDeletedStyle)
+            pendingTempoSnapshot = pendingTempoSnapshot?.let(::withoutDeletedStyle)
         }
     }
 
@@ -1125,15 +1132,23 @@ fun StudioApp() {
             }
         }
 
-    fun play(selectedClipStart: Long? = null) = editTimeline {
-        playTimeline(
-            playing = session.snapshot.transportActive,
-            selectedClipStart = selectedClipStart,
-            stop = { session.stopTransport() },
-            synchronizeIfNeeded = ::syncTimelineIfNeeded,
-            seek = { session.seekToFrame(it) },
-            start = { session.startTransport() },
-        )
+    fun play(selectedClipStart: Long? = null) {
+        val playbackRevision = session.timelinePlaybackRequests.capture()
+        editTimeline {
+            playTimeline(
+                playing = session.snapshot.transportActive,
+                selectedClipStart = selectedClipStart,
+                stop = { session.stopTransport() },
+                synchronizeIfNeeded = ::syncTimelineIfNeeded,
+                isCurrent = { session.timelinePlaybackRequests.isCurrent(playbackRevision) },
+                start = { session.startTransport(playbackRevision, it) },
+            )
+        }
+    }
+
+    fun stopPlayback() {
+        session.timelinePlaybackRequests.invalidate()
+        scope.launch { session.stopTransport() }
     }
 
     val usbStatus = remember(snapshot, session.availableInputs, session.selectedDeviceId) {
@@ -1176,7 +1191,7 @@ fun StudioApp() {
                 selectedTab = selectedTab,
                 onRewind = { scope.launch { session.rewindTransport() } },
                 onPlay = { play() },
-                onStop = { scope.launch { session.stopTransport() } },
+                onStop = ::stopPlayback,
                 onRecord = {
                     val pending = session.pendingTake
                     if (pending != null) {
@@ -1257,6 +1272,7 @@ fun StudioApp() {
             ) {
                 when (selectedTab) {
                     StudioTab.TIMELINE -> TimelineScreen(
+                        projectGeneration = projectGeneration,
                         tracks = trackLevels,
                         clips = if (preview == null) clips else clips + preview,
                         selectedClipId = selectedClipId,
@@ -1296,12 +1312,16 @@ fun StudioApp() {
                             }
                         },
                         onRedo = { redo() },
-                        onSelectClip = { selectedClipId = it },
+                        onSelectClip = { if (projectGeneration == projectOperations.generation) selectedClipId = it },
                         onClipGeometryChanged = { clipId, start, trim, length ->
-                            applyClipGeometry(clipId, start, trim, length)
+                            if (projectGeneration == projectOperations.generation) {
+                                applyClipGeometry(clipId, start, trim, length)
+                            }
                         },
                         onMoveClipToTrack = { clipId, targetTrackId, start, trim, length ->
-                            moveClipToTrack(clipId, targetTrackId, start, trim, length)
+                            if (projectGeneration == projectOperations.generation) {
+                                moveClipToTrack(clipId, targetTrackId, start, trim, length)
+                            }
                         },
                         onSeekToFrame = { frame ->
                             // Ruler scrubbing: the native seek is lock-free, so the
@@ -1971,7 +1991,9 @@ fun StudioApp() {
                 onClose = {
                     pitchLoader.cancel()
                     if (snapshot.transportActive) {
-                        scope.launch { session.stopTransport() }
+                        stopPlayback()
+                    } else {
+                        session.timelinePlaybackRequests.invalidate()
                     }
                     pitchSheetOpen = false
                 },

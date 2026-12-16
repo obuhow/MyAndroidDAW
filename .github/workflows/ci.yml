@@ -51,6 +51,8 @@ jobs:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: core-dsp ASan + UBSan
     runs-on: ubuntu-24.04
+    env:
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -62,7 +64,38 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          git rev-parse HEAD > build/tested-sha.txt
+          ctest --test-dir build --output-on-failure --output-log "$PWD/build/asan-ubsan-ctest.log"
+      - name: Upload ASan and UBSan evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-dsp-asan-ubsan-evidence
+          path: |
+            build/tested-sha.txt
+            build/asan-ubsan-ctest.log
+            build/Testing/Temporary/LastTest.log
+            build/Testing/Temporary/LastTestsFailed.log
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Repeat stopped-boundary regression under ASan and UBSan
+        id: stopped-boundary
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error --repeat until-fail:10 \
+            -R '^AudioEngineM5StoppedBoundary\.CommitSerializesWithACompetingSettingsEdit$' \
+            --output-log "$PWD/build/asan-ubsan-stopped-boundary.log"
+      - name: Upload stopped-boundary repetition evidence
+        if: always() && steps.stopped-boundary.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-dsp-asan-ubsan-stopped-boundary
+          path: |
+            build/tested-sha.txt
+            build/asan-ubsan-stopped-boundary.log
+            build/Testing/Temporary/LastTest.log
+            build/Testing/Temporary/LastTestsFailed.log
+          retention-days: 14
 
   core-dsp-tsan:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}

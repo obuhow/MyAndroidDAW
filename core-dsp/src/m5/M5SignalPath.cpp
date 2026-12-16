@@ -288,9 +288,13 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
     for (std::size_t i = 0; i < frames; ++i) {
         const auto &modulation = modulationFrames_[i];
         if (modulationFrame_ != modulation.frameIndex) {
-            modulationFrame_ = modulation.frameIndex;
             breath_.updateContext(modulation);
             tremolo_.updateContext(modulation);
+            // After a reset, use the causal frame at the new project position
+            // to anchor phase. Later context changes keep continuous phase.
+            if (!modulationFrame_)
+                tremolo_.anchorProjectPhase(projectSample_ + static_cast<std::int64_t>(i));
+            modulationFrame_ = modulation.frameIndex;
         }
         TimbralFeatures features{};
         features.revision = modulation.revision;

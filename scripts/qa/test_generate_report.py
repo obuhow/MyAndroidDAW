@@ -5,8 +5,8 @@ from pathlib import Path
 SCRIPT = Path(__file__).with_name("generate_report.py")
 PY = sys.executable
 
-def run(args):
-    return subprocess.run([PY, str(SCRIPT)] + args, capture_output=True, text=True)
+def run(args, env=None):
+    return subprocess.run([PY, str(SCRIPT)] + args, capture_output=True, text=True, env=env)
 
 def make_junit(path, passed=606, failed_names=(), skipped=0):
     ts = ET.Element("testsuite", name="core", tests=str(passed + len(failed_names) + skipped))
@@ -43,8 +43,23 @@ class ReportTests(unittest.TestCase):
                      "--asan-dir", str(asan), "--tsan-dir", str(tsan), "--profile", "smoke"])
             data = json.loads(out.read_text())
             self.assertEqual(r.returncode, 0)
+            self.assertEqual(data["final_automated_verdict"], "PASS")
             self.assertEqual(data["test_counts"]["passed"], 606)
             self.assertEqual(data["test_counts"]["failed"], 0)
+
+    def test_sanitizer_test_failure_without_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan = self.base(tmp)
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--release-dir", str(release),
+                          "--asan-dir", str(asan), "--tsan-dir", str(tsan)],
+                         env=dict(os.environ, ASAN_JOB_RESULT="failure", TSAN_JOB_RESULT="success"))
+            report = json.loads(out.read_text())
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(report["sanitizer_configuration"]["asan"], "PASS")
+            self.assertEqual(report["sanitizer_job_results"]["asan"], "failure")
+            self.assertEqual(report["sanitizer_execution_status"], "FAIL")
+            self.assertEqual(report["final_automated_verdict"], "FAIL")
 
     def test_failure_named_test(self):
         with tempfile.TemporaryDirectory() as tmp:

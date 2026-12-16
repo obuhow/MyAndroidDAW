@@ -2279,12 +2279,12 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
         engine->setMasterLimiterParams(limiter);
     }
 
-    void prepareFull(bool enabled = true) {
+    void prepareFull(bool enabled = true, bool harmonicReturns = true) {
         auto config = configuration(true);
         config.enabled = enabled;
         config.keysTailEnabled = config.requireModulation = config.requireHarmonic = true;
         config.breath.enabled = config.tremolo.enabled = config.microDetune.enabled = true;
-        config.ghost.enabled = config.resonator.enabled = true;
+        config.ghost.enabled = config.resonator.enabled = harmonicReturns;
         ASSERT_TRUE(engine->setM5Configuration(config, version));
         auto id = snapshotIdentity(*engine);
         id.request += captures.size();
@@ -2410,9 +2410,11 @@ TEST_F(AudioEngineM5ProductionParity, FullBundleAndNonzeroStoppedSeek) {
     constexpr auto seek = firstSample + sendEnd + 512;
     engine->stopTransport();
     ASSERT_TRUE(startAt(seek));
+    EXPECT_EQ(engine->playheadFrames(), seek);
     ASSERT_TRUE(engine->m5PreparationStatus().active);
     EXPECT_EQ(engine->m5PreparationStatus().active->generation, generation);
     const auto seekLive = liveAudio(end - seek, 113, PathStatus::Ready);
+    EXPECT_EQ(engine->playheadFrames(), end);
     ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*snapshot, offline));
     // The tail has a different level from the driven fixture. Compare the
     // complete range and verify causal energy separately.
@@ -2429,6 +2431,66 @@ TEST_F(AudioEngineM5ProductionParity, FullBundleAndNonzeroStoppedSeek) {
     ASSERT_TRUE(engine->m5PreparationStatus().active);
     EXPECT_NE(engine->m5PreparationStatus().active->generation, generation);
     EXPECT_EQ(liveAudio(end - seek, 113, PathStatus::Ready), seekLive);
+}
+
+TEST_F(AudioEngineM5ProductionParity, StoppedSeekMatchesPreparedDiskPcmAndColdDsp) {
+    ASSERT_NO_FATAL_FAILURE(prepareFull(/*enabled=*/true, /*harmonicReturns=*/false));
+    const auto snapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(snapshot);
+
+    // Drive the stateful graph, stop, then seek between control hops after the
+    // source tracks fall silent. Only the prepared Bass and Keys streams can
+    // contribute in this window with the streaming harmonic returns disabled.
+    ASSERT_TRUE(startAt());
+    liveAudio(sendEnd, 128, PathStatus::Ready);
+    engine->stopTransport();
+    constexpr auto seek = firstSample + sendEnd + 613;
+    ASSERT_TRUE(startAt(seek));
+    ASSERT_TRUE(engine->m5PreparationStatus().active);
+    EXPECT_EQ(engine->m5PreparationStatus().active->generation, snapshot->generation);
+    EXPECT_EQ(engine->playheadFrames(), seek);
+    constexpr auto count = end - seek;
+    const auto live = liveAudio(count, 113, PathStatus::Ready);
+    EXPECT_EQ(engine->playheadFrames(), end);
+
+    using namespace dsp::m5;
+    std::vector<float> bass(2 * count), wet(2 * count);
+    const auto preparedBass = std::dynamic_pointer_cast<const M5PcmResource>(
+        snapshot->resources[static_cast<std::size_t>(M5RenderStream::Pcm)]);
+    const auto preparedWet = std::dynamic_pointer_cast<const M5WetResource>(
+        snapshot->resources[static_cast<std::size_t>(M5RenderStream::KeysWet)]);
+    ASSERT_TRUE(preparedBass);
+    ASSERT_TRUE(preparedWet);
+    ASSERT_EQ(preparedBass->store().read(seek, bass, snapshot->identity), M5CacheStatus::Ready);
+    ASSERT_EQ(preparedWet->store().read(seek, wet, snapshot->identity), M5CacheStatus::Ready);
+    EXPECT_TRUE(std::any_of(wet.begin(), wet.end(), [](float x) { return std::abs(x) > 1e-6F; }));
+
+    // Spec 021: 12 frames of parallel PDC at 48 kHz, followed by cold Glue
+    // and the master limiter. Read disk by absolute sample; do not reuse
+    // the engine's resident provider, graph, or the export renderer.
+    constexpr std::size_t parallelDelay = 12;
+    std::vector<float> left(count), right(count), reference(2 * count);
+    for (std::size_t i = 0; i < count - parallelDelay; ++i) {
+        left[i + parallelDelay] = bass[2 * i] + wet[2 * i];
+        right[i + parallelDelay] = bass[2 * i + 1] + wet[2 * i + 1];
+    }
+    dsp::m5::Glue glue;
+    ASSERT_TRUE(glue.prepare(snapshot->config.glue));
+    const auto latency = parallelDelay + glue.latencySamples();
+    EXPECT_EQ(latency, 59u);
+    EXPECT_EQ(engine->m5PreparationStatus().effectiveLatencySamples, 59);
+    glue.process(left.data(), right.data(), left.data(), right.data(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+        reference[2 * i] = left[i];
+        reference[2 * i + 1] = right[i];
+    }
+    dsp::MasterLimiter coldLimiter;
+    coldLimiter.prepare(48000);
+    coldLimiter.setParams(limiter);
+    coldLimiter.processStereoInPlace(reference.data(), count);
+    EXPECT_TRUE(std::all_of(live.begin(), live.begin() + 2 * parallelDelay,
+                            [](float x) { return x == 0.0F; }));
+    compare("stopped_seek_disk_oracle", live, reference, seek, 113, count, latency, false);
 }
 
 TEST_F(AudioEngineM5ProductionParity, DisabledAndCacheFailureMatchCompleteM4) {

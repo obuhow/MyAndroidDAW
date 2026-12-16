@@ -149,7 +149,15 @@ TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeExportPinsAcrossCoordinator
     }
     auto otherPin = pin;
     M5RenderCoordinator replacement(nullptr, 2, 1, {}, disk, memory);
-    EXPECT_EQ(replacement.aggregateBytes(), M5RenderBudget::kAggregate);
+    const auto pinned = replacement.memoryUsage();
+    EXPECT_EQ(pinned.aggregate, M5RenderBudget::kAggregate);
+    EXPECT_EQ(pinned.worker, M5RenderBudget::kWorkerTemp);
+    EXPECT_EQ(pinned.pcm, M5RenderBudget::kResidentPcm);
+    EXPECT_EQ(pinned.timeline, M5RenderBudget::kResidentTimeline);
+    RecordProperty("pinned_worker_bytes", std::to_string(pinned.worker));
+    RecordProperty("pinned_pcm_bytes", std::to_string(pinned.pcm));
+    RecordProperty("pinned_timeline_bytes", std::to_string(pinned.timeline));
+    RecordProperty("pinned_disk_bytes", std::to_string(replacement.diskCacheBytes()));
     auto next = request(2, M5PcmStream, 0);
     next.diskCacheBytes = 2;
     EXPECT_EQ(replacement.request(next), Result::ResourceLimited);
@@ -164,6 +172,7 @@ TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeExportPinsAcrossCoordinator
     }
     ASSERT_EQ(replacement.request(next), Result::Accepted);
     EXPECT_EQ(replacement.diskCacheBytes(), M5RenderBudget::kDiskCache);
+    RecordProperty("admitted_disk_bytes", std::to_string(replacement.diskCacheBytes()));
     ASSERT_TRUE(replacement.fail(next.identity));
     ASSERT_TRUE(replacement.acknowledgeWorkerStopped(next.identity, 1));
     EXPECT_EQ(replacement.diskCacheBytes(), first.diskCacheBytes);

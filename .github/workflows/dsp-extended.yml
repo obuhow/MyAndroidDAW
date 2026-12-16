@@ -89,12 +89,12 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
       - name: Configure & build
         run: bash scripts/qa/build_release.sh build 2
+      - name: Capture manifest
+        run: bash scripts/qa/run_ctest_manifest.sh build qa-out
       - name: Run CTest
         run: |
           mkdir -p junit
           ctest --test-dir build --output-on-failure --output-junit "$PWD/junit/core_dsp.xml"
-      - name: Capture manifest
-        run: bash scripts/qa/run_ctest_manifest.sh build qa-out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -197,6 +197,7 @@ jobs:
              /tmp/scratchpad/keys.wav 300 1073741824 /tmp/scratchpad/vocal.wav /tmp/scratchpad/bass.wav
       - name: Run preparation memory witness
         if: ${{ env.PROFILE != 'smoke' }}
+        shell: bash
         run: |
           root="$WITNESS_ROOT/preparation-memory"
           mkdir -p "$root/logs"
@@ -256,6 +257,8 @@ jobs:
           CANDIDATE_SHA: ${{ needs.resolve.outputs.sha }}
           TREE_SHA: ${{ needs.resolve.outputs.tree }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          ASAN_JOB_RESULT: ${{ needs.asan.result }}
+          TSAN_JOB_RESULT: ${{ needs.tsan.result }}
         run: |
           python3 scripts/qa/generate_report.py \
             --out verification-report.json \

@@ -62,7 +62,6 @@ void SignalPath::prepare(double sampleRate) {
     for (auto &state : trackStates_) {
         state.vocalEq.prepare(sampleRate, kMaxFrames);
         state.channelEq.prepare(sampleRate);
-        state.reset(kUnspecifiedTrack);
     }
 
     for (auto &buf : trackScratch_) {
@@ -78,7 +77,6 @@ void SignalPath::prepare(double sampleRate) {
     keysSendBuffer_.assign(2 * kMaxFrames, 0.0f);
     m5WetBuffer_.assign(2 * kMaxFrames, 0.0f);
     vocalKey_.assign(2 * kMaxFrames, 0.0f);
-    vocalKeyFrames_ = 0;
 
     // 10 ms linear gate: long enough to hide a solo/mute step, short enough to feel
     // immediate. The step is per sample and is recomputed only on prepare().
@@ -87,10 +85,11 @@ void SignalPath::prepare(double sampleRate) {
 
     // One-pole coefficient for the per-frame SmartReverb wet ramp (10 ms).
     reverbRampCoeff_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.010 * safeRate)));
-    reverbStyleGain_ = 1.0f;
     styleAmount_ = 1.0f;
-    styleAmountPrimed_ = false;
 
+    // Reopening output reuses this graph and consumes the stopped FX reset.
+    // Preparing at the same rate alone does not clear limiter or filter history.
+    reset();
     prepared_ = true;
 }
 

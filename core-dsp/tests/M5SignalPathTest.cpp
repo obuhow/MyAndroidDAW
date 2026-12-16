@@ -1687,6 +1687,60 @@ TEST(M5SignalPathTest, StoppedResetAndSeekClearPdcAndReadFromTheNewSample) {
         EXPECT_FLOAT_EQ(output[i], i == 2 * 59 + 1 ? -0.375F : 0.0F) << i;
 }
 
+TEST(M5SignalPathTest, StoppedSeekAnchorsTremoloWithLatestCausalTempo) {
+    using namespace dsp::m5;
+    constexpr std::size_t block = 128;
+    constexpr std::int64_t target = 2791; // Inside the frame at 2560.
+    constexpr std::uint64_t revision = 7;
+    const std::vector frames{ModulationFrame{.frameIndex = 2048,
+                                             .revision = revision,
+                                             .bpm = 90.0F,
+                                             .validFlags = ModulationFrame::ValidTempo},
+                             ModulationFrame{.frameIndex = 2560,
+                                             .revision = revision,
+                                             .bpm = 120.0F,
+                                             .validFlags = ModulationFrame::ValidTempo}};
+    const auto timeline =
+        ModulationTimeline::fromFrames({.revision = revision, .sourceLength = 3000}, frames);
+    ASSERT_TRUE(timeline.valid());
+    const InMemoryModulationProvider provider(timeline);
+    std::array<float, block * 2> input{}, output{};
+    input.fill(0.5F);
+    const std::array tracks{dsp::SignalPathTrack{.data = input.data(),
+                                                 .numFrames = block,
+                                                 .role = dsp::TrackRole::Keys,
+                                                 .m5KeysRole = dsp::M5KeysRole::Riff}};
+    dsp::SignalPath path;
+    path.prepare(48000);
+    M5SignalPathConfig config{};
+    config.enabled = true;
+    config.requireTunedBass = config.requireHarmonic = false;
+    config.projectSample = frames.front().frameIndex;
+    config.modulation = &provider;
+    config.modulationRevision = revision;
+    config.tremolo.enabled = true;
+    ASSERT_TRUE(path.configureM5(config));
+    path.process(tracks, output.data(), block, 1.0F, {}, {});
+    path.reset();
+    path.setM5ProjectSample(target);
+    path.process(tracks, output.data(), block, 1.0F, {}, {});
+    ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
+
+    Tremolo reference;
+    ASSERT_TRUE(reference.prepare(config.tremolo));
+    reference.setRevision(revision);
+    reference.updateContext(frames.back());
+    reference.anchorProjectPhase(target);
+    std::array<float, block> left{}, right{};
+    left.fill(0.5F * std::sqrt(0.5F));
+    right = left;
+    reference.process(left.data(), right.data(), left.data(), right.data(), block);
+    for (std::size_t i = 0; i < block; ++i) {
+        ASSERT_NEAR(output[2 * i], left[i], 2e-6F) << i;
+        ASSERT_NEAR(output[2 * i + 1], right[i], 2e-6F) << i;
+    }
+}
+
 TEST(M5SignalPathTest, GlueProcessesTheSumOnceBeforeTheLimiter) {
     constexpr std::size_t frames = 256;
     std::array<float, frames * 2> bass{}, riff{}, other{}, output{}, expected{};

@@ -88,7 +88,7 @@ def main():
     ap.add_argument("--candidate-sha", default=os.environ.get("CANDIDATE_SHA", ""))
     ap.add_argument("--tree-sha", default=os.environ.get("TREE_SHA", ""))
     ap.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
-    ap.add_argument("--status", default="SUBMITTED_FOR_CI")
+    ap.add_argument("--status", default="PASS")
     ap.add_argument("--release-dir", default="")
     ap.add_argument("--asan-dir", default="")
     ap.add_argument("--tsan-dir", default="")
@@ -197,13 +197,23 @@ def main():
         for dp, _, files in os.walk(args.tsan_dir):
             for f in files:
                 text += read_text(os.path.join(dp, f)) + "\n"
-        if "WARNING: ThreadSanitizer" in text or "ERROR:" in text:
+        if "ThreadSanitizer:" in text or "ERROR:" in text:
             sanitizer_status["tsan"] = "FAIL"
         else:
             sanitizer_status["tsan"] = "PASS"
     else:
         sanitizer_status["tsan"] = "MISSING"
         missing_evidence.append("tsan-logs")
+
+    sanitizer_job_results = {
+        name: os.environ[key]
+        for name, key in (("asan", "ASAN_JOB_RESULT"), ("tsan", "TSAN_JOB_RESULT"))
+        if key in os.environ
+    }
+    sanitizer_failed = (
+        any(status != "PASS" for status in sanitizer_status.values())
+        or any(result != "success" for result in sanitizer_job_results.values())
+    )
 
     # Witness
     sha = args.candidate_sha or git(["git", "rev-parse", "HEAD"])
@@ -236,7 +246,8 @@ def main():
         "skipped_count": skipped_count,
         "test_manifest_comparison": test_manifest_comparison,
         "sanitizer_configuration": sanitizer_status,
-        "sanitizer_execution_status": "PASS" if all(v == "PASS" for v in sanitizer_status.values()) and sanitizer_status else "FAIL",
+        "sanitizer_job_results": sanitizer_job_results,
+        "sanitizer_execution_status": "FAIL" if sanitizer_failed else "PASS",
         "leak_detection_status": leak_status,
         "leak_detection_config": "detect_leaks=1" if leak_config_ok else "missing",
         "witness_5min": storage.get(300),
@@ -248,7 +259,6 @@ def main():
         "final_automated_verdict": args.status,
     }
 
-    sanitizer_failed = any(v == "FAIL" for v in sanitizer_status.values())
     leak_failed = leak_status in ("LEAKS_DETECTED", "FAIL")
     if missing_evidence or failed_tests or sanitizer_failed or leak_failed:
         report["mandatory_gate_status"] = "FAIL"

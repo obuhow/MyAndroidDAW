@@ -8,10 +8,13 @@
 // afterwards and is never asked to provide those already-defined symbols.
 #include "M5PreparationMemoryScope.h"
 
+#include "AudioEngine.h"
 #include "dsp/m5/M5RenderBundle.h"
 #include "dsp/m5/M5RenderCoordinator.h"
 #include "dsp/m5/M5RenderPreparation.h"
 #include "dsp/m5/M5SignalPath.h"
+
+#include <oboe/AudioStreamBuilder.h>
 
 #include <algorithm>
 #include <array>
@@ -30,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -40,6 +44,10 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+
+namespace daw::test {
+extern void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &);
+}
 
 namespace dsp::m5::preparation_memory {
 thread_local Category category = Category::Untracked;
@@ -54,11 +62,21 @@ constexpr std::int64_t kRate = M5RenderPreparation::kSampleRate;
 constexpr std::size_t kMiB = 1024 * 1024;
 constexpr auto kCategoryCount = static_cast<std::size_t>(Category::Count);
 
-constexpr std::array<std::string_view, kCategoryCount> kCategoryNames{
-    "untracked",       "source_pcm",         "incremental_analysis",
-    "micro_tuner",     "keys_tail",          "fft_resampler_scratch",
-    "pcm_page_pool",   "timeline_page_pool", "prefetch",
-    "bundle_metadata", "dsp_pdc_reservation"};
+constexpr std::array<std::string_view, kCategoryCount> kCategoryNames{"untracked",
+                                                                      "source_pcm",
+                                                                      "incremental_analysis",
+                                                                      "micro_tuner",
+                                                                      "keys_tail",
+                                                                      "fft_resampler_scratch",
+                                                                      "pcm_page_pool",
+                                                                      "timeline_page_pool",
+                                                                      "pcm_prefetch",
+                                                                      "timeline_prefetch",
+                                                                      "capture",
+                                                                      "generation",
+                                                                      "worker_queue",
+                                                                      "bundle_metadata",
+                                                                      "dsp_pdc_reservation"};
 
 struct AllocationBytes {
     std::size_t requested = 0;
@@ -83,6 +101,8 @@ Account gTracked{};
 Account gUntracked{};
 Account gPreparation{};
 Account gNonPool{};
+Account gPcmResident{};
+Account gTimelineResident{};
 std::atomic<std::uint64_t> gAllocationIdentity{0};
 std::atomic<std::uint64_t> gFailedAllocations{0};
 
@@ -97,8 +117,12 @@ bool isM5Category(Category value) noexcept {
     return value != Category::Untracked && value != Category::SourcePcm;
 }
 
-bool isPoolCategory(Category value) noexcept {
-    return value == Category::PcmPool || value == Category::TimelinePool;
+Account &budgetAccount(Category value) noexcept {
+    if (value == Category::PcmPool || value == Category::PcmPrefetch)
+        return gPcmResident;
+    if (value == Category::TimelinePool || value == Category::TimelinePrefetch)
+        return gTimelineResident;
+    return gNonPool;
 }
 
 bool isTrackedCategory(Category value) noexcept { return value != Category::Untracked; }
@@ -204,20 +228,20 @@ void accountAllocateLocked(const AllocationHeader &header) noexcept {
     creditAccount(gAccounts[categoryIndex(header.category)], header);
     creditAccount(gAll, header);
     creditAccount(isTrackedCategory(header.category) ? gTracked : gUntracked, header);
-    if (isM5Category(header.category))
+    if (isM5Category(header.category)) {
         creditAccount(gPreparation, header);
-    if (isM5Category(header.category) && !isPoolCategory(header.category))
-        creditAccount(gNonPool, header);
+        creditAccount(budgetAccount(header.category), header);
+    }
 }
 
 void accountFreeLocked(const AllocationHeader &header) noexcept {
     debitAccount(gAccounts[categoryIndex(header.category)], header);
     debitAccount(gAll, header);
     debitAccount(isTrackedCategory(header.category) ? gTracked : gUntracked, header);
-    if (isM5Category(header.category))
+    if (isM5Category(header.category)) {
         debitAccount(gPreparation, header);
-    if (isM5Category(header.category) && !isPoolCategory(header.category))
-        debitAccount(gNonPool, header);
+        debitAccount(budgetAccount(header.category), header);
+    }
 }
 
 void *allocate(std::size_t size, std::size_t alignment) noexcept {
@@ -335,6 +359,8 @@ void resetPeaks() noexcept {
     resetAccountPeaks(gUntracked);
     resetAccountPeaks(gPreparation);
     resetAccountPeaks(gNonPool);
+    resetAccountPeaks(gPcmResident);
+    resetAccountPeaks(gTimelineResident);
 }
 
 std::array<std::size_t, kCategoryCount> liveSnapshot() noexcept {
@@ -538,6 +564,8 @@ struct RunMetrics {
     std::size_t m5PeakCategorySum = 0;
     std::size_t nonPoolPeak = 0;
     std::size_t nonPoolOwnedPeak = 0;
+    std::size_t pcmResidentOwnedPeak = 0;
+    std::size_t timelineResidentOwnedPeak = 0;
     long rss = 0;
     GlobalSample globalBaseline{};
     GlobalSample globalAfter{};
@@ -576,8 +604,10 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
     std::size_t residentBytes = 0;
     {
         const auto ledger = std::make_shared<M5MemoryReservation::Ledger>();
-        // Pins outlive each coordinator, just as an in-flight export does.
+        // Model deferred Live reclamation: resident resources from one generation
+        // remain owned while the next generation prepares.
         std::array<std::array<std::shared_ptr<const M5FinalizedResource>, 4>, 2> pins{};
+        std::array<std::array<std::shared_ptr<const void>, 4>, 2> exportStores{};
         require(generations <= pins.size(), "unsupported witness generation count");
         for (std::size_t i = 0; i < generations; ++i) {
             auto identity = renderIdentity(frames, streams);
@@ -618,6 +648,13 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
                 require(coordinator.acceptCompletion(std::move(completion)),
                         "measured coordinator completion");
             });
+            const auto admitted = ledger->usage();
+            if (admitted.aggregate > metrics.reservedBytes) {
+                metrics.reservedWorker = admitted.worker;
+                metrics.reservedPcm = admitted.pcm;
+                metrics.reservedTimeline = admitted.timeline;
+                metrics.reservedBytes = admitted.aggregate;
+            }
             require(coordinator.acknowledgeWorkerStopped(identity, 1), "measured worker stop");
             const auto *bundle = coordinator.readyResources();
             require(bundle != nullptr, "measured bundle did not reach Ready");
@@ -625,19 +662,46 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
                                       M5RenderStream::Harmonic, M5RenderStream::KeysWet}) {
                 auto &pin = pins[i][static_cast<std::size_t>(stream)];
                 pin = bundle->sharedResource(stream);
-                if (pin)
+                if (pin) {
                     residentBytes += pin->metadata().residentBytes;
+                    auto &store = exportStores[i][static_cast<std::size_t>(stream)];
+                    if (const auto *pcm = dynamic_cast<const M5PcmResource *>(pin.get()))
+                        store = pcm->pinStore();
+                    else if (const auto *timeline =
+                                 dynamic_cast<const M5TimelineResource *>(pin.get()))
+                        store = timeline->pinStore();
+                    require(store != nullptr, "finalized resource has no export store");
+                }
             }
         }
         metrics.ready = true;
         const auto usage = ledger->usage();
-        metrics.reservedWorker = usage.worker;
-        metrics.reservedPcm = usage.pcm;
-        metrics.reservedTimeline = usage.timeline;
-        metrics.reservedBytes = usage.peakAggregate;
-        require(usage.aggregate == usage.peakAggregate, "export pin released a reservation early");
+        require(usage.worker == 0 && usage.aggregate == usage.pcm + usage.timeline &&
+                    usage.aggregate == residentBytes &&
+                    usage.peakAggregate == metrics.reservedBytes,
+                "resident pins must charge only resident reservations after worker stop");
         pins = {};
-        require(ledger->usage().aggregate == 0, "export pin leaked a reservation");
+        require(ledger->usage().aggregate == 0, "deferred Live ownership leaked a reservation");
+        const auto kept = ownedLiveSnapshot();
+        for (std::size_t index = 0; index < kCategoryCount; ++index) {
+            const auto category = static_cast<Category>(index);
+            if (isM5Category(category) && category != Category::Metadata)
+                require(kept[index] == ownedBaseline[index], "export retains Live allocations");
+        }
+        const auto metadataIndex = categoryIndex(Category::Metadata);
+        const auto pinnedMetadata =
+            subtractAlive(kept[metadataIndex], ownedBaseline[metadataIndex]);
+        require(pinnedMetadata > 0, "export store metadata lifetime was not measured");
+        exportStores = {};
+        const auto released = ownedLiveSnapshot();
+        for (std::size_t index = 0; index < kCategoryCount; ++index) {
+            if (isM5Category(static_cast<Category>(index)))
+                require(released[index] == ownedBaseline[index],
+                        "last export owner leaked tracked bytes");
+        }
+        std::printf("export_lifetime run=%s metadata_owned_bytes=%zu "
+                    "live_pool_and_prefetch_owned_bytes=0 live_reserved_bytes=0 maxrss_kib=%ld\n",
+                    metrics.label.c_str(), pinnedMetadata, rssKiB());
     }
 
     const auto after = liveSnapshot();
@@ -658,6 +722,8 @@ RunMetrics runPreparation(const std::filesystem::path &root, std::int64_t frames
         }
         metrics.nonPoolPeak = gNonPool.peak;
         metrics.nonPoolOwnedPeak = gNonPool.atOwnedPeak.owned();
+        metrics.pcmResidentOwnedPeak = gPcmResident.atOwnedPeak.owned();
+        metrics.timelineResidentOwnedPeak = gTimelineResident.atOwnedPeak.owned();
     }
 
     metrics.sourceBytes = baseline[categoryIndex(Category::SourcePcm)];
@@ -760,7 +826,8 @@ void verifyLengthScaling(const std::filesystem::path &root) {
     require(shortRun.residentBytes == mediumRun.residentBytes &&
                 mediumRun.residentBytes == longRun.residentBytes,
             "resident capacity changed with source length");
-    for (const auto category : {Category::PcmPool, Category::TimelinePool, Category::Prefetch}) {
+    for (const auto category : {Category::PcmPool, Category::TimelinePool, Category::PcmPrefetch,
+                                Category::TimelinePrefetch}) {
         require(shortRun.peak(category) == mediumRun.peak(category) &&
                     mediumRun.peak(category) == longRun.peak(category),
                 "fixed page/prefetch capacity changed with source length");
@@ -793,19 +860,19 @@ void verifyFullPreparation(const std::filesystem::path &root) {
             "FFT/resampler scratch category was not measured");
     require(full.peak(Category::PcmPool) != 0, "PCM page pool category was not measured");
     require(full.peak(Category::TimelinePool) != 0, "timeline page pool category was not measured");
-    require(full.peak(Category::Prefetch) != 0, "prefetch category was not measured");
+    require(full.peak(Category::PcmPrefetch) != 0 && full.peak(Category::TimelinePrefetch) != 0,
+            "prefetch categories were not measured");
     require(full.peak(Category::Metadata) != 0, "bundle metadata category was not measured");
     require(full.nonPoolOwnedPeak <= M5RenderBudget::kWorkerTemp,
             "measured non-pool preparation peak exceeds worker/temp budget");
-    const auto pcmPeak = full.categories[categoryIndex(Category::PcmPool)].ownedPeakDelta();
-    const auto timelinePeak =
-        full.categories[categoryIndex(Category::TimelinePool)].ownedPeakDelta();
+    const auto pcmPeak = full.pcmResidentOwnedPeak;
+    const auto timelinePeak = full.timelineResidentOwnedPeak;
     require(pcmPeak <= M5RenderBudget::kResidentPcm &&
                 timelinePeak <= M5RenderBudget::kResidentTimeline,
             "measured page-pool peak exceeds category budget");
     std::printf("preparation_metrics sample_rate=%lld frames=%lld streams=%u generations=2 "
-                "worker_non_pool_peak_bytes=%zu pcm_pool_peak_bytes=%zu "
-                "timeline_pool_peak_bytes=%zu aggregate_owned_peak_bytes=%zu "
+                "worker_non_pool_peak_bytes=%zu pcm_resident_peak_bytes=%zu "
+                "timeline_resident_peak_bytes=%zu aggregate_owned_peak_bytes=%zu "
                 "reserved_bytes=%zu reserved_worker_bytes=%llu reserved_pcm_bytes=%llu "
                 "reserved_timeline_bytes=%llu retained_after_bytes=%zu\n",
                 static_cast<long long>(kRate), static_cast<long long>(full.frames),
@@ -940,55 +1007,52 @@ void requireSame(const Counters &left, const Counters &right) {
             "coordinator counters changed unexpectedly");
 }
 
-void admissionPair(std::string_view name, const M5RenderCoordinator::Request &exactValue,
-                   const M5RenderCoordinator::Request &overValue) {
+void verifyCategoryBoundary(std::string_view name,
+                            std::uint64_t M5RenderCoordinator::Request::*category,
+                            std::uint64_t limit) {
     M5Quota quota(2 * M5RenderBudget::kDiskCache + M5RenderBudget::kWorkerTemp);
     M5RenderCoordinator coordinator(&quota, 2, 1);
-    auto over = overValue;
-    over.identity.request = 1;
-    require(coordinator.request(over) == M5RenderCoordinator::RequestResult::ResourceLimited,
+    auto request = admissionRequest(1, 0, 0, 0, 0);
+    request.*category = limit + 1;
+    require(coordinator.request(request) == M5RenderCoordinator::RequestResult::ResourceLimited,
             "over-budget request was admitted");
     requireZero(counters(coordinator));
     require(quota.used() == 0, "rejected request reserved quota");
 
-    auto exact = exactValue;
-    exact.identity.request = 2;
-    require(coordinator.request(exact) == M5RenderCoordinator::RequestResult::Accepted,
-            "exact-budget request was rejected");
-    const auto admitted = counters(coordinator);
-    require(admitted.reserved == exact.workerTempBytes &&
-                admitted.worker == exact.workerTempBytes &&
-                admitted.pcm == exact.residentPcmBytes &&
-                admitted.timeline == exact.residentTimelineBytes &&
-                admitted.disk == exact.diskCacheBytes && admitted.resident == 1,
-            "admitted counters do not match the request");
-    require(quota.used() == exact.workerTempBytes, "admitted quota does not match worker/temp");
-    const auto generation = coordinator.generation() - 1;
-    require(coordinator.cancel(exact.identity), "exact-budget request could not be cancelled");
-    require(coordinator.acknowledgeWorkerStopped(exact.identity, generation),
-            "cancelled exact-budget worker stop was not acknowledged");
-    requireZero(counters(coordinator));
-    require(quota.used() == 0, "cancelled request did not release quota");
+    for (const auto bytes : {limit - 1, limit}) {
+        ++request.identity.request;
+        request.*category = bytes;
+        require(coordinator.request(request) == M5RenderCoordinator::RequestResult::Accepted,
+                "within-budget request was rejected");
+        const auto admitted = counters(coordinator);
+        require(admitted.reserved == request.workerTempBytes &&
+                    admitted.worker == request.workerTempBytes &&
+                    admitted.pcm == request.residentPcmBytes &&
+                    admitted.timeline == request.residentTimelineBytes &&
+                    admitted.disk == request.diskCacheBytes && admitted.resident == 1,
+                "admitted counters do not match the request");
+        require(quota.used() == request.workerTempBytes,
+                "admitted quota does not match worker/temp");
+        const auto generation = coordinator.generation() - 1;
+        require(coordinator.cancel(request.identity), "request could not be cancelled");
+        require(coordinator.acknowledgeWorkerStopped(request.identity, generation),
+                "cancelled request's worker stop was not acknowledged");
+        requireZero(counters(coordinator));
+        require(quota.used() == 0, "cancelled request did not release quota");
+    }
     std::printf(
-        "admission name=%.*s exact=PASS over_reject=PASS no_partial=PASS "
-        "admitted_worker=%llu admitted_pcm=%llu admitted_timeline=%llu admitted_disk=%llu\n",
-        static_cast<int>(name.size()), name.data(),
-        static_cast<unsigned long long>(admitted.worker),
-        static_cast<unsigned long long>(admitted.pcm),
-        static_cast<unsigned long long>(admitted.timeline),
-        static_cast<unsigned long long>(admitted.disk));
+        "admission name=%.*s limit=%llu below=PASS exact=PASS over_reject=PASS no_partial=PASS\n",
+        static_cast<int>(name.size()), name.data(), static_cast<unsigned long long>(limit));
 }
 
 void verifyAdmission() {
-    admissionPair("worker_temp", admissionRequest(0, M5RenderBudget::kWorkerTemp, 0, 0, 0),
-                  admissionRequest(0, M5RenderBudget::kWorkerTemp + 1, 0, 0, 0));
-    admissionPair("resident_pcm", admissionRequest(0, 0, M5RenderBudget::kResidentPcm, 0, 0),
-                  admissionRequest(0, 0, M5RenderBudget::kResidentPcm + 1, 0, 0));
-    admissionPair("resident_timeline",
-                  admissionRequest(0, 0, 0, M5RenderBudget::kResidentTimeline, 0),
-                  admissionRequest(0, 0, 0, M5RenderBudget::kResidentTimeline + 1, 0));
-    admissionPair("disk_cache", admissionRequest(0, 0, 0, 0, M5RenderBudget::kDiskCache),
-                  admissionRequest(0, 0, 0, 0, M5RenderBudget::kDiskCache + 1));
+    using Request = M5RenderCoordinator::Request;
+    verifyCategoryBoundary("worker_temp", &Request::workerTempBytes, M5RenderBudget::kWorkerTemp);
+    verifyCategoryBoundary("resident_pcm", &Request::residentPcmBytes,
+                           M5RenderBudget::kResidentPcm);
+    verifyCategoryBoundary("resident_timeline", &Request::residentTimelineBytes,
+                           M5RenderBudget::kResidentTimeline);
+    verifyCategoryBoundary("disk_cache", &Request::diskCacheBytes, M5RenderBudget::kDiskCache);
 
     M5Quota quota(2 * M5RenderBudget::kDiskCache + M5RenderBudget::kWorkerTemp);
     Counters exactCounters;
@@ -1010,14 +1074,14 @@ void verifyAdmission() {
         require(
             coordinator.acceptCompletion(memoryCompletion(exact.identity, 1, M5RenderStream::Pcm)),
             "aggregate-exact completion was rejected");
-        require(coordinator.acknowledgeWorkerStopped(exact.identity, 1),
-                "aggregate-exact worker stop was not acknowledged");
         require(coordinator.activateAtStoppedBoundary(exact.identity),
                 "aggregate-exact bundle was not activated");
         auto second = admissionRequest(2, 1, 0, 0, 0);
         require(coordinator.request(second) == M5RenderCoordinator::RequestResult::ResourceLimited,
                 "concurrent over-budget request was admitted");
         requireSame(counters(coordinator), exactCounters);
+        require(coordinator.acknowledgeWorkerStopped(exact.identity, 1),
+                "aggregate-exact worker stop was not acknowledged");
         std::printf("admission aggregate exact=PASS concurrent_reject=PASS no_partial=PASS "
                     "worker=%llu pcm=%llu timeline=%llu sum=%llu\n",
                     static_cast<unsigned long long>(exactCounters.worker),
@@ -1039,7 +1103,13 @@ void verifyAdmission() {
             "aggregate-over request was admitted");
     requireZero(counters(tightCoordinator));
     require(tightQuota.used() == 0, "aggregate-over request reserved quota");
-    std::printf("admission aggregate_over reject=PASS no_partial=PASS\n");
+    const auto below =
+        admissionRequest(2, M5RenderBudget::kWorkerTemp, M5RenderBudget::kResidentPcm,
+                         M5RenderBudget::kResidentTimeline - 1, 0);
+    require(tightCoordinator.request(below) == M5RenderCoordinator::RequestResult::Accepted &&
+                tightCoordinator.aggregateBytes() == M5RenderBudget::kAggregate - 1,
+            "aggregate-below request was rejected");
+    std::printf("admission aggregate below=PASS over_reject=PASS no_partial=PASS\n");
 }
 
 void verifyLifecycle() {
@@ -1072,7 +1142,7 @@ void verifyLifecycle() {
     require(coordinator.acknowledgeWorkerStopped(second.identity, 2), "lifecycle second stop");
     require(coordinator.activateAtStoppedBoundary(second.identity), "lifecycle second activation");
     const auto retiring = counters(coordinator);
-    require(retiring.worker == first.workerTempBytes + second.workerTempBytes &&
+    require(retiring.worker == 0 &&
                 retiring.pcm == first.residentPcmBytes + second.residentPcmBytes &&
                 retiring.timeline == first.residentTimelineBytes + second.residentTimelineBytes &&
                 coordinator.residentBundleCount() == 2,
@@ -1083,8 +1153,7 @@ void verifyLifecycle() {
     require(coordinator.reclaimRetired(),
             "retiring bundle was not reclaimed after acknowledgement");
     const auto reclaimed = counters(coordinator);
-    require(reclaimed.worker == second.workerTempBytes &&
-                reclaimed.pcm == second.residentPcmBytes &&
+    require(reclaimed.worker == 0 && reclaimed.pcm == second.residentPcmBytes &&
                 reclaimed.timeline == second.residentTimelineBytes && reclaimed.resident == 1,
             "reclaimed counters do not match the active bundle");
     std::printf("lifecycle active_reserved=%llu pending_reserved=%llu retiring_reserved=%llu "
@@ -1147,6 +1216,254 @@ void verifyCancelledButRunning() {
     std::printf("cancelled_running before_release_reserved=%llu before_release_resident=1 "
                 "after_release_reserved=0 after_release_resident=0 stop_barrier=PASS PASS\n",
                 static_cast<unsigned long long>(cancelled.reserved));
+}
+
+using Engine = daw::AudioEngine;
+constexpr std::uint32_t kProductionStreams =
+    M5PcmStream | M5ModulationStream | M5HarmonicStream | M5KeysWetStream;
+constexpr std::int64_t kProductionFrames = 16384;
+
+struct CompletionGate {
+    static inline CompletionGate *current = nullptr;
+    std::atomic_bool armed{false};
+    std::binary_semaphore entered{0};
+    std::counting_semaphore<> resume{0};
+
+    CompletionGate() {
+        current = this;
+        daw::test::beforeM5WorkerCompletion = [](const M5StreamCompletion &completion) {
+            if (completion.status == M5CompletionStatus::Ready && current->armed.exchange(false)) {
+                current->entered.release();
+                current->resume.acquire();
+            }
+        };
+    }
+    ~CompletionGate() {
+        daw::test::beforeM5WorkerCompletion = nullptr;
+        current = nullptr;
+    }
+};
+
+void setUpProductionEngine(Engine &engine) {
+    constexpr std::array roles{dsp::TrackRole::Bass, dsp::TrackRole::Vocal, dsp::TrackRole::Keys};
+    for (std::size_t track = 0; track < roles.size(); ++track) {
+        engine.setTrackRole(track, roles[track]);
+        engine.setTrackReverbSend(track, 0.5F);
+        auto payload = [&] {
+            M5_PREPARATION_MEMORY(SourcePcm);
+            std::vector<float> samples(2 * kProductionFrames);
+            constexpr std::array periods{436, 73, 109};
+            for (std::int64_t frame = 0; frame < kProductionFrames; ++frame) {
+                const double phase = 6.283185307179586 * (frame % periods[track]) / periods[track];
+                samples[2 * frame] = samples[2 * frame + 1] =
+                    static_cast<float>(0.32 * std::sin(phase));
+            }
+            return std::make_shared<const Engine::ClipPayload>(samples, kRate, 2,
+                                                               kProductionFrames);
+        }();
+        // Two descriptors share one backing allocation. The worker borrows the
+        // same project samples across descriptors and across generations.
+        require(
+            engine.addPreparedClip(track, 2 * track + 1, payload, 0, 0, kProductionFrames / 2) &&
+                engine.addPreparedClip(track, 2 * track + 2, payload, kProductionFrames / 2,
+                                       kProductionFrames / 2, kProductionFrames / 2),
+            "attach production witness source");
+    }
+    engine.beginM5ResourceUpdate();
+    const bool published = engine.publishM5ProjectContext("production-memory-witness", 1);
+    engine.finishM5ResourceUpdate(published, published);
+    require(published, "publish production witness project");
+    M5SignalPathConfig config{};
+    config.enabled = config.keysTailEnabled = config.requireModulation = config.requireHarmonic =
+        true;
+    require(engine.setM5Configuration(config, Engine::kM5ConfigurationVersion),
+            "set production witness configuration");
+}
+
+void printProductionLifetime(const char *stage) {
+    const auto usage = Engine::m5MemoryUsageForTest();
+    const auto memory = globalSnapshot();
+    std::printf("production_lifetime stage=%s worker_reserved=%llu pcm_reserved=%llu "
+                "timeline_reserved=%llu aggregate_reserved=%llu disk_reserved=%llu "
+                "tracked_m5_owned=%zu\n",
+                stage, static_cast<unsigned long long>(usage.worker),
+                static_cast<unsigned long long>(usage.pcm),
+                static_cast<unsigned long long>(usage.timeline),
+                static_cast<unsigned long long>(usage.aggregate),
+                static_cast<unsigned long long>(Engine::m5DiskCacheBytesForTest()),
+                memory.preparationOwnedLive);
+}
+
+void verifyProductionOwnership(const std::filesystem::path &root) {
+    using Result = M5RenderCoordinator::RequestResult;
+    using State = M5RenderCoordinator::State;
+    CompletionGate gate;
+    auto engine = std::make_unique<Engine>();
+    std::unique_ptr<Engine> replacement;
+    struct ReleaseOnExit {
+        CompletionGate &gate;
+        ~ReleaseOnExit() { gate.resume.release(); }
+    } releaseOnExit{gate};
+    setUpProductionEngine(*engine);
+    const auto submit = [](Engine &target, const std::filesystem::path &cache) {
+        return target.submitCurrentM5Preparation("production-memory-witness", 1, kProductionStreams,
+                                                 1, cache);
+    };
+    const auto stop = [](Engine &target, const Engine::M5PreparationStatus &request) {
+        require(request.requestedIdentity && request.preparationGeneration &&
+                    target.waitForM5WorkerStoppedForTest(*request.requestedIdentity,
+                                                         request.preparationGeneration),
+                "production worker stopped barrier");
+    };
+    const auto base = ownedLiveSnapshot();
+    const auto baseline = globalSnapshot();
+    require(Engine::m5MemoryUsageForTest().aggregate == 0 && Engine::m5DiskCacheBytesForTest() == 0,
+            "production witness started with outstanding reservations");
+    resetPeaks();
+    const auto cache = root / "production";
+    require(submit(*engine, cache) == Result::Accepted, "admit first production generation");
+    stop(*engine, engine->m5PreparationStatus());
+    require(engine->advanceM5Preparation().state == State::Ready, "publish first generation");
+    auto pin = engine->captureM5ExportSnapshot();
+    require(pin && pin->bass && pin->keysWet && pin->modulation && pin->harmonic,
+            "pin all four production backing stores");
+    require(engine->startTransport() && engine->m5PreparationStatus().active,
+            "activate first production generation");
+    const auto active = Engine::m5MemoryUsageForTest();
+    const auto pinnedDisk = Engine::m5DiskCacheBytesForTest();
+    printProductionLifetime("active");
+    require(active.worker == 0 && active.pcm && active.timeline && pinnedDisk,
+            "first production generation has incorrect Ready/Active charges");
+
+    gate.armed.store(true);
+    require(submit(*engine, cache) == Result::Accepted, "admit compatible production refresh");
+    require(gate.entered.try_acquire_for(std::chrono::seconds(15)), "refresh did not build stores");
+    const auto refresh = engine->m5PreparationStatus();
+    const auto overlapping = Engine::m5MemoryUsageForTest();
+    const auto overlappingDisk = Engine::m5DiskCacheBytesForTest();
+    printProductionLifetime("active_and_running");
+    require(refresh.active && refresh.state == State::Rendering,
+            "compatible refresh did not preserve the active generation");
+    require(overlapping.worker && overlapping.pcm == 2 * active.pcm &&
+                overlapping.timeline == 2 * active.timeline && overlappingDisk == 2 * pinnedDisk,
+            "active and rendering reservations did not overlap");
+
+    const auto captured = ownedLiveSnapshot()[categoryIndex(Category::Capture)];
+    require(submit(*engine, cache) == Result::Backpressured &&
+                engine->m5PreparationStatus().state == State::Deferred,
+            "third production intent must wait without capturing a third snapshot");
+    require(Engine::m5MemoryUsageForTest().aggregate == overlapping.aggregate &&
+                Engine::m5DiskCacheBytesForTest() == overlappingDisk &&
+                ownedLiveSnapshot()[categoryIndex(Category::Capture)] == captured,
+            "cancelled but running generation lost its charges or deferred intent was charged");
+    printProductionLifetime("active_cancelled_running_deferred");
+    gate.resume.release();
+    stop(*engine, refresh);
+    const auto next = engine->advanceM5Preparation();
+    require(next.state == State::Rendering && next.active && next.requestedIdentity &&
+                *next.requestedIdentity != *refresh.requestedIdentity,
+            "deferred production intent did not take the available slot");
+    stop(*engine, next);
+    require(engine->advanceM5Preparation().state == State::Ready,
+            "publish deferred production work");
+    engine->stopTransport();
+    const auto retiring = Engine::m5MemoryUsageForTest();
+    printProductionLifetime("retiring_and_ready");
+    require(retiring.worker == 0 && retiring.aggregate == 2 * active.aggregate,
+            "detached resources dropped their charges before reclamation");
+    require(engine->advanceM5Preparation().state == State::Ready &&
+                Engine::m5MemoryUsageForTest().aggregate == active.aggregate &&
+                Engine::m5DiskCacheBytesForTest() == overlappingDisk,
+            "reclamation must release Live but preserve the pinned directory");
+    engine.reset();
+    oboe::AudioStreamBuilder::output.reset();
+    require(Engine::m5MemoryUsageForTest().aggregate == 0 &&
+                Engine::m5DiskCacheBytesForTest() == pinnedDisk,
+            "after teardown only the export directory should be reserved");
+    const auto pinned = ownedLiveSnapshot();
+    printProductionLifetime("export_only");
+    require(pinned[categoryIndex(Category::Metadata)] > base[categoryIndex(Category::Metadata)],
+            "production export backing metadata was not measured");
+    for (const auto category : {Category::PcmPool, Category::PcmPrefetch, Category::TimelinePool,
+                                Category::TimelinePrefetch})
+        require(pinned[categoryIndex(category)] == base[categoryIndex(category)],
+                "production export retained a Live pool or prefetch allocation");
+
+    replacement = std::make_unique<Engine>();
+    setUpProductionEngine(*replacement);
+    const auto replacementCache = root / "replacement";
+    require(submit(*replacement, replacementCache) == Result::Accepted &&
+                Engine::m5DiskCacheBytesForTest() == overlappingDisk,
+            "replacement coordinator did not count the old export's disk reservation");
+    stop(*replacement, replacement->m5PreparationStatus());
+    require(replacement->advanceM5Preparation().state == State::Ready, "replacement not Ready");
+
+    // A symlink loop in the parent produces a deterministic filesystem error
+    // even as root. Restore the parent so the next real admission can retry.
+    const auto moved = root / "production-moved";
+    std::filesystem::rename(cache, moved);
+    std::filesystem::create_directory_symlink(cache.filename(), cache);
+    pin.reset();
+    require(Engine::m5DiskCacheBytesForTest() == overlappingDisk,
+            "failed disk cleanup incorrectly released the charge");
+    printProductionLifetime("replacement_and_cleanup_pending");
+    std::filesystem::remove(cache);
+    std::filesystem::rename(moved, cache);
+    require(!std::filesystem::is_empty(cache), "negative control did not retain disk data");
+    require(submit(*replacement, replacementCache) == Result::Accepted &&
+                std::filesystem::is_empty(cache),
+            "next production admission did not retry failed cleanup");
+    stop(*replacement, replacement->m5PreparationStatus());
+    require(replacement->advanceM5Preparation().state == State::Ready,
+            "retry generation not Ready");
+    replacement.reset();
+    printProductionLifetime("released");
+    const auto after = globalSnapshot();
+    const auto captureIndex = categoryIndex(Category::Capture);
+    const auto captures =
+        subtractAlive(gAccounts[captureIndex].atOwnedPeak.owned(), base[captureIndex]);
+    const auto borrowed = base[categoryIndex(Category::SourcePcm)];
+    const auto aggregate = subtractAlive(after.preparationOwnedPeak, baseline.preparationOwnedLive);
+    const auto released = Engine::m5MemoryUsageForTest();
+    require(after.preparationOwnedLive == baseline.preparationOwnedLive &&
+                released.aggregate == 0 && Engine::m5DiskCacheBytesForTest() == 0,
+            "production witness leaked incremental bytes or reservations");
+    require(released.peakAggregate == overlapping.aggregate,
+            "sampled production reservations did not cover the actual ledger peak");
+    require(captures > 0 && captures * 8 < borrowed, "capture appears to copy project PCM");
+    require(gNonPool.atOwnedPeak.owned() <= M5RenderBudget::kWorkerTemp &&
+                gPcmResident.atOwnedPeak.owned() <= M5RenderBudget::kResidentPcm &&
+                gTimelineResident.atOwnedPeak.owned() <= M5RenderBudget::kResidentTimeline &&
+                aggregate <= M5RenderBudget::kAggregate &&
+                overlapping.aggregate <= M5RenderBudget::kAggregate &&
+                overlappingDisk <= M5RenderBudget::kDiskCache,
+            "production ownership or reservation exceeds a normative limit");
+
+    std::printf(
+        "production_metrics sample_rate=%lld frames=%lld streams=%u "
+        "worker_owned_peak_bytes=%zu pcm_owned_peak_bytes=%zu timeline_owned_peak_bytes=%zu "
+        "aggregate_owned_peak_bytes=%zu worker_reserved_bytes=%llu pcm_reserved_bytes=%llu "
+        "timeline_reserved_bytes=%llu aggregate_reserved_bytes=%llu disk_peak_bytes=%llu "
+        "export_pinned_disk_bytes=%llu export_metadata_owned_bytes=%zu "
+        "snapshot_inline_bytes=%zu capture_owned_peak_bytes=%zu borrowed_source_owned_bytes=%zu "
+        "retained_after_bytes=0 maxrss_kib=%ld lifecycle_pass=1 cleanup_retry_pass=1\n",
+        static_cast<long long>(kRate), static_cast<long long>(kProductionFrames),
+        kProductionStreams, gNonPool.atOwnedPeak.owned(), gPcmResident.atOwnedPeak.owned(),
+        gTimelineResident.atOwnedPeak.owned(), aggregate,
+        static_cast<unsigned long long>(overlapping.worker),
+        static_cast<unsigned long long>(overlapping.pcm),
+        static_cast<unsigned long long>(overlapping.timeline),
+        static_cast<unsigned long long>(overlapping.aggregate),
+        static_cast<unsigned long long>(overlappingDisk),
+        static_cast<unsigned long long>(pinnedDisk),
+        pinned[categoryIndex(Category::Metadata)] - base[categoryIndex(Category::Metadata)],
+        sizeof(dsp::M5ExportSnapshot), captures, borrowed, rssKiB());
+    for (std::size_t index = 0; index < kCategoryCount; ++index) {
+        if (isM5Category(static_cast<Category>(index))) {
+            printAllocationBytes("production", kCategoryNames[index], "category_at_owned_peak",
+                                 gAccounts[index].atOwnedPeak);
+        }
+    }
 }
 
 void verifyGlobalPeakSemantics() {
@@ -1351,7 +1668,7 @@ void verifyConcurrentAllocationInstrumentation() {
                     const preparation_memory::Scope scope(categories[threadIndex]);
                     first = ::operator new(32 + iteration % 17, std::nothrow);
                     {
-                        M5_PREPARATION_MEMORY(Prefetch);
+                        M5_PREPARATION_MEMORY(PcmPrefetch);
                         second =
                             ::operator new(48 + iteration % 7, std::align_val_t{64}, std::nothrow);
                     }
@@ -1547,9 +1864,12 @@ int main(int argc, char **argv) {
         std::printf("witness_root=%s\n", pathText(root));
 
         verifyContract();
-        verifyLengthScaling(root);
+        const bool shortRun = argc == 3 && std::string_view(argv[2]) == "--short";
+        if (!shortRun)
+            verifyLengthScaling(root);
         verifyFullPreparation(root);
         verifyDspPdcReservation();
+        verifyProductionOwnership(root);
         verifyAdmission();
         verifyLifecycle();
         verifyCancelledButRunning();
@@ -1558,7 +1878,8 @@ int main(int argc, char **argv) {
         verifyConcurrentAllocationInstrumentation();
         verifyAllocationNegativeControls();
         requireNoM5Leaks();
-        std::printf("preparation_memory_witness=PASS maxrss_kib=%ld\n", rssKiB());
+        std::printf("preparation_memory_witness=%s maxrss_kib=%ld\n",
+                    shortRun ? "SHORT_PASS" : "PASS", rssKiB());
 
         std::filesystem::remove_all(root, error);
         return 0;

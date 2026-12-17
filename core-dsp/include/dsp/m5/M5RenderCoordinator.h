@@ -158,6 +158,7 @@ class M5RenderCoordinator {
 
   private:
     struct Entry {
+        std::shared_ptr<const M5MemoryReservation> workerReservation;
         std::shared_ptr<const M5MemoryReservation> memoryReservation;
         std::unique_ptr<M5RenderBundle> bundle;
         PublishedBundle published{};

@@ -1,5 +1,7 @@
 #include "dsp/m5/M5RenderWorker.h"
 
+#include "M5PreparationMemoryScope.h"
+
 #include <algorithm>
 
 namespace dsp::m5 {
@@ -133,6 +135,7 @@ void M5RenderWorker::pushStopped(StoppedWork stopped) noexcept {
 }
 
 void M5RenderWorker::run() {
+    M5_PREPARATION_MEMORY(WorkerQueue);
     for (;;) {
         WorkItem item;
         {
@@ -153,6 +156,7 @@ void M5RenderWorker::run() {
             CompletionSink sink = [&](M5StreamCompletion completion) {
                 if (completion.resource)
                     completion.resource->memoryReservation_ = item.request.memoryReservation;
+                M5_PREPARATION_MEMORY(WorkerQueue);
                 std::lock_guard lock(mutex_);
                 if (completions_.size() < completionCapacity_)
                     completions_.push_back(std::move(completion));

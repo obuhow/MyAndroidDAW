@@ -325,6 +325,16 @@ void M5DiskReservation::deferCleanup(std::filesystem::path path) const noexcept 
     cleanup_.front().path = std::move(path);
 }
 
+void M5DiskReservation::releaseRemovedBytes(std::uint64_t bytes) const noexcept {
+    auto &reserved = cleanup_.front().bytes;
+    // A worker can be given a reservation by an external coordinator. Keep its
+    // remaining charge intact if the proposed reduction exceeds that reservation.
+    if (bytes > reserved)
+        return;
+    reserved -= bytes;
+    ledger_->used_.fetch_sub(bytes);
+}
+
 M5DiskReservation::~M5DiskReservation() {
     if (cleanup_.front().path.empty()) {
         ledger_->used_.fetch_sub(cleanup_.front().bytes);

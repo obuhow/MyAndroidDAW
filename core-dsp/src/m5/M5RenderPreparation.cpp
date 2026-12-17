@@ -66,6 +66,10 @@ bool describeStreams(const M5RenderWorkRequest &work, Layout &layout) noexcept {
     return true;
 }
 
+template <class Frame> std::uint64_t timelineDiskBytes(std::uint64_t frames) noexcept {
+    return frames * sizeof(Frame) + 64;
+}
+
 bool validateRequest(const M5RenderWorkRequest &work, std::uint64_t residentGeneration,
                      Layout &layout) noexcept {
     const auto &id = work.identity;
@@ -107,8 +111,8 @@ M5RenderBudget storage(const M5RenderPreparation::Config &config, const M5Render
     // Include a conservative header allowance for each backing store.
     const auto disk =
         (layout.pcm + layout.wet) * (sourceBytes + 192) +
-        (layout.modulation ? layout.modulationFrames * sizeof(ModulationFrame) + 64 : 0) +
-        (layout.harmonic ? layout.harmonicFrames * sizeof(HarmonicContextFrame) + 64 : 0);
+        (layout.modulation ? timelineDiskBytes<ModulationFrame>(layout.modulationFrames) : 0) +
+        (layout.harmonic ? timelineDiskBytes<HarmonicContextFrame>(layout.harmonicFrames) : 0);
     return {kFixedWorkspace, residentPcm, residentTimeline,
             kFixedWorkspace + residentPcm + residentTimeline, disk};
 }
@@ -385,8 +389,8 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         return std::make_unique<M5PagePool>(M5RenderPreparation::kPcmSlots,
                                             pcmPageFrames * kStereoBytes);
     };
-    const auto makePrefetch = [] {
-        M5_PREPARATION_MEMORY(Prefetch);
+    const auto makePrefetch = [](bool pcm) {
+        M5_PREPARATION_MEMORY_BY_ROLE(pcm, PcmPrefetch, TimelinePrefetch);
         return std::make_unique<M5Prefetch>(1);
     };
     if (layout.wet) {
@@ -431,13 +435,15 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
             return result == RenderedWetStatus::Cancelled ? Status::Cancelled : Status::Failed;
         resources[3] = std::make_unique<M5WetResource>(
             metadata(work, Stream::KeysWet, keysRevision, layout.wetBytes), wetIdentity,
-            std::move(wet), makePcmPool(), makePrefetch(), directory, generation, initialFrames);
+            std::move(wet), makePcmPool(), makePrefetch(true), directory, generation,
+            initialFrames);
     }
     if (pcm) {
         resources[0] = std::make_unique<M5PcmResource>(
             metadata(work, Stream::Pcm, id.sourcePcm != 0 ? id.sourcePcm : id.sourceRevision,
                      layout.pcmBytes),
-            std::move(*pcm), makePcmPool(), makePrefetch(), directory, generation, initialFrames);
+            std::move(*pcm), makePcmPool(), makePrefetch(true), directory, generation,
+            initialFrames);
     }
     const auto ownTimeline = [&](M5TimelineStore &store, Stream stream, std::uint64_t bytes) {
         const bool isModulation = stream == Stream::Modulation;
@@ -454,25 +460,37 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
                                         id.startSample);
         std::unique_ptr<ModulationControlProvider> modulationProvider;
         std::unique_ptr<HarmonicControlProvider> harmonicProvider;
-        if (isModulation)
-            modulationProvider = std::make_unique<M5ResidentModulationProvider>(reader, revision);
-        else
-            harmonicProvider = std::make_unique<M5ResidentHarmonicProvider>(reader, revision);
+        {
+            M5_PREPARATION_MEMORY(TimelinePool);
+            if (isModulation)
+                modulationProvider =
+                    std::make_unique<M5ResidentModulationProvider>(reader, revision);
+            else
+                harmonicProvider = std::make_unique<M5ResidentHarmonicProvider>(reader, revision);
+        }
         resources[static_cast<std::size_t>(stream)] = std::make_unique<M5TimelineResource>(
             metadata(work, stream, revision, bytes), std::move(store), std::move(pool),
-            makePrefetch(), directory, std::move(modulationProvider), std::move(harmonicProvider),
-            generation, initialFrames);
+            makePrefetch(false), directory, std::move(modulationProvider),
+            std::move(harmonicProvider), generation, initialFrames);
     };
     if (layout.modulationBytes)
         ownTimeline(*modulation, Stream::Modulation, layout.modulationBytes);
     if (layout.harmonicBytes)
         ownTimeline(*harmonic, Stream::Harmonic, layout.harmonicBytes);
+    if (layout.modulation && !layout.modulationBytes &&
+        !directory->removePreparationFile(
+            "modulation.timeline", timelineDiskBytes<ModulationFrame>(layout.modulationFrames)))
+        return Status::Failed;
+    if (layout.harmonic && !layout.harmonicBytes &&
+        !directory->removePreparationFile(
+            "harmonic.timeline", timelineDiskBytes<HarmonicContextFrame>(layout.harmonicFrames)))
+        return Status::Failed;
     for (const auto &resource : resources) {
-        M5_PREPARATION_MEMORY(Prefetch);
         if (stop.requested())
             return Status::Cancelled;
         const auto *pcmResource = dynamic_cast<const M5PcmResource *>(resource.get());
         const auto *timeline = dynamic_cast<const M5TimelineResource *>(resource.get());
+        M5_PREPARATION_MEMORY_BY_ROLE(pcmResource, PcmPrefetch, TimelinePrefetch);
         if ((pcmResource && pcmResource->servicePlaybackWindow(id.startSample, initialFrames) !=
                                 M5PrefetchStatus::Ready) ||
             (timeline && timeline->servicePlaybackWindow(id.startSample, initialFrames) !=

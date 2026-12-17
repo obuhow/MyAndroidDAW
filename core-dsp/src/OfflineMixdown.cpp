@@ -374,63 +374,46 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             return result;
         }
         auto config = m5Snapshot->config;
-        const auto pcm = std::dynamic_pointer_cast<const m5::M5PcmResource>(
-            m5Snapshot->resources[static_cast<std::size_t>(m5::M5RenderStream::Pcm)]);
-        const auto modulation = std::dynamic_pointer_cast<const m5::M5TimelineResource>(
-            m5Snapshot->resources[static_cast<std::size_t>(m5::M5RenderStream::Modulation)]);
-        const auto harmonic = std::dynamic_pointer_cast<const m5::M5TimelineResource>(
-            m5Snapshot->resources[static_cast<std::size_t>(m5::M5RenderStream::Harmonic)]);
-        const auto wet = std::dynamic_pointer_cast<const m5::M5WetResource>(
-            m5Snapshot->resources[static_cast<std::size_t>(m5::M5RenderStream::KeysWet)]);
-        const auto matches = [&](const auto &resource, m5::M5RenderStream stream) {
-            if (!resource || !resource->finalized() ||
-                resource->residentGeneration() != m5Snapshot->generation)
+        const auto &pcm = m5Snapshot->bass;
+        const auto &wet = m5Snapshot->keysWet;
+        const auto &modulation = m5Snapshot->modulation;
+        const auto &harmonic = m5Snapshot->harmonic;
+        const auto matchesPcm = [&](const auto &store) {
+            if (!store || !store->finalized())
                 return false;
-            const auto &metadata = resource->metadata();
-            return metadata.stream == stream &&
-                   metadata.sampleRate == m5Snapshot->identity.sampleRate &&
-                   metadata.startSample == m5Snapshot->startSample &&
-                   metadata.endSample == m5Snapshot->endSample;
-        };
-        const auto matchesPcm = [&](const auto &resource, m5::M5RenderStream stream) {
-            if (!matches(resource, stream))
-                return false;
-            const auto &stored = resource->store().config();
+            const auto &stored = store->config();
             return stored.identity == m5Snapshot->identity && stored.channels == 2 &&
                    stored.startSample == m5Snapshot->startSample &&
                    stored.endSample == m5Snapshot->endSample;
         };
-        const auto matchesTimeline = [&](const auto &resource, m5::M5RenderStream stream,
+        const auto matchesTimeline = [&](const auto &store, bool isModulation,
                                          std::uint64_t revision) {
-            if (!matches(resource, stream))
+            if (!store || !store->finalized())
                 return false;
-            const auto &store = resource->store();
-            const auto &stored = store.config();
-            return store.isModulation() == (stream == m5::M5RenderStream::Modulation) &&
-                   stored.revision == revision &&
+            const auto &stored = store->config();
+            return store->isModulation() == isModulation && stored.revision == revision &&
                    stored.sampleRate == m5Snapshot->identity.sampleRate &&
                    stored.sourceLength == m5Snapshot->endSample - m5Snapshot->startSample;
         };
-        if (!matchesPcm(pcm, m5::M5RenderStream::Pcm) ||
-            dynamic_cast<const m5::M5WetResource *>(pcm.get()) ||
+        if (!matchesPcm(pcm) ||
             (config.requireModulation &&
-             !matchesTimeline(modulation, m5::M5RenderStream::Modulation,
-                              m5Snapshot->identity.modulation)) ||
-            (config.requireHarmonic && !matchesTimeline(harmonic, m5::M5RenderStream::Harmonic,
-                                                        m5Snapshot->identity.harmonic)) ||
-            (config.keysTailEnabled && !matchesPcm(wet, m5::M5RenderStream::KeysWet))) {
+             !matchesTimeline(modulation, true, m5Snapshot->identity.modulation)) ||
+            (config.requireHarmonic &&
+             !matchesTimeline(harmonic, false, m5Snapshot->identity.harmonic)) ||
+            (config.keysTailEnabled && (!matchesPcm(wet) || pcm == wet))) {
             result.error = "M5 export resources are unavailable";
             result.fallbackReason = m5::M5PathStatus::Missing;
             return result;
         }
-        const auto bind = [](const m5::M5PcmResource &resource) {
-            const auto &metadata = resource.metadata();
+        const auto bind = [](const m5::M5PcmStore &store) {
+            const auto &config = store.config();
+            const auto identity = config.identity.sourcePcm != 0 ? config.identity.sourcePcm
+                                                                 : config.identity.sourceRevision;
             return m5::M5PreparedPcm{
-                const_cast<m5::M5PcmResource *>(&resource),
+                const_cast<m5::M5PcmStore *>(&store),
                 [](void *context, std::int64_t sample, std::span<float> output) noexcept {
-                    const auto &pcmResource = *static_cast<const m5::M5PcmResource *>(context);
-                    const auto &pcmConfig = pcmResource.store().config();
-                    switch (pcmResource.store().read(sample, output, pcmConfig.identity)) {
+                    const auto &pcmStore = *static_cast<const m5::M5PcmStore *>(context);
+                    switch (pcmStore.read(sample, output, pcmStore.config().identity)) {
                     case m5::M5CacheStatus::Ready:
                         return m5::M5PcmStatus::Ready;
                     case m5::M5CacheStatus::Missing:
@@ -443,17 +426,17 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                         return m5::M5PcmStatus::Unavailable;
                     }
                 },
-                metadata.dependencyIdentity,
-                metadata.dependencyIdentity,
-                metadata.sampleRate,
-                metadata.startSample,
-                metadata.endSample,
+                identity,
+                identity,
+                config.identity.sampleRate,
+                config.startSample,
+                config.endSample,
                 true};
         };
         if (config.requireModulation)
-            m5ModulationProvider.emplace(modulation->store(), m5Snapshot->startSample);
+            m5ModulationProvider.emplace(*modulation, m5Snapshot->startSample);
         if (config.requireHarmonic)
-            m5HarmonicProvider.emplace(harmonic->store(), m5Snapshot->startSample);
+            m5HarmonicProvider.emplace(*harmonic, m5Snapshot->startSample);
         config.projectSample = exportProjectStart;
         config.tunedBass = bind(*pcm);
         config.keysTail = {};

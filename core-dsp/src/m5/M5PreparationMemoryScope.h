@@ -13,7 +13,11 @@ enum class Category {
     SpectralScratch,
     PcmPool,
     TimelinePool,
-    Prefetch,
+    PcmPrefetch,
+    TimelinePrefetch,
+    Capture,
+    Generation,
+    WorkerQueue,
     Metadata,
     DspPdc,
     Count
@@ -36,6 +40,11 @@ class Scope {
 #define M5_PREPARATION_MEMORY(name)                                                                \
     const ::dsp::m5::preparation_memory::Scope memoryScope(                                        \
         ::dsp::m5::preparation_memory::Category::name)
+#define M5_PREPARATION_MEMORY_BY_ROLE(test, yes, no)                                               \
+    const ::dsp::m5::preparation_memory::Scope memoryScope(                                        \
+        (test) ? ::dsp::m5::preparation_memory::Category::yes                                      \
+               : ::dsp::m5::preparation_memory::Category::no)
 #else
 #define M5_PREPARATION_MEMORY(name) static_cast<void>(0)
+#define M5_PREPARATION_MEMORY_BY_ROLE(test, yes, no) static_cast<void>(test)
 #endif

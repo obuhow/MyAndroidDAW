@@ -1332,10 +1332,10 @@ TEST_F(AudioEngineM5Transition, ExportSnapshotPinsReadyResourcesAcrossInvalidati
     EXPECT_EQ(snapshot->generation, before.ready->generation);
     EXPECT_EQ(snapshot->startSample, before.ready->startSample);
     EXPECT_EQ(snapshot->endSample, before.ready->endSample);
-    EXPECT_NE(snapshot->resources[static_cast<std::size_t>(dsp::m5::M5RenderStream::Pcm)], nullptr);
+    EXPECT_NE(snapshot->bass, nullptr);
 
     ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
-    EXPECT_TRUE(snapshot->resources[static_cast<std::size_t>(dsp::m5::M5RenderStream::Pcm)]);
+    EXPECT_TRUE(snapshot->bass);
 }
 
 TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity) {
@@ -1350,8 +1350,15 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     ASSERT_TRUE(startAt());
     const auto live = block();
     ASSERT_EQ(engine->m5PreparationStatus().blockResult, M5PathStatus::Ready);
+    auto secondPin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(secondPin);
+    EXPECT_EQ(secondPin->generation, snapshot->generation);
+    const auto memoryLive = daw::AudioEngine::m5MemoryUsageForTest();
+    EXPECT_EQ(memoryLive.worker, memoryBefore.worker);
+    EXPECT_GT(memoryLive.pcm, memoryBefore.pcm);
     ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
     engine->advanceM5Preparation();
+    EXPECT_EQ(daw::AudioEngine::m5MemoryUsageForTest().aggregate, memoryBefore.aggregate);
 
     const auto path = (directory.path() / "export-input.wav").string();
     const auto output = (directory.path() / "export-output.wav").string();
@@ -1423,14 +1430,22 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     ASSERT_FALSE(cachePcm.empty());
     const auto charged = daw::AudioEngine::m5DiskCacheBytesForTest();
     EXPECT_GT(charged, diskBefore);
-    const auto memoryCharged = daw::AudioEngine::m5MemoryUsageForTest();
-    EXPECT_GT(memoryCharged.pcm, memoryBefore.pcm);
-    EXPECT_GT(memoryCharged.aggregate, memoryBefore.aggregate);
-    // Releasing the engine must leave the original reservation owned by the export.
+    // Export retains the backing files while engine replacement releases Live memory.
     engine.reset();
     engine = std::make_unique<daw::AudioEngine>();
     EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
-    EXPECT_EQ(daw::AudioEngine::m5MemoryUsageForTest().aggregate, memoryCharged.aggregate);
+    const auto memoryPinned = daw::AudioEngine::m5MemoryUsageForTest();
+    EXPECT_EQ(memoryPinned.aggregate, memoryBefore.aggregate);
+    EXPECT_EQ(memoryPinned.pcm, memoryBefore.pcm);
+    EXPECT_EQ(memoryPinned.timeline, memoryBefore.timeline);
+    EXPECT_EQ(memoryPinned.worker, memoryBefore.worker);
+    RecordProperty("live_pcm_reserved_bytes", std::to_string(memoryLive.pcm - memoryBefore.pcm));
+    RecordProperty("export_disk_reserved_bytes", std::to_string(charged - diskBefore));
+    const auto afterReplacement =
+        exportMixToWav(tracks, subrangeOutput, WavFormat::Float32, 1.0F, 8, {}, {}, subrange, {},
+                       1.0F, false, 48000, &*secondPin);
+    ASSERT_TRUE(afterReplacement.ok) << afterReplacement.error;
+    EXPECT_EQ(afterReplacement.bundleGeneration, secondPin->generation);
     const std::atomic_bool cancelled{true};
     const auto cancelledExport =
         exportMixToWav(tracks, subrangeOutput, WavFormat::Float32, 1.0F, 8, {}, {}, subrange, {},
@@ -1466,6 +1481,8 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     EXPECT_EQ(unchangedSubrange, subrangeSamples);
     EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
     snapshot.reset();
+    EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
+    secondPin.reset();
     EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), diskBefore);
     EXPECT_EQ(daw::AudioEngine::m5MemoryUsageForTest().aggregate, memoryBefore.aggregate);
     EXPECT_FALSE(std::filesystem::exists(cachePcm.parent_path()));
@@ -2279,12 +2296,13 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
         engine->setMasterLimiterParams(limiter);
     }
 
-    void prepareFull(bool enabled = true, bool harmonicReturns = true) {
+    void prepareFull(bool enabled = true, bool harmonicReturns = true, bool ghost = true) {
         auto config = configuration(true);
         config.enabled = enabled;
         config.keysTailEnabled = config.requireModulation = config.requireHarmonic = true;
         config.breath.enabled = config.tremolo.enabled = config.microDetune.enabled = true;
-        config.ghost.enabled = config.resonator.enabled = harmonicReturns;
+        config.resonator.enabled = harmonicReturns;
+        config.ghost.enabled = harmonicReturns && ghost;
         ASSERT_TRUE(engine->setM5Configuration(config, version));
         auto id = snapshotIdentity(*engine);
         id.request += captures.size();
@@ -2350,7 +2368,9 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
                 std::bit_cast<std::uint32_t>(live[i]) != std::bit_cast<std::uint32_t>(offline[i]);
         }
         const double threshold = identicalOrder ? 0.0 : 2e-6;
-        RecordProperty(label + "_fixture", "four-tone-stereo-16384-v1");
+        RecordProperty(label + "_fixture", label.starts_with("resonator_")
+                                               ? "keys-a4-vocal-e5-16384-v1"
+                                               : "four-tone-stereo-16384-v1");
         RecordProperty(label + "_sample_rate_hz", 48000);
         RecordProperty(label + "_start_frame", std::to_string(start));
         RecordProperty(label + "_live_partition_frames", std::to_string(livePartition));
@@ -2377,13 +2397,119 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
     dsp::ReverbParams reverb{};
 };
 
+TEST_F(AudioEngineM5ProductionParity, IndependentlyExcitedHarmonicReturn) {
+    using namespace dsp::m5;
+    constexpr std::int64_t driveEnd = 12288;
+    for (const auto track : {1u, 2u}) {
+        // Keys supply A4 to harmonic analysis; a separate vocal track drives
+        // its E5 mode after the analysis has acquired the note.
+        const auto hz = track == 2 ? 440.0 : 440.0 * std::exp2(7.0 / 12.0);
+        std::vector<float> pcm(2 * frames);
+        for (std::int64_t frame = 0; frame < driveEnd; ++frame) {
+            const auto sample =
+                static_cast<float>(0.20 * std::sin(6.283185307179586 * hz * frame / 48000.0));
+            pcm[2 * frame] = pcm[2 * frame + 1] = sample;
+        }
+        dsp::WavWriter writer;
+        ASSERT_TRUE(writer.open(tracks[track].wavPath, 48000, 2, dsp::WavFormat::Float32));
+        ASSERT_TRUE(writer.writeFrames(pcm.data(), frames));
+        ASSERT_TRUE(writer.close());
+        ASSERT_TRUE(engine->removeTrackClip(track, track + 11));
+        auto payload = std::make_shared<const Payload>(std::move(pcm), 48000, 2, frames);
+        ASSERT_TRUE(engine->addPreparedClip(track, track + 11, payload, firstSample, 0, frames));
+    }
+
+    constexpr std::int64_t noteAcquired = 9216;
+    const std::array offsets{std::int64_t{0}, noteAcquired + 37};
+    std::array<std::vector<float>, offsets.size()> disabledLive, disabledExport;
+    for (const bool enabled : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(prepareFull(true, enabled, false));
+        const auto snapshot = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(snapshot && snapshot->harmonic);
+        HarmonicContextFrame context{};
+        constexpr auto acquiredFrame =
+            (noteAcquired - HarmonicContextTimeline::kWindow) / HarmonicContextTimeline::kHop;
+        ASSERT_EQ(snapshot->harmonic->read(acquiredFrame, snapshot->identity.harmonic, &context),
+                  M5ReadStatus::Ready);
+        ASSERT_TRUE(context.validFlags & HarmonicContextFrame::ValidActiveNotes);
+        ASSERT_LE(context.activeNoteCount, context.activeNotes.size());
+        ASSERT_TRUE(std::any_of(
+            context.activeNotes.begin(), context.activeNotes.begin() + context.activeNoteCount,
+            [](const auto &note) { return note.midiNote == 69 && note.confidence > 0.0F; }));
+        for (std::size_t run = 0; run < offsets.size(); ++run) {
+            const auto offset = offsets[run];
+            const auto start = firstSample + offset;
+            ASSERT_TRUE(startAt(start));
+            const auto latency = engine->m5PreparationStatus().declaredLatencySamples;
+            auto live = liveAudio(frames - offset, 128, PathStatus::Ready);
+            std::vector<float> offline;
+            ASSERT_NO_FATAL_FAILURE(exportAudio(start, 257, &*snapshot, offline));
+            const std::string label = run == 0 ? "resonator_full" : "resonator_seek";
+            ASSERT_NO_FATAL_FAILURE(compare(label + (enabled ? "_on" : "_off"), live, offline,
+                                            start, 128, 257, latency, false));
+            engine->stopTransport();
+
+            if (!enabled) {
+                disabledLive[run] = std::move(live);
+                disabledExport[run] = std::move(offline);
+                continue;
+            }
+            ASSERT_EQ(live.size(), disabledLive[run].size());
+            ASSERT_EQ(offline.size(), disabledExport[run].size());
+            float liveDelta = 0.0F, exportDelta = 0.0F;
+            for (auto i = 2 * (std::max(noteAcquired, offset) - offset);
+                 i < 2 * (driveEnd - offset); ++i) {
+                liveDelta = std::max(liveDelta, std::abs(live[i] - disabledLive[run][i]));
+                exportDelta = std::max(exportDelta, std::abs(offline[i] - disabledExport[run][i]));
+            }
+            RecordProperty(label + "_live_peak_delta", testing::PrintToString(liveDelta));
+            RecordProperty(label + "_export_peak_delta", testing::PrintToString(exportDelta));
+            EXPECT_GT(liveDelta, 1e-6F);
+            EXPECT_GT(exportDelta, 1e-6F);
+        }
+    }
+}
+
+TEST_F(AudioEngineM5ProductionParity, ExportPinReleasesPreparationOnlyDisk) {
+    using namespace dsp::m5;
+    const auto diskBefore = daw::AudioEngine::m5DiskCacheBytesForTest();
+    const auto context = engine->m5ProjectContext().value();
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    const auto root = directory.path() / "m5";
+    ASSERT_EQ(engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
+                                                 M5PcmStream, 1, root),
+              Result::Accepted);
+    before.entered.acquire();
+    const auto diskDuring = daw::AudioEngine::m5DiskCacheBytesForTest();
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    ASSERT_EQ(engine->advanceM5Preparation().state, State::Ready);
+
+    auto snapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(snapshot && snapshot->bass);
+    EXPECT_FALSE(snapshot->modulation || snapshot->harmonic || snapshot->keysWet);
+    const auto diskReady = daw::AudioEngine::m5DiskCacheBytesForTest();
+    EXPECT_LT(diskReady, diskDuring);
+    EXPECT_EQ(diskReady - diskBefore, static_cast<std::uint64_t>(end) * 2 * sizeof(float) + 192);
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file()) {
+            EXPECT_EQ(entry.path().filename(), "bass.pcm");
+        }
+    }
+    engine.reset();
+    EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), diskReady);
+    snapshot.reset();
+    EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), diskBefore);
+    RecordProperty("preparing_disk_reserved_bytes", std::to_string(diskDuring - diskBefore));
+    RecordProperty("pinned_disk_reserved_bytes", std::to_string(diskReady - diskBefore));
+}
+
 TEST_F(AudioEngineM5ProductionParity, FullBundleAndNonzeroStoppedSeek) {
     ASSERT_NO_FATAL_FAILURE(prepareFull());
     const auto snapshot = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(snapshot);
     const auto generation = snapshot->generation;
-    for (const auto &resource : snapshot->resources)
-        ASSERT_NE(resource, nullptr);
+    ASSERT_TRUE(snapshot->bass && snapshot->keysWet && snapshot->modulation && snapshot->harmonic);
     RecordProperty("bundle_generation", std::to_string(generation));
     RecordProperty("bundle_request", std::to_string(snapshot->identity.request));
     RecordProperty("required_stream_mask", static_cast<int>(streams));
@@ -2455,14 +2581,12 @@ TEST_F(AudioEngineM5ProductionParity, StoppedSeekMatchesPreparedDiskPcmAndColdDs
 
     using namespace dsp::m5;
     std::vector<float> bass(2 * count), wet(2 * count);
-    const auto preparedBass = std::dynamic_pointer_cast<const M5PcmResource>(
-        snapshot->resources[static_cast<std::size_t>(M5RenderStream::Pcm)]);
-    const auto preparedWet = std::dynamic_pointer_cast<const M5WetResource>(
-        snapshot->resources[static_cast<std::size_t>(M5RenderStream::KeysWet)]);
+    const auto &preparedBass = snapshot->bass;
+    const auto &preparedWet = snapshot->keysWet;
     ASSERT_TRUE(preparedBass);
     ASSERT_TRUE(preparedWet);
-    ASSERT_EQ(preparedBass->store().read(seek, bass, snapshot->identity), M5CacheStatus::Ready);
-    ASSERT_EQ(preparedWet->store().read(seek, wet, snapshot->identity), M5CacheStatus::Ready);
+    ASSERT_EQ(preparedBass->read(seek, bass, snapshot->identity), M5CacheStatus::Ready);
+    ASSERT_EQ(preparedWet->read(seek, wet, snapshot->identity), M5CacheStatus::Ready);
     EXPECT_TRUE(std::any_of(wet.begin(), wet.end(), [](float x) { return std::abs(x) > 1e-6F; }));
 
     // Spec 021: 12 frames of parallel PDC at 48 kHz, followed by cold Glue

@@ -30,6 +30,16 @@ bool M5CacheDirectory::create() {
     return created_;
 }
 
+bool M5CacheDirectory::removePreparationFile(const std::filesystem::path &name,
+                                             std::uint64_t reservedBytes) {
+    std::error_code error;
+    if (!std::filesystem::remove(path_ / name, error))
+        return false;
+    if (diskReservation_)
+        diskReservation_->releaseRemovedBytes(reservedBytes);
+    return true;
+}
+
 M5CacheDirectory::~M5CacheDirectory() {
     if (!created_)
         return;
@@ -40,7 +50,7 @@ M5CacheDirectory::~M5CacheDirectory() {
 }
 
 bool M5PcmResource::initialWindowResident() const noexcept {
-    const auto &config = store_.config();
+    const auto &config = store().config();
     return pool_ && finalized() && config.pageFrames != 0 &&
            coversWindow(config.startSample, config.endSample, config.startSample,
                         initialWindowFrames_) &&
@@ -52,20 +62,20 @@ M5PrefetchStatus M5PcmResource::servicePlaybackWindow(std::int64_t startSample,
                                                       std::uint32_t frames) const noexcept {
     if (!pool_ || !prefetch_)
         return M5PrefetchStatus::Missing;
-    return prefetch_->serviceWindow(store_, *pool_, generation_, startSample, frames);
+    return prefetch_->serviceWindow(store(), *pool_, generation_, startSample, frames);
 }
 
 std::uint64_t M5TimelineResource::frameAt(std::int64_t sample) const noexcept {
-    const auto &config = store_.config();
+    const auto &config = store().config();
     const auto localSample = sample - metadata().startSample;
     const auto index = std::max<std::int64_t>(0, localSample - config.windowSize) / config.hopSize;
-    return std::min<std::uint64_t>(index, store_.frameCount() - 1);
+    return std::min<std::uint64_t>(index, store().frameCount() - 1);
 }
 
 bool M5TimelineResource::initialWindowResident() const noexcept {
     const auto start = metadata().startSample;
-    const auto pageFrames = store_.config().pageFrames;
-    return pool_ && finalized() && store_.frameCount() != 0 && pageFrames != 0 &&
+    const auto pageFrames = store().config().pageFrames;
+    return pool_ && finalized() && store().frameCount() != 0 && pageFrames != 0 &&
            coversWindow(start, metadata().endSample, start, initialWindowFrames_) &&
            initialPagesResident(*pool_, generation_,
                                 frameAt(start + initialWindowFrames_ - 1) / pageFrames);
@@ -73,10 +83,10 @@ bool M5TimelineResource::initialWindowResident() const noexcept {
 
 M5PrefetchStatus M5TimelineResource::servicePlaybackWindow(std::int64_t startSample,
                                                            std::uint32_t frames) const noexcept {
-    if (!pool_ || !prefetch_ || !finalized() || store_.frameCount() == 0 ||
+    if (!pool_ || !prefetch_ || !finalized() || store().frameCount() == 0 ||
         !coversWindow(metadata().startSample, metadata().endSample, startSample, frames))
         return M5PrefetchStatus::Missing;
-    return prefetch_->serviceWindow(store_, *pool_, generation_, frameAt(startSample),
+    return prefetch_->serviceWindow(store(), *pool_, generation_, frameAt(startSample),
                                     frameAt(startSample + frames - 1));
 }
 

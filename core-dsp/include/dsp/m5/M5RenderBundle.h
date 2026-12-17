@@ -65,12 +65,22 @@ class M5CacheDirectory final {
     M5CacheDirectory(const M5CacheDirectory &) = delete;
     M5CacheDirectory &operator=(const M5CacheDirectory &) = delete;
     bool create();
+    // Preparation only, before publication. Release the disk charge only after
+    // the file has been removed.
+    bool removePreparationFile(const std::filesystem::path &name, std::uint64_t reservedBytes);
     const std::filesystem::path &path() const noexcept { return path_; }
 
   private:
     std::filesystem::path path_;
     std::shared_ptr<const M5DiskReservation> diskReservation_;
     bool created_ = false;
+};
+
+// Live and Export share the finalized store and its cache directory. Live alone
+// owns the resident page pool, prefetch state and resident control providers.
+template <class Store> struct M5BackingStore {
+    std::shared_ptr<M5CacheDirectory> directory;
+    Store store;
 };
 
 // Small in-memory resource used by control-plane callers and deterministic
@@ -91,13 +101,14 @@ class M5PcmResource : public M5FinalizedResource {
   public:
     M5PcmResource(Metadata metadata, M5PcmStore store, std::unique_ptr<M5PagePool> pool,
                   std::unique_ptr<M5Prefetch> prefetch, std::shared_ptr<M5CacheDirectory> directory,
-                  std::uint64_t generation, std::uint32_t initialWindowFrames) noexcept
-        : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
-          prefetch_(std::move(prefetch)), directory_(std::move(directory)), generation_(generation),
+                  std::uint64_t generation, std::uint32_t initialWindowFrames)
+        : M5FinalizedResource(metadata), backing_(std::make_shared<M5BackingStore<M5PcmStore>>(
+                                             std::move(directory), std::move(store))),
+          pool_(std::move(pool)), prefetch_(std::move(prefetch)), generation_(generation),
           initialWindowFrames_(initialWindowFrames) {}
-    bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
-    const M5PcmStore &store() const noexcept { return store_; }
-    M5PcmStore &store() noexcept { return store_; }
+    bool finalized() const noexcept override { return store().valid() && store().finalized(); }
+    const M5PcmStore &store() const noexcept { return backing_->store; }
+    std::shared_ptr<const M5PcmStore> pinStore() const noexcept { return {backing_, &store()}; }
     M5PagePool *pagePool() const noexcept { return pool_.get(); }
     M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
     std::uint64_t residentGeneration() const noexcept { return generation_; }
@@ -107,10 +118,9 @@ class M5PcmResource : public M5FinalizedResource {
                                            std::uint32_t frames) const noexcept;
 
   private:
-    M5PcmStore store_;
+    std::shared_ptr<const M5BackingStore<M5PcmStore>> backing_;
     std::unique_ptr<M5PagePool> pool_;
     std::unique_ptr<M5Prefetch> prefetch_;
-    std::shared_ptr<M5CacheDirectory> directory_;
     std::uint64_t generation_ = 0;
     std::uint32_t initialWindowFrames_;
 };
@@ -122,14 +132,17 @@ class M5TimelineResource final : public M5FinalizedResource {
                        std::shared_ptr<M5CacheDirectory> directory,
                        std::unique_ptr<ModulationControlProvider> modulation,
                        std::unique_ptr<HarmonicControlProvider> harmonic, std::uint64_t generation,
-                       std::uint32_t initialWindowFrames) noexcept
-        : M5FinalizedResource(metadata), store_(std::move(store)), pool_(std::move(pool)),
-          prefetch_(std::move(prefetch)), directory_(std::move(directory)),
+                       std::uint32_t initialWindowFrames)
+        : M5FinalizedResource(metadata), backing_(std::make_shared<M5BackingStore<M5TimelineStore>>(
+                                             std::move(directory), std::move(store))),
+          pool_(std::move(pool)), prefetch_(std::move(prefetch)),
           modulation_(std::move(modulation)), harmonic_(std::move(harmonic)),
           generation_(generation), initialWindowFrames_(initialWindowFrames) {}
-    bool finalized() const noexcept override { return store_.valid() && store_.finalized(); }
-    const M5TimelineStore &store() const noexcept { return store_; }
-    M5TimelineStore &store() noexcept { return store_; }
+    bool finalized() const noexcept override { return store().valid() && store().finalized(); }
+    const M5TimelineStore &store() const noexcept { return backing_->store; }
+    std::shared_ptr<const M5TimelineStore> pinStore() const noexcept {
+        return {backing_, &store()};
+    }
     M5PagePool *pagePool() const noexcept { return pool_.get(); }
     M5Prefetch *prefetch() noexcept { return prefetch_.get(); }
     const ModulationControlProvider *modulationProvider() const noexcept {
@@ -145,10 +158,9 @@ class M5TimelineResource final : public M5FinalizedResource {
   private:
     std::uint64_t frameAt(std::int64_t sample) const noexcept;
 
-    M5TimelineStore store_;
+    std::shared_ptr<const M5BackingStore<M5TimelineStore>> backing_;
     std::unique_ptr<M5PagePool> pool_;
     std::unique_ptr<M5Prefetch> prefetch_;
-    std::shared_ptr<M5CacheDirectory> directory_;
     std::unique_ptr<ModulationControlProvider> modulation_;
     std::unique_ptr<HarmonicControlProvider> harmonic_;
     std::uint64_t generation_ = 0;
@@ -160,7 +172,7 @@ class M5WetResource final : public M5PcmResource {
     M5WetResource(Metadata metadata, RenderedWetIdentity identity, M5PcmStore store,
                   std::unique_ptr<M5PagePool> pool, std::unique_ptr<M5Prefetch> prefetch,
                   std::shared_ptr<M5CacheDirectory> directory, std::uint64_t generation,
-                  std::uint32_t initialWindowFrames) noexcept
+                  std::uint32_t initialWindowFrames)
         : M5PcmResource(metadata, std::move(store), std::move(pool), std::move(prefetch),
                         std::move(directory), generation, initialWindowFrames),
           identity_(identity) {}

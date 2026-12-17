@@ -28,9 +28,7 @@ struct M5RenderBudget {
     std::uint64_t diskCache = kDiskCache;
 };
 
-// Non-RT ledger shared across coordinators and export-pinned resources. A single
-// admission covers all categories atomically and remains charged through the
-// last reference to that reservation.
+// One atomic admission produces separate worker and resident lifetime tokens.
 class M5MemoryReservation final {
   public:
     class Ledger {
@@ -50,9 +48,12 @@ class M5MemoryReservation final {
         Usage usage_;
     };
 
-    static std::shared_ptr<const M5MemoryReservation> acquire(const std::shared_ptr<Ledger> &ledger,
-                                                              const Ledger::Usage &requested,
-                                                              const M5RenderBudget &limits);
+    struct Admission {
+        std::shared_ptr<const M5MemoryReservation> worker;
+        std::shared_ptr<const M5MemoryReservation> resident;
+    };
+    static Admission acquire(const std::shared_ptr<Ledger> &ledger, const Ledger::Usage &requested,
+                             const M5RenderBudget &limits);
     ~M5MemoryReservation();
     M5MemoryReservation(const M5MemoryReservation &) = delete;
     M5MemoryReservation &operator=(const M5MemoryReservation &) = delete;

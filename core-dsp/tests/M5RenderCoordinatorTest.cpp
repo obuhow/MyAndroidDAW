@@ -131,7 +131,7 @@ TEST(M5RenderCoordinatorTest, ExportPinsDiskReservationUntilFinalRelease) {
     EXPECT_EQ(reopened.request(next), M5RenderCoordinator::RequestResult::Accepted);
 }
 
-TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeExportPinsAcrossCoordinatorReplacement) {
+TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeDeferredLiveResources) {
     using Result = M5RenderCoordinator::RequestResult;
     const auto disk = std::make_shared<M5DiskReservation::Ledger>(0);
     const auto memory = std::make_shared<M5MemoryReservation::Ledger>();
@@ -153,8 +153,9 @@ TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeExportPinsAcrossCoordinator
     auto otherPin = pin;
     M5RenderCoordinator replacement(nullptr, 2, 1, {}, disk, memory);
     const auto pinned = replacement.memoryUsage();
-    EXPECT_EQ(pinned.aggregate, M5RenderBudget::kAggregate);
-    EXPECT_EQ(pinned.worker, M5RenderBudget::kWorkerTemp);
+    const auto resident = M5RenderBudget::kResidentPcm + M5RenderBudget::kResidentTimeline;
+    EXPECT_EQ(pinned.aggregate, resident);
+    EXPECT_EQ(pinned.worker, 0u);
     EXPECT_EQ(pinned.pcm, M5RenderBudget::kResidentPcm);
     EXPECT_EQ(pinned.timeline, M5RenderBudget::kResidentTimeline);
     RecordProperty("pinned_worker_bytes", std::to_string(pinned.worker));
@@ -165,14 +166,14 @@ TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeExportPinsAcrossCoordinator
     next.diskCacheBytes = 2;
     EXPECT_EQ(replacement.request(next), Result::ResourceLimited);
     next.diskCacheBytes = 1;
-    for (auto category : {&M5RenderCoordinator::Request::workerTempBytes,
-                          &M5RenderCoordinator::Request::residentPcmBytes,
+    for (auto category : {&M5RenderCoordinator::Request::residentPcmBytes,
                           &M5RenderCoordinator::Request::residentTimelineBytes}) {
         next.*category = 1;
         EXPECT_EQ(replacement.request(next), Result::ResourceLimited);
         EXPECT_EQ(replacement.diskCacheBytes(), first.diskCacheBytes);
         next.*category = 0;
     }
+    next.workerTempBytes = M5RenderBudget::kWorkerTemp;
     ASSERT_EQ(replacement.request(next), Result::Accepted);
     EXPECT_EQ(replacement.diskCacheBytes(), M5RenderBudget::kDiskCache);
     RecordProperty("admitted_disk_bytes", std::to_string(replacement.diskCacheBytes()));
@@ -180,7 +181,7 @@ TEST(M5RenderCoordinatorTest, ProductionLimitsIncludeExportPinsAcrossCoordinator
     ASSERT_TRUE(replacement.acknowledgeWorkerStopped(next.identity, 1));
     EXPECT_EQ(replacement.diskCacheBytes(), first.diskCacheBytes);
     pin.reset();
-    EXPECT_EQ(replacement.aggregateBytes(), M5RenderBudget::kAggregate);
+    EXPECT_EQ(replacement.aggregateBytes(), resident);
     otherPin.reset();
     EXPECT_EQ(replacement.aggregateBytes(), 0u);
     EXPECT_EQ(replacement.diskCacheBytes(), 0u);
@@ -485,7 +486,7 @@ TEST(M5RenderCoordinatorTest, StoppedDeactivationLeavesNewerReadyBundleIntact) {
     ASSERT_NE(coordinator.requestedBundle(), nullptr);
     EXPECT_EQ(coordinator.requestedBundle()->identity, second);
     EXPECT_EQ(coordinator.requestedBundle()->generation, 2u);
-    EXPECT_EQ(coordinator.aggregateBytes(), 250u);
+    EXPECT_EQ(coordinator.aggregateBytes(), 150u);
     start(coordinator, second);
     ASSERT_TRUE(coordinator.acceptCompletion(completion(second, 2, M5RenderStream::Pcm)));
     EXPECT_EQ(coordinator.readyResources(), nullptr);
@@ -500,14 +501,14 @@ TEST(M5RenderCoordinatorTest, StoppedDeactivationLeavesNewerReadyBundleIntact) {
     EXPECT_EQ(coordinator.activeConfiguration(), nullptr);
     EXPECT_EQ(coordinator.state(), State::Ready);
     EXPECT_EQ(coordinator.residentBundleCount(), 1u);
-    EXPECT_EQ(coordinator.aggregateBytes(), 150u);
-    EXPECT_EQ(quota.used(), 100u);
+    EXPECT_EQ(coordinator.aggregateBytes(), 50u);
+    EXPECT_EQ(quota.used(), 0u);
     EXPECT_FALSE(coordinator.activateAtStoppedBoundary(first));
     EXPECT_EQ(coordinator.request(request(1)), M5RenderCoordinator::RequestResult::Coalesced);
     ASSERT_TRUE(coordinator.activateAtStoppedBoundary(second));
     EXPECT_EQ(coordinator.readyResources(), nullptr);
 
-    EXPECT_EQ(coordinator.request(request(3, M5PcmStream, 1000)),
+    EXPECT_EQ(coordinator.request(request(3, M5PcmStream, 1001)),
               M5RenderCoordinator::RequestResult::ResourceLimited);
     EXPECT_TRUE(coordinator.deactivateAtStoppedBoundary());
     EXPECT_EQ(coordinator.state(), State::ResourceLimited);

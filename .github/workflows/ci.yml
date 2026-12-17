@@ -51,7 +51,7 @@ jobs:
         run: |
           git rev-parse HEAD > build/t7.4-tested-sha.txt
           ./build/core_dsp_tests \
-            --gtest_filter='AudioEngineM5ProductionParity.*:AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity:M5RenderCoordinatorTest.ProductionLimitsIncludeExportPinsAcrossCoordinatorReplacement:M5SignalPathTest.StoppedSeekAnchorsTremoloWithLatestCausalTempo' \
+            --gtest_filter='AudioEngineM5ProductionParity.*:AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity:M5RenderCoordinatorTest.ProductionLimitsIncludeDeferredLiveResources:M5SignalPathTest.StoppedSeekAnchorsTremoloWithLatestCausalTempo' \
             --gtest_output=xml:build/t7.4-numerical.xml
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && github.ref == 'refs/heads/feat/m5-spec021-t7.4-resources-parity' }}

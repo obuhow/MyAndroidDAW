@@ -116,6 +116,7 @@ class M5DiskReservation final {
   private:
     friend class M5CacheDirectory;
     void deferCleanup(std::filesystem::path path) const noexcept;
+    void releaseRemovedBytes(std::uint64_t bytes) const noexcept;
 
     explicit M5DiskReservation(std::shared_ptr<Ledger> ledger) : ledger_(std::move(ledger)) {}
     std::shared_ptr<Ledger> ledger_;

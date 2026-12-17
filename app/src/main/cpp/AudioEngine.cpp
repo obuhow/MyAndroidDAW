@@ -24,6 +24,12 @@
 #include "dsp/m5/M5RenderPreparation.h"
 #include "dsp/m5/M5ResidentReader.h"
 
+#ifdef M5_PREPARATION_MEMORY_WITNESS
+#include "M5PreparationMemoryScope.h"
+#else
+#define M5_PREPARATION_MEMORY(name) static_cast<void>(0)
+#endif
+
 namespace daw {
 #ifdef AUDIO_ENGINE_HOST_TEST
 namespace test {
@@ -1254,6 +1260,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
         generation == 0)
         return std::nullopt;
 
+    M5_PREPARATION_MEMORY(Capture);
     // Count each backing allocation once, including split clips and buffers shared by roles.
     std::vector<const ClipPayload *> pinned;
     auto remainingBytes = std::min(budget.residentPcm, M5RenderBudget::kResidentPcm);
@@ -1638,6 +1645,7 @@ void AudioEngine::detachM5Locked() noexcept {
 }
 
 void AudioEngine::selectM5Locked(ControlLock &lock) {
+    M5_PREPARATION_MEMORY(Generation);
     using namespace dsp::m5;
     if (!m5RequestedConfig_.enabled)
         return;
@@ -1758,7 +1766,7 @@ bool AudioEngine::compatibleM5RefreshLocked(const M5PreparationIntent &intent) c
            matchesM5ContextLocked(binding.identity, binding.project->projectId,
                                   binding.project->sessionGeneration, binding.engineEpoch) &&
            active->requiredStreams == intent.requiredStreams &&
-           active->completedStreams == intent.requiredStreams &&
+           std::cmp_equal(active->completedStreams, std::popcount(intent.requiredStreams)) &&
            config->sampleRate == equivalent.sampleRate &&
            referenceOutputRate_.load(std::memory_order_relaxed) == equivalent.sampleRate;
 }
@@ -1811,6 +1819,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
 dsp::m5::M5RenderCoordinator::RequestResult
 AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, ControlLock &lock,
                                       bool allowTransportChange) {
+    M5_PREPARATION_MEMORY(Generation);
     using namespace dsp::m5;
     using Result = M5RenderCoordinator::RequestResult;
     const auto &identity = intent.identity;
@@ -1928,6 +1937,7 @@ void AudioEngine::shutdownM5Preparation() {
 }
 
 AudioEngine::M5PreparationStatus AudioEngine::advanceM5Preparation() {
+    M5_PREPARATION_MEMORY(Generation);
     using Coordinator = dsp::m5::M5RenderCoordinator;
     const std::lock_guard operation(m5OperationMutex_);
 #ifdef AUDIO_ENGINE_HOST_TEST
@@ -2421,23 +2431,29 @@ std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *
                                    (config.requireModulation ? M5ModulationStream : 0U) |
                                    (config.requireHarmonic ? M5HarmonicStream : 0U) |
                                    (config.keysTailEnabled ? M5KeysWetStream : 0U);
-    if (resources->requiredStreams() != required || !pcm ||
-        (config.requireModulation && !modulation) || (config.requireHarmonic && !harmonic) ||
-        (config.keysTailEnabled && !wet))
+    const auto current = [published](const auto *resource) {
+        return resource && resource->residentGeneration() == published->generation;
+    };
+    if (resources->requiredStreams() != required || !current(pcm) ||
+        (config.requireModulation && !current(modulation)) ||
+        (config.requireHarmonic && !current(harmonic)) || (config.keysTailEnabled && !current(wet)))
         return std::nullopt;
-    config.tunedBass = bindM5Pcm(*pcm);
-    if (wet)
-        config.keysTail = bindM5Pcm(*wet);
+    config.tunedBass = {};
+    config.keysTail = {};
     config.modulationRevision = published->identity.modulation;
     config.harmonicRevision = published->identity.harmonic;
-    config.modulation = modulation ? modulation->modulationProvider() : nullptr;
-    config.harmonic = harmonic ? harmonic->harmonicProvider() : nullptr;
+    config.modulation = nullptr;
+    config.harmonic = nullptr;
 
     dsp::M5ExportSnapshot snapshot;
     snapshot.config = config;
-    for (const auto stream : {M5RenderStream::Pcm, M5RenderStream::Modulation,
-                              M5RenderStream::Harmonic, M5RenderStream::KeysWet})
-        snapshot.resources[static_cast<std::size_t>(stream)] = resources->sharedResource(stream);
+    snapshot.bass = pcm->pinStore();
+    if (config.keysTailEnabled)
+        snapshot.keysWet = wet->pinStore();
+    if (config.requireModulation)
+        snapshot.modulation = modulation->pinStore();
+    if (config.requireHarmonic)
+        snapshot.harmonic = harmonic->pinStore();
     snapshot.identity = published->identity;
     snapshot.generation = published->generation;
     snapshot.startSample = resources->startSample();

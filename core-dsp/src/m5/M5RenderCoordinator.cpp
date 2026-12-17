@@ -20,10 +20,11 @@ M5MemoryReservation::Ledger::Usage M5MemoryReservation::Ledger::usage() const no
     return usage_;
 }
 
-std::shared_ptr<const M5MemoryReservation>
-M5MemoryReservation::acquire(const std::shared_ptr<Ledger> &ledger, const Ledger::Usage &requested,
-                             const M5RenderBudget &limits) {
-    auto reservation = std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger));
+M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_ptr<Ledger> &ledger,
+                                                            const Ledger::Usage &requested,
+                                                            const M5RenderBudget &limits) {
+    auto worker = std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger));
+    auto resident = std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger));
     const std::lock_guard lock(ledger->mutex_);
     auto &used = ledger->usage_;
     const auto fits = [](std::uint64_t current, std::uint64_t bytes, std::uint64_t limit) {
@@ -39,8 +40,10 @@ M5MemoryReservation::acquire(const std::shared_ptr<Ledger> &ledger, const Ledger
     used.timeline += requested.timeline;
     used.aggregate += requested.aggregate;
     used.peakAggregate = std::max(used.peakAggregate, used.aggregate);
-    reservation->charged_ = requested;
-    return reservation;
+    worker->charged_ = {requested.worker, 0, 0, requested.worker, 0};
+    resident->charged_ = {0, requested.pcm, requested.timeline,
+                          requested.aggregate - requested.worker, 0};
+    return {std::move(worker), std::move(resident)};
 }
 
 M5MemoryReservation::~M5MemoryReservation() {
@@ -160,10 +163,12 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
     try {
         if (!memoryLedger_)
             memoryLedger_ = std::make_shared<M5MemoryReservation::Ledger>();
-        entry.memoryReservation = M5MemoryReservation::acquire(
+        auto admission = M5MemoryReservation::acquire(
             memoryLedger_,
             {worker, request.residentPcmBytes, request.residentTimelineBytes, requestAggregate, 0},
             budget_);
+        entry.workerReservation = std::move(admission.worker);
+        entry.memoryReservation = std::move(admission.resident);
     } catch (...) {
     }
     if (!entry.memoryReservation) {
@@ -504,6 +509,11 @@ bool M5RenderCoordinator::acknowledgeWorkerStopped(Entry &value,
     entry->keysPcm.reset();
     entry->projectProvenance.reset();
     entry->renderFunction = {};
+    // The stop barrier follows destruction of the worker's request and workspace.
+    entry->workerReservation.reset();
+    if (quota_ != nullptr && entry->workerTempBytes != 0)
+        quota_->release(entry->workerTempBytes);
+    entry->workerTempBytes = 0;
     // Deactivation clears both callback slots. Ordinary retirement still uses reclaimRetired().
     const bool detached = entry->state == State::Stale &&
                           retiringIndex_ != static_cast<std::size_t>(entry - entries_.data());

@@ -53,13 +53,13 @@ def preparation_metrics(text):
         raise ValueError("preparation witness did not complete")
     line = re.findall(r"^preparation_metrics .+$", text, re.M)[-1]
     data = fields(line, "sample_rate", "frames", "streams", "generations", "worker_non_pool_peak_bytes",
-                  "pcm_pool_peak_bytes", "timeline_pool_peak_bytes", "aggregate_owned_peak_bytes",
+                  "pcm_resident_peak_bytes", "timeline_resident_peak_bytes", "aggregate_owned_peak_bytes",
                   "reserved_bytes", "reserved_worker_bytes", "reserved_pcm_bytes",
                   "reserved_timeline_bytes", "retained_after_bytes")
     data.update(fields(text, "maxrss_kib"))
     for key, category in (("worker_non_pool_peak_bytes", "worker"),
-                          ("pcm_pool_peak_bytes", "pcm"),
-                          ("timeline_pool_peak_bytes", "timeline"),
+                          ("pcm_resident_peak_bytes", "pcm"),
+                          ("timeline_resident_peak_bytes", "timeline"),
                           ("aggregate_owned_peak_bytes", "aggregate"),
                           ("reserved_bytes", "aggregate"),
                           ("reserved_worker_bytes", "worker"),
@@ -73,6 +73,34 @@ def preparation_metrics(text):
             (data["sample_rate"], data["frames"], data["streams"], data["generations"]) !=
             (48000, 96000, 15, 2)):
         raise ValueError("invalid preparation lifetime or RSS measurement")
+    production_line, = re.findall(r"^production_metrics .+$", text, re.M)
+    categories = ("worker", "pcm", "timeline", "aggregate")
+    owned_keys = [f"{category}_owned_peak_bytes" for category in categories]
+    reserve_keys = [f"{category}_reserved_bytes" for category in categories]
+    production = fields(production_line, "sample_rate", "frames", "streams", *owned_keys,
+                        *reserve_keys, "disk_peak_bytes", "export_pinned_disk_bytes",
+                        "export_metadata_owned_bytes", "snapshot_inline_bytes",
+                        "capture_owned_peak_bytes", "borrowed_source_owned_bytes",
+                        "retained_after_bytes", "maxrss_kib", "lifecycle_pass", "cleanup_retry_pass")
+    for category, owned, reserved in zip(categories, owned_keys, reserve_keys):
+        limit = MEMORY_LIMITS[category]
+        if not (0 < production[owned] <= limit and 0 < production[reserved] <= limit):
+            raise ValueError(f"invalid production memory measurement: {category}")
+    category_owned_peaks = [production[key] for key in owned_keys[:-1]]
+    if (not max(category_owned_peaks) <= production["aggregate_owned_peak_bytes"] <=
+            sum(category_owned_peaks)
+            or production["aggregate_reserved_bytes"] != sum(production[key] for key in reserve_keys[:-1])
+            or not 0 < production["export_pinned_disk_bytes"] < production["disk_peak_bytes"] <= GIB
+            or not 0 < production["export_metadata_owned_bytes"] <= production["worker_owned_peak_bytes"]
+            or production["snapshot_inline_bytes"] <= 0
+            or not 0 < production["capture_owned_peak_bytes"] <= production["worker_owned_peak_bytes"]
+            or production["capture_owned_peak_bytes"] * 8 >= production["borrowed_source_owned_bytes"]
+            or production["maxrss_kib"] <= 0 or production["retained_after_bytes"] != 0
+            or production["lifecycle_pass"] != 1 or production["cleanup_retry_pass"] != 1
+            or (production["sample_rate"], production["frames"], production["streams"]) !=
+            (48000, 16384, 15)):
+        raise ValueError("invalid production lifetime or fixture measurement")
+    data["production"] = production
     return data
 
 

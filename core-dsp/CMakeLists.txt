@@ -215,6 +215,7 @@ if(CORE_DSP_BUILD_TESTS)
         src/m5/M5RenderPreparation.cpp
         src/m5/M5FeatureExtractor.cpp
         src/m5/PitchShiftKernel.cpp
+        src/m5/M5RenderWorker.cpp
     )
     target_compile_definitions(m5_preparation_memory_witness_objects
         PRIVATE M5_PREPARATION_MEMORY_WITNESS)
@@ -230,11 +231,12 @@ if(CORE_DSP_BUILD_TESTS)
     add_executable(m5_preparation_memory_witness
         $<TARGET_OBJECTS:m5_preparation_memory_witness_objects>
         tests/witnesses/M5PreparationMemoryWitness.cpp
+        "${android_engine_dir}/AudioEngine.cpp"
     )
     target_compile_definitions(m5_preparation_memory_witness
-        PRIVATE M5_PREPARATION_MEMORY_WITNESS)
+        PRIVATE M5_PREPARATION_MEMORY_WITNESS AUDIO_ENGINE_HOST_TEST)
     target_include_directories(m5_preparation_memory_witness
-        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/m5)
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/m5 "${android_engine_dir}" tests/support)
     target_link_libraries(m5_preparation_memory_witness
         PRIVATE
             android_daw::core_dsp

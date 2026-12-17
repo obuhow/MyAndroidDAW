@@ -190,13 +190,27 @@ class ReportTests(unittest.TestCase):
                     "analysis_page_capacity_bytes=16 control_capacity_bytes=8 maxRSS_KiB=100 "
                     "valid_pitch_frames=8 incremental_build_frames=16/12\n")
             check("memory-evidence")
-            add("preparation", None,
+            prep_log, _ = add("preparation", None,
                 "preparation_memory_witness=PASS maxrss_kib=200\n"
                 "preparation_metrics sample_rate=48000 frames=96000 streams=15 generations=2 "
-                "worker_non_pool_peak_bytes=40 pcm_pool_peak_bytes=32 timeline_pool_peak_bytes=16 "
+                "worker_non_pool_peak_bytes=40 pcm_resident_peak_bytes=32 timeline_resident_peak_bytes=16 "
                 "aggregate_owned_peak_bytes=80 reserved_bytes=100 retained_after_bytes=0 "
-                "reserved_worker_bytes=45 reserved_pcm_bytes=35 reserved_timeline_bytes=20\n")
+                "reserved_worker_bytes=45 reserved_pcm_bytes=35 reserved_timeline_bytes=20\n"
+                "production_metrics sample_rate=48000 frames=16384 streams=15 "
+                "worker_owned_peak_bytes=40 pcm_owned_peak_bytes=35 timeline_owned_peak_bytes=24 "
+                "aggregate_owned_peak_bytes=90 worker_reserved_bytes=45 pcm_reserved_bytes=34 "
+                "timeline_reserved_bytes=21 aggregate_reserved_bytes=100 disk_peak_bytes=200 "
+                "export_pinned_disk_bytes=100 export_metadata_owned_bytes=6 snapshot_inline_bytes=40 "
+                "capture_owned_peak_bytes=16 borrowed_source_owned_bytes=192 retained_after_bytes=0 "
+                "maxrss_kib=200 lifecycle_pass=1 cleanup_retry_pass=1\n")
             self.assertEqual(check()["memory_budget_measurements"]["verdict"], "PASS")
+            prep_original = prep_log.read_text()
+            invalid = prep_original.replace("cleanup_retry_pass=1", "cleanup_retry_pass=0")
+            with self.assertRaises(ValueError):
+                document("preparation", invalid, sha, "full-2s", None)
+            prep_log.write_text(invalid)
+            check("memory-evidence")
+            prep_log.write_text(prep_original)
             check("witness-30min-metrics", "c" * 40)
             original = log.read_text()
             log.write_text(original.replace("86400000", "86448000"))

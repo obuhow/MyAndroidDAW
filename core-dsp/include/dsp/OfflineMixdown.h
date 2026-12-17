@@ -2,13 +2,13 @@
 
 #include "dsp/SignalPath.h"
 #include "dsp/WavFile.h"
-#include "dsp/m5/M5RenderBundle.h"
+#include "dsp/m5/M5CacheStore.h"
 #include "dsp/m5/M5SignalPath.h"
-
-#include <memory>
+#include "dsp/m5/M5TimelineStore.h"
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 
@@ -90,7 +90,10 @@ struct ExportRange {
 // coordinator entry without changing or destroying an in-flight export snapshot.
 struct M5ExportSnapshot {
     m5::M5SignalPathConfig config{};
-    std::array<std::shared_ptr<const m5::M5FinalizedResource>, 4> resources{};
+    std::shared_ptr<const m5::M5PcmStore> bass;
+    std::shared_ptr<const m5::M5PcmStore> keysWet;
+    std::shared_ptr<const m5::M5TimelineStore> modulation;
+    std::shared_ptr<const m5::M5TimelineStore> harmonic;
     m5::M5RenderIdentity identity{};
     std::uint64_t generation = 0;
     std::int64_t startSample = 0;

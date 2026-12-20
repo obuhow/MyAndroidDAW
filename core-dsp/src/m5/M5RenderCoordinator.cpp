@@ -74,7 +74,13 @@ M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_pt
     used.aggregate += requested.aggregate;
     used.peakAggregate = std::max(used.peakAggregate, used.aggregate);
     worker->charged_ = {requested.worker, 0, 0, 0, requested.worker, 0};
-    resident->charged_ = {0, requested.pcm, requested.timeline, requested.metadata, residentOnly,
+    // The metadata counter is bookkeeping only: the resident token still
+    // releases every aggregate byte it was admitted for.
+    resident->charged_ = {0,
+                          requested.pcm,
+                          requested.timeline,
+                          requested.metadata,
+                          requested.aggregate - requested.worker,
                           0};
     return {std::move(worker), std::move(resident)};
 }

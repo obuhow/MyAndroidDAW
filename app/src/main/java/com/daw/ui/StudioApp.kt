@@ -130,13 +130,8 @@ internal suspend fun restoreHistory(
     undo: Boolean,
     history: UndoRedoManager<ProjectSnapshot>,
     snapshot: () -> ProjectSnapshot,
-    applySnapshot: suspend (ProjectSnapshot) -> Boolean,
-    withResourceUpdate: suspend (suspend () -> Boolean) -> Unit,
-    syncTracks: suspend (List<TrackUi>, List<ClipUi>) -> Boolean,
-    updateTrackMix: (TrackUi) -> Boolean,
+    commit: suspend (ProjectSnapshot, Boolean, List<TrackUi>, () -> Boolean) -> Boolean,
     onRestored: () -> Unit,
-    canRestore: suspend (ProjectSnapshot, Boolean) -> Boolean = { _, _ -> true },
-    onIncoherent: () -> Unit = {},
 ) {
     val target = history.target(undo) ?: return
     val caller = currentCoroutineContext()
@@ -149,44 +144,14 @@ internal suspend fun restoreHistory(
     val reload = audioClips(before.clips) != audioClips(target.clips) ||
         before.tracks.map { it.id } != target.tracks.map { it.id }
     val previousById = before.tracks.associateBy { it.id }
-    val changedTracks = target.tracks.filter { it != previousById[it.id] }
-    val changesLanes = reload || changedTracks.isNotEmpty()
-    if (!caller.isActive || !canRestore(target, changesLanes) || !caller.isActive) return
+    val changedTracks = if (reload) target.tracks else target.tracks.filter { it != previousById[it.id] }
+    if (!caller.isActive) return
 
     withContext(NonCancellable) {
-        suspend fun restore(): Boolean {
-            var coherent = true
-            val restored = history.restore(before, undo) { selected ->
-                var accepted = false
-                try {
-                    val lanesAccepted = if (reload) syncTracks(selected.tracks, selected.clips)
-                        else changedTracks.all(updateTrackMix)
-                    // Cancellation before admission rolls back staged lanes. Once
-                    // admitted, acknowledgement, publication and autosave finish together.
-                    accepted = lanesAccepted && caller.isActive && applySnapshot(selected)
-                    accepted
-                } finally {
-                    if (!accepted) {
-                        coherent = if (reload) syncTracks(before.tracks, before.clips)
-                            else changedTracks.map { updateTrackMix(previousById.getValue(it.id)) }.all { it }
-                        if (!coherent) onIncoherent()
-                    }
-                }
-            }
-            if (restored != null) onRestored()
-            return coherent
+        val restored = history.restore(before, undo) { selected ->
+            commit(selected, reload, changedTracks) { caller.isActive }
         }
-        if (changesLanes) {
-            withResourceUpdate {
-                if (!caller.isActive) {
-                    true
-                } else {
-                    restore()
-                }
-            }
-        } else if (caller.isActive) {
-            restore()
-        }
+        if (restored != null) onRestored()
     }
 }
 
@@ -424,23 +389,20 @@ fun StudioApp() {
 
     suspend fun applyStyleParameters(
         state: ProjectSnapshot,
-        replacing: Boolean = false,
         requestM5: Boolean = false,
         reapplyM4: Boolean = false,
-        restoreBypass: Boolean? = null,
-        validateOnly: Boolean = false,
     ): Boolean {
-        if (!canApplyStyleParameters(state, replacing, requestM5)) return false
-        val requested = requestedConfiguration(state, replacing, requestM5)
+        if (!canApplyStyleParameters(state, requestM5 = requestM5)) return false
+        val requested = requestedConfiguration(state, replacing = false, requestM5)
         val changesRequest = requested != session.acceptedM5Configuration
-        val changesStyle = !state.stylePreset.hasSameM4Settings(appliedStylePreset) || replacing
-        val bypass = restoreBypass ?: if (changesStyle || reapplyM4) false else null
+        val changesStyle = !state.stylePreset.hasSameM4Settings(appliedStylePreset)
+        val bypass = if (changesStyle || reapplyM4) false else null
         if (!changesRequest && !changesStyle && (bypass == null || bypass == session.styleBypass) &&
             state.styleIntensity == session.styleIntensity
         ) return true
         return session.updateM5Configuration(
             requested, style = state.stylePreset, applyM4 = changesStyle,
-            intensity = state.styleIntensity, bypass = bypass, validateOnly = validateOnly,
+            intensity = state.styleIntensity, bypass = bypass,
         ).also { accepted ->
             if (!accepted) session.updateStatus("Стиль не применён: проверьте настройки и остановите транспорт.")
         }
@@ -603,9 +565,26 @@ fun StudioApp() {
         }
     }
 
-    /** Applies a snapshot from the undo history to the UI and to the engine. */
-    suspend fun applySnapshot(state: ProjectSnapshot): Boolean {
-        if (!applyStyleParameters(state)) return false
+    suspend fun commitSnapshot(
+        state: ProjectSnapshot,
+        reload: Boolean,
+        changedTracks: List<TrackUi>,
+        nextProject: Pair<String, Long>?,
+        canCommit: () -> Boolean,
+    ): Boolean {
+        val replacing = nextProject != null
+        val expected = session.configurationVersion() ?: return false
+        if (!canApplyStyleParameters(state, replacing, changesLanes = reload || changedTracks.isNotEmpty())) {
+            return false
+        }
+        val changesStyle = replacing || !state.stylePreset.hasSameM4Settings(appliedStylePreset)
+        return session.commitTimeline(
+            state, changedTracks, reload, nextProject, requestedConfiguration(state, replacing, false),
+            applyM4 = changesStyle, bypass = if (changesStyle) false else null, expected, canCommit,
+        )
+    }
+
+    fun publishHistorySnapshot(state: ProjectSnapshot) {
         publishStyle(state)
         voiceAnalysisOperation.invalidate()
         pitchLoader.cancel()
@@ -613,20 +592,8 @@ fun StudioApp() {
         tracks.firstOrNull { it.armed }?.let { session.selectedSource = it.input.toInputSource() }
         clipOperations.observe(state.clips)
         clips = state.clips
-        if (session.bpm != state.bpm) session.updateBpm(state.bpm)
-        if (session.timeSignature != state.timeSignature) {
-            session.updateTimeSignature(state.timeSignature.numerator, state.timeSignature.denominator)
-        }
-        if (session.masterGainDb != state.masterGainDb) session.updateMasterGainDb(state.masterGainDb)
-        // Spec 008: the limiter is resynchronised immediately; every track EQ follows
-        // through syncTracks() below (it pushes gain/pan/mute/solo and the EQ).
-        if (session.masterLimiter != state.masterLimiter) session.updateMasterLimiter(state.masterLimiter)
-        // Spec 009: the reverb is resynchronised as well.
-        if (session.masterReverb != state.masterReverb) session.updateMasterReverb(state.masterReverb)
-        // ... and the measured vocal analysis.
         voiceAnalysis = state.voiceAnalysis
         voiceAnalysisError = null
-        return true
     }
 
     suspend fun commitStyleEdit(
@@ -758,18 +725,11 @@ fun StudioApp() {
             undo = undo,
             history = undoRedo,
             snapshot = ::currentSnapshot,
-            applySnapshot = ::applySnapshot,
-            withResourceUpdate = { update -> session.withM5ResourceUpdate { update() } },
-            syncTracks = { tracks, clips ->
-                session.syncTracks(tracks, clips, resourceUpdateOwned = true)
+            commit = { target, reload, changedTracks, canCommit ->
+                commitSnapshot(target, reload, changedTracks, null, canCommit).also { accepted ->
+                    if (accepted) publishHistorySnapshot(target)
+                }
             },
-            updateTrackMix = { session.updateTrackMix(it, resourceUpdateOwned = true) },
-            canRestore = { target, changesLanes ->
-                canApplyStyleParameters(target, changesLanes = changesLanes) &&
-                    (!changesLanes || (session.validateTimelineRates(target.clips) &&
-                        applyStyleParameters(target, validateOnly = true)))
-            },
-            onIncoherent = { timelineNeedsSync = true },
             onRestored = {
                 historyState += 1
                 persistProject()
@@ -790,12 +750,7 @@ fun StudioApp() {
     }
 
     val projectEditor = object : ProjectOperationCoordinator.Editor {
-        private var previousBypass = false
-
-        override fun beginResourceUpdate(): Boolean {
-            previousBypass = session.styleBypass
-            return session.beginM5ResourceUpdate()
-        }
+        override fun beginResourceUpdate() = session.beginM5ResourceUpdate()
 
         override fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean) {
             session.finishM5ResourceUpdate(coherent, replacedProject)
@@ -819,40 +774,20 @@ fun StudioApp() {
             }
         }
 
-        override suspend fun canReplace(snapshot: ProjectSnapshot): Boolean {
+        override suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): Boolean {
+            val snapshot = file.snapshot
             val accepted = session.acceptedM5Configuration
             if (accepted.enabled && snapshot.m5.sessionConfiguration() != accepted) {
                 status("Перед открытием проекта с другим запросом M5 отключите M5 в панели стиля.")
                 return false
             }
-            // While native M5 is off, reopening preserves authored intent without
-            // publishing it as part of the M4/lane replacement.
-            return applyStyleParameters(snapshot, replacing = true, validateOnly = true)
+            return commitSnapshot(snapshot, true, snapshot.tracks, file.projectId to generation, canCommit)
         }
-
-        override suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean {
-            // The resource gate stops active M5. Stop the ordinary mix too, so
-            // neither transport consumes lanes while the replacement is staged.
-            session.stopTransport()
-            return session.syncTracks(snapshot.tracks, snapshot.clips, replaceProject = true)
-        }
-
-        override suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean {
-            return applyStyleParameters(snapshot, replacing = true)
-        }
-
-        override suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean =
-            applyStyleParameters(snapshot, replacing = true, restoreBypass = previousBypass)
 
         override fun publish(file: ProjectFile, replacing: Boolean) {
             if (replacing) {
                 val snapshot = file.snapshot
                 publishStyle(snapshot)
-                session.updateBpm(snapshot.bpm)
-                session.updateTimeSignature(snapshot.timeSignature.numerator, snapshot.timeSignature.denominator)
-                session.updateMasterGainDb(snapshot.masterGainDb)
-                session.updateMasterLimiter(snapshot.masterLimiter)
-                session.updateMasterReverb(snapshot.masterReverb)
                 timelineNeedsSync = false
             }
             pitchLoader.cancel()

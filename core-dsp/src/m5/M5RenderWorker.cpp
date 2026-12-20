@@ -6,9 +6,9 @@
 
 namespace dsp::m5 {
 
-M5RenderWorker::M5RenderWorker(std::size_t completionCapacity)
+M5RenderWorker::M5RenderWorker(std::size_t completionCapacity, M5MetadataAllocator<char> allocator)
     : completionCapacity_(std::clamp(completionCapacity, std::size_t{1}, kStoppedCapacity)),
-      thread_(&M5RenderWorker::run, this) {}
+      pending_(allocator), completions_(allocator), thread_(&M5RenderWorker::run, this) {}
 
 M5RenderWorker::~M5RenderWorker() { stop(); }
 
@@ -59,7 +59,7 @@ bool M5RenderWorker::pollStopped(StoppedWork &stopped) {
     return true;
 }
 
-void M5RenderWorker::takeEvents(Events &events) noexcept {
+bool M5RenderWorker::takeEvents(Events &events) noexcept {
     const std::lock_guard lock(mutex_);
     events.completionCount = completions_.size();
     for (std::size_t i = 0; i < events.completionCount; ++i) {
@@ -71,6 +71,7 @@ void M5RenderWorker::takeEvents(Events &events) noexcept {
         events.stopped[i] = stopped_[(stoppedHead_ + i) % kStoppedCapacity];
     stoppedHead_ = 0;
     stoppedCount_ = 0;
+    return !active_ && pending_.empty();
 }
 
 bool M5RenderWorker::waitForStart(const M5RenderIdentity &identity, std::uint64_t generation) {

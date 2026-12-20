@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dsp/m5/M5MemoryReservation.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +41,8 @@ class DelayLine {
     DelayLine(const DelayLine &) = delete;
     DelayLine &operator=(const DelayLine &) = delete;
 
-    bool prepare(std::int64_t delaySamples, std::int32_t maxBlockFrames = 4096);
+    bool prepare(std::int64_t delaySamples, std::int32_t maxBlockFrames = 4096,
+                 M5MetadataAllocator<float> allocator = {});
     void reset() noexcept;
 
     // Stereo. Supports in-place (out == in) and out-of-place.
@@ -52,8 +55,8 @@ class DelayLine {
   private:
     std::int64_t delay_ = 0;
     std::size_t capacity_ = 0;
-    std::vector<float> bufL_;
-    std::vector<float> bufR_;
+    std::vector<float, M5MetadataAllocator<float>> bufL_;
+    std::vector<float, M5MetadataAllocator<float>> bufR_;
     std::size_t pos_ = 0;
     bool prepared_ = false;
 };

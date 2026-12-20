@@ -20,7 +20,6 @@ class StudioHistoryRestoreTest {
         val history = UndoRedoManager<ProjectSnapshot>().apply { push(before) }
         var current = after
         val commands = mutableListOf<String>()
-        var updating = false
         var rejectRole: TrackRole? = null
         var rejectParameters = false
         var nativeRole = after.tracks.single().role
@@ -30,35 +29,15 @@ class StudioHistoryRestoreTest {
                 undo = undo,
                 history = history,
                 snapshot = { current },
-                applySnapshot = {
-                    assertTrue(updating)
-                    assertEquals(nativeRole, it.tracks.single().role)
-                    if (!rejectParameters) current = it
-                    !rejectParameters
-                },
-                withResourceUpdate = { update ->
-                    commands += "begin"
-                    updating = true
-                    try {
-                        assertTrue(update())
-                    } finally {
-                        updating = false
-                        commands += "finish"
+                commit = { target, reload, changedTracks, canCommit ->
+                    if (reload) commands += "geometry:${target.clips.single().startFrame}"
+                    else changedTracks.forEach { commands += "mix:${it.gainDb}" }
+                    val accepted = canCommit() && !rejectParameters && changedTracks.none { it.role == rejectRole }
+                    if (accepted) {
+                        nativeRole = target.tracks.single().role
+                        current = target
                     }
-                },
-                syncTracks = { tracks, clips ->
-                    assertTrue(updating)
-                    assertEquals(current.tracks, tracks)
-                    commands += "geometry:${clips.single().startFrame}"
-                    true
-                },
-                updateTrackMix = {
-                    assertTrue(updating)
-                    commands += "mix:${it.gainDb}"
-                    if (it.role == rejectRole) false else {
-                        nativeRole = it.role
-                        true
-                    }
+                    accepted
                 },
                 onRestored = { commands += "published" },
             )
@@ -74,8 +53,7 @@ class StudioHistoryRestoreTest {
         editor.restore(undo = false)
         assertEquals(edited, editor.current)
         assertEquals(
-            listOf("begin", "geometry:10", "published", "finish",
-                "begin", "geometry:11", "published", "finish"),
+            listOf("geometry:10", "published", "geometry:11", "published"),
             editor.commands,
         )
     }
@@ -89,14 +67,13 @@ class StudioHistoryRestoreTest {
         editor.restore(undo = false)
         assertEquals(edited, editor.current)
         assertEquals(
-            listOf("begin", "mix:0.0", "published", "finish",
-                "begin", "mix:-6.0", "published", "finish"),
+            listOf("mix:0.0", "published", "mix:-6.0", "published"),
             editor.commands,
         )
     }
 
     @Test
-    fun m5UndoRestoresOldGeometryOnRejectionWithoutConsumingHistory() = runBlocking {
+    fun m5UndoLeavesGeometryUntouchedOnRejectionWithoutConsumingHistory() = runBlocking {
         val preset = authoredM5Preset()
         val edited = original.copy(
             clips = original.clips.map { it.copy(startFrame = 11) },
@@ -108,7 +85,7 @@ class StudioHistoryRestoreTest {
         assertEquals(edited, editor.current)
         assertTrue(editor.history.canUndo)
         assertFalse(editor.history.canRedo)
-        assertEquals(listOf("begin", "geometry:10", "geometry:11", "finish"), editor.commands)
+        assertEquals(listOf("geometry:10"), editor.commands)
 
         editor.rejectParameters = false
         editor.restore(undo = true)
@@ -127,7 +104,7 @@ class StudioHistoryRestoreTest {
         assertEquals(original, editor.current)
         assertEquals(TrackRole.VOCAL, editor.nativeRole)
         assertTrue(editor.history.canUndo)
-        assertEquals(listOf("begin", "mix:0.0", "mix:0.0", "finish"), editor.commands)
+        assertEquals(listOf("mix:0.0"), editor.commands)
 
         editor.rejectRole = null
         editor.restore(undo = true)

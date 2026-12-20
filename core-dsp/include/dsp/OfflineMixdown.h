@@ -95,6 +95,7 @@ struct M5ExportSnapshot {
     std::shared_ptr<const m5::M5TimelineStore> modulation;
     std::shared_ptr<const m5::M5TimelineStore> harmonic;
     m5::M5RenderIdentity identity{};
+    std::uint64_t configurationIdentity = 0;
     std::uint64_t generation = 0;
     std::int64_t startSample = 0;
     std::int64_t endSample = 0;

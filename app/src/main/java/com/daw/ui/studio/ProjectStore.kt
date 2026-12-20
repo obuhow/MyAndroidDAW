@@ -53,6 +53,7 @@ class ProjectStore internal constructor(
     private val writeLock = Any()
     private val lastProjectLock = Any()
     private val saveRevisions = mutableMapOf<String, Long>()
+    private val presetRemovals = mutableSetOf<String>()
 
     /**
      * Reserves the newest write for a project. A delayed request is accepted only if
@@ -108,14 +109,23 @@ class ProjectStore internal constructor(
         return serialize(projectId, name, System.currentTimeMillis(), snapshot)
     }
 
-    internal fun installPresetRemoval(manifest: JSONObject) = synchronized(writeLock) {
+    internal fun installPresetRemoval(manifest: JSONObject, onRenamed: () -> Unit) {
         val projectId = manifest.getString("projectId")
         val target = presetRemovalTarget(projectId)
         val text = manifest.toString()
-        writePresetDeletionFile(target, text)
-        check(target.readText() == text)
-        // Older queued autosaves must not overwrite the installed manifest.
-        saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
+        synchronized(writeLock) {
+            check(presetRemovals.add(projectId))
+        }
+        try {
+            writePresetDeletionFile(target, text, onRenamed)
+            check(target.readText() == text)
+        } finally {
+            synchronized(writeLock) {
+                // Invalidate requests reserved before or during the installation.
+                saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
+                presetRemovals.remove(projectId)
+            }
+        }
     }
 
     private fun presetRemovalTarget(projectId: String): File {
@@ -139,7 +149,7 @@ class ProjectStore internal constructor(
         revision: Long,
         updatedAt: Long = System.currentTimeMillis(),
     ): Boolean = synchronized(writeLock) {
-        if (saveRevisions[projectId] != revision) return@synchronized false
+        if (projectId in presetRemovals || saveRevisions[projectId] != revision) return@synchronized false
         val directory = File(rootDir, projectId)
         if (!directory.isDirectory && !directory.mkdirs()) {
             return@synchronized false
@@ -179,6 +189,7 @@ class ProjectStore internal constructor(
 
     /** Removes the manifest, retaining any user audio stored alongside it. */
     fun delete(projectId: String): Boolean = synchronized(writeLock) {
+        if (projectId in presetRemovals) return@synchronized false
         saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
         val directory = File(rootDir, projectId)
         val manifest = File(directory, PROJECT_FILE_NAME)
@@ -192,6 +203,7 @@ class ProjectStore internal constructor(
 
     /** Renames an existing project under the same commit lock used by autosaves. */
     fun rename(projectId: String, name: String): Boolean = synchronized(writeLock) {
+        if (projectId in presetRemovals) return@synchronized false
         val target = File(File(rootDir, projectId), PROJECT_FILE_NAME)
         if (!target.isFile) return@synchronized false
         val file = runCatching { parseProject(target) }.getOrNull()

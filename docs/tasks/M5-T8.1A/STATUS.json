@@ -1,6 +1,6 @@
 {
   "task": "M5-T8.1a",
-  "status": "PARTIAL — LOCAL COMBINED CHECKPOINT / SELF-VERIFIED",
+  "status": "LOCAL T8.1a CORRECTION CHECKPOINT / SELF-VERIFIED — EXACT-SHA CI AND ACCEPTANCE BLOCKED",
   "branch": "feat/m5-t8-atomic-combined",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
@@ -12,10 +12,14 @@
   "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
   "blockers": [
     "GitHub authentication unavailable for the combined branch; mandatory and extended evidence on its exact SHA missing",
-    "Full resource accounting, Ready preservation after lane staging failure and compatible PCM reuse remain acceptance criteria",
-    "D8 host restart simulation is available; complete operation isolation and the no-blocking-I/O-lock criterion remain open",
     "Independent architect acceptance of the combined candidate not received"
   ],
+  "local_targeted_evidence": {
+    "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
+    "O1": "Host editor and native boundary tests preserve project, history, saved state, Ready and export pins on late rejection",
+    "C1": "Glue Mix changes Live and Export configuration while retaining the compatible prepared generation; incompatible stream request excludes old PCM",
+    "D1": "Host A–R recovery and isolation matrix in handoff; device process death and power loss remain T9 evidence"
+  },
   "dependency_acceptance": {
     "T7.3c": "Implementation accepted at d0c24909eae336a228f4f22130bddf349868386a; separate unresolved sanitizer results on the documentation-only integration SHA",
     "T7.4": "Already accepted at bcea61ed19e26654a12984c74e0d52a3c4d7fe36; carried into the local composition",
@@ -26,7 +30,7 @@
     "asan_ubsan_pass_job": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49721512400/job/153165952881",
     "asan_ubsan_failed_job_test_skipped": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49721450108/job/153165754551"
   },
-  "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-05.md",
+  "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Publish the combined checkpoint with authorized GitHub authentication, close remaining T8.1a criteria, and submit exact-SHA mandatory/extended artifacts for independent review."
+  "next_action": "Publish this checkpoint with authorized GitHub authentication, inspect mandatory and full extended CI artifacts on its exact SHA and tree, and submit them for independent review."
 }

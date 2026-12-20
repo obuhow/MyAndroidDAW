@@ -1491,6 +1491,10 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
     secondPin.reset();
     EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), diskBefore);
+    for (const auto &capture : captures)
+        EXPECT_TRUE(capture.pcm.expired());
+    // Fixture-only weak observers keep the charged control blocks allocated.
+    captures.clear();
     EXPECT_EQ(daw::AudioEngine::m5MemoryUsageForTest().aggregate, memoryBefore.aggregate);
     EXPECT_FALSE(std::filesystem::exists(cachePcm.parent_path()));
 }
@@ -2434,6 +2438,7 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
 
 TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
     std::vector<float> zeroMix, zeroMixExport;
+    std::optional<Snapshot> zeroPin;
     for (const float mix : {0.0F, 0.625F}) {
         const auto context = engine->m5ProjectContext().value();
         auto request = authoredRequest(context, mix);
@@ -2442,10 +2447,18 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
         EXPECT_EQ(ack.sourceRevision, context.sourceRevision);
         EXPECT_EQ(ack.acceptedSettingsRevision, context.settingsRevision + 1);
         const auto committed = engine->m5ProjectContext().value();
-        ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+        if (!zeroPin) {
+            ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+        } else {
+            ASSERT_EQ(engine->submitCurrentM5Preparation(
+                          committed.projectId, committed.sessionGeneration, streams, std::nullopt,
+                          directory.path() / "m5", &committed),
+                      Result::Coalesced);
+            EXPECT_EQ(captures.size(), 1u);
+        }
         const auto snapshot = engine->captureM5ExportSnapshot();
         ASSERT_TRUE(snapshot);
-        EXPECT_EQ(snapshot->identity.settingsRevision, ack.configurationIdentity);
+        EXPECT_EQ(snapshot->configurationIdentity, ack.configurationIdentity);
         EXPECT_EQ(snapshot->identity.leadVocal, 2u);
         EXPECT_EQ(snapshot->config.glue.mix, mix);
         ASSERT_TRUE(startAt());
@@ -2461,9 +2474,19 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
                 257, effective.effectiveLatencySamples, false);
         engine->stopTransport();
         if (mix == 0) {
+            zeroPin = snapshot;
             zeroMix = live;
             zeroMixExport = offline;
         } else {
+            EXPECT_EQ(snapshot->identity, zeroPin->identity);
+            EXPECT_EQ(snapshot->generation, zeroPin->generation);
+            EXPECT_EQ(snapshot->bass, zeroPin->bass);
+            EXPECT_NE(snapshot->configurationIdentity, zeroPin->configurationIdentity);
+            EXPECT_EQ(zeroPin->config.glue.mix, 0);
+            std::vector<float> pinnedAgain;
+            ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*zeroPin, pinnedAgain));
+            EXPECT_EQ(pinnedAgain, zeroMixExport);
+            RecordProperty("glue_pcm_reused_generation", std::to_string(snapshot->generation));
             ASSERT_EQ(zeroMix.size(), live.size());
             ASSERT_EQ(zeroMixExport.size(), offline.size());
             double peakDelta = 0;
@@ -2525,6 +2548,32 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingR
     EXPECT_EQ(afterPreview.requestedIdentity, ready.requestedIdentity);
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, committed.settingsRevision);
     EXPECT_EQ(engine->styleIntensity(), 1.5F);
+    // Preview neither authorizes a superseded handoff nor admits a candidate
+    // whose prepared lanes fail validation after the preview.
+    for (const auto project : {"replacement", ""}) {
+        const bool replacing = *project != '\0';
+        Engine::M5TimelineUpdate lanes{
+            true, 1, {}, project, replacing ? committed.sessionGeneration + 1 : 0};
+        EXPECT_EQ(engine->updateM5Configuration(preview, true, &lanes).result,
+                  ConfigurationResult::Validated);
+        auto stale = preview;
+        --stale.sourceRevision;
+        EXPECT_EQ(engine->updateM5Configuration(stale, false, &lanes).result,
+                  ConfigurationResult::Stale);
+        const Engine::PreparedLaneClip unavailable{0, 1, 0, 0, 8, {}};
+        lanes.clips = {&unavailable, 1};
+        EXPECT_EQ(engine->updateM5Configuration(preview, false, &lanes).result,
+                  ConfigurationResult::Invalid);
+        EXPECT_EQ(engine->m5ProjectContext()->projectId, committed.projectId);
+        EXPECT_EQ(engine->m5ProjectContext()->sourceRevision, committed.sourceRevision);
+        EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, committed.settingsRevision);
+        EXPECT_EQ(engine->m5PreparationStatus().preparationGeneration, ready.preparationGeneration);
+        EXPECT_EQ(engine->m5PreparationStatus().requestedIdentity, ready.requestedIdentity);
+        const auto afterRejection = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(afterRejection);
+        EXPECT_EQ(afterRejection->bass, pinned->bass);
+        EXPECT_EQ(afterRejection->configurationIdentity, pinned->configurationIdentity);
+    }
     invalid.style = request.style;
     invalid.glue.oversampling = 1;
     EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
@@ -2546,14 +2595,17 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingR
     EXPECT_EQ(active->identity, pinned->identity);
     engine->stopTransport();
 
+    invalid.keysTailEnabled = false;
     const auto next = engine->updateM5Configuration(invalid);
     ASSERT_EQ(next.result, ConfigurationResult::Accepted);
     EXPECT_EQ(next.acceptedSettingsRevision, committed.settingsRevision + 1);
     const auto newContext = engine->m5ProjectContext().value();
     const auto blocked = directory.path() / "blocked";
     std::ofstream(blocked) << "not a directory";
+    EXPECT_FALSE(engine->captureM5ExportSnapshot());
     ASSERT_EQ(engine->submitCurrentM5Preparation(newContext.projectId, newContext.sessionGeneration,
-                                                 streams, std::nullopt, blocked, &newContext),
+                                                 streams & ~dsp::m5::M5KeysWetStream, std::nullopt,
+                                                 blocked, &newContext),
               Result::Accepted);
     before.entered.acquire();
     before.resume.release();
@@ -2562,6 +2614,24 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingR
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, next.acceptedSettingsRevision);
     EXPECT_EQ(engine->styleIntensity(), 0.5F);
     EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Stale);
+
+    invalid.expectedSettingsRevision = newContext.settingsRevision;
+    const auto payload =
+        std::make_shared<const Engine::ClipPayload>(std::vector<float>(16), 48000, 2, 8);
+    const Engine::PreparedLaneClip clip{0, 1, 0, 0, 8, payload};
+    Engine::M5TimelineUpdate replacement{
+        true, 1, {&clip, 1}, "replacement", newContext.sessionGeneration + 1};
+    EXPECT_EQ(
+        engine->updateM5Configuration(invalid, false, &replacement).result,
+        ConfigurationResult::NoOp); // The lane transaction applied; configuration did not change.
+    EXPECT_FALSE(engine->captureM5ExportSnapshot());
+    engine->finishM5ResourceUpdate(true, true);
+    const auto replacementContext = engine->m5ProjectContext();
+    ASSERT_TRUE(replacementContext);
+    EXPECT_EQ(replacementContext->projectId, "replacement");
+    EXPECT_EQ(replacementContext->sessionGeneration, newContext.sessionGeneration + 1);
+    EXPECT_GT(replacementContext->sourceRevision, newContext.sourceRevision);
+    EXPECT_FALSE(engine->captureM5ExportSnapshot());
     EXPECT_EQ(pinned->config.glue.mix, 0.625);
     std::vector<float> offline;
     ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*pinned, offline));

@@ -195,6 +195,12 @@ class StudioSession(context: Context) {
 
     internal data class ConfigurationVersion(val projectId: String, val generation: Long, val revisions: List<Long>)
 
+    private data class TimelineUpdate(
+        val tracks: Int,
+        val preparedLanes: LongArray?,
+        val nextProject: Pair<String, Long>?,
+    )
+
     internal fun configurationVersion(): ConfigurationVersion? = engineCommand { handle ->
         val (projectId, generation) = configurationProject ?: return@engineCommand null
         val revisions = AudioEngineBridge.nativeM5ConfigurationRevisions(handle) ?: return@engineCommand null
@@ -235,6 +241,8 @@ class StudioSession(context: Context) {
         bypass: Boolean? = null,
         expected: ConfigurationVersion? = null,
         validateOnly: Boolean = false,
+        timeline: TimelineUpdate? = null,
+        canCommit: () -> Boolean = { true },
     ): Boolean {
         val (projectId, generation) = configurationProject ?: return false
         val revisions = AudioEngineBridge.nativeM5ConfigurationRevisions(handle) ?: return false
@@ -242,6 +250,7 @@ class StudioSession(context: Context) {
                 expected.revisions != revisions.toList())) return false
         val glue = configuration.glue
         val values = LongArray(6)
+        if (!canCommit()) return false
         val result = AudioEngineBridge.nativeSetM5Configuration(
             handle, projectId, generation, revisions[0], revisions[1], revisions[2],
             M5_CONFIGURATION_WIRE_VERSION, M5_PREPARATION_ALGORITHM_VERSION,
@@ -255,6 +264,8 @@ class StudioSession(context: Context) {
                 false -> 0
                 true -> 1
             }, intensity, validateOnly, values,
+            timeline?.tracks ?: -1, timeline?.preparedLanes, timeline?.nextProject?.first,
+            timeline?.nextProject?.second ?: 0L,
         )
         val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return false
         check(ack.input.generation == generation && ack.input.sourceRevision == revisions[1] &&
@@ -504,9 +515,100 @@ class StudioSession(context: Context) {
         Unit
     }
 
-    private val missingTimelineAudio = MissingTimelineAudio()
+    private var missingTimelineAudio = MissingTimelineAudio()
 
     internal fun missingAudioMessage(): String? = engineCommand { missingTimelineAudio.message() }
+
+    /** Decode before admission. Native rechecks the version and validates the whole lane batch
+     * before stopping transport or taking ownership of any prepared clip.
+     */
+    internal suspend fun commitTimeline(
+        state: ProjectSnapshot,
+        changedTracks: List<TrackUi>,
+        reload: Boolean,
+        nextProject: Pair<String, Long>?,
+        configuration: M5SessionConfiguration,
+        applyM4: Boolean,
+        bypass: Boolean?,
+        expected: ConfigurationVersion,
+        canCommit: () -> Boolean,
+    ): Boolean {
+        val trackIds = state.tracks.mapTo(mutableSetOf()) { it.id }
+        if (trackIds.size != state.tracks.size || trackIds.any { it !in 1..MAX_TRACKS } ||
+            state.clips.any { it.trackId !in trackIds } ||
+            (applyM4 && state.stylePreset?.let { !StylePresetParser.validate(it, stored = true) } == true)
+        ) return false
+        val payload = if (applyM4) stylePresetPayload(state.stylePreset) else null
+        val trackMask = trackIds.fold(0) { mask, id -> mask or (1 shl (id - 1)) }
+        val tokens = mutableMapOf<String, Long>()
+        val stagedMissing = MissingTimelineAudio()
+        try {
+            val lanes = if (reload) withContext(Dispatchers.IO) {
+                if (!checkTimelineRates(state.clips)) return@withContext null
+                val prepared = mutableListOf<Long>()
+                for ((trackId, clips) in state.clips.groupBy { it.trackId }) {
+                    if (!stagedMissing.loadLane(trackId, clips, load = { clip ->
+                            val token = clip.wavPath?.let { path ->
+                                tokens.getOrPut(path) { AudioEngineBridge.nativePrepareClip(path) }
+                            } ?: 0L
+                            if (token == 0L) false else {
+                                prepared.addAll(listOf(token, (trackId - 1).toLong(), clip.id.toLong(),
+                                    clip.startFrame, clip.trimStartFrames, clip.lengthFrames))
+                                true
+                            }
+                        }, unreadable = { updateStatus("Could not load ${File(it).name}") })
+                    ) return@withContext null
+                }
+                prepared.toLongArray()
+            } ?: return false else null
+            return withContext(Dispatchers.IO) {
+                commandMutex.withLock { synchronized(engineLock) {
+                    val handle = lifecycle.readyToken()
+                    val timeline = if (reload || changedTracks.isNotEmpty()) {
+                        TimelineUpdate(trackMask, lanes, nextProject)
+                    } else null
+                    if (handle == 0L || (timeline != null && pendingTake != null)) {
+                        return@synchronized false
+                    }
+                    // Retirement cannot destroy this native owner while engineLock is held.
+                    // Once JNI acknowledges, the caller must publish even if it was cancelled.
+                    if (!updateM5Configuration(handle, configuration, payload, state.styleIntensity,
+                            bypass, expected, timeline = timeline, canCommit = canCommit)) return@synchronized false
+                    try {
+                        if (nextProject != null) configurationProject = nextProject
+                        if (bypass != null) styleBypassControl.observeBypass(bypass)
+                        if (reload) {
+                            missingTimelineAudio = stagedMissing
+                            syncedTrackIds = trackIds
+                        }
+                        for (track in changedTracks) {
+                            // Track IDs are checked above; role is a closed enum.
+                            check(applyTrackNativeStateLocked(handle, track))
+                        }
+                        if (bpm != state.bpm) updateBpm(state.bpm)
+                        if (timeSignature != state.timeSignature) {
+                            updateTimeSignature(state.timeSignature.numerator, state.timeSignature.denominator)
+                        }
+                        if (masterGainDb != state.masterGainDb) updateMasterGainDb(state.masterGainDb)
+                        if (masterLimiter != state.masterLimiter) updateMasterLimiter(state.masterLimiter)
+                        if (masterReverb != state.masterReverb) updateMasterReverb(state.masterReverb)
+                        if (reload) {
+                            openCalibrationRoute = null
+                            lifecycle.publish { autoLatencyAvailable = false }
+                        }
+                    } finally {
+                        if (timeline != null) {
+                            AudioEngineBridge.nativeFinishM5ResourceUpdate(handle, true, nextProject != null)
+                            invalidateM5ObservationLocked()
+                        }
+                    }
+                    true
+                } }
+            }
+        } finally {
+            tokens.values.filter { it != 0L }.forEach(AudioEngineBridge::nativeReleasePreparedClip)
+        }
+    }
 
     internal suspend fun hasRestoredTimelineAudio(): Boolean {
         val paths = engineCommand { missingTimelineAudio.paths() }.orEmpty()

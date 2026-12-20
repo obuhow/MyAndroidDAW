@@ -64,21 +64,22 @@ DelayCompensation::plan(const std::vector<std::vector<std::int64_t>> &serialLate
     return result;
 }
 
-bool DelayLine::prepare(std::int64_t delaySamples, std::int32_t maxBlockFrames) {
+bool DelayLine::prepare(std::int64_t delaySamples, std::int32_t maxBlockFrames,
+                        M5MetadataAllocator<float> allocator) {
     if (delaySamples < 0)
         return false;
-    if (delaySamples > static_cast<std::int64_t>(DelayCompensation::kMaxCompensationSamples)) {
-        // allow up to 4096
-    }
     (void)maxBlockFrames;
-    delay_ = delaySamples;
-    if (delay_ == 0) {
-        capacity_ = 1;
-    } else {
-        capacity_ = static_cast<std::size_t>(delay_);
+    const auto capacity = static_cast<std::size_t>(delaySamples);
+    try {
+        decltype(bufL_) left(capacity, 0.0F, allocator);
+        decltype(bufR_) right(capacity, 0.0F, allocator);
+        bufL_ = std::move(left);
+        bufR_ = std::move(right);
+    } catch (const std::bad_alloc &) {
+        return false;
     }
-    bufL_.assign(capacity_, 0.0f);
-    bufR_.assign(capacity_, 0.0f);
+    delay_ = delaySamples;
+    capacity_ = capacity;
     pos_ = 0;
     prepared_ = true;
     return true;

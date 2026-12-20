@@ -47,6 +47,7 @@ class M5FinalizedResource {
   private:
     friend class M5RenderCoordinator;
     friend class M5RenderWorker;
+    friend class M5RenderBundle;
     std::shared_ptr<const M5MemoryReservation> memoryReservation_;
     std::shared_ptr<const M5DiskReservation> diskReservation_;
     Metadata metadata_;

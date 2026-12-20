@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
@@ -108,19 +109,18 @@ class ProjectStoreRevisionTest {
 
         override fun snapshot() = current.snapshot
         override suspend fun prepare(file: ProjectFile) = file.takeUnless { failPreparation }
-        override suspend fun canReplace(snapshot: ProjectSnapshot) = !rejectsPreview
-        override suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean {
+        override suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): Boolean {
+            if (rejectsPreview) return false
+            val snapshot = file.snapshot
             val name = snapshot.tracks.single().name
             commands += "tracks:$name"
-            native = native.copy(tracks = snapshot.tracks, clips = snapshot.clips)
             afterTracks(name)
-            return name != failTrackName
-        }
-
-        override suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean {
+            if (!canCommit() || name == failTrackName) return false
             commands += "parameters:${snapshot.bpm}"
-            if (failParameters) return false
+            if (failParameters || rejectHandoff) return false
             native = snapshot
+            projectContext = Triple(file.projectId, generation, snapshot)
+            coherent = true
             afterParameters()
             return true
         }
@@ -143,15 +143,12 @@ class ProjectStoreRevisionTest {
         assertFalse(flow.open("B"))
         restoreHistory(
             undo = true, history = flow.history, snapshot = flow.editor::snapshot,
-            applySnapshot = { error("Rejected preview must not apply parameters") },
-            withResourceUpdate = { error("Rejected preview must not revoke preparation") },
-            syncTracks = { _, _ -> error("Rejected preview must not reload lanes") },
-            updateTrackMix = { error("Rejected preview must not change mix") },
-            onRestored = { error("Rejected preview must not publish") },
-            canRestore = { candidate, changesLanes ->
-                assertTrue(changesLanes)
-                flow.editor.canReplace(candidate)
+            commit = { _, reload, _, _ ->
+                assertTrue(reload)
+                assertTrue(flow.editor.rejectsPreview)
+                false
             },
+            onRestored = { error("Rejected preview must not publish") },
         )
         assertEquals(resourceUpdates, flow.editor.resourceUpdates)
         assertEquals(context, flow.editor.captureContext())
@@ -253,14 +250,14 @@ class ProjectStoreRevisionTest {
         editor.failPreparation = false
         editor.failTrackName = "A"
         assertFalse(operations.open(operations.begin(), "A", store::load, editor))
-        assertEquals(listOf("tracks:A", "tracks:X"), editor.commands)
+        assertEquals(listOf("tracks:A"), editor.commands)
         assertEquals(x.snapshot, editor.native)
         assertEquals(Triple("X", 1L, x.snapshot), editor.captureContext())
         editor.commands.clear()
         editor.failTrackName = null
         editor.failParameters = true
         assertFalse(operations.open(operations.begin(), "A", store::load, editor))
-        assertEquals(listOf("tracks:A", "parameters:120.0", "tracks:X"), editor.commands)
+        assertEquals(listOf("tracks:A", "parameters:120.0"), editor.commands)
         assertEquals(x.snapshot, editor.native)
         assertEquals(Triple("X", 1L, x.snapshot), editor.captureContext())
         assertEquals(x, editor.current)
@@ -314,7 +311,7 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
-    fun m5ReplacementRollsBackWhenCancelledAfterNativeAcknowledgement() = runBlocking {
+    fun m5ReplacementPublishesWhenCancelledAfterNativeAcknowledgement() = runBlocking {
         val store = store()
         val initial = ProjectFile("X", "X", 0, snapshot("X"))
         val editor = Editor(initial)
@@ -339,15 +336,15 @@ class ProjectStoreRevisionTest {
         open.cancel()
         resume.complete(Unit)
         open.join()
-        assertEquals(initial, editor.current)
-        assertEquals(initial.snapshot, editor.native)
-        assertEquals(Triple("X", 1L, initial.snapshot), editor.captureContext())
-        assertEquals("X", store.lastProjectId())
-        assertTrue(history.canUndo)
+        assertEquals("A", editor.current.projectId)
+        assertEquals(editor.current.snapshot, editor.native)
+        assertEquals(Triple("A", 2L, editor.native), editor.captureContext())
+        assertEquals("A", store.lastProjectId())
+        assertFalse(history.canUndo)
     }
 
     @Test
-    fun supersededNativeApplyRollsBackBeforeLatestCommit() = runBlocking {
+    fun supersededOpenLeavesNativeUntouchedBeforeLatestCommit() = runBlocking {
         val store = store()
         val editor = Editor(ProjectFile("X", "X", 0, snapshot("X")))
         assertTrue(store.save("A", "A", snapshot("A")))
@@ -365,7 +362,7 @@ class ProjectStoreRevisionTest {
         val a = async { operations.open(requestA, "A", store::load, editor) }
         partial.await()
         assertEquals("X", editor.current.projectId)
-        assertEquals("A", editor.native.tracks.single().name)
+        assertEquals("X", editor.native.tracks.single().name)
         assertNull(editor.captureContext())
         val requestB = operations.begin()
         val loadedB = CompletableDeferred<Unit>()
@@ -377,7 +374,7 @@ class ProjectStoreRevisionTest {
         continueA.complete(Unit)
         assertFalse(a.await())
         assertTrue(b.await())
-        assertEquals(listOf("tracks:A", "tracks:X", "tracks:B", "parameters:120.0"), editor.commands)
+        assertEquals(listOf("tracks:A", "tracks:B", "parameters:120.0"), editor.commands)
         assertEquals("B", editor.current.projectId)
         assertEquals(editor.current.snapshot, editor.native)
         assertEquals(Triple("B", 1L, editor.current.snapshot), editor.captureContext())
@@ -452,19 +449,16 @@ class ProjectStoreRevisionTest {
                     flow.operations.edit(generation) {
                         restoreHistory(
                             undo, flow.history, flow.editor::snapshot,
-                            applySnapshot = {
+                            commit = { it, reload, _, canCommit ->
                                 assertSame(selected, it)
+                                assertTrue(reload)
+                                entered.complete(Unit)
+                                resume.await()
+                                check(canCommit())
+                                flow.editor.native = it
                                 flow.editor.current = flow.editor.current.copy(snapshot = it)
                                 true
                             },
-                            withResourceUpdate = { assertTrue(it()) },
-                            syncTracks = { tracks, clips ->
-                                flow.editor.native = before.copy(tracks = tracks, clips = clips)
-                                entered.complete(Unit)
-                                resume.await()
-                                true
-                            },
-                            updateTrackMix = { error("Geometry requires native lane sync") },
                             onRestored = {
                                 assertSame(selected, flow.editor.snapshot())
                                 assertEquals(if (undo) 1 else 0, flow.history.redoSteps)
@@ -498,14 +492,19 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
-    fun rejectedOrCancelledRestoreRollsBackBeforeQueuedMutationClearsRedo() = runBlocking {
+    fun lateUndoOrRedoRejectionLeavesNativeAndPersistenceUntouched() = runBlocking {
         withTimeout(5_000) {
-            for (cancel in listOf(false, true)) {
-                val flow = Lifecycle(folder.newFolder("cancel-$cancel"))
+            val cases = listOf(true to false, true to true, false to false, false to true)
+            for ((undo, cancel) in cases) {
+                val flow = Lifecycle(folder.newFolder("undo-$undo-cancel-$cancel"))
                 val before = flow.styled
                 val target = before.copy(clips = listOf(flow.clip.copy(startFrame = 20)))
-                flow.history.push(before)
-                assertSame(before, flow.history.undo(target))
+                assertTrue(flow.save(flow.activeSave()))
+                if (undo) flow.history.push(target)
+                else {
+                    flow.history.push(before)
+                    assertSame(before, flow.history.undo(target))
+                }
                 val entered = CompletableDeferred<Unit>()
                 val resume = CompletableDeferred<Unit>()
                 val generation = flow.operations.generation
@@ -513,22 +512,21 @@ class ProjectStoreRevisionTest {
                 val restore = launch {
                     flow.operations.edit(generation) {
                         restoreHistory(
-                            false, flow.history, flow.editor::snapshot,
-                            applySnapshot = { parameterCalls++; false },
-                            withResourceUpdate = { assertTrue(it()) },
-                            syncTracks = { tracks, clips ->
-                                flow.editor.native = before.copy(tracks = tracks, clips = clips)
-                                if (clips === target.clips) {
-                                    entered.complete(Unit)
-                                    resume.await()
-                                }
-                                true
+                            undo, flow.history, flow.editor::snapshot,
+                            commit = { selected, reload, _, canCommit ->
+                                assertSame(target, selected)
+                                assertTrue(reload)
+                                entered.complete(Unit)
+                                resume.await()
+                                if (canCommit()) parameterCalls++
+                                false
                             },
-                            updateTrackMix = { error("Unexpected mix-only change") },
                             onRestored = { error("Rejected/cancelled restore must not autosave") },
                         )
-                        assertSame(target, flow.history.target(undo = false))
+                        assertSame(target, flow.history.target(undo))
                         assertEquals(before, flow.editor.native)
+                        assertEquals(before, flow.store.load("A")?.snapshot)
+                        assertTrue(flow.pending.isEmpty())
                     }
                 }
                 entered.await()
@@ -536,7 +534,7 @@ class ProjectStoreRevisionTest {
                 try {
                     if (cancel) restore.cancel()
                     assertFalse(add.isCompleted)
-                    assertSame(target, flow.history.target(undo = false))
+                    assertSame(target, flow.history.target(undo))
                 } finally {
                     resume.complete(Unit)
                 }
@@ -596,7 +594,7 @@ class ProjectStoreRevisionTest {
                     assertFalse(play.isCompleted)
                     assertFalse(export.isCompleted)
                     assertEquals("A", flow.editor.current.projectId)
-                    assertEquals("B", flow.editor.native.tracks.single().name)
+                    assertEquals(flow.styled, flow.editor.native)
                 } finally {
                     resume.complete(Unit)
                 }
@@ -714,6 +712,8 @@ class ProjectStoreRevisionTest {
                 assertEquals(point != PresetDeletion.Point.BeforeIntent, File(library.directory, ".preset-deletion").isFile)
                 assertEquals(if (point >= PresetDeletion.Point.BeforeCommit) cleared else applied, effective)
                 assertEquals(if (point == PresetDeletion.Point.Finalize) cleared else applied, history)
+                assertEquals(if (point >= PresetDeletion.Point.ManifestRenamed) cleared else applied,
+                    store.load("A")!!.snapshot)
                 if (committed) {
                     val cannotWrite = PresetDeletion(styleLibrary(library.directory), store(root)) {
                         if (it == PresetDeletion.Point.Project) throw IOException("project failure")
@@ -738,7 +738,8 @@ class ProjectStoreRevisionTest {
     @Test
     fun appliedPresetDeletionOrdersAutosaveAndEditorReadsAcrossCommitAndRecoveryGate() = runBlocking {
         withTimeout(5_000) {
-            for (failure in listOf(null, PresetDeletion.Point.Renamed, PresetDeletion.Point.Project)) {
+            for (failure in listOf(null, PresetDeletion.Point.Renamed, PresetDeletion.Point.Project,
+                PresetDeletion.Point.ManifestRenamed)) {
                 val root = folder.newFolder("isolated-deletion-$failure")
                 val flow = Lifecycle(root)
                 val library = styleLibrary(File(root, "presets"))
@@ -786,6 +787,122 @@ class ProjectStoreRevisionTest {
                 assertEquals(PresetDeletion.Result.Completed,
                     PresetDeletion(styleLibrary(library.directory), fresh).recover())
                 assertEquals(cleared, fresh.load("A")!!.snapshot)
+            }
+        }
+    }
+
+    @Test
+    fun manifestSyncDoesNotHoldTheSaveRevisionMonitor() = runBlocking {
+        withTimeout(5_000) {
+            val store = store()
+            val before = snapshot("Applied")
+            val after = snapshot("Cleared")
+            assertTrue(store.save("A", "Project", before))
+            val prepared = store.preparePresetRemoval("A", "Project", after)
+            val renamed = CompletableDeferred<Unit>()
+            val sync = CountDownLatch(1)
+            val install = async(Dispatchers.IO) {
+                store.installPresetRemoval(prepared) {
+                    renamed.complete(Unit)
+                    check(sync.await(4, TimeUnit.SECONDS))
+                }
+            }
+            renamed.await()
+            val competing = async(Dispatchers.IO) {
+                val revision = store.reserveSave("A")
+                assertFalse(store.commitReservedSave("A", "Project", before, revision))
+                assertFalse(store.rename("A", "Competing"))
+                assertFalse(store.delete("A"))
+                revision
+            }
+            val reserved = try {
+                withTimeout(2_000) { competing.await() }
+            } finally {
+                sync.countDown()
+            }
+            install.await()
+            assertFalse(store.commitReservedSave("A", "Project", before, reserved))
+            assertEquals(after, store.load("A")!!.snapshot)
+        }
+    }
+
+    @Test
+    fun presetDeletionOrdersPlayExportOpenAndCompetingDeletionDuringRetirement() = runBlocking {
+        withTimeout(5_000) {
+            for (retire in listOf(false, true)) {
+                val root = folder.newFolder("deletion-retirement-$retire")
+                val flow = Lifecycle(root)
+                val library = styleLibrary(File(root, "presets"))
+                val entry = library.create("Applied", authoredM5Preset())
+                val other = library.create("Other", authoredM5Preset())
+                val before = flow.styled.copy(presetId = entry.id, stylePreset = entry.preset)
+                val after = before.withoutStylePreset()
+                assertTrue(flow.store.save("A", "A", before))
+                val lifecycle = EngineLifecycle(create = { 1L }, destroy = {})
+                lifecycle.initialize()
+                val generation = flow.operations.generation
+                val export = ExportPublication(lifecycle, flow.commitMutex, {
+                    flow.operations.isCurrent("A", generation) && !flow.operations.presetRecoveryRequired
+                }, coroutineContext.job)
+                var effective = before
+                var published = before
+                val pin = export.capture { effective }
+                val beforeRename = CompletableDeferred<Unit>()
+                val resume = CountDownLatch(1)
+                val tx = PresetDeletion(library, flow.store) {
+                    if (it == PresetDeletion.Point.BeforeCommit) {
+                        beforeRename.complete(Unit)
+                        check(resume.await(4, TimeUnit.SECONDS))
+                    }
+                }
+                val owner = async {
+                    flow.operations.deletePreset(generation) { caller ->
+                        tx.delete(entry.id, { flow.store.preparePresetRemoval("A", "A", after) },
+                            canApply = { lifecycle.readyToken() != 0L },
+                            apply = { effective = after; true },
+                            canCommit = { lifecycle.readyToken() != 0L },
+                            restore = { false }, publish = { published = after }, caller = caller)
+                    }
+                }
+                beforeRename.await()
+                val play = async(start = CoroutineStart.UNDISPATCHED) {
+                    var started: ProjectSnapshot? = null
+                    flow.operations.edit(generation) {
+                        playTimeline(false, null, stop = {}, synchronizeIfNeeded = { true },
+                            start = { started = published })
+                    }
+                    started
+                }
+                val capture = async(start = CoroutineStart.UNDISPATCHED) { export.capture { effective } }
+                val competing = async(start = CoroutineStart.UNDISPATCHED) {
+                    flow.operations.deletePreset(generation) { caller ->
+                        tx.delete(other.id, { null }, canApply = { true }, apply = { true },
+                            restore = { false }, publish = {}, caller = caller)
+                    }
+                }
+                val open = async(start = CoroutineStart.UNDISPATCHED) { flow.open("A") }
+                val fresh = store(root)
+                val recover = async(start = CoroutineStart.UNDISPATCHED) {
+                    PresetDeletion(styleLibrary(library.directory), fresh).recover()
+                }
+                try {
+                    listOf(play, capture, competing, open, recover).forEach { assertFalse(it.isCompleted) }
+                    if (retire) lifecycle.release()
+                } finally {
+                    resume.countDown()
+                }
+                val result = if (retire) PresetDeletion.Result.RecoveryRequired else PresetDeletion.Result.Completed
+                assertEquals(result, owner.await())
+                assertEquals(if (retire) null else after, play.await())
+                assertEquals(if (retire) null else after, capture.await())
+                assertEquals(result, competing.await())
+                assertEquals(!retire, open.await())
+                assertEquals(before, pin)
+                assertEquals(!retire, library.deletionCommitted(entry.id))
+                assertEquals(!retire, library.deletionCommitted(other.id))
+                assertEquals(PresetDeletion.Result.Completed, recover.await())
+                assertEquals(if (retire) before else after, fresh.load("A")!!.snapshot)
+                lifecycle.release()
             }
         }
     }

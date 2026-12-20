@@ -177,9 +177,20 @@ bool M5RenderBundle::acceptRetainingRejected(M5StreamCompletion &completion) noe
             config.sampleRate != identity_.sampleRate || config.sourceLength != end_ - start_)
             return false;
     }
+    const auto *resource = completion.resource.get();
+    try {
+        const auto allocator = resource->memoryReservation_
+                                   ? resource->memoryReservation_->metadataAllocator()
+                                   : M5MetadataAllocator<char>{};
+        // Keep a rejected resource in the completion when allocation fails.
+        auto owner = std::allocate_shared<decltype(completion.resource)>(
+            allocator, std::move(completion.resource));
+        resources_[resourceIndex(completion.stream)] = {std::move(owner), resource};
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
     completedMask_ |= streamBit;
     ++completedCount_;
-    resources_[resourceIndex(completion.stream)] = std::move(completion.resource);
     if ((completedMask_ & requiredStreams_) == requiredStreams_)
         readiness_ = Readiness::Ready;
     return true;

@@ -106,7 +106,8 @@ class SignalPath {
 
     // M5 topology is selected at a stopped boundary. Sources in config are
     // borrowed immutable objects and must outlive detachment at another boundary.
-    bool configureM5(const m5::M5SignalPathConfig &config);
+    bool configureM5(const m5::M5SignalPathConfig &config,
+                     m5::M5MetadataAllocator<float> allocator = {});
     // Stopped boundary only. A fresh configureM5 is required to apply M5 again.
     void detachM5() noexcept;
     // Audio-thread block gate. Does not change the attached configuration or its lifetime.

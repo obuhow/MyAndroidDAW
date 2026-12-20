@@ -3,6 +3,7 @@ package com.daw.ui.studio
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -19,7 +20,7 @@ internal class ProjectOperationCoordinator(
     private val history: UndoRedoManager<ProjectSnapshot>,
     initialProjectId: String,
 ) {
-    private var requestId = 0L
+    private val requestId = AtomicLong()
     var activeProjectId = initialProjectId
         private set
     private val deletedProjects = mutableSetOf<String>()
@@ -33,11 +34,8 @@ internal class ProjectOperationCoordinator(
         fun publishProjectContext(projectId: String, generation: Long): Boolean
         fun snapshot(): ProjectSnapshot
         suspend fun prepare(file: ProjectFile): ProjectFile?
-        suspend fun canReplace(snapshot: ProjectSnapshot): Boolean = true
-        suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean
-        /** Stages engine parameters without publishing the editor snapshot. */
-        suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean
-        suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean = applyParameters(snapshot)
+        /** Stage off-engine and call canCommit immediately before native admission. */
+        suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): Boolean
         fun publish(file: ProjectFile, replacing: Boolean)
         fun status(message: String)
     }
@@ -61,7 +59,7 @@ internal class ProjectOperationCoordinator(
         }
     }
 
-    fun begin(): Long = ++requestId
+    fun begin(): Long = requestId.incrementAndGet()
 
     fun isCurrent(projectId: String, generation: Long): Boolean =
         activeProjectId == projectId && this.generation == generation
@@ -95,15 +93,15 @@ internal class ProjectOperationCoordinator(
         load: suspend (String) -> ProjectFile?,
         editor: Editor,
     ): Boolean {
-        if (request != requestId) return false
+        if (request != requestId.get()) return false
         // Reloading the current manifest must observe an admitted editor write.
         // Keep other projects' reads outside the editor's commit boundary.
         val opensActiveProject = id == activeProjectId
         val stagedFile = if (opensActiveProject) null else load(id)
         return commitMutex.withLock {
-            if (presetRecoveryRequired || request != requestId || id in deletedProjects) return@withLock false
+            if (presetRecoveryRequired || request != requestId.get() || id in deletedProjects) return@withLock false
             val file = if (opensActiveProject) load(id) else stagedFile
-            if (request != requestId) return@withLock false
+            if (request != requestId.get()) return@withLock false
             if (file == null) {
                 editor.status("The project file could not be read")
                 return@withLock false
@@ -140,7 +138,7 @@ internal class ProjectOperationCoordinator(
         editor: Editor,
         enqueue: (SaveRequest) -> Unit,
     ): Boolean = commitMutex.withLock {
-        if (presetRecoveryRequired || request != requestId) return@withLock false
+        if (presetRecoveryRequired || request != requestId.get()) return@withLock false
         // Once admitted, finish the write and its identity commit in this transaction.
         // An ordinary queued save stays bound to the project ID it was reserved for.
         withContext(NonCancellable) {
@@ -175,7 +173,7 @@ internal class ProjectOperationCoordinator(
         deleteFile: suspend (String) -> Boolean,
         enqueue: (SaveRequest) -> Unit,
     ): Boolean = commitMutex.withLock {
-        if (presetRecoveryRequired || request != requestId) return@withLock false
+        if (presetRecoveryRequired || request != requestId.get()) return@withLock false
         if (id == activeProjectId && !fresh(request, editor, enqueue)) return@withLock false
         val deleted = deleteFile(id)
         if (deleted) deletedProjects += id
@@ -225,49 +223,16 @@ internal class ProjectOperationCoordinator(
         accepted: () -> Unit,
     ): Boolean {
         val caller = currentCoroutineContext()
-        if (presetRecoveryRequired || !caller.isActive || request != requestId ||
-            !editor.canReplace(candidate.snapshot) || !caller.isActive || request != requestId) return false
-        // JNI may already have retired tracks when cancellation or a newer open arrives.
-        // Keep the commit lock until the old timeline is restored in that case.
+        val canCommit = { !presetRecoveryRequired && caller.isActive && request == requestId.get() }
+        if (!canCommit()) return false
         return withContext(NonCancellable) {
-            if (!editor.beginResourceUpdate()) return@withContext false
-            val before = editor.snapshot()
-            var committed = false
-            var restored = false
-            var handedOff = false
-            var parametersApplied = false
-            try {
-                if (editor.replaceTracks(candidate.snapshot) &&
-                    caller.isActive && request == requestId
-                ) {
-                    parametersApplied = editor.applyParameters(candidate.snapshot)
-                    if (parametersApplied && caller.isActive && request == requestId) {
-                        handedOff = editor.publishProjectContext(candidate.projectId, generation + 1)
-                        if (handedOff) {
-                            publish(candidate, editor, replacing = true)
-                            committed = true
-                            accepted()
-                        }
-                    }
-                }
-            } finally {
-                try {
-                    if (!committed) {
-                        val tracksRestored = editor.replaceTracks(before)
-                        val parametersRestored = !parametersApplied || editor.rollbackParameters(before)
-                        restored = tracksRestored && parametersRestored
-                    }
-                } finally {
-                    editor.finishResourceUpdate(handedOff || restored, replacedProject = handedOff)
-                }
+            if (!editor.commitReplacement(candidate, generation + 1, canCommit)) {
+                if (canCommit()) editor.status("The project could not be applied")
+                return@withContext false
             }
-            if (!committed && caller.isActive && request == requestId) {
-                editor.status(
-                    if (restored) "The project could not be applied"
-                    else "The project could not be applied and the previous timeline could not be restored",
-                )
-            }
-            committed
+            publish(candidate, editor, replacing = true)
+            accepted()
+            true
         }
     }
 

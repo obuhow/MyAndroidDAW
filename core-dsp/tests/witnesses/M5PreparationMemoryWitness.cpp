@@ -1334,6 +1334,11 @@ void printProductionLifetime(const char *stage) {
     const auto &timeline = gTimelineResident.bytes;
     const auto &metadata = gAccounts[categoryIndex(Category::Metadata)].bytes;
     const auto &memory = gPreparation.bytes;
+    // With no worker, the Live pools, metadata and export pins must match
+    // their reservations exactly. Running work retains its bounded workspace.
+    require(usage.worker ? memory.requested <= usage.aggregate
+                         : memory.requested == usage.aggregate,
+            stage);
     std::printf("production_lifetime stage=%s worker_reserved=%llu pcm_reserved=%llu "
                 "timeline_reserved=%llu aggregate_reserved=%llu disk_reserved=%llu "
                 "tracked_m5_owned=%zu tracked_m5_requested=%zu witness_headers=%zu "

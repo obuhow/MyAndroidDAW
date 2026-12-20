@@ -41,13 +41,16 @@ M5MetadataAllocator<char> M5MemoryReservation::metadataAllocator() const noexcep
 
 M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_ptr<Ledger> &ledger,
                                                             const Ledger::Usage &requested,
-                                                            const M5RenderBudget &limits) {
+                                                            const M5RenderBudget &limits,
+                                                            bool chargeOwners) {
     if (requested.aggregate < requested.worker)
         return {};
-    auto worker =
-        std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger, limits.aggregate));
-    auto resident =
-        std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger, limits.aggregate));
+    const auto allocator = chargeOwners ? M5MetadataAllocator<char>{ledger, limits.aggregate}
+                                        : M5MetadataAllocator<char>{};
+    auto worker = std::allocate_shared<M5MemoryReservation>(allocator, AllocationKey{}, ledger,
+                                                            limits.aggregate);
+    auto resident = std::allocate_shared<M5MemoryReservation>(allocator, AllocationKey{}, ledger,
+                                                              limits.aggregate);
     const std::lock_guard lock(ledger->mutex_);
     auto &used = ledger->usage_;
     const auto fits = [](std::uint64_t current, std::uint64_t bytes, std::uint64_t limit) {
@@ -203,7 +206,7 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
         auto admission = M5MemoryReservation::acquire(
             memoryLedger_,
             {worker, request.residentPcmBytes, request.residentTimelineBytes, requestAggregate, 0},
-            budget_);
+            budget_, static_cast<bool>(request.renderFunction));
         entry.workerReservation = std::move(admission.worker);
         entry.memoryReservation = std::move(admission.resident);
     } catch (...) {
@@ -344,8 +347,10 @@ bool M5RenderCoordinator::beginRendering(const M5RenderIdentity &identity) noexc
 
     if (entry->renderFunction) {
         try {
-            if (worker_ == nullptr)
-                worker_ = std::make_unique<M5RenderWorker>();
+            if (worker_ == nullptr) {
+                const auto allocator = entry->memoryReservation->metadataAllocator();
+                worker_ = std::allocate_shared<M5RenderWorker>(allocator, 32, allocator);
+            }
         } catch (...) {
             entry->state = state_ = State::ResourceLimited;
             entry->workerStopped = true;
@@ -366,8 +371,13 @@ std::size_t M5RenderCoordinator::advance() noexcept {
 std::size_t M5RenderCoordinator::advance(Reclamation &reclamation) noexcept {
     std::size_t processed = 0;
     auto &events = reclamation.events_;
-    if (worker_ != nullptr)
-        worker_->takeEvents(events);
+    const bool idle = worker_ && worker_->takeEvents(events);
+    // Reclaim the idle thread before releasing its last workspace reservation.
+    // No producer can submit between takeEvents and this reset.
+    if (idle && std::none_of(entries_.begin(), entries_.begin() + capacity_, [](const auto &entry) {
+            return entry.state == State::Rendering && !entry.submitted && entry.renderFunction;
+        }))
+        worker_.reset();
     for (std::size_t i = 0; i < events.completionCount; ++i) {
         static_cast<void>(acceptWorkerCompletion(events.completions[i]));
         ++processed;

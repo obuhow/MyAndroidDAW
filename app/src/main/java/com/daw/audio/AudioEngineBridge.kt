@@ -84,6 +84,10 @@ object AudioEngineBridge {
         intensity: Float,
         validateOnly: Boolean,
         acknowledgement: LongArray,
+        trackMask: Int,
+        preparedLanes: LongArray?,
+        nextProjectId: String?,
+        nextGeneration: Long,
     ): Int
     external fun nativeSubmitM5Preparation(
         handle: Long,

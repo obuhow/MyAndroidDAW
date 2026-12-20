@@ -19,7 +19,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-internal fun writePresetDeletionFile(target: File, text: String) {
+internal fun writePresetDeletionFile(target: File, text: String, onRenamed: () -> Unit = {}) {
     val parent = requireNotNull(target.parentFile).toPath()
     // Only one deletion can own this target. Reuse the same staging name if
     // the previous process stopped partway through writing it.
@@ -30,6 +30,7 @@ internal fun writePresetDeletionFile(target: File, text: String) {
             it.fd.sync()
         }
         Files.move(temporary, target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        onRenamed()
         syncPresetDeletionDirectory(parent)
     } finally {
         // An error cleaning an unpublished temp file must not change the commit result.
@@ -50,7 +51,7 @@ internal class PresetDeletion(
     private val projects: ProjectStore,
     private val checkpoint: (Point) -> Unit = {},
 ) {
-    enum class Point { BeforeIntent, IntentWritten, BeforeCommit, Renamed, Committed, Project, History, Finalize }
+    enum class Point { BeforeIntent, IntentWritten, BeforeCommit, Renamed, Committed, Project, ManifestRenamed, History, Finalize }
     enum class Result { Completed, Rejected, Restored, RecoveryRequired }
 
     private val intent = File(presets.directory, ".preset-deletion")
@@ -110,7 +111,7 @@ internal class PresetDeletion(
                     }
                     withContext(Dispatchers.IO) {
                         checkpoint(Point.BeforeCommit)
-                        if (!owner.isActive) throw CancellationException()
+                        if (!owner.isActive || !canCommit()) throw CancellationException()
                         presets.commitDeletion(presetId)
                         checkpoint(Point.Renamed)
                         syncPresetDeletionDirectory(presets.directory.toPath())
@@ -165,7 +166,7 @@ internal class PresetDeletion(
     private fun completeProject(record: JSONObject) {
         if (!record.has("project")) return
         checkpoint(Point.Project)
-        projects.installPresetRemoval(record.getJSONObject("project"))
+        projects.installPresetRemoval(record.getJSONObject("project")) { checkpoint(Point.ManifestRenamed) }
     }
 
     private suspend fun abandon(result: Result): Result = withContext(Dispatchers.IO) {

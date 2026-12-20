@@ -19,7 +19,7 @@ struct M5RenderWorkRequest;
 class M5DiskReservation;
 
 struct M5RenderProjectProvenance {
-    std::string projectId;
+    M5CachePath projectId;
     std::uint64_t sessionGeneration = 0;
 };
 
@@ -74,7 +74,8 @@ class M5RenderWorker {
         std::size_t stoppedCount = 0;
     };
 
-    explicit M5RenderWorker(std::size_t completionCapacity = 32);
+    explicit M5RenderWorker(std::size_t completionCapacity = 32,
+                            M5MetadataAllocator<char> allocator = {});
     ~M5RenderWorker();
     M5RenderWorker(const M5RenderWorker &) = delete;
     M5RenderWorker &operator=(const M5RenderWorker &) = delete;
@@ -85,7 +86,8 @@ class M5RenderWorker {
     bool pollStopped(StoppedWork &stopped);
     // A single snapshot: every completion preceding a returned barrier is visible.
     // The output must be empty so no resources are destroyed under the worker mutex.
-    void takeEvents(Events &empty) noexcept;
+    // True if the worker has no running or queued work at this snapshot.
+    bool takeEvents(Events &empty) noexcept;
     bool waitForStart(const M5RenderIdentity &identity, std::uint64_t generation);
     // Test control thread only, after submit. Observes but does not dequeue the barrier.
     // Returns false if the pair is neither in flight nor in the stopped queue.
@@ -106,8 +108,8 @@ class M5RenderWorker {
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     std::condition_variable stateCondition_;
-    std::deque<WorkItem> pending_;
-    std::deque<M5StreamCompletion> completions_;
+    std::deque<WorkItem, M5MetadataAllocator<WorkItem>> pending_;
+    std::deque<M5StreamCompletion, M5MetadataAllocator<M5StreamCompletion>> completions_;
     std::array<StoppedWork, kStoppedCapacity> stopped_{};
     std::size_t stoppedHead_ = 0;
     std::size_t stoppedCount_ = 0;

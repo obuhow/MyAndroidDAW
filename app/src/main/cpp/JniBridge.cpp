@@ -442,7 +442,8 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample, jfloatArray dynamic,
     jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled,
     jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
-    jlongArray acknowledgement) try {
+    jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
+    jlong nextGeneration) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
@@ -503,7 +504,45 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
     if (env->ExceptionCheck())
         return invalid;
-    const auto ack = engine->updateM5Configuration(request, validateOnly == JNI_TRUE);
+    std::vector<Engine::PreparedLaneClip> clips;
+    std::optional<Engine::M5TimelineUpdate> timeline;
+    if (trackMask >= 0) {
+        constexpr jsize fields = 6;
+        if (nextGeneration < 0 || (nextProject && env->GetStringLength(nextProject) > 128))
+            return invalid;
+        if (preparedLanes) {
+            const auto size = env->GetArrayLength(preparedLanes);
+            if (size % fields != 0 ||
+                size / fields > static_cast<jsize>(dsp::kMaxTracks * Engine::kMaxClipsPerTrack))
+                return invalid;
+            std::vector<jlong> entries(static_cast<std::size_t>(size));
+            env->GetLongArrayRegion(preparedLanes, 0, size, entries.data());
+            if (env->ExceptionCheck())
+                return invalid;
+            clips.reserve(static_cast<std::size_t>(size / fields));
+            for (jsize i = 0; i < size; i += fields) {
+                const auto track = entries[i + 1];
+                const auto id = entries[i + 2];
+                const auto start = entries[i + 3], trim = entries[i + 4], length = entries[i + 5];
+                auto clip = preparedClips.acquire(static_cast<std::uint64_t>(entries[i]));
+                if (!clip || track < 0 || track >= static_cast<jlong>(dsp::kMaxTracks) || id < 0 ||
+                    !validGeometry(start, trim, length))
+                    return invalid;
+                clips.push_back(
+                    {static_cast<std::size_t>(track), id, start, trim, length, std::move(clip)});
+            }
+        }
+        timeline.emplace(Engine::M5TimelineUpdate{
+            preparedLanes != nullptr, static_cast<std::uint32_t>(trackMask), clips,
+            nextProject ? copyString(env, nextProject) : std::string{},
+            static_cast<std::uint64_t>(nextGeneration)});
+        if (env->ExceptionCheck())
+            return invalid;
+    } else if (trackMask != -1 || preparedLanes || nextProject || nextGeneration != 0) {
+        return invalid;
+    }
+    const auto ack = engine->updateM5Configuration(request, validateOnly == JNI_TRUE,
+                                                   timeline ? &*timeline : nullptr);
     const jlong values[]{static_cast<jlong>(ack.projectKey),
                          static_cast<jlong>(ack.sessionGeneration),
                          static_cast<jlong>(ack.sourceRevision),

@@ -93,12 +93,13 @@ void SignalPath::prepare(double sampleRate) {
     prepared_ = true;
 }
 
-bool SignalPath::configureM5(const m5::M5SignalPathConfig &config) {
+bool SignalPath::configureM5(const m5::M5SignalPathConfig &config,
+                             m5::M5MetadataAllocator<float> allocator) {
     if (!prepared_)
         return false;
     if (m5Path_ == nullptr)
         return false;
-    const bool prepared = m5Path_->prepare(config);
+    const bool prepared = m5Path_->prepare(config, allocator);
     m5Status_ = m5Path_->status();
     m5Configured_ = prepared && m5Status_ == m5::M5PathStatus::Ready;
     if (m5Configured_)

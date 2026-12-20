@@ -145,6 +145,9 @@ class M5RenderCoordinator {
     [[nodiscard]] M5MemoryReservation::Ledger::Usage memoryUsage() const noexcept {
         return memoryLedger_ ? memoryLedger_->usage() : M5MemoryReservation::Ledger::Usage{};
     }
+    [[nodiscard]] M5MetadataAllocator<char> metadataAllocator() const noexcept {
+        return {memoryLedger_, budget_.aggregate};
+    }
     [[nodiscard]] std::uint64_t reservedBytes() const noexcept { return workerTempBytes(); }
     [[nodiscard]] std::uint64_t workerTempBytes() const noexcept { return memoryUsage().worker; }
     [[nodiscard]] std::uint64_t residentPcmBytes() const noexcept { return memoryUsage().pcm; }
@@ -207,7 +210,7 @@ class M5RenderCoordinator {
     M5RenderIdentity active_{};
     M5SignalPathConfig activeConfig_{};
     bool activeConfigValid_ = false;
-    std::unique_ptr<M5RenderWorker> worker_;
+    std::shared_ptr<M5RenderWorker> worker_;
 };
 
 } // namespace dsp::m5

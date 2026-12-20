@@ -97,12 +97,14 @@ internal class StylePresetStore(
         syncPresetDeletionDirectory(directory.toPath())
     }
 
-    @Synchronized
     internal fun validateDeletion(id: String) {
-        userEntry(id)
-        check(!deletionCommitted(id)) { "Пресет уже удалён" }
         // The uncommitted side must survive a restart even for a just-created ID.
-        FileChannel.open(file(id).toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+        val source = synchronized(this) {
+            userEntry(id)
+            check(!deletionCommitted(id)) { "Пресет уже удалён" }
+            FileChannel.open(file(id).toPath(), StandardOpenOption.WRITE)
+        }
+        source.use { it.force(true) }
         syncPresetDeletionDirectory(directory.toPath())
         generateSequence(directory.toPath().parent) { it.parent }.take(2)
             .forEach(::syncPresetDeletionDirectory)

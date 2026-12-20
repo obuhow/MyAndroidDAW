@@ -334,8 +334,21 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t acceptedSettingsRevision;
         std::uint64_t configurationIdentity;
     };
+    struct PreparedLaneClip {
+        std::size_t track;
+        std::int64_t id, start, trim, length;
+        std::shared_ptr<const ClipPayload> payload;
+    };
+    struct M5TimelineUpdate {
+        bool reload;
+        std::uint32_t tracks;
+        std::span<const PreparedLaneClip> clips;
+        std::string projectId; // Empty for history within the same project.
+        std::uint64_t generation;
+    };
     [[nodiscard]] M5ConfigurationAck updateM5Configuration(const M5ConfigurationRequest &,
-                                                           bool validateOnly = false);
+                                                           bool validateOnly = false,
+                                                           M5TimelineUpdate *timeline = nullptr);
 #ifdef AUDIO_ENGINE_HOST_TEST
     // Low-level fixture path for exercising DSP topology outside the authored projection.
     bool setM5Configuration(dsp::m5::M5SignalPathConfig, std::uint32_t version);
@@ -353,7 +366,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     submitM5Preparation(dsp::m5::M5RenderIdentity identity, std::string_view projectId,
                         std::uint64_t sessionGeneration, std::uint64_t engineEpoch,
                         std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
-                        std::filesystem::path cacheRoot, dsp::m5::M5RenderBudget budget = {});
+                        std::filesystem::path cacheRoot, dsp::m5::M5RenderBudget budget = {},
+                        const M5ProjectContext *expected = nullptr);
     bool cancelM5Preparation();
     void shutdownM5Preparation();
     M5PreparationStatus advanceM5Preparation();
@@ -574,6 +588,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] M5PreparationStatus m5PreparationStatusLocked() const noexcept;
     const std::uint64_t m5EngineEpoch_;
     M5ProjectContext m5ProjectContext_;
+    // Last configuration revision which changed a preparation input.
+    std::uint64_t m5PreparationSettingsRevision_ = 0;
     std::size_t m5ResourceUpdates_ = 0;
     bool m5ResourcesCoherent_ = true;
     bool m5ProjectClosed_ = false;
@@ -581,7 +597,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         dsp::m5::M5RenderIdentity identity;
         std::uint64_t generation;
         std::uint64_t engineEpoch;
-        std::shared_ptr<const dsp::m5::M5RenderProjectProvenance> project;
+        std::uint64_t sessionGeneration;
         std::size_t vocalTrack;
     };
     struct M5PreparationIntent {

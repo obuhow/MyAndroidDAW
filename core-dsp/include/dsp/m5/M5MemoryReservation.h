@@ -28,6 +28,8 @@ template <class T> class M5MetadataAllocator;
 
 // One admission produces separate worker and resident lifetime tokens.
 class M5MemoryReservation final {
+    struct AllocationKey {};
+
   public:
     class Ledger {
       public:
@@ -54,15 +56,15 @@ class M5MemoryReservation final {
         std::shared_ptr<const M5MemoryReservation> resident;
     };
     static Admission acquire(const std::shared_ptr<Ledger> &ledger, const Ledger::Usage &requested,
-                             const M5RenderBudget &limits);
+                             const M5RenderBudget &limits, bool chargeOwners = false);
+    M5MemoryReservation(AllocationKey, std::shared_ptr<Ledger> ledger, std::uint64_t aggregateLimit)
+        : ledger_(std::move(ledger)), aggregateLimit_(aggregateLimit) {}
     ~M5MemoryReservation();
     M5MemoryReservation(const M5MemoryReservation &) = delete;
     M5MemoryReservation &operator=(const M5MemoryReservation &) = delete;
     [[nodiscard]] M5MetadataAllocator<char> metadataAllocator() const noexcept;
 
   private:
-    M5MemoryReservation(std::shared_ptr<Ledger> ledger, std::uint64_t aggregateLimit)
-        : ledger_(std::move(ledger)), aggregateLimit_(aggregateLimit) {}
     std::shared_ptr<Ledger> ledger_;
     std::uint64_t aggregateLimit_;
     Ledger::Usage charged_;

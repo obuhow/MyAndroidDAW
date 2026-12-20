@@ -60,11 +60,14 @@ float finite(float value) noexcept { return std::isfinite(value) ? value : 0.0F;
 
 } // namespace
 
-bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
+bool M5SignalPath::prepare(const M5SignalPathConfig &config,
+                           M5MetadataAllocator<float> allocator) noexcept {
     prepared_ = false;
     enabled_ = config.enabled;
     status_ = config.enabled ? M5PathStatus::Invalid : M5PathStatus::Disabled;
     if (!config.enabled) {
+        for (auto *delay : {&bassDelay_, &reverbDelay_, &otherDelay_, &vocalDelay_, &wetDelay_})
+            delay->prepare(0);
         modulation_ = nullptr;
         harmonic_ = nullptr;
         tunedBass_ = {};
@@ -124,11 +127,12 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config) noexcept {
     }
 
     const auto microLatency = static_cast<std::int64_t>(microDetune_.latencySamples());
-    if (!bassDelay_.prepare(microLatency) || !reverbDelay_.prepare(microLatency) ||
-        !otherDelay_.prepare(microLatency) || !vocalDelay_.prepare(microLatency) ||
-        !wetDelay_.prepare(microLatency)) {
-        status_ = M5PathStatus::Unavailable;
-        return false;
+    for (auto *delay : {&bassDelay_, &reverbDelay_, &otherDelay_, &vocalDelay_, &wetDelay_}) {
+        if (!delay->prepare(microLatency, kMaxFrames, allocator)) {
+            prepare(M5SignalPathConfig{});
+            status_ = M5PathStatus::Unavailable;
+            return false;
+        }
     }
     totalLatency_ = microLatency + glue_.latencySamples();
     selector_.setRevision(modulationRevision_);

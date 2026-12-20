@@ -70,7 +70,8 @@ struct M5SignalPathConfig {
 class M5SignalPath {
   public:
     static constexpr std::size_t kMaxFrames = 4096;
-    bool prepare(const M5SignalPathConfig &config) noexcept;
+    bool prepare(const M5SignalPathConfig &config,
+                 M5MetadataAllocator<float> allocator = {}) noexcept;
     void reset() noexcept;
     void setEnabled(bool enabled) noexcept { enabled_ = enabled; }
     void setProjectSample(std::int64_t sample) noexcept { projectSample_ = sample; }

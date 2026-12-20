@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 import argparse, json, os, platform, re, subprocess, sys, xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 from witness_metrics import document
+
+NUMERICAL_SUITE_PREFIX = "AudioEngineM5ProductionParity."
+NUMERICAL_EXACT_TEST = (
+    "AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity"
+)
+
 
 def git(cmd):
     try:
@@ -27,41 +34,96 @@ def read_text(path):
         return ""
 
 def parse_junit(path):
-    # returns (passed, failed, skipped, failures, names)
+    # Returns outcome counts and raw identity components for role-specific mapping.
     passed = 0
     failed = 0
     skipped = 0
     failures = []
-    names = []
+    skipped_names = []
+    cases = []
     try:
         tree = ET.parse(path)
         for tc in tree.iter("testcase"):
             name = tc.get("name", "")
-            names.append(name)
+            classname = tc.get("classname", "")
             if tc.find("failure") is not None or tc.find("error") is not None:
                 failed += 1
                 failures.append(name)
+                outcome = "failed"
             elif tc.find("skipped") is not None:
                 skipped += 1
+                skipped_names.append(name)
+                outcome = "skipped"
             else:
                 passed += 1
+                outcome = "passed"
+            cases.append({"name": name, "classname": classname, "outcome": outcome})
     except Exception:
         return None  # malformed
-    return passed, failed, skipped, failures, names
+    return passed, failed, skipped, failures, skipped_names, cases
 
 def parse_manifest(path):
     try:
         data = json.loads(Path(path).read_text())
     except Exception:
         return None
-    tests = data.get("tests", []) if isinstance(data, dict) else []
+    tests = data.get("tests") if isinstance(data, dict) else None
+    if not isinstance(tests, list):
+        return None
     names = []
     for t in tests:
-        if isinstance(t, dict):
-            names.append(t.get("name", ""))
-        else:
-            names.append(str(t))
+        name = t.get("name") if isinstance(t, dict) else t
+        if not isinstance(name, str) or not name:
+            return None
+        names.append(name)
     return len(tests), names
+
+
+def identity_candidates(case):
+    name = case["name"]
+    classname = case["classname"]
+    candidates = {name} if name else set()
+    if classname and name:
+        candidates.add(f"{classname}.{name}")
+    return candidates
+
+
+def map_identity(case, allowed):
+    matches = identity_candidates(case) & allowed
+    if len(matches) == 1:
+        return next(iter(matches)), None
+    if len(matches) > 1:
+        return None, "ambiguous"
+    return None, "unexpected"
+
+
+def numerical_selection(manifest_names):
+    return {
+        name for name in manifest_names
+        if name.startswith(NUMERICAL_SUITE_PREFIX) or name == NUMERICAL_EXACT_TEST
+    }
+
+
+def file_identity(path):
+    absolute = os.path.realpath(os.path.abspath(path))
+    try:
+        stat = os.stat(absolute)
+        return ("inode", stat.st_dev, stat.st_ino)
+    except OSError:
+        return ("path", absolute)
+
+
+def duplicate_file_indices(paths):
+    first_by_identity = {}
+    duplicates = set()
+    for index, path in enumerate(paths):
+        identity = file_identity(path)
+        if identity in first_by_identity:
+            duplicates.add(index)
+        else:
+            first_by_identity[identity] = index
+    return duplicates
+
 
 def verified_witness(root, metrics_name, log_name, kind, seconds, sha):
     matches = []
@@ -95,6 +157,7 @@ def main():
     # the CTest manifest; numerical executions are reported independently.
     ap.add_argument("--primary-junit", action="append", default=[])
     ap.add_argument("--numerical-junit", action="append", default=[])
+    ap.add_argument("--require-numerical", action="store_true")
     ap.add_argument("--asan-dir", default="")
     ap.add_argument("--tsan-dir", default="")
     ap.add_argument("--witness-dir", default="")
@@ -113,19 +176,26 @@ def main():
     # numerical artifact is never counted as part of it.
     primary_paths = list(args.primary_junit)
     if not primary_paths:
-        numerical_paths = {os.path.abspath(path) for path in args.numerical_junit}
+        numerical_paths = {file_identity(path) for path in args.numerical_junit}
         primary_paths = [path for path in find_files(args.release_dir, ".xml")
-                         if os.path.abspath(path) not in numerical_paths]
+                         if file_identity(path) not in numerical_paths]
+    primary_duplicates = duplicate_file_indices(primary_paths)
+    if primary_duplicates:
+        missing_evidence.append("duplicate-junit-artifact")
+    primary_paths = [path for index, path in enumerate(primary_paths)
+                     if index not in primary_duplicates]
     skipped_count = 0
     primary_total = None
     primary_failed = []
+    primary_skipped = []
+    primary_cases = []
     if len(primary_paths) == 1:
         primary = parse_junit(primary_paths[0]) if os.path.isfile(primary_paths[0]) else None
         if primary is None:
             missing_evidence.append("release-junit" if not os.path.isfile(primary_paths[0])
                                     else "malformed-junit")
         else:
-            passed_tests, _, skipped_count, primary_failed, _ = primary
+            passed_tests, _, skipped_count, primary_failed, primary_skipped, primary_cases = primary
             failed_tests.extend(primary_failed)
             primary_total = passed_tests + len(primary_failed) + skipped_count
     elif not primary_paths:
@@ -140,6 +210,8 @@ def main():
             missing_evidence.append("malformed-release-manifest")
         else:
             manifest_expected, manifest_names = manifest
+            if len(set(manifest_names)) != len(manifest_names):
+                missing_evidence.append("duplicate-manifest-identity")
     elif len(manifest_files) > 1:
         missing_evidence.append("ambiguous-release-manifest")
     elif args.release_dir:
@@ -148,6 +220,21 @@ def main():
     # Match only the primary execution against the CTest manifest.
     test_manifest_comparison = None
     if manifest_expected is not None and primary_total is not None:
+        manifest_set = set(manifest_names)
+        mapped = []
+        unexpected = []
+        ambiguous = []
+        for case in primary_cases:
+            identity, issue = map_identity(case, manifest_set)
+            if identity is not None:
+                mapped.append(identity)
+            elif issue == "ambiguous":
+                ambiguous.append(case["name"])
+            else:
+                unexpected.append(case["name"])
+        identity_counts = Counter(mapped)
+        duplicates = sorted(name for name, count in identity_counts.items() if count > 1)
+        missing = sorted(manifest_set - set(identity_counts))
         test_manifest_comparison = {
             "expected": manifest_expected,
             "executed": primary_total,
@@ -156,17 +243,55 @@ def main():
             "failed": len(primary_failed),
             "skipped": skipped_count,
             "not_run": manifest_expected - primary_total,
+            "missing_identities": missing,
+            "unexpected_identities": unexpected,
+            "duplicate_identities": duplicates,
+            "ambiguous_identities": ambiguous,
         }
         if primary_total != manifest_expected:
             missing_evidence.append("test-count-mismatch")
+        if missing:
+            missing_evidence.append("missing-primary-testcase")
+        if unexpected:
+            missing_evidence.append("unexpected-primary-testcase")
+        if duplicates:
+            missing_evidence.append("duplicate-primary-testcase")
+        if ambiguous:
+            missing_evidence.append("ambiguous-primary-testcase")
+        if skipped_count:
+            missing_evidence.append("skipped-primary-tests")
 
     # Auxiliary numerical executions: separate identity, separate gate.
     numerical_execution = None
     numerical_failed = []
-    if args.numerical_junit:
-        numerical_execution = {"artifacts": [], "executed": 0, "passed": 0,
-                               "failed": 0, "skipped": 0, "failed_tests": []}
-        for path in args.numerical_junit:
+    numerical_expected = numerical_selection(manifest_names)
+    if args.require_numerical and not args.numerical_junit:
+        missing_evidence.append("required-numerical-junit")
+    if args.require_numerical and not numerical_expected:
+        missing_evidence.append("numerical-selection-empty")
+    if args.numerical_junit or args.require_numerical:
+        numerical_execution = {
+            "artifacts": [], "expected": len(numerical_expected),
+            "executed": 0, "passed": 0, "failed": 0, "skipped": 0,
+            "failed_tests": [], "skipped_tests": [], "missing_tests": [],
+            "unexpected_tests": [], "duplicate_tests": [], "ambiguous_tests": [],
+        }
+        duplicate_numerical = duplicate_file_indices(args.numerical_junit)
+        if duplicate_numerical:
+            missing_evidence.append("duplicate-junit-artifact")
+        primary_file_ids = {file_identity(path) for path in primary_paths}
+        overlapping_numerical = {
+            index for index, path in enumerate(args.numerical_junit)
+            if file_identity(path) in primary_file_ids
+        }
+        if overlapping_numerical:
+            missing_evidence.append("overlapping-junit-roles")
+        numerical_identities = []
+        numerical_unexpected = []
+        numerical_ambiguous = []
+        for index, path in enumerate(args.numerical_junit):
+            if index in duplicate_numerical or index in overlapping_numerical:
+                continue
             if not os.path.isfile(path):
                 missing_evidence.append("numerical-junit")
                 continue
@@ -174,7 +299,7 @@ def main():
             if numerical is None:
                 missing_evidence.append("malformed-numerical-junit")
                 continue
-            passed, failed, skipped, failures, _ = numerical
+            passed, failed, skipped, failures, skipped_names, cases = numerical
             if passed + failed + skipped == 0:
                 missing_evidence.append("empty-numerical-junit")
                 continue
@@ -184,7 +309,34 @@ def main():
             numerical_execution["skipped"] += skipped
             numerical_execution["executed"] += passed + failed + skipped
             numerical_execution["failed_tests"].extend(failures)
+            numerical_execution["skipped_tests"].extend(skipped_names)
             numerical_failed.extend(failures)
+            for case in cases:
+                identity, issue = map_identity(case, numerical_expected)
+                if identity is not None:
+                    numerical_identities.append(identity)
+                elif issue == "ambiguous":
+                    numerical_ambiguous.append(case["name"])
+                else:
+                    numerical_unexpected.append(case["name"])
+        numerical_counts = Counter(numerical_identities)
+        numerical_duplicates = sorted(
+            name for name, count in numerical_counts.items() if count > 1)
+        numerical_missing = sorted(numerical_expected - set(numerical_counts))
+        numerical_execution["missing_tests"] = numerical_missing
+        numerical_execution["unexpected_tests"] = numerical_unexpected
+        numerical_execution["duplicate_tests"] = numerical_duplicates
+        numerical_execution["ambiguous_tests"] = numerical_ambiguous
+        if numerical_missing:
+            missing_evidence.append("missing-numerical-testcase")
+        if numerical_unexpected:
+            missing_evidence.append("unexpected-numerical-testcase")
+        if numerical_duplicates:
+            missing_evidence.append("duplicate-numerical-testcase")
+        if numerical_ambiguous:
+            missing_evidence.append("ambiguous-numerical-testcase")
+        if numerical_execution["skipped"]:
+            missing_evidence.append("skipped-numerical-testcase")
 
     # ASan
     asan_present = bool(args.asan_dir and os.path.isdir(args.asan_dir) and os.listdir(args.asan_dir))
@@ -261,9 +413,11 @@ def main():
         "workflow_run_id": args.run_id,
         "runner_environment": platform.platform(),
         "verification_profile": args.profile,
+        "numerical_required": args.require_numerical,
         "test_counts": {"passed": passed_tests, "failed": len(failed_tests), "skipped": skipped_count},
         "failed_tests": failed_tests,
-        "skipped_tests": [],
+        "skipped_tests": primary_skipped + (
+            numerical_execution["skipped_tests"] if numerical_execution else []),
         "skipped_count": skipped_count,
         "test_manifest_comparison": test_manifest_comparison,
         "numerical_execution": numerical_execution,

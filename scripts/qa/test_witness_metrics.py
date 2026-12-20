@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 import unittest
 
-from witness_metrics import document
+from witness_metrics import document, storage_metrics
 
 SHA = "a" * 40
 MIB = 1024 ** 2
 WORKER = 4_194_304
 PCM = 8_403_424
 TIMELINE = 4_067_680
-METADATA = 14_084
+METADATA = 14_118
 AGGREGATE = WORKER + PCM + TIMELINE + METADATA
 COMPONENTS = ("worker", "pcm", "timeline", "metadata")
 
@@ -45,12 +45,27 @@ def balanced(**overrides):
     return values
 
 
+def storage_log(*, valid_pitch_frames=8):
+    return (
+        "STORAGE_WITNESS=PASS\n"
+        "production_quota_bytes=1073741824 requested_bytes=450 admission=1\n"
+        "recorded_wav_frames=720000 looped_source_frames=14400000\n"
+        "incremental_build_frames=16/12 builder_scratch_bytes=4 maxRSS_KiB=90\n"
+        f"valid_pitch_frames={valid_pitch_frames}\n"
+        "aggregate_quota_bytes=1073741824 dry_reserved_bytes=450 "
+        "wet_requested_bytes=450 wet_admitted=1\n"
+        "measured_pcm_payload_capacity_bytes=32 analysis_page_capacity_bytes=16 "
+        "control_capacity_bytes=8 peak_reserved_disk_bytes=900 maxRSS_KiB=100\n"
+    )
+
+
 class PreparationSchemaTests(unittest.TestCase):
     def test_authentic_nonzero_metadata_passes(self):
         data = document("preparation", preparation_log(), SHA, "full-2s", None)
         self.assertEqual(data["schema_version"], 2)
         production = data["measurements"]["production"]
         self.assertEqual(production["metadata_reserved_bytes"], METADATA)
+        self.assertEqual(production["aggregate_reserved_bytes"], 16_679_526)
         self.assertEqual(
             production["aggregate_reserved_bytes"],
             production["worker_reserved_bytes"] + production["pcm_reserved_bytes"] +
@@ -82,6 +97,34 @@ class PreparationSchemaTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 document("preparation", preparation_log(**{key: -1}), SHA, "full-2s", None)
 
+    def test_metadata_requires_one_complete_integer_token(self):
+        valid = preparation_log()
+        malformed = (
+            valid.replace("metadata_reserved_bytes=14118",
+                          "metadata_reserved_bytes=14118.5"),
+            valid.replace("metadata_reserved_bytes=14118",
+                          "metadata_reserved_bytes=14118-5"),
+            valid.replace("metadata_reserved_bytes=14118",
+                          "metadata_reserved_bytes=-1 metadata_reserved_bytes=14118"),
+            valid.replace("metadata_reserved_bytes=14118",
+                          "metadata_reserved_bytes=14118 metadata_reserved_bytes=14118"),
+        )
+        for text in malformed:
+            with self.subTest(text=text.split("metadata_reserved_bytes=", 1)[1].split()[0]):
+                with self.assertRaises(ValueError):
+                    document("preparation", text, SHA, "full-2s", None)
+
+    def test_duplicate_required_numeric_field_fails_even_when_equal(self):
+        text = preparation_log().replace(
+            "worker_reserved_bytes=4194304",
+            "worker_reserved_bytes=4194304 worker_reserved_bytes=4194304")
+        with self.assertRaises(ValueError):
+            document("preparation", text, SHA, "full-2s", None)
+
+    def test_unknown_schema_version_fails(self):
+        with self.assertRaises(ValueError):
+            document("preparation", preparation_log(), SHA, "full-2s", None, 3)
+
     def test_category_limit_violations_fail(self):
         for key, limit in (("worker", 128 * MIB), ("pcm", 64 * MIB),
                            ("timeline", 32 * MIB)):
@@ -107,6 +150,32 @@ class PreparationSchemaTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case), self.assertRaises(ValueError):
                 document("preparation", preparation_log(**case), SHA, "full-2s", None)
+
+
+class StorageMetricsTests(unittest.TestCase):
+    def test_valid_storage_metrics_pass(self):
+        data = storage_metrics(storage_log(), 300)
+        self.assertEqual(data["valid_pitch_frames"], 8)
+        self.assertEqual(data["modulation_frames"], 16)
+        self.assertEqual(data["harmonic_frames"], 12)
+
+    def test_required_storage_metrics_are_strict_integer_tokens(self):
+        valid = storage_log()
+        malformed = (
+            valid.replace("valid_pitch_frames=8", "valid_pitch_frames=8.5"),
+            valid.replace("valid_pitch_frames=8", "valid_pitch_frames=8-5"),
+            valid.replace("valid_pitch_frames=8", "valid_pitch_frames=8 valid_pitch_frames=8"),
+            valid.replace("incremental_build_frames=16/12",
+                          "incremental_build_frames=16/12x"),
+        )
+        for text in malformed:
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    storage_metrics(text, 300)
+
+    def test_zero_pitch_frames_remains_invalid(self):
+        with self.assertRaises(ValueError):
+            storage_metrics(storage_log(valid_pitch_frames=0), 300)
 
 
 if __name__ == "__main__":

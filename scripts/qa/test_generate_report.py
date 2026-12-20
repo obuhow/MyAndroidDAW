@@ -8,10 +8,10 @@ PY = sys.executable
 def run(args, env=None):
     return subprocess.run([PY, str(SCRIPT)] + args, capture_output=True, text=True, env=env)
 
-def make_junit(path, passed=606, failed_names=(), skipped=0):
+def make_junit(path, passed=606, failed_names=(), skipped=0, names=None):
     ts = ET.Element("testsuite", name="core", tests=str(passed + len(failed_names) + skipped))
     for i in range(passed):
-        ET.SubElement(ts, "testcase", name=f"t{i}", classname="c")
+        ET.SubElement(ts, "testcase", name=names[i] if names else f"t{i}", classname="c")
     for name in failed_names:
         tc = ET.SubElement(ts, "testcase", name=name, classname="c")
         ET.SubElement(tc, "failure", message="x")
@@ -20,8 +20,9 @@ def make_junit(path, passed=606, failed_names=(), skipped=0):
         ET.SubElement(tc, "skipped")
     ET.ElementTree(ts).write(path)
 
-def make_manifest(path, count=606):
-    path.write_text(json.dumps({"tests": [{"name": f"t{i}"} for i in range(count)]}))
+def make_manifest(path, count=606, names=None):
+    names = names if names is not None else [f"t{i}" for i in range(count)]
+    path.write_text(json.dumps({"tests": [{"name": name} for name in names]}))
 
 NUMERICAL = [
     ("AudioEngineM5ProductionParity", "AuthoredGlueMixChangesLiveAndExport"),
@@ -34,12 +35,16 @@ NUMERICAL = [
     ("AudioEngineM5Transition", "CapturedM5SnapshotExportsFloatPcmWithLiveParity"),
 ]
 
-def make_numerical(path, count=8, failed=()):
+def make_numerical(path, count=8, failed=(), skipped=(), errored=()):
     ts = ET.Element("testsuite", name="numerical", tests=str(count))
     for suite, name in NUMERICAL[:count]:
         tc = ET.SubElement(ts, "testcase", name=name, classname=suite)
         if (suite, name) in failed:
             ET.SubElement(tc, "failure", message="x")
+        elif (suite, name) in errored:
+            ET.SubElement(tc, "error", message="x")
+        elif (suite, name) in skipped:
+            ET.SubElement(tc, "skipped")
     ET.ElementTree(ts).write(path)
 
 def make_role_release(tmp, primary=788, primary_failed=(), manifest=788,
@@ -47,9 +52,12 @@ def make_role_release(tmp, primary=788, primary_failed=(), manifest=788,
     release = Path(tmp) / "release"
     (release / "junit").mkdir(parents=True)
     (release / "qa-out").mkdir()
+    manifest_names = [f"t{i}" for i in range(manifest - len(NUMERICAL))]
+    manifest_names.extend(f"{suite}.{name}" for suite, name in NUMERICAL)
     make_junit(release / "junit" / "core_dsp.xml",
-               passed=primary - len(primary_failed), failed_names=primary_failed)
-    make_manifest(release / "ctest-manifest.json", manifest)
+               passed=primary - len(primary_failed), failed_names=primary_failed,
+               names=manifest_names[:primary - len(primary_failed)])
+    make_manifest(release / "ctest-manifest.json", names=manifest_names)
     numerical_path = release / "qa-out" / "t8.1a-numerical.xml"
     if numerical is not None:
         make_numerical(numerical_path, numerical, numerical_failed)
@@ -136,7 +144,8 @@ class ReportTests(unittest.TestCase):
                      "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
             data = json.loads(out.read_text())
             self.assertEqual(data["test_counts"]["skipped"], 1)
-            # count mismatch (605+1=606 ok actually) passed 605 -> total 606, but passed != 606 -> not necessarily fail? failed 0, skipped 1, not_run 0. mandatory gate? missing none, failed none => PASS by current logic. Accept.
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("skipped-primary-tests", data["missing_evidence"])
     
     def test_missing_junit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -192,7 +201,7 @@ class ReportTests(unittest.TestCase):
             out = Path(tmp) / "report.json"
             r = run(["--out", str(out), "--release-dir", str(release),
                      "--primary-junit", str(release / "junit" / "core_dsp.xml"),
-                     "--numerical-junit", str(numerical),
+                     "--numerical-junit", str(numerical), "--require-numerical",
                      "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
             data = json.loads(out.read_text())
             self.assertEqual(r.returncode, 0, data)
@@ -200,7 +209,12 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(comparison["expected"], 788)
             self.assertEqual(comparison["executed"], 788)
             self.assertEqual(comparison["not_run"], 0)
+            self.assertEqual(comparison["passed"], 788)
+            self.assertEqual(comparison["failed"], 0)
+            self.assertEqual(comparison["skipped"], 0)
+            self.assertEqual(data["numerical_execution"]["expected"], 8)
             self.assertEqual(data["numerical_execution"]["executed"], 8)
+            self.assertEqual(data["numerical_execution"]["passed"], 8)
             self.assertEqual(data["numerical_execution"]["failed"], 0)
             self.assertEqual(data["final_automated_verdict"], "PASS")
 
@@ -215,6 +229,54 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertEqual(data["test_manifest_comparison"]["not_run"], 1)
             self.assertIn("test-count-mismatch", data["missing_evidence"])
+
+    def test_duplicate_primary_identity_cannot_hide_missing_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp)
+            primary = release / "junit" / "core_dsp.xml"
+            tree = ET.parse(primary)
+            cases = tree.findall(".//testcase")
+            cases[-1].set("name", cases[0].get("name"))
+            tree.write(primary)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(primary),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("duplicate-primary-testcase", data["missing_evidence"])
+            self.assertIn("missing-primary-testcase", data["missing_evidence"])
+
+    def test_unexpected_primary_identity_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp)
+            primary = release / "junit" / "core_dsp.xml"
+            tree = ET.parse(primary)
+            tree.findall(".//testcase")[-1].set("name", "UnexpectedTest")
+            tree.write(primary)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(primary),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("unexpected-primary-testcase", data["missing_evidence"])
+            self.assertIn("missing-primary-testcase", data["missing_evidence"])
+
+    def test_ambiguous_primary_identity_mapping_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp)
+            manifest = release / "ctest-manifest.json"
+            make_manifest(manifest, names=["t0", "c.t0"])
+            primary = release / "junit" / "core_dsp.xml"
+            make_junit(primary, passed=1, names=["t0"])
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(primary),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("ambiguous-primary-testcase", data["missing_evidence"])
 
     def test_failed_primary_test_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,6 +307,93 @@ class ReportTests(unittest.TestCase):
             self.assertIn(failed[1], data["numerical_execution"]["failed_tests"])
             self.assertEqual(data["test_manifest_comparison"]["not_run"], 0)
 
+    def test_errored_numerical_test_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            errored = NUMERICAL[2]
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=8)
+            make_numerical(numerical, count=8, errored=(errored,))
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                     "--numerical-junit", str(numerical), "--require-numerical",
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(data["numerical_execution"]["failed"], 1)
+            self.assertIn(errored[1], data["numerical_execution"]["failed_tests"])
+
+    def test_partial_numerical_evidence_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=1)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                     "--numerical-junit", str(numerical),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(data["numerical_execution"]["executed"], 1)
+            self.assertIn("missing-numerical-testcase", data["missing_evidence"])
+
+    def test_skipped_numerical_evidence_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=8)
+            make_numerical(numerical, count=8, skipped=NUMERICAL)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                     "--numerical-junit", str(numerical),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(data["numerical_execution"]["skipped"], 8)
+            self.assertIn("skipped-numerical-testcase", data["missing_evidence"])
+
+    def test_unexpected_and_duplicate_numerical_identities_fail(self):
+        for replacement in ("UnexpectedTest", NUMERICAL[0][1]):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as tmp:
+                release, asan, tsan, numerical = make_role_release(tmp, numerical=8)
+                tree = ET.parse(numerical)
+                last = tree.findall(".//testcase")[-1]
+                last.set("name", replacement)
+                if replacement == NUMERICAL[0][1]:
+                    last.set("classname", NUMERICAL[0][0])
+                tree.write(numerical)
+                out = Path(tmp) / "report.json"
+                r = run(["--out", str(out), "--release-dir", str(release),
+                         "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                         "--numerical-junit", str(numerical),
+                         "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+                data = json.loads(out.read_text())
+                self.assertEqual(r.returncode, 1)
+                if replacement == "UnexpectedTest":
+                    self.assertIn("unexpected-numerical-testcase", data["missing_evidence"])
+                else:
+                    self.assertIn("duplicate-numerical-testcase", data["missing_evidence"])
+
+    def test_required_numerical_argument_cannot_be_omitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp, numerical=None)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                     "--require-numerical", "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            self.assertEqual(r.returncode, 1)
+            data = json.loads(out.read_text())
+            self.assertIn("required-numerical-junit", data["missing_evidence"])
+
+    def test_required_numerical_artifact_missing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=None)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                     "--numerical-junit", str(numerical), "--require-numerical",
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("numerical-junit", data["missing_evidence"])
+
     def test_missing_numerical_artifact_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             release, asan, tsan, numerical = make_role_release(tmp, numerical=None)
@@ -268,6 +417,57 @@ class ReportTests(unittest.TestCase):
             data = json.loads(out.read_text())
             self.assertEqual(r.returncode, 1)
             self.assertIn("empty-numerical-junit", data["missing_evidence"])
+
+    def test_primary_and_numerical_roles_cannot_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp)
+            primary = release / "junit" / "core_dsp.xml"
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(primary), "--numerical-junit", str(primary),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("overlapping-junit-roles", data["missing_evidence"])
+
+    def test_symlink_alias_cannot_reuse_numerical_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=8)
+            alias = Path(tmp) / "numerical-alias.xml"
+            os.symlink(numerical, alias)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                     "--numerical-junit", str(numerical), "--numerical-junit", str(alias),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(data["numerical_execution"]["executed"], 8)
+            self.assertIn("duplicate-junit-artifact", data["missing_evidence"])
+
+    def test_repeated_numerical_file_is_rejected_not_double_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=8)
+            out = Path(tmp) / "report.json"
+            r = run(["--out", str(out), "--release-dir", str(release),
+                     "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                     "--numerical-junit", str(numerical), "--numerical-junit", str(numerical),
+                     "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            data = json.loads(out.read_text())
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(data["numerical_execution"]["executed"], 8)
+            self.assertIn("duplicate-junit-artifact", data["missing_evidence"])
+
+    def test_workflow_numerical_policy_uses_candidate_and_profile(self):
+        workflow = SCRIPT.parents[2] / ".github" / "workflows" / "dsp-extended.yml"
+        text = workflow.read_text()
+        self.assertIn("numerical_required: ${{ steps.numerical.outputs.required }}", text)
+        self.assertIn('steps.profile.outputs.profile }}" = "full"', text)
+        self.assertIn("AudioEngineM5ProductionParity.*:AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity", text)
+        self.assertIn("in_numerical_command && /--gtest_filter=/", text)
+        self.assertIn("needs.resolve.outputs.numerical_required == 'true'", text)
+        self.assertIn("numerical_args+=(--require-numerical", text)
+        self.assertNotIn("GITHUB_REF_NAME", text)
 
     def test_ambiguous_primary_evidence_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,13 +515,15 @@ class ReportTests(unittest.TestCase):
 
             for duration, quota in ((300, 1073741824), (1800, 34359738368)):
                 log, metrics = add("storage", duration,
-                    f"STORAGE_WITNESS=PASS\nlooped_source_frames={duration * 48000}\n"
-                    "recorded_wav_frames=720000 production_quota_bytes=1073741824 "
-                    "requested_bytes=450 admission=1 wet_admitted=1 peak_reserved_disk_bytes=900 "
-                    "dry_reserved_bytes=450 wet_requested_bytes=450 "
-                    f"aggregate_quota_bytes={quota} measured_pcm_payload_capacity_bytes=32 "
-                    "analysis_page_capacity_bytes=16 control_capacity_bytes=8 maxRSS_KiB=100 "
-                    "valid_pitch_frames=8 incremental_build_frames=16/12\n")
+                    "STORAGE_WITNESS=PASS\n"
+                    "production_quota_bytes=1073741824 requested_bytes=450 admission=1\n"
+                    f"recorded_wav_frames=720000 looped_source_frames={duration * 48000}\n"
+                    "incremental_build_frames=16/12 builder_scratch_bytes=4 maxRSS_KiB=90\n"
+                    "valid_pitch_frames=8\n"
+                    f"aggregate_quota_bytes={quota} dry_reserved_bytes=450 "
+                    "wet_requested_bytes=450 wet_admitted=1\n"
+                    "measured_pcm_payload_capacity_bytes=32 analysis_page_capacity_bytes=16 "
+                    "control_capacity_bytes=8 peak_reserved_disk_bytes=900 maxRSS_KiB=100\n")
             check("memory-evidence")
             prep_log, _ = add("preparation", None,
                 "preparation_memory_witness=PASS maxrss_kib=200\n"

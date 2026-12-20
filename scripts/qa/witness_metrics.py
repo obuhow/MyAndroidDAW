@@ -22,27 +22,55 @@ LATEST_SCHEMA = {"storage": 1, "preparation": PREPARATION_METADATA_SCHEMA}
 def fields(text, *names):
     values = {}
     for name in names:
-        matches = re.findall(rf"\b{re.escape(name)}=(-?\d+)\b", text)
-        if not matches:
-            raise ValueError(f"missing measurement: {name}")
-        value = int(matches[-1])
+        matches = re.findall(rf"(?<!\S){re.escape(name)}=([^\s]*)", text)
+        if len(matches) != 1:
+            reason = "duplicate" if matches else "missing"
+            raise ValueError(f"{reason} measurement: {name}")
+        if not re.fullmatch(r"-?\d+", matches[0]):
+            raise ValueError(f"invalid integer measurement: {name}")
+        value = int(matches[0])
         if value < 0:
             raise ValueError(f"negative measurement: {name}")
         values[name] = value
     return values
 
 
+def record(text, prefix):
+    matches = [
+        line for line in text.splitlines()
+        if line.startswith(prefix) and
+        (prefix.endswith("=") or len(line) == len(prefix) or
+         line[len(prefix)] in " ;\t")
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"expected one {prefix.rstrip()} record")
+    return matches[0]
+
+
 def storage_metrics(text, seconds):
-    if not re.search(r"^STORAGE_WITNESS=PASS(?:;|$)", text, re.M):
+    status = [line for line in text.splitlines() if line.startswith("STORAGE_WITNESS=")]
+    if (len(status) != 1 or
+            not re.fullmatch(r"STORAGE_WITNESS=PASS(?:;.*)?", status[0])):
         raise ValueError("storage witness did not complete")
-    data = fields(text, "looped_source_frames", "recorded_wav_frames",
-                  "production_quota_bytes", "requested_bytes", "admission",
-                  "aggregate_quota_bytes", "peak_reserved_disk_bytes", "wet_requested_bytes",
-                  "dry_reserved_bytes", "wet_admitted",
-                  "measured_pcm_payload_capacity_bytes", "analysis_page_capacity_bytes",
-                  "control_capacity_bytes", "maxRSS_KiB", "valid_pitch_frames")
-    modulation, harmonic = re.findall(r"incremental_build_frames=(\d+)/(\d+)", text)[-1]
-    data.update(modulation_frames=int(modulation), harmonic_frames=int(harmonic))
+
+    quota = fields(record(text, "production_quota_bytes="),
+                   "production_quota_bytes", "requested_bytes", "admission")
+    frames = fields(record(text, "recorded_wav_frames="),
+                    "recorded_wav_frames", "looped_source_frames")
+    reservation = fields(record(text, "aggregate_quota_bytes="),
+                         "aggregate_quota_bytes", "dry_reserved_bytes",
+                         "wet_requested_bytes", "wet_admitted")
+    capacity = fields(record(text, "measured_pcm_payload_capacity_bytes="),
+                      "measured_pcm_payload_capacity_bytes", "analysis_page_capacity_bytes",
+                      "control_capacity_bytes", "peak_reserved_disk_bytes", "maxRSS_KiB")
+    pitch = fields(record(text, "valid_pitch_frames="), "valid_pitch_frames")
+    build_line = record(text, "incremental_build_frames=")
+    build = re.findall(r"(?<!\S)incremental_build_frames=([^\s]*)", build_line)
+    if len(build) != 1 or not re.fullmatch(r"\d+/\d+", build[0]):
+        raise ValueError("invalid incremental_build_frames")
+    modulation, harmonic = (int(value) for value in build[0].split("/"))
+    data = {**quota, **frames, **reservation, **capacity, **pitch,
+            "modulation_frames": modulation, "harmonic_frames": harmonic}
     expected_quota = {300: GIB, 1800: 32 * GIB}.get(seconds)
     if (data["looped_source_frames"] != seconds * 48000 or
             data["production_quota_bytes"] != GIB or
@@ -63,16 +91,16 @@ def storage_metrics(text, seconds):
 
 
 def preparation_metrics(text, schema_version=PREPARATION_METADATA_SCHEMA):
-    if schema_version not in (1, PREPARATION_METADATA_SCHEMA):
+    if type(schema_version) is not int or schema_version not in (1, PREPARATION_METADATA_SCHEMA):
         raise ValueError("unsupported preparation evidence schema")
-    if not re.search(r"^preparation_memory_witness=PASS\b", text, re.M):
-        raise ValueError("preparation witness did not complete")
-    line = re.findall(r"^preparation_metrics .+$", text, re.M)[-1]
-    data = fields(line, "sample_rate", "frames", "streams", "generations", "worker_non_pool_peak_bytes",
-                  "pcm_resident_peak_bytes", "timeline_resident_peak_bytes", "aggregate_owned_peak_bytes",
+    status = record(text, "preparation_memory_witness=PASS")
+    preparation_line = record(text, "preparation_metrics")
+    data = fields(preparation_line, "sample_rate", "frames", "streams", "generations",
+                  "worker_non_pool_peak_bytes", "pcm_resident_peak_bytes",
+                  "timeline_resident_peak_bytes", "aggregate_owned_peak_bytes",
                   "reserved_bytes", "reserved_worker_bytes", "reserved_pcm_bytes",
                   "reserved_timeline_bytes", "retained_after_bytes")
-    data.update(fields(text, "maxrss_kib"))
+    data.update(fields(status, "maxrss_kib"))
     for key, category in (("worker_non_pool_peak_bytes", "worker"),
                           ("pcm_resident_peak_bytes", "pcm"),
                           ("timeline_resident_peak_bytes", "timeline"),
@@ -89,7 +117,7 @@ def preparation_metrics(text, schema_version=PREPARATION_METADATA_SCHEMA):
             (data["sample_rate"], data["frames"], data["streams"], data["generations"]) !=
             (48000, 96000, 15, 2)):
         raise ValueError("invalid preparation lifetime or RSS measurement")
-    production_line, = re.findall(r"^production_metrics .+$", text, re.M)
+    production_line = record(text, "production_metrics")
     categories = ("worker", "pcm", "timeline", "aggregate")
     owned_keys = [f"{category}_owned_peak_bytes" for category in categories]
     reserve_keys = [f"{category}_reserved_bytes" for category in categories[:-1]]
@@ -133,7 +161,7 @@ def document(kind, text, sha, fixture, seconds, schema_version=None):
         raise ValueError("invalid witness kind")
     version = LATEST_SCHEMA[kind] if schema_version is None else schema_version
     if kind == "storage" and type(seconds) is int and seconds > 0:
-        if version != 1:
+        if type(version) is not int or version != 1:
             raise ValueError("unsupported storage evidence schema")
         if not re.fullmatch(r"[0-9a-f]{64}(?:,[0-9a-f]{64},[0-9a-f]{64})?", fixture):
             raise ValueError("invalid storage fixture hashes")

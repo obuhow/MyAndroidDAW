@@ -1,6 +1,6 @@
 # M5-T8.1a — Atomic Configuration Transaction
 
-**Status: DOCUMENTS_READY — WAITING_FOR_INTEGRATION_BASE.** The complete design and approved Decision Record were recovered and reviewed. The implementation base has not been accepted and explicitly identified. This branch is a documentation checkpoint.
+**Historical design handoff.** Current implementation, risks and acceptance criteria are tracked in [M5-AUTONOMOUS-05](HANDOFF-M5-AUTONOMOUS-05.md) on `feat/m5-t8-atomic-combined`.
 
 ## Recovered design and owner decisions
 
@@ -45,6 +45,4 @@ These findings record where a specification amendment or further owner decision 
 
 ## Resume condition
 
-The [M5-AUTONOMOUS-04 handoff](HANDOFF-M5-AUTONOMOUS-04.md) records the authorized combined development baseline and its evidence. Integration acceptance is still open.
-
-Follow Decision Record §5 and DESIGN §§3–5: accept T7.4, agree on the T8 persistence integration, and obtain explicit identification of the accepted combined SHA before starting T8.1a. Then use the [parameter traceability and vertical witness matrix](../reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md) for the single transaction, the already-supported non-neutral RT witness, and the deferred b/c/d consumers. Keep `RESOURCE-GUARD-02` and exact-SHA mandatory/extended evidence requirements.
+The [M5-AUTONOMOUS-04 handoff](HANDOFF-M5-AUTONOMOUS-04.md) records the combined development baseline. The [M5-AUTONOMOUS-05 handoff](HANDOFF-M5-AUTONOMOUS-05.md) identifies open T8.1a criteria, with the accepted T7.4 checkpoint carried forward. Use the [parameter traceability and vertical witness matrix](../reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md) and require exact-SHA mandatory/extended evidence and architect acceptance before integration.

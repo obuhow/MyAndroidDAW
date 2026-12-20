@@ -101,10 +101,12 @@ M5RenderBudget storage(const M5RenderPreparation::Config &config, const M5Render
         layout.wetBytes = pcmPoolBytes;
     if ((work.requiredStreams & M5ModulationStream) != 0)
         layout.modulationBytes = poolBytes(M5RenderPreparation::kTimelineSlots,
-                                           config.timelinePageFrames, sizeof(ModulationFrame));
+                                           config.timelinePageFrames, sizeof(ModulationFrame)) +
+                                 sizeof(M5ResidentModulationProvider);
     if ((work.requiredStreams & M5HarmonicStream) != 0)
         layout.harmonicBytes = poolBytes(M5RenderPreparation::kTimelineSlots,
-                                         config.timelinePageFrames, sizeof(HarmonicContextFrame));
+                                         config.timelinePageFrames, sizeof(HarmonicContextFrame)) +
+                               sizeof(M5ResidentHarmonicProvider);
     const auto sourceBytes = layout.frames * kStereoBytes;
     const auto residentPcm = layout.pcmBytes + layout.wetBytes;
     const auto residentTimeline = layout.modulationBytes + layout.harmonicBytes;
@@ -160,7 +162,11 @@ std::shared_ptr<M5CacheDirectory> makeDirectory(const std::filesystem::path &roo
     const auto name = std::to_string(id.project) + "." + std::to_string(id.request) + ".prep." +
                       std::to_string(::getpid()) + "." + std::to_string(nonce) + "." +
                       std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
-    auto directory = std::make_shared<M5CacheDirectory>(root / name, work.diskReservation);
+    const auto allocator = work.memoryReservation ? work.memoryReservation->metadataAllocator()
+                                                  : M5MetadataAllocator<char>{};
+    const auto path = root / name;
+    auto directory =
+        std::allocate_shared<M5CacheDirectory>(allocator, path, work.diskReservation, allocator);
     return directory->create() ? std::move(directory) : nullptr;
 }
 
@@ -331,6 +337,8 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
     const auto directory = makeDirectory(config.cacheRoot, work);
     if (!directory)
         return Status::Failed;
+    const auto path = directory->path();
+    const auto allocator = directory->allocator();
     const auto generation =
         config.residentGeneration != 0 ? config.residentGeneration : work.requestGeneration;
     const auto pcmPageFrames = config.pcmPageFrames;
@@ -349,14 +357,16 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
     std::optional<M5TimelineStore> modulation, harmonic;
     if (layout.modulation)
         modulation.emplace(M5TimelineStore::create(
-            directory->path() / "modulation.timeline",
+            path / "modulation.timeline",
             {id.modulation, work.sampleRate, kModulationWindow, kHop,
-             static_cast<std::int64_t>(layout.frames), 1, timelinePageFrames}));
+             static_cast<std::int64_t>(layout.frames), 1, timelinePageFrames},
+            nullptr, allocator));
     if (layout.harmonic)
-        harmonic.emplace(M5TimelineStore::create(directory->path() / "harmonic.timeline",
+        harmonic.emplace(M5TimelineStore::create(path / "harmonic.timeline",
                                                  {id.harmonic, work.sampleRate, kHarmonicWindow,
                                                   kHop, static_cast<std::int64_t>(layout.frames), 1,
-                                                  timelinePageFrames}));
+                                                  timelinePageFrames},
+                                                 nullptr, allocator));
     if ((modulation && !modulation->valid()) || (harmonic && !harmonic->valid()))
         return Status::Failed;
     if (const auto status =
@@ -375,8 +385,9 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
     if (harmonic)
         pagedHarmonic.emplace(*harmonic, id.startSample);
     if (layout.pcm) {
-        pcm.emplace(M5PcmStore::create(directory->path() / "bass.pcm",
-                                       {id, 7, 2, pcmPageFrames, id.startSample, id.endSample}));
+        pcm.emplace(M5PcmStore::create(path / "bass.pcm",
+                                       {id, 7, 2, pcmPageFrames, id.startSample, id.endSample},
+                                       nullptr, allocator));
         if (!pcm->valid())
             return Status::Failed;
         if (const auto status =
@@ -394,8 +405,9 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         return std::make_unique<M5Prefetch>(1);
     };
     if (layout.wet) {
-        auto wet = M5PcmStore::create(directory->path() / "keys-wet.pcm",
-                                      {id, 7, 2, pcmPageFrames, id.startSample, id.endSample});
+        auto wet = M5PcmStore::create(path / "keys-wet.pcm",
+                                      {id, 7, 2, pcmPageFrames, id.startSample, id.endSample},
+                                      nullptr, allocator);
         if (!wet.beginAccumulation())
             return Status::Failed;
         const RenderedWetIdentity wetIdentity{.keysRevision = keysRevision,

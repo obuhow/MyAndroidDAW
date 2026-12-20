@@ -146,9 +146,8 @@ internal fun UserStylePresets(
                 TextButton(onClick = { openName(PresetNameAction.Rename, selected.preset.presetName) }, enabled = !busy) {
                     Text("Переименовать")
                 }
-                TextButton(onClick = { deleting = selected }, enabled = !busy && selected.id != appliedId) { Text("Удалить") }
+                TextButton(onClick = { deleting = selected }, enabled = !busy) { Text("Удалить") }
             }
-            if (selected.id == appliedId) Text("Перед удалением снимите применённый пресет.")
         }
         message?.let { Text(it, Modifier.testTag("m5_preset_message")) }
     }

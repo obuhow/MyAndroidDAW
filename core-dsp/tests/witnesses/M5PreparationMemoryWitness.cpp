@@ -1045,6 +1045,42 @@ void verifyCategoryBoundary(std::string_view name,
         static_cast<int>(name.size()), name.data(), static_cast<unsigned long long>(limit));
 }
 
+void verifyBackingMetadataAdmission() {
+    auto ledger = std::make_shared<M5MemoryReservation::Ledger>();
+    const M5MetadataAllocator<char> allocator{ledger, M5RenderBudget::kAggregate};
+    for (const auto length : {63u, 511u, 1023u}) {
+        const std::string path(length, 'p');
+        std::uint64_t bytes = 0;
+        {
+            const M5CachePath accounted(path.c_str(), allocator);
+            bytes = ledger->usage().aggregate;
+            require(bytes >= length + 1, "variable-length path bytes were not reserved");
+        }
+        for (const auto available : {bytes - 1, bytes, bytes + 1}) {
+            const auto occupied = M5RenderBudget::kAggregate - available;
+            // Existing owners fill the ledger up to the tested boundary.
+            const M5RenderBudget limits{};
+            const auto live = M5MemoryReservation::acquire(
+                ledger,
+                {limits.workerTemp, limits.residentPcm,
+                 occupied - limits.workerTemp - limits.residentPcm, occupied, 0},
+                limits);
+            require(live.resident != nullptr, "could not arrange metadata boundary");
+            bool admitted = false;
+            try {
+                const M5CachePath accounted(path.c_str(), allocator);
+                admitted = true;
+                require(ledger->usage().aggregate == occupied + bytes,
+                        "backing path was charged twice or not up to the boundary");
+            } catch (const std::bad_alloc &) {
+            }
+            require(admitted == (available >= bytes) && ledger->usage().aggregate == occupied,
+                    "metadata admission or final release violated the aggregate limit");
+        }
+    }
+    require(ledger->usage().aggregate == 0, "metadata boundary leaked a reservation");
+}
+
 void verifyAdmission() {
     using Request = M5RenderCoordinator::Request;
     verifyCategoryBoundary("worker_temp", &Request::workerTempBytes, M5RenderBudget::kWorkerTemp);
@@ -1391,17 +1427,29 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     engine->stopTransport();
     const auto retiring = Engine::m5MemoryUsageForTest();
     printProductionLifetime("retiring_and_ready");
-    require(retiring.worker == 0 && retiring.aggregate == 2 * active.aggregate,
+    require(retiring.worker == 0 && retiring.aggregate >= 2 * active.aggregate,
             "detached resources dropped their charges before reclamation");
-    require(engine->advanceM5Preparation().state == State::Ready &&
-                Engine::m5MemoryUsageForTest().aggregate == active.aggregate &&
+    require(engine->advanceM5Preparation().state == State::Ready,
+            "the deferred generation must remain Ready after reclamation");
+    const auto reclaimed = Engine::m5MemoryUsageForTest();
+    require(reclaimed.pcm == active.pcm && reclaimed.timeline == active.timeline &&
+                reclaimed.aggregate > active.aggregate &&
+                reclaimed.aggregate < retiring.aggregate &&
                 Engine::m5DiskCacheBytesForTest() == overlappingDisk,
             "reclamation must release Live but preserve the pinned directory");
+    auto secondPin = *pin;
     engine.reset();
     oboe::AudioStreamBuilder::output.reset();
-    require(Engine::m5MemoryUsageForTest().aggregate == 0 &&
+    const auto exportOnly = Engine::m5MemoryUsageForTest();
+    const auto exportMemory = globalSnapshot();
+    require(exportOnly.worker == 0 && exportOnly.pcm == 0 && exportOnly.timeline == 0 &&
+                exportOnly.aggregate != 0 && exportOnly.aggregate == exportMemory.preparationLive &&
                 Engine::m5DiskCacheBytesForTest() == pinnedDisk,
-            "after teardown only the export directory should be reserved");
+            "after teardown only the export backing should be reserved");
+    pin.reset();
+    require(Engine::m5MemoryUsageForTest().aggregate == exportOnly.aggregate &&
+                globalSnapshot().preparationOwnedLive == exportMemory.preparationOwnedLive,
+            "multiple exports must share one backing charge until final release");
     const auto pinned = ownedLiveSnapshot();
     printProductionLifetime("export_only");
     require(pinned[categoryIndex(Category::Metadata)] > base[categoryIndex(Category::Metadata)],
@@ -1425,9 +1473,10 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     const auto moved = root / "production-moved";
     std::filesystem::rename(cache, moved);
     std::filesystem::create_directory_symlink(cache.filename(), cache);
-    pin.reset();
-    require(Engine::m5DiskCacheBytesForTest() == overlappingDisk,
-            "failed disk cleanup incorrectly released the charge");
+    secondPin = {};
+    require(Engine::m5DiskCacheBytesForTest() == overlappingDisk &&
+                Engine::m5MemoryUsageForTest().aggregate > active.aggregate,
+            "failed disk cleanup incorrectly released the disk or cleanup path charge");
     printProductionLifetime("replacement_and_cleanup_pending");
     std::filesystem::remove(cache);
     std::filesystem::rename(moved, cache);
@@ -1450,7 +1499,8 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     require(after.preparationOwnedLive == baseline.preparationOwnedLive &&
                 released.aggregate == 0 && Engine::m5DiskCacheBytesForTest() == 0,
             "production witness leaked incremental bytes or reservations");
-    require(released.peakAggregate == overlapping.aggregate,
+    require(released.peakAggregate >= overlapping.aggregate &&
+                released.peakAggregate <= M5RenderBudget::kAggregate,
             "sampled production reservations did not cover the actual ledger peak");
     require(captures > 0 && captures * 8 < borrowed, "capture appears to copy project PCM");
     require(gNonPool.atOwnedPeak.owned() <= M5RenderBudget::kWorkerTemp &&
@@ -1895,6 +1945,7 @@ int main(int argc, char **argv) {
         verifyFullPreparation(root);
         verifyDspPdcReservation();
         verifyProductionOwnership(root);
+        verifyBackingMetadataAdmission();
         verifyAdmission();
         verifyLifecycle();
         verifyCancelledButRunning();

@@ -1,9 +1,14 @@
 package com.daw.ui.studio
 
 import java.io.File
+import java.io.IOException
 import java.io.Reader
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.time.Instant
 import java.util.Locale
 import java.util.UUID
@@ -14,7 +19,7 @@ internal data class StoredStylePreset(val id: String, val preset: StylePreset, v
 
 /** Call on IO. Only user entries are written; the asset IDs are reserved. */
 internal class StylePresetStore(
-    private val directory: File,
+    internal val directory: File,
     private val readAsset: (String) -> String,
 ) {
     private val factories by lazy {
@@ -42,7 +47,9 @@ internal class StylePresetStore(
 
     @Synchronized
     fun resolveProjectStyle(state: ProjectSnapshot): ProjectSnapshot? {
-        if (state.presetId?.let { deletedFile(it).isFile } == true) return state.withoutStylePreset()
+        if (state.presetId?.let { id -> isStylePresetId(id) && id !in FACTORY_IDS && deletedFile(id).isFile } == true) {
+            return state.withoutStylePreset()
+        }
         val entry = runCatching { resolve(state.presetId, state.stylePresetName) }.getOrNull()
         if (state.presetId != null && entry == null) {
             return state.takeIf { it.stylePreset != null || it.stylePresetName == null }
@@ -85,10 +92,40 @@ internal class StylePresetStore(
     @Synchronized
     fun delete(id: String, appliedId: String? = null) {
         require(id != appliedId) { "Сначала снимите применённый пресет. Удаление активного пресета пока недоступно." }
+        validateDeletion(id)
+        commitDeletion(id)
+        syncPresetDeletionDirectory(directory.toPath())
+    }
+
+    @Synchronized
+    internal fun validateDeletion(id: String) {
         userEntry(id)
+        check(!deletionCommitted(id)) { "Пресет уже удалён" }
+        // The uncommitted side must survive a restart even for a just-created ID.
+        FileChannel.open(file(id).toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+        syncPresetDeletionDirectory(directory.toPath())
+        generateSequence(directory.toPath().parent) { it.parent }.take(2)
+            .forEach(::syncPresetDeletionDirectory)
+    }
+
+    @Synchronized
+    internal fun commitDeletion(id: String) {
         // The same atomic rename retires the entry and records explicit deletion for
         // projects that have not been opened or saved since it was applied.
+        require(id !in FACTORY_IDS && isStylePresetId(id))
         Files.move(file(id).toPath(), deletedFile(id).toPath(), StandardCopyOption.ATOMIC_MOVE)
+    }
+
+    internal fun deletionCommitted(id: String): Boolean {
+        require(id !in FACTORY_IDS && isStylePresetId(id))
+        return try {
+            if (!Files.readAttributes(deletedFile(id).toPath(), BasicFileAttributes::class.java).isRegularFile) {
+                throw IOException("Invalid preset deletion marker")
+            }
+            true
+        } catch (_: NoSuchFileException) {
+            false
+        }
     }
 
     @Synchronized

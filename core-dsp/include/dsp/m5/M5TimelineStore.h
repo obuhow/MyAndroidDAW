@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dsp/m5/M5MemoryReservation.h"
+
 #include "dsp/m5/HarmonicContext.h"
 #include "dsp/m5/M5Control.h"
 
@@ -29,7 +31,6 @@ struct M5TimelineStoreConfig {
 // part of the on-disk format.
 class M5TimelineStore {
   public:
-    struct Impl;
     static constexpr std::uint32_t kFormatVersion = 1;
     static constexpr std::uint32_t kPageFrames = 256;
     M5TimelineStore() = default;
@@ -40,7 +41,7 @@ class M5TimelineStore {
     M5TimelineStore &operator=(M5TimelineStore &&) noexcept;
 
     static M5TimelineStore create(const std::filesystem::path &, const M5TimelineStoreConfig &,
-                                  std::string *error = nullptr);
+                                  std::string *error = nullptr, M5MetadataAllocator<char> = {});
     static M5TimelineStore open(const std::filesystem::path &, std::string *error = nullptr);
     bool append(const ModulationFrame &, std::string *error = nullptr);
     bool append(const HarmonicContextFrame &, std::string *error = nullptr);
@@ -61,8 +62,8 @@ class M5TimelineStore {
                       HarmonicContextFrame *out) const noexcept;
 
   private:
-    explicit M5TimelineStore(std::unique_ptr<Impl>);
-    std::unique_ptr<Impl> impl_;
+    explicit M5TimelineStore(M5CachePath path) noexcept : path_(std::move(path)) {}
+    M5CachePath path_;
     M5TimelineStoreConfig config_{};
     std::uint64_t frameCount_ = 0;
     bool modulation_ = false;

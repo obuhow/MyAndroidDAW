@@ -98,6 +98,31 @@ class ProjectStore internal constructor(
         return runCatching { parseProject(file) }.getOrNull()
     }
 
+    internal fun preparePresetRemoval(projectId: String, name: String, snapshot: ProjectSnapshot): JSONObject {
+        val target = presetRemovalTarget(projectId)
+        val parent = requireNotNull(target.parentFile)
+        Files.createDirectories(parent.toPath())
+        check(parent.canWrite() && (!target.exists() || target.isFile))
+        syncPresetDeletionDirectory(rootDir.toPath())
+        syncPresetDeletionDirectory(rootDir.toPath().parent)
+        return serialize(projectId, name, System.currentTimeMillis(), snapshot)
+    }
+
+    internal fun installPresetRemoval(manifest: JSONObject) = synchronized(writeLock) {
+        val projectId = manifest.getString("projectId")
+        val target = presetRemovalTarget(projectId)
+        val text = manifest.toString()
+        writePresetDeletionFile(target, text)
+        check(target.readText() == text)
+        // Older queued autosaves must not overwrite the installed manifest.
+        saveRevisions[projectId] = (saveRevisions[projectId] ?: 0L) + 1L
+    }
+
+    private fun presetRemovalTarget(projectId: String): File {
+        require(projectId.matches(Regex("[a-zA-Z0-9_-]{1,128}")))
+        return File(File(rootDir, projectId), PROJECT_FILE_NAME)
+    }
+
     /** Writes a project; returns false when the file could not be stored. */
     fun save(
         projectId: String,

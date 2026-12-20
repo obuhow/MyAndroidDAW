@@ -441,7 +441,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jint cacheVersion, jboolean enabled, jboolean keysTailEnabled, jboolean glueEnabled,
     jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample, jfloatArray dynamic,
     jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled,
-    jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity,
+    jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
     jlongArray acknowledgement) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
@@ -454,7 +454,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
         return value == JNI_TRUE || value == JNI_FALSE;
     };
     for (auto value : {enabled, keysTailEnabled, glueEnabled, glueOversample, dynamicEnabled,
-                       unmaskEnabled, reverbEnabled})
+                       unmaskEnabled, reverbEnabled, validateOnly})
         if (!validBoolean(value))
             return invalid;
 
@@ -503,7 +503,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     }
     if (env->ExceptionCheck())
         return invalid;
-    const auto ack = engine->updateM5Configuration(request);
+    const auto ack = engine->updateM5Configuration(request, validateOnly == JNI_TRUE);
     const jlong values[]{static_cast<jlong>(ack.projectKey),
                          static_cast<jlong>(ack.sessionGeneration),
                          static_cast<jlong>(ack.sourceRevision),

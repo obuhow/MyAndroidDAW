@@ -1,0 +1,119 @@
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+namespace dsp::m5 {
+
+struct M5RenderBudget {
+    static constexpr std::uint64_t kWorkerTemp = 128ull * 1024 * 1024;
+    static constexpr std::uint64_t kResidentPcm = 64ull * 1024 * 1024;
+    static constexpr std::uint64_t kResidentTimeline = 32ull * 1024 * 1024;
+    static constexpr std::uint64_t kAggregate = 224ull * 1024 * 1024;
+    static constexpr std::uint64_t kDiskCache = 1024ull * 1024 * 1024;
+    std::uint64_t workerTemp = kWorkerTemp;
+    std::uint64_t residentPcm = kResidentPcm;
+    std::uint64_t residentTimeline = kResidentTimeline;
+    std::uint64_t aggregate = kAggregate;
+    std::uint64_t diskCache = kDiskCache;
+};
+
+template <class T> class M5MetadataAllocator;
+
+// One admission produces separate worker and resident lifetime tokens.
+class M5MemoryReservation final {
+  public:
+    class Ledger {
+      public:
+        struct Usage {
+            std::uint64_t worker = 0;
+            std::uint64_t pcm = 0;
+            std::uint64_t timeline = 0;
+            std::uint64_t aggregate = 0;
+            std::uint64_t peakAggregate = 0;
+        };
+        [[nodiscard]] Usage usage() const noexcept;
+
+      private:
+        friend class M5MemoryReservation;
+        template <class T> friend class M5MetadataAllocator;
+        bool chargeMetadata(std::uint64_t bytes, std::uint64_t limit) noexcept;
+        void releaseMetadata(std::uint64_t bytes) noexcept;
+        mutable std::mutex mutex_;
+        Usage usage_;
+    };
+
+    struct Admission {
+        std::shared_ptr<const M5MemoryReservation> worker;
+        std::shared_ptr<const M5MemoryReservation> resident;
+    };
+    static Admission acquire(const std::shared_ptr<Ledger> &ledger, const Ledger::Usage &requested,
+                             const M5RenderBudget &limits);
+    ~M5MemoryReservation();
+    M5MemoryReservation(const M5MemoryReservation &) = delete;
+    M5MemoryReservation &operator=(const M5MemoryReservation &) = delete;
+    [[nodiscard]] M5MetadataAllocator<char> metadataAllocator() const noexcept;
+
+  private:
+    M5MemoryReservation(std::shared_ptr<Ledger> ledger, std::uint64_t aggregateLimit)
+        : ledger_(std::move(ledger)), aggregateLimit_(aggregateLimit) {}
+    std::shared_ptr<Ledger> ledger_;
+    std::uint64_t aggregateLimit_;
+    Ledger::Usage charged_;
+};
+
+// Metadata outside PCM/pages and analysis indexes is charged to the aggregate.
+// The allocator follows the allocation, without pinning the Live reservation.
+template <class T> class M5MetadataAllocator {
+  public:
+    using value_type = T;
+    using propagate_on_container_move_assignment = std::true_type;
+
+    M5MetadataAllocator() noexcept = default;
+    M5MetadataAllocator(std::shared_ptr<M5MemoryReservation::Ledger> ledger,
+                        std::uint64_t limit) noexcept
+        : ledger_(std::move(ledger)), limit_(limit) {}
+    template <class U>
+    M5MetadataAllocator(const M5MetadataAllocator<U> &other) noexcept
+        : ledger_(other.ledger_), limit_(other.limit_) {}
+
+    [[nodiscard]] T *allocate(std::size_t count) {
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw std::bad_array_new_length{};
+        const auto bytes = count * sizeof(T);
+        if (ledger_ && !ledger_->chargeMetadata(bytes, limit_))
+            throw std::bad_alloc{};
+        try {
+            return std::allocator<T>{}.allocate(count);
+        } catch (...) {
+            if (ledger_)
+                ledger_->releaseMetadata(bytes);
+            throw;
+        }
+    }
+
+    void deallocate(T *pointer, std::size_t count) noexcept {
+        std::allocator<T>{}.deallocate(pointer, count);
+        if (ledger_)
+            ledger_->releaseMetadata(count * sizeof(T));
+    }
+
+    template <class U> bool operator==(const M5MetadataAllocator<U> &other) const noexcept {
+        return ledger_ == other.ledger_ && limit_ == other.limit_;
+    }
+
+  private:
+    template <class U> friend class M5MetadataAllocator;
+    std::shared_ptr<M5MemoryReservation::Ledger> ledger_;
+    std::uint64_t limit_ = 0;
+};
+
+using M5CachePath = std::basic_string<char, std::char_traits<char>, M5MetadataAllocator<char>>;
+
+} // namespace dsp::m5

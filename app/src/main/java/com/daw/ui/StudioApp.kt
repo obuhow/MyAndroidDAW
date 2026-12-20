@@ -81,9 +81,11 @@ import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
 import com.daw.ui.studio.AdaptiveAcousticsJson
+import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
 import com.daw.ui.studio.ProjectFile
 import com.daw.ui.studio.ProjectOperationCoordinator
+import com.daw.ui.studio.PresetDeletion
 import com.daw.ui.studio.ProjectSnapshot
 import com.daw.ui.studio.ProjectStore
 import com.daw.ui.studio.ProjectSummary
@@ -133,7 +135,7 @@ internal suspend fun restoreHistory(
     syncTracks: suspend (List<TrackUi>, List<ClipUi>) -> Boolean,
     updateTrackMix: (TrackUi) -> Boolean,
     onRestored: () -> Unit,
-    canRestore: (ProjectSnapshot, Boolean) -> Boolean = { _, _ -> true },
+    canRestore: suspend (ProjectSnapshot, Boolean) -> Boolean = { _, _ -> true },
     onIncoherent: () -> Unit = {},
 ) {
     val target = history.target(undo) ?: return
@@ -149,7 +151,7 @@ internal suspend fun restoreHistory(
     val previousById = before.tracks.associateBy { it.id }
     val changedTracks = target.tracks.filter { it != previousById[it.id] }
     val changesLanes = reload || changedTracks.isNotEmpty()
-    if (!caller.isActive || !canRestore(target, changesLanes)) return
+    if (!caller.isActive || !canRestore(target, changesLanes) || !caller.isActive) return
 
     withContext(NonCancellable) {
         suspend fun restore(): Boolean {
@@ -221,6 +223,9 @@ fun StudioApp() {
             context.assets.open("presets/style/$id.json").bufferedReader().use { it.readText() }
         }
     }
+    val presetDeletion = remember(presetStore, projectStore) { PresetDeletion(presetStore, projectStore) }
+    var startupPending by remember { mutableStateOf(true) }
+    var presetRecoveryRequired by remember { mutableStateOf(false) }
     val undoRedo = remember { UndoRedoManager<ProjectSnapshot>(UndoRedoManager.DEFAULT_MAX_STEPS) }
 
     var selectedTab by remember { mutableStateOf(StudioTab.TIMELINE) }
@@ -311,7 +316,7 @@ fun StudioApp() {
     // The autosave writer: the requests are processed one by one on the IO dispatcher.
     LaunchedEffect(saveRequests) {
         for (request in saveRequests) {
-            val saved = withContext(Dispatchers.IO) { projectOperations.writeSave(request) }
+            val saved = projectOperations.writeQueuedSave(request) ?: continue
             projectOperations.finishSave(request, saved, session::updateStatus)
         }
     }
@@ -423,6 +428,7 @@ fun StudioApp() {
         requestM5: Boolean = false,
         reapplyM4: Boolean = false,
         restoreBypass: Boolean? = null,
+        validateOnly: Boolean = false,
     ): Boolean {
         if (!canApplyStyleParameters(state, replacing, requestM5)) return false
         val requested = requestedConfiguration(state, replacing, requestM5)
@@ -434,7 +440,7 @@ fun StudioApp() {
         ) return true
         return session.updateM5Configuration(
             requested, style = state.stylePreset, applyM4 = changesStyle,
-            intensity = state.styleIntensity, bypass = bypass,
+            intensity = state.styleIntensity, bypass = bypass, validateOnly = validateOnly,
         ).also { accepted ->
             if (!accepted) session.updateStatus("Стиль не применён: проверьте настройки и остановите транспорт.")
         }
@@ -454,6 +460,7 @@ fun StudioApp() {
 
     /** Writes the project to its JSON file (background dispatcher). */
     fun persistProject() {
+        if (startupPending || projectOperations.presetRecoveryRequired) return
         enqueueSave(projectOperations.reserveSave(projectName, currentSnapshot()))
     }
 
@@ -629,7 +636,7 @@ fun StudioApp() {
     ): Boolean {
         val generation = projectOperations.generation
         return clipCommitMutex.withLock {
-            if (generation != projectOperations.generation) {
+            if (projectOperations.presetRecoveryRequired || generation != projectOperations.generation) {
                 session.updateStatus("Стиль не применён: проект сменился")
                 return@withLock false
             }
@@ -666,6 +673,7 @@ fun StudioApp() {
     }
 
     suspend fun renameStylePreset(entry: StoredStylePreset, name: String): StoredStylePreset = clipCommitMutex.withLock {
+        check(!projectOperations.presetRecoveryRequired)
         withContext(NonCancellable) {
             val renamed = withContext(Dispatchers.IO) { presetStore.rename(entry.id, name) }
             val newName = renamed.preset.presetName
@@ -681,15 +689,66 @@ fun StudioApp() {
         }
     }
 
-    suspend fun deleteStylePreset(entry: StoredStylePreset) = clipCommitMutex.withLock {
-        withContext(NonCancellable) {
-            val appliedId = appliedPresetId
-            withContext(Dispatchers.IO) { presetStore.delete(entry.id, appliedId) }
+    suspend fun deleteStylePreset(entry: StoredStylePreset) {
+        require(!entry.factory) { "Заводской пресет изменить нельзя" }
+        val generation = projectOperations.generation
+        val result = projectOperations.deletePreset(generation) { caller ->
+            val before = currentSnapshot()
+            val name = projectName
+            val id = projectOperations.activeProjectId
+            val applied = before.presetId == entry.id
+            val version = session.configurationVersion()
+            val previousRequest = session.acceptedM5Configuration
+            val previousBypass = session.styleBypass
             fun withoutDeletedStyle(state: ProjectSnapshot) =
                 if (state.presetId == entry.id) state.withoutStylePreset() else state
-            undoRedo.rewrite(::withoutDeletedStyle)
-            projectEditController.rewrite(::withoutDeletedStyle)
-            pendingTempoSnapshot = pendingTempoSnapshot?.let(::withoutDeletedStyle)
+            val after = withoutDeletedStyle(before)
+            presetDeletion.delete(
+                presetId = entry.id,
+                prepareProject = { if (applied) projectStore.preparePresetRemoval(id, name, after) else null },
+                validate = {
+                    !applied || session.updateM5Configuration(
+                        M5SessionConfiguration(), style = null, applyM4 = true,
+                        intensity = before.styleIntensity, bypass = false, expected = version,
+                        validateOnly = true,
+                    )
+                },
+                canApply = {
+                    projectOperations.isCurrent(id, generation) && currentSnapshot() == before && session.isReady &&
+                        (!applied || (version?.projectId == id && version.generation == generation &&
+                            !session.snapshot.transportActive && session.pendingTake == null))
+                },
+                apply = {
+                    !applied || session.updateM5Configuration(
+                        M5SessionConfiguration(), style = null, applyM4 = true,
+                        intensity = before.styleIntensity, bypass = false, expected = version,
+                    )
+                },
+                canCommit = { session.isReady && projectOperations.isCurrent(id, generation) },
+                restore = {
+                    !applied || session.updateM5Configuration(
+                        previousRequest, style = before.stylePreset, applyM4 = true,
+                        intensity = before.styleIntensity, bypass = previousBypass,
+                    )
+                },
+                publish = {
+                    if (applied) publishStyle(after)
+                    undoRedo.rewrite(::withoutDeletedStyle)
+                    projectEditController.rewrite(::withoutDeletedStyle)
+                    pendingTempoSnapshot = pendingTempoSnapshot?.let(::withoutDeletedStyle)
+                    historyState += 1
+                },
+                caller = caller,
+            )
+        }
+        when (result) {
+            PresetDeletion.Result.Completed -> Unit
+            PresetDeletion.Result.Rejected -> error("Пресет не удалён. Остановите транспорт и проверьте проект и библиотеку.")
+            PresetDeletion.Result.Restored -> error("Пресет не удалён. Настройки восстановлены; подготовку M5 может потребоваться повторить.")
+            PresetDeletion.Result.RecoveryRequired -> {
+                presetRecoveryRequired = true
+                error("Для завершения восстановления перезапустите приложение.")
+            }
         }
     }
 
@@ -705,7 +764,11 @@ fun StudioApp() {
                 session.syncTracks(tracks, clips, resourceUpdateOwned = true)
             },
             updateTrackMix = { session.updateTrackMix(it, resourceUpdateOwned = true) },
-            canRestore = { target, changesLanes -> canApplyStyleParameters(target, changesLanes = changesLanes) },
+            canRestore = { target, changesLanes ->
+                canApplyStyleParameters(target, changesLanes = changesLanes) &&
+                    (!changesLanes || (session.validateTimelineRates(target.clips) &&
+                        applyStyleParameters(target, validateOnly = true)))
+            },
             onIncoherent = { timelineNeedsSync = true },
             onRestored = {
                 historyState += 1
@@ -756,7 +819,7 @@ fun StudioApp() {
             }
         }
 
-        override fun canReplace(snapshot: ProjectSnapshot): Boolean {
+        override suspend fun canReplace(snapshot: ProjectSnapshot): Boolean {
             val accepted = session.acceptedM5Configuration
             if (accepted.enabled && snapshot.m5.sessionConfiguration() != accepted) {
                 status("Перед открытием проекта с другим запросом M5 отключите M5 в панели стиля.")
@@ -764,7 +827,7 @@ fun StudioApp() {
             }
             // While native M5 is off, reopening preserves authored intent without
             // publishing it as part of the M4/lane replacement.
-            return canApplyStyleParameters(snapshot, replacing = true)
+            return applyStyleParameters(snapshot, replacing = true, validateOnly = true)
         }
 
         override suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean {
@@ -833,6 +896,12 @@ fun StudioApp() {
 
     // Cold start: the last active project is restored automatically.
     LaunchedEffect(Unit) {
+        if (presetDeletion.recover() == PresetDeletion.Result.RecoveryRequired) {
+            projectOperations.requirePresetRecovery()
+            presetRecoveryRequired = true
+            return@LaunchedEffect
+        }
+        projectOperations.publishInitialProject(projectEditor)
         val lastId = projectStore.lastProjectId()
         if (!lastId.isNullOrBlank()) {
             val request = projectOperations.begin()
@@ -840,7 +909,7 @@ fun StudioApp() {
                 request, lastId, { withContext(Dispatchers.IO) { projectStore.load(it) } }, projectEditor,
             )
         }
-        projectOperations.publishInitialProject(projectEditor)
+        startupPending = false
     }
 
     // The current project is saved when the app goes to the background.
@@ -1165,6 +1234,15 @@ fun StudioApp() {
         tracks.map { track ->
             track.copy(level = snapshot.trackPeaks.getOrElse(track.id - 1) { 0f })
         }
+    }
+
+    if (presetRecoveryRequired || startupPending) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(if (presetRecoveryRequired) {
+                "Библиотека пресетов требует восстановления. Перезапустите приложение."
+            } else "Восстановление проекта…")
+        }
+        return
     }
 
     Surface(
@@ -1901,7 +1979,7 @@ fun StudioApp() {
                 exportResultText = null
                 scope.launch {
                     val publication = session.exportPublication(coroutineContext.job, clipCommitMutex) {
-                        generation == projectOperations.generation
+                        !projectOperations.presetRecoveryRequired && generation == projectOperations.generation
                     }
                     val result = try {
                         session.exportMix(

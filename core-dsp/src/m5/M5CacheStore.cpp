@@ -64,17 +64,13 @@ bool readIdentity(std::ifstream &f, M5RenderIdentity &id) {
 constexpr char kManifestMagic[] = "M5BNDL01";
 constexpr std::uint32_t kManifestVersion = 1;
 } // namespace
-struct M5PcmStore::Impl {
-    std::filesystem::path path;
-};
-M5PcmStore::M5PcmStore(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 M5PcmStore::~M5PcmStore() = default;
 M5PcmStore::M5PcmStore(M5PcmStore &&) noexcept = default;
 M5PcmStore &M5PcmStore::operator=(M5PcmStore &&) noexcept = default;
 
 M5PcmStore M5PcmStore::create(const std::filesystem::path &path, const M5PcmConfig &cfg,
-                              std::string *error) {
-    M5PcmStore r(std::make_unique<Impl>(Impl{path}));
+                              std::string *error, M5MetadataAllocator<char> allocator) {
+    M5PcmStore r(M5CachePath(path.c_str(), allocator));
     r.config_ = cfg;
     if (!cfg.identity.valid() || cfg.channels == 0 || cfg.pageFrames == 0 ||
         cfg.startSample != cfg.identity.startSample || cfg.endSample != cfg.identity.endSample ||
@@ -124,7 +120,7 @@ M5PcmStore M5PcmStore::create(const std::filesystem::path &path, const M5PcmConf
     return r;
 }
 M5PcmStore M5PcmStore::open(const std::filesystem::path &path, std::string *error) {
-    M5PcmStore r(std::make_unique<Impl>(Impl{path}));
+    M5PcmStore r(M5CachePath(path.c_str()));
     std::ifstream f(path, std::ios::binary);
     char magic[7]{};
     std::uint32_t version = 0, channels = 0, page = 0, stream = 0, algorithm = 0, cacheFormat = 0;
@@ -177,7 +173,7 @@ M5PcmStore M5PcmStore::open(const std::filesystem::path &path, std::string *erro
 bool M5PcmStore::backingFileMatches() const {
     if (!valid_ || !finalized_)
         return false;
-    const auto stored = open(impl_->path);
+    const auto stored = open(path_.c_str());
     return stored.valid_ && stored.config_.identity == config_.identity &&
            stored.config_.channels == config_.channels &&
            stored.config_.pageFrames == config_.pageFrames &&
@@ -196,7 +192,7 @@ bool M5PcmStore::append(std::span<const float> data, std::string *error) {
             *error = "PCM range exceeded";
         return false;
     }
-    std::fstream f(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream f(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     f.seekp(0, std::ios::end);
     f.write(reinterpret_cast<const char *>(data.data()),
             static_cast<std::streamsize>(data.size_bytes()));
@@ -218,7 +214,7 @@ bool M5PcmStore::beginAccumulation() {
         !add(kHeader, payload, bytes))
         return false;
     std::error_code error;
-    std::filesystem::resize_file(impl_->path, bytes, error);
+    std::filesystem::resize_file(path_.c_str(), bytes, error);
     if (error)
         return false;
     frameCount_ = frames;
@@ -235,7 +231,7 @@ bool M5PcmStore::accumulate(std::int64_t start, std::span<const float> data,
         return false;
     const auto offset = kHeader + first * config_.channels * sizeof(float);
     const auto bytes = static_cast<std::streamsize>(data.size_bytes());
-    std::fstream file(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream file(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     if (!file.seekg(offset).read(reinterpret_cast<char *>(scratch.data()), bytes))
         return false;
     for (std::size_t i = 0; i < data.size(); ++i) {
@@ -254,12 +250,12 @@ bool M5PcmStore::finalize(std::string *error) {
             *error = "invalid PCM state";
         return false;
     }
-    std::fstream f(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream f(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     f.seekp(155);
     f.write(reinterpret_cast<const char *>(&frameCount_), sizeof(frameCount_));
     f.close();
     std::error_code sizeError;
-    if (!f || std::filesystem::file_size(impl_->path, sizeError) != serializedBytes() ||
+    if (!f || std::filesystem::file_size(path_.c_str(), sizeError) != serializedBytes() ||
         sizeError) {
         if (error)
             *error = "PCM finalize failed";
@@ -279,7 +275,7 @@ M5CacheStatus M5PcmStore::read(std::int64_t start, std::span<float> out,
     const auto relative = static_cast<std::uint64_t>(start - config_.startSample);
     if (relative > frameCount_ || frames > frameCount_ - relative)
         return M5CacheStatus::Missing;
-    std::ifstream f(impl_->path, std::ios::binary);
+    std::ifstream f(path_.c_str(), std::ios::binary);
     const auto offset = kHeader + relative * config_.channels * sizeof(float);
     if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
         return M5CacheStatus::Invalid;
@@ -309,24 +305,25 @@ void M5Quota::release(std::uint64_t bytes) noexcept { used_ = bytes >= used_ ? 0
 
 std::shared_ptr<const M5DiskReservation>
 M5DiskReservation::acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes,
-                           std::uint64_t limit) {
+                           std::uint64_t limit, M5MetadataAllocator<char> allocator) {
     ledger->retryCleanup();
-    auto reservation = std::unique_ptr<M5DiskReservation>(new M5DiskReservation(ledger));
+    auto reservation = std::allocate_shared<M5DiskReservation>(
+        allocator, ConstructionKey{}, ledger, std::allocate_shared<Cleanup>(allocator));
     auto used = ledger->used_.load();
     do {
         if (used > limit || bytes > limit - used)
             return {};
     } while (!ledger->used_.compare_exchange_weak(used, used + bytes));
-    reservation->cleanup_.front().bytes = bytes;
+    reservation->cleanup_->bytes = bytes;
     return reservation;
 }
 
-void M5DiskReservation::deferCleanup(std::filesystem::path path) const noexcept {
-    cleanup_.front().path = std::move(path);
+void M5DiskReservation::deferCleanup(M5CachePath path) const noexcept {
+    cleanup_->path = std::move(path);
 }
 
 void M5DiskReservation::releaseRemovedBytes(std::uint64_t bytes) const noexcept {
-    auto &reserved = cleanup_.front().bytes;
+    auto &reserved = cleanup_->bytes;
     // A worker can be given a reservation by an external coordinator. Keep its
     // remaining charge intact if the proposed reduction exceeds that reservation.
     if (bytes > reserved)
@@ -336,28 +333,47 @@ void M5DiskReservation::releaseRemovedBytes(std::uint64_t bytes) const noexcept 
 }
 
 M5DiskReservation::~M5DiskReservation() {
-    if (cleanup_.front().path.empty()) {
-        ledger_->used_.fetch_sub(cleanup_.front().bytes);
+    if (cleanup_->path.empty()) {
+        ledger_->used_.fetch_sub(cleanup_->bytes);
         return;
     }
-    const std::lock_guard lock(ledger_->mutex_);
-    ledger_->pending_.splice(ledger_->pending_.end(), cleanup_);
+    ledger_->enqueueCleanup(std::move(cleanup_));
+}
+
+void M5DiskReservation::Ledger::enqueueCleanup(std::shared_ptr<Cleanup> cleanup) noexcept {
+    const std::lock_guard lock(mutex_);
+    auto *tail = cleanup.get();
+    if (last_)
+        last_->next = std::move(cleanup);
+    else
+        pending_ = std::move(cleanup);
+    last_ = tail;
 }
 
 void M5DiskReservation::Ledger::retryCleanup() {
-    const std::lock_guard lock(mutex_);
-    if (pending_.empty())
-        return;
     // Retry one directory per admission and rotate failures so one path cannot starve the rest.
-    const auto next = pending_.begin();
+    std::shared_ptr<Cleanup> next;
+    {
+        const std::lock_guard lock(mutex_);
+        if (!pending_)
+            return;
+        next = std::move(pending_);
+        pending_ = std::move(next->next);
+        if (!pending_)
+            last_ = nullptr;
+    }
     std::error_code error;
-    std::filesystem::remove_all(next->path, error);
+    try {
+        std::filesystem::remove_all(next->path.c_str(), error);
+    } catch (...) {
+        enqueueCleanup(std::move(next));
+        throw;
+    }
     if (error) {
-        pending_.splice(pending_.end(), pending_, next);
+        enqueueCleanup(std::move(next));
         return;
     }
     used_.fetch_sub(next->bytes);
-    pending_.erase(next);
 }
 
 M5CacheTransaction::~M5CacheTransaction() {

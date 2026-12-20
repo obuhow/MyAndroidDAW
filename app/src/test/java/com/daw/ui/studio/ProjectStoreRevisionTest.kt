@@ -74,6 +74,8 @@ class ProjectStoreRevisionTest {
         var failPreparation = false
         var failTrackName: String? = null
         var failParameters = false
+        var rejectsPreview = false
+        var resourceUpdates = 0
         var afterTracks: suspend (String) -> Unit = {}
         var afterParameters: suspend () -> Unit = {}
         val commands = mutableListOf<String>()
@@ -86,6 +88,7 @@ class ProjectStoreRevisionTest {
 
         override fun beginResourceUpdate(): Boolean {
             check(!updatingResources)
+            resourceUpdates++
             updatingResources = true
             return true
         }
@@ -105,6 +108,7 @@ class ProjectStoreRevisionTest {
 
         override fun snapshot() = current.snapshot
         override suspend fun prepare(file: ProjectFile) = file.takeUnless { failPreparation }
+        override suspend fun canReplace(snapshot: ProjectSnapshot) = !rejectsPreview
         override suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean {
             val name = snapshot.tracks.single().name
             commands += "tracks:$name"
@@ -123,6 +127,38 @@ class ProjectStoreRevisionTest {
 
         override fun publish(file: ProjectFile, replacing: Boolean) { current = file }
         override fun status(message: String) { messages += message }
+    }
+
+    @Test
+    fun openAndUndoWithRejectedPreviewKeepTheCommittedResourceBoundary() = runBlocking {
+        val flow = Lifecycle()
+        val before = flow.editor.current
+        val target = before.snapshot.copy(clips = listOf(flow.clip.copy(startFrame = 50)))
+        flow.history.push(target)
+        assertTrue(flow.store.save("B", "B", target))
+        val generation = flow.operations.generation
+        val context = flow.editor.captureContext()
+        val resourceUpdates = flow.editor.resourceUpdates
+        flow.editor.rejectsPreview = true
+        assertFalse(flow.open("B"))
+        restoreHistory(
+            undo = true, history = flow.history, snapshot = flow.editor::snapshot,
+            applySnapshot = { error("Rejected preview must not apply parameters") },
+            withResourceUpdate = { error("Rejected preview must not revoke preparation") },
+            syncTracks = { _, _ -> error("Rejected preview must not reload lanes") },
+            updateTrackMix = { error("Rejected preview must not change mix") },
+            onRestored = { error("Rejected preview must not publish") },
+            canRestore = { candidate, changesLanes ->
+                assertTrue(changesLanes)
+                flow.editor.canReplace(candidate)
+            },
+        )
+        assertEquals(resourceUpdates, flow.editor.resourceUpdates)
+        assertEquals(context, flow.editor.captureContext())
+        assertEquals(generation, flow.operations.generation)
+        assertSame(before, flow.editor.current)
+        assertEquals(before.snapshot, flow.editor.native)
+        assertSame(target, flow.history.target(undo = true))
     }
 
     @Test
@@ -645,6 +681,166 @@ class ProjectStoreRevisionTest {
         assertTrue(blockedDeletion.delete())
         library.delete(entry.id)
         assertEquals(applied.withoutStylePreset(), reopened())
+    }
+
+    private class SimulatedProcessDeath : Error()
+
+    @Test
+    fun presetDeletionReconstructsFromBothSidesOfCommitAndRetriesEachDurablePhase() = runBlocking {
+        for (point in PresetDeletion.Point.entries) {
+            val root = folder.newFolder("recovery-$point")
+            val library = styleLibrary(File(root, "presets"))
+            val store = store(root)
+            val entry = library.create("Applied", authoredM5Preset())
+            val applied = snapshot("Vocal").copy(
+                presetId = entry.id, stylePresetName = entry.preset.presetName,
+                stylePreset = entry.preset, m5 = entry.preset.m5,
+            )
+            val cleared = applied.withoutStylePreset()
+            assertTrue(store.save("A", "Style", applied))
+            var effective = applied
+            var history = applied
+            val interrupted = PresetDeletion(library, store) { if (it == point) throw SimulatedProcessDeath() }
+            try {
+                interrupted.delete(entry.id, { store.preparePresetRemoval("A", "Style", cleared) },
+                    canApply = { true }, apply = { effective = cleared; true },
+                    restore = { error("A dead process cannot restore native state") }, publish = { history = cleared })
+                error("Fault $point did not fire")
+            } catch (_: SimulatedProcessDeath) {
+                // A fresh host instance observes the rename even if the previous
+                // process stopped before the directory sync was acknowledged.
+                val committed = point >= PresetDeletion.Point.Renamed
+                assertEquals(committed, library.deletionCommitted(entry.id))
+                assertEquals(point != PresetDeletion.Point.BeforeIntent, File(library.directory, ".preset-deletion").isFile)
+                assertEquals(if (point >= PresetDeletion.Point.BeforeCommit) cleared else applied, effective)
+                assertEquals(if (point == PresetDeletion.Point.Finalize) cleared else applied, history)
+                if (committed) {
+                    val cannotWrite = PresetDeletion(styleLibrary(library.directory), store(root)) {
+                        if (it == PresetDeletion.Point.Project) throw IOException("project failure")
+                    }
+                    assertEquals(PresetDeletion.Result.RecoveryRequired, cannotWrite.recover())
+                    assertTrue(File(library.directory, ".preset-deletion").isFile)
+                }
+                repeat(2) {
+                    val freshLibrary = styleLibrary(library.directory)
+                    val freshStore = store(root)
+                    assertEquals(PresetDeletion.Result.Completed, PresetDeletion(freshLibrary, freshStore).recover())
+                    assertFalse(File(library.directory, ".preset-deletion").exists())
+                    assertEquals(!committed, freshLibrary.resolve(entry.id, null) != null)
+                    val expected = if (committed) cleared else applied
+                    assertEquals(expected, freshStore.load("A")!!.snapshot)
+                    assertEquals(expected, freshLibrary.resolveProjectStyle(freshStore.load("A")!!.snapshot))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun appliedPresetDeletionOrdersAutosaveAndEditorReadsAcrossCommitAndRecoveryGate() = runBlocking {
+        withTimeout(5_000) {
+            for (failure in listOf(null, PresetDeletion.Point.Renamed, PresetDeletion.Point.Project)) {
+                val root = folder.newFolder("isolated-deletion-$failure")
+                val flow = Lifecycle(root)
+                val library = styleLibrary(File(root, "presets"))
+                val entry = library.create("Applied", authoredM5Preset())
+                val applied = flow.styled.copy(presetId = entry.id, stylePresetName = entry.preset.presetName,
+                    stylePreset = entry.preset, m5 = entry.preset.m5)
+                val cleared = applied.withoutStylePreset()
+                assertTrue(flow.store.save("A", "Style", applied))
+                var published = applied
+                flow.history.push(applied)
+                val autosave = flow.operations.reserveSave("Style", applied)
+                val generation = flow.operations.generation
+                val applying = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val transaction = PresetDeletion(library, flow.store) {
+                    if (it == failure) throw IOException("preset deletion interrupted at $failure")
+                }
+                val delete = async {
+                    flow.operations.deletePreset(generation) { caller ->
+                        transaction.delete(entry.id, { flow.store.preparePresetRemoval("A", "Style", cleared) },
+                            canApply = { true }, apply = { applying.complete(Unit); resume.await(); true },
+                            restore = { error("No precommit failure expected") },
+                            publish = { published = cleared; flow.history.rewrite { cleared } }, caller = caller)
+                    }
+                }
+                applying.await()
+                val queued = async(start = CoroutineStart.UNDISPATCHED) { flow.operations.writeQueuedSave(autosave) }
+                var observed: ProjectSnapshot? = null
+                val edit = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flow.operations.edit(generation) { observed = published }
+                }
+                try {
+                    assertFalse(queued.isCompleted)
+                    assertFalse(edit.isCompleted)
+                } finally {
+                    resume.complete(Unit)
+                }
+                assertEquals(if (failure == null) PresetDeletion.Result.Completed
+                    else PresetDeletion.Result.RecoveryRequired, delete.await())
+                assertNull(queued.await())
+                edit.join()
+                assertEquals(if (failure == null) cleared else null, observed)
+                assertEquals(if (failure == null) cleared else applied, flow.history.target(undo = true))
+                val fresh = store(root)
+                assertEquals(PresetDeletion.Result.Completed,
+                    PresetDeletion(styleLibrary(library.directory), fresh).recover())
+                assertEquals(cleared, fresh.load("A")!!.snapshot)
+            }
+        }
+    }
+
+    @Test
+    fun presetDeletionRejectionAndPrecommitFailureKeepDurableStateAndDistinguishNativeRestoration() = runBlocking {
+        for (outcome in listOf("preview-reject", "reject", "rename", "restore-failed", "factory")) {
+            val root = folder.newFolder("reject-$outcome")
+            val library = styleLibrary(File(root, "presets"))
+            val store = store(root)
+            val entry = library.create("Applied", authoredM5Preset())
+            val applied = snapshot("Vocal").copy(presetId = entry.id, stylePresetName = entry.preset.presetName,
+                stylePreset = entry.preset, m5 = entry.preset.m5)
+            val cleared = applied.withoutStylePreset()
+            assertTrue(store.save("A", "Style", applied))
+            var effective = applied
+            var appliedNative = false
+            val tx = PresetDeletion(library, store) {
+                assertFalse("A rejected preview must not write an intent", outcome == "preview-reject")
+                if (it == PresetDeletion.Point.BeforeCommit) {
+                    // Make the actual rename fail without leaving a tombstone.
+                    File(library.directory, "${entry.id}.json").renameTo(File(library.directory, "moved"))
+                }
+            }
+            val result = tx.delete(
+                if (outcome == "factory") "intimate_vocal" else entry.id,
+                { store.preparePresetRemoval("A", "Style", cleared) },
+                validate = { outcome != "preview-reject" },
+                canApply = { true },
+                apply = {
+                    appliedNative = true
+                    (outcome != "reject").also { if (it) effective = cleared }
+                },
+                restore = {
+                    (outcome != "restore-failed").also { if (it) effective = applied }
+                },
+                publish = { error("Uncommitted operation must not publish") },
+            )
+            val moved = File(library.directory, "moved")
+            if (moved.exists()) assertTrue(moved.renameTo(File(library.directory, "${entry.id}.json")))
+            assertEquals(outcome !in setOf("factory", "preview-reject"), appliedNative)
+            assertEquals(when (outcome) {
+                "rename" -> PresetDeletion.Result.Restored
+                "restore-failed" -> PresetDeletion.Result.RecoveryRequired
+                else -> PresetDeletion.Result.Rejected
+            }, result)
+            assertEquals(if (outcome == "restore-failed") cleared else applied, effective)
+            assertFalse(library.deletionCommitted(entry.id))
+            assertEquals(applied, store.load("A")!!.snapshot)
+            val freshLibrary = styleLibrary(library.directory)
+            val freshStore = store(root)
+            assertEquals(PresetDeletion.Result.Completed, PresetDeletion(freshLibrary, freshStore).recover())
+            assertEquals(applied, freshLibrary.resolveProjectStyle(freshStore.load("A")!!.snapshot))
+            assertEquals(entry, freshLibrary.resolve(entry.id, null))
+        }
     }
 
     @Test

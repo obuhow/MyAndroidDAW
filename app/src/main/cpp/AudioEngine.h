@@ -316,7 +316,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::optional<bool> bypass{};
         std::optional<float> intensity{};
     };
-    enum class M5ConfigurationResult { Invalid, UnsupportedVersion, Stale, Busy, NoOp, Accepted };
+    enum class M5ConfigurationResult {
+        Invalid,
+        UnsupportedVersion,
+        Stale,
+        Busy,
+        NoOp,
+        Accepted,
+        Validated
+    };
     struct M5ConfigurationAck {
         M5ConfigurationResult result;
         std::uint64_t projectKey;
@@ -326,7 +334,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t acceptedSettingsRevision;
         std::uint64_t configurationIdentity;
     };
-    [[nodiscard]] M5ConfigurationAck updateM5Configuration(const M5ConfigurationRequest &);
+    [[nodiscard]] M5ConfigurationAck updateM5Configuration(const M5ConfigurationRequest &,
+                                                           bool validateOnly = false);
 #ifdef AUDIO_ENGINE_HOST_TEST
     // Low-level fixture path for exercising DSP topology outside the authored projection.
     bool setM5Configuration(dsp::m5::M5SignalPathConfig, std::uint32_t version);

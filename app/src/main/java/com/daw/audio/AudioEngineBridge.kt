@@ -82,6 +82,7 @@ object AudioEngineBridge {
         reverbEnabled: Boolean,
         bypass: Int,
         intensity: Float,
+        validateOnly: Boolean,
         acknowledgement: LongArray,
     ): Int
     external fun nativeSubmitM5Preparation(

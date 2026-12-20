@@ -1,11 +1,11 @@
 #pragma once
 
+#include "dsp/m5/M5MemoryReservation.h"
 #include "dsp/m5/M5RenderIdentity.h"
 
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -43,7 +43,7 @@ class M5PcmStore {
     M5PcmStore(M5PcmStore &&) noexcept;
     M5PcmStore &operator=(M5PcmStore &&) noexcept;
     static M5PcmStore create(const std::filesystem::path &, const M5PcmConfig &,
-                             std::string *error = nullptr);
+                             std::string *error = nullptr, M5MetadataAllocator<char> = {});
     static M5PcmStore open(const std::filesystem::path &, std::string *error = nullptr);
     bool append(std::span<const float> interleaved, std::string *error = nullptr);
     // Non-RT builder for overlapping contributions. A sized, zero-filled payload
@@ -62,9 +62,8 @@ class M5PcmStore {
     const M5PcmConfig &config() const noexcept { return config_; }
 
   private:
-    struct Impl;
-    explicit M5PcmStore(std::unique_ptr<Impl>);
-    std::unique_ptr<Impl> impl_;
+    explicit M5PcmStore(M5CachePath path) noexcept : path_(std::move(path)) {}
+    M5CachePath path_;
     M5PcmConfig config_{};
     std::uint64_t frameCount_ = 0;
     bool valid_ = false;
@@ -89,8 +88,10 @@ class M5Quota {
 class M5DiskReservation final {
     struct Cleanup {
         std::uint64_t bytes = 0;
-        std::filesystem::path path;
+        M5CachePath path;
+        std::shared_ptr<Cleanup> next;
     };
+    struct ConstructionKey {};
 
   public:
     class Ledger {
@@ -101,27 +102,32 @@ class M5DiskReservation final {
       private:
         friend class M5DiskReservation;
         void retryCleanup();
+        void enqueueCleanup(std::shared_ptr<Cleanup>) noexcept;
 
         std::atomic<std::uint64_t> used_;
         std::mutex mutex_;
-        std::list<Cleanup> pending_;
+        std::shared_ptr<Cleanup> pending_;
+        Cleanup *last_ = nullptr;
     };
 
     static std::shared_ptr<const M5DiskReservation>
-    acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes, std::uint64_t limit);
+    acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes, std::uint64_t limit,
+            M5MetadataAllocator<char> allocator = {});
+    M5DiskReservation(ConstructionKey, std::shared_ptr<Ledger> ledger,
+                      std::shared_ptr<Cleanup> cleanup) noexcept
+        : ledger_(std::move(ledger)), cleanup_(std::move(cleanup)) {}
     ~M5DiskReservation();
     M5DiskReservation(const M5DiskReservation &) = delete;
     M5DiskReservation &operator=(const M5DiskReservation &) = delete;
 
   private:
     friend class M5CacheDirectory;
-    void deferCleanup(std::filesystem::path path) const noexcept;
+    void deferCleanup(M5CachePath path) const noexcept;
     void releaseRemovedBytes(std::uint64_t bytes) const noexcept;
 
-    explicit M5DiskReservation(std::shared_ptr<Ledger> ledger) : ledger_(std::move(ledger)) {}
     std::shared_ptr<Ledger> ledger_;
     // Allocate the handoff node before work starts; cleanup failure cannot require an allocation.
-    mutable std::list<Cleanup> cleanup_{Cleanup{}};
+    std::shared_ptr<Cleanup> cleanup_;
 };
 
 enum M5BundleStream : std::uint32_t {

@@ -98,6 +98,14 @@ jobs:
         run: |
           mkdir -p junit
           ctest --test-dir build --output-on-failure --output-junit "$PWD/junit/core_dsp.xml"
+      - name: Record T8.1a numerical evidence
+        if: ${{ !cancelled() && github.ref == 'refs/heads/feat/m5-t8-atomic-combined' }}
+        run: |
+          mkdir -p qa-out
+          git rev-parse HEAD HEAD^{tree} > qa-out/t8.1a-revision.txt
+          ./build/core_dsp_tests \
+            --gtest_filter='AudioEngineM5ProductionParity.*:AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity' \
+            --gtest_output=xml:qa-out/t8.1a-numerical.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:

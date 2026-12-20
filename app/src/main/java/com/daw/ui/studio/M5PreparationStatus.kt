@@ -17,8 +17,9 @@ internal data class M5ConfigurationAck(
     val configurationIdentity: Long,
 ) {
     companion object {
-        fun decode(result: Int, values: LongArray): M5ConfigurationAck? {
-            if (result !in 4..5 || values.size != 6) return null
+        fun decode(result: Int, values: LongArray, validateOnly: Boolean = false): M5ConfigurationAck? {
+            val acceptedResult = if (validateOnly) 6 else 5
+            if (values.size != 6 || (result != 4 && result != acceptedResult)) return null
             val (project, generation, source, expected, accepted) = values
             val identity = values[5]
             val changed = result == 5

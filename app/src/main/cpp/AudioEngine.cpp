@@ -1403,7 +1403,7 @@ bool AudioEngine::currentM5PreparationIsFreshLocked() const noexcept {
 }
 
 AudioEngine::M5ConfigurationAck
-AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request) {
+AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool validateOnly) {
     using namespace dsp::m5;
     using Result = M5ConfigurationResult;
     const std::lock_guard operation(streamOperationMutex_);
@@ -1487,6 +1487,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request) {
     if (changedM5 && (stagingResources || isTransportActive() || isPlaybackActive() ||
                       workerMode_ == WorkerMode::Recording))
         return acknowledge(Result::Busy);
+    if (validateOnly)
+        return acknowledge(Result::Validated);
 
     // Reject and no-op above this boundary. Nothing below can reject the staged value.
     const auto transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);

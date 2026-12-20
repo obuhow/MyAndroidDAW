@@ -26,14 +26,14 @@ bool initialPagesResident(const M5PagePool &pool, std::uint64_t generation,
 bool M5CacheDirectory::create() {
     std::error_code error;
     if (!created_)
-        created_ = std::filesystem::create_directory(path_, error);
+        created_ = std::filesystem::create_directory(path_.c_str(), error);
     return created_;
 }
 
 bool M5CacheDirectory::removePreparationFile(const std::filesystem::path &name,
                                              std::uint64_t reservedBytes) {
     std::error_code error;
-    if (!std::filesystem::remove(path_ / name, error))
+    if (!std::filesystem::remove(path() / name, error))
         return false;
     if (diskReservation_)
         diskReservation_->releaseRemovedBytes(reservedBytes);
@@ -44,8 +44,14 @@ M5CacheDirectory::~M5CacheDirectory() {
     if (!created_)
         return;
     std::error_code error;
-    std::filesystem::remove_all(path_, error);
-    if (error && diskReservation_)
+    try {
+        std::filesystem::remove_all(path_.c_str(), error);
+        if (!error)
+            return;
+    } catch (...) {
+        // Preserve the allocated cleanup path even if path conversion fails.
+    }
+    if (diskReservation_)
         diskReservation_->deferCleanup(std::move(path_));
 }
 

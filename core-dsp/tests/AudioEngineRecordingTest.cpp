@@ -1358,7 +1358,12 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     EXPECT_GT(memoryLive.pcm, memoryBefore.pcm);
     ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
     engine->advanceM5Preparation();
-    EXPECT_EQ(daw::AudioEngine::m5MemoryUsageForTest().aggregate, memoryBefore.aggregate);
+    const auto memoryAfterLive = daw::AudioEngine::m5MemoryUsageForTest();
+    EXPECT_GT(memoryAfterLive.aggregate, memoryBefore.aggregate);
+    EXPECT_LT(memoryAfterLive.aggregate, memoryLive.aggregate);
+    EXPECT_EQ(memoryAfterLive.pcm, memoryBefore.pcm);
+    EXPECT_EQ(memoryAfterLive.timeline, memoryBefore.timeline);
+    EXPECT_EQ(memoryAfterLive.worker, memoryBefore.worker);
 
     const auto path = (directory.path() / "export-input.wav").string();
     const auto output = (directory.path() / "export-output.wav").string();
@@ -1435,11 +1440,13 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     engine = std::make_unique<daw::AudioEngine>();
     EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
     const auto memoryPinned = daw::AudioEngine::m5MemoryUsageForTest();
-    EXPECT_EQ(memoryPinned.aggregate, memoryBefore.aggregate);
+    EXPECT_EQ(memoryPinned.aggregate, memoryAfterLive.aggregate);
     EXPECT_EQ(memoryPinned.pcm, memoryBefore.pcm);
     EXPECT_EQ(memoryPinned.timeline, memoryBefore.timeline);
     EXPECT_EQ(memoryPinned.worker, memoryBefore.worker);
     RecordProperty("live_pcm_reserved_bytes", std::to_string(memoryLive.pcm - memoryBefore.pcm));
+    RecordProperty("export_memory_reserved_bytes",
+                   std::to_string(memoryPinned.aggregate - memoryBefore.aggregate));
     RecordProperty("export_disk_reserved_bytes", std::to_string(charged - diskBefore));
     const auto afterReplacement =
         exportMixToWav(tracks, subrangeOutput, WavFormat::Float32, 1.0F, 8, {}, {}, subrange, {},
@@ -2506,6 +2513,18 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingR
     invalid.intensity = 0.5F;
     invalid.style->reverb = {};
     EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+    const auto ready = engine->m5PreparationStatus();
+    ASSERT_EQ(ready.state, State::Ready);
+    EXPECT_EQ(engine->updateM5Configuration(invalid, true).result, ConfigurationResult::Invalid);
+    auto preview = request;
+    preview.intensity = 0.75F;
+    EXPECT_EQ(engine->updateM5Configuration(preview, true).result, ConfigurationResult::Validated);
+    const auto afterPreview = engine->m5PreparationStatus();
+    EXPECT_EQ(afterPreview.state, State::Ready);
+    EXPECT_EQ(afterPreview.preparationGeneration, ready.preparationGeneration);
+    EXPECT_EQ(afterPreview.requestedIdentity, ready.requestedIdentity);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, committed.settingsRevision);
+    EXPECT_EQ(engine->styleIntensity(), 1.5F);
     invalid.style = request.style;
     invalid.glue.oversampling = 1;
     EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);

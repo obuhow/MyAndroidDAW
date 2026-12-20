@@ -22,18 +22,14 @@ bool checkedAdd(std::uint64_t a, std::uint64_t b, std::uint64_t &out) {
 }
 } // namespace
 
-struct M5TimelineStore::Impl {
-    std::filesystem::path path;
-};
-
-M5TimelineStore::M5TimelineStore(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 M5TimelineStore::~M5TimelineStore() = default;
 M5TimelineStore::M5TimelineStore(M5TimelineStore &&) noexcept = default;
 M5TimelineStore &M5TimelineStore::operator=(M5TimelineStore &&) noexcept = default;
 
 M5TimelineStore M5TimelineStore::create(const std::filesystem::path &path,
-                                        const M5TimelineStoreConfig &cfg, std::string *error) {
-    M5TimelineStore result(std::make_unique<Impl>(Impl{path}));
+                                        const M5TimelineStoreConfig &cfg, std::string *error,
+                                        M5MetadataAllocator<char> allocator) {
+    M5TimelineStore result(M5CachePath(path.c_str(), allocator));
     result.config_ = cfg;
     if (cfg.revision == 0 || cfg.sampleRate <= 0 || cfg.windowSize <= 0 || cfg.hopSize <= 0 ||
         cfg.sourceLength < 0 || cfg.pageFrames == 0) {
@@ -70,7 +66,7 @@ M5TimelineStore M5TimelineStore::create(const std::filesystem::path &path,
 }
 
 M5TimelineStore M5TimelineStore::open(const std::filesystem::path &path, std::string *error) {
-    M5TimelineStore result(std::make_unique<Impl>(Impl{path}));
+    M5TimelineStore result(M5CachePath(path.c_str()));
     std::ifstream file(path, std::ios::binary);
     char magic[sizeof(kMagic) - 1]{};
     std::uint32_t version = 0, kind = 0, page = 0, algorithm = 0;
@@ -111,7 +107,7 @@ M5TimelineStore M5TimelineStore::open(const std::filesystem::path &path, std::st
 bool M5TimelineStore::backingFileMatches() const {
     if (!valid_ || !finalized_)
         return false;
-    const auto stored = open(impl_->path);
+    const auto stored = open(path_.c_str());
     const auto &config = stored.config_;
     return stored.valid_ && stored.modulation_ == modulation_ &&
            stored.frameCount_ == frameCount_ && config.revision == config_.revision &&
@@ -134,7 +130,7 @@ bool M5TimelineStore::append(const ModulationFrame &frame, std::string *error) {
     }
     if (frameCount_ == 0)
         modulation_ = true;
-    std::fstream file(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream file(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     file.seekp(0, std::ios::end);
     file.write(reinterpret_cast<const char *>(&frame), sizeof(frame));
     if (!file) {
@@ -158,7 +154,7 @@ bool M5TimelineStore::append(const HarmonicContextFrame &frame, std::string *err
     }
     if (frameCount_ == 0)
         modulation_ = false;
-    std::fstream file(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream file(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     file.seekp(0, std::ios::end);
     file.write(reinterpret_cast<const char *>(&frame), sizeof(frame));
     if (!file) {
@@ -182,7 +178,7 @@ bool M5TimelineStore::append(std::span<const ModulationFrame> frames, std::strin
             return false;
         }
     }
-    std::fstream file(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream file(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     file.seekp(0, std::ios::end);
     file.write(reinterpret_cast<const char *>(frames.data()),
                static_cast<std::streamsize>(frames.size_bytes()));
@@ -208,7 +204,7 @@ bool M5TimelineStore::append(std::span<const HarmonicContextFrame> frames, std::
             return false;
         }
     }
-    std::fstream file(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream file(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     file.seekp(0, std::ios::end);
     file.write(reinterpret_cast<const char *>(frames.data()),
                static_cast<std::streamsize>(frames.size_bytes()));
@@ -227,7 +223,7 @@ bool M5TimelineStore::finalize(std::string *error) {
             *error = "cannot finalize timeline";
         return false;
     }
-    std::fstream file(impl_->path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream file(path_.c_str(), std::ios::binary | std::ios::in | std::ios::out);
     file.seekp(11); // magic (7) + version (4)
     const std::uint32_t kind = modulation_ ? 1u : 2u;
     file.write(reinterpret_cast<const char *>(&kind), sizeof(kind));
@@ -249,13 +245,13 @@ std::uint64_t M5TimelineStore::serializedBytes() const noexcept {
 }
 
 template <typename Frame>
-M5ReadStatus readFrame(const M5TimelineStore::Impl *impl, const M5TimelineStoreConfig &cfg,
+M5ReadStatus readFrame(const M5CachePath &path, const M5TimelineStoreConfig &cfg,
                        std::uint64_t count, std::uint64_t index, std::uint64_t expected, Frame *out,
                        bool expectedKind) noexcept {
-    if (impl == nullptr || out == nullptr || expected == 0 || expected != cfg.revision ||
+    if (path.empty() || out == nullptr || expected == 0 || expected != cfg.revision ||
         !expectedKind || index >= count)
         return expected != cfg.revision ? M5ReadStatus::Stale : M5ReadStatus::Missing;
-    std::ifstream f(impl->path, std::ios::binary);
+    std::ifstream f(path.c_str(), std::ios::binary);
     if (!f)
         return M5ReadStatus::Missing;
     const std::uint64_t offset = kHeader + index * sizeof(Frame);
@@ -268,10 +264,10 @@ M5ReadStatus readFrame(const M5TimelineStore::Impl *impl, const M5TimelineStoreC
 }
 M5ReadStatus M5TimelineStore::read(std::uint64_t i, std::uint64_t rev,
                                    ModulationFrame *out) const noexcept {
-    return readFrame(impl_.get(), config_, frameCount_, i, rev, out, modulation_);
+    return readFrame(path_, config_, frameCount_, i, rev, out, modulation_);
 }
 M5ReadStatus M5TimelineStore::read(std::uint64_t i, std::uint64_t rev,
                                    HarmonicContextFrame *out) const noexcept {
-    return readFrame(impl_.get(), config_, frameCount_, i, rev, out, !modulation_);
+    return readFrame(path_, config_, frameCount_, i, rev, out, !modulation_);
 }
 } // namespace dsp::m5

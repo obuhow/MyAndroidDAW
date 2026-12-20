@@ -193,12 +193,22 @@ class StudioSession(context: Context) {
     internal var acceptedM5Configuration by mutableStateOf(M5SessionConfiguration())
         private set
 
+    internal data class ConfigurationVersion(val projectId: String, val generation: Long, val revisions: List<Long>)
+
+    internal fun configurationVersion(): ConfigurationVersion? = engineCommand { handle ->
+        val (projectId, generation) = configurationProject ?: return@engineCommand null
+        val revisions = AudioEngineBridge.nativeM5ConfigurationRevisions(handle) ?: return@engineCommand null
+        ConfigurationVersion(projectId, generation, revisions.toList())
+    }
+
     internal suspend fun updateM5Configuration(
         configuration: M5SessionConfiguration,
         style: StylePreset?,
         applyM4: Boolean,
         intensity: Float? = null,
         bypass: Boolean? = null,
+        expected: ConfigurationVersion? = null,
+        validateOnly: Boolean = false,
     ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
@@ -208,9 +218,9 @@ class StudioSession(context: Context) {
                     }
                     val accepted = updateM5Configuration(
                         handle, configuration, if (applyM4) stylePresetPayload(style) else null,
-                        intensity ?: styleIntensity, bypass,
+                        intensity ?: styleIntensity, bypass, expected, validateOnly,
                     )
-                    if (accepted && bypass != null) styleBypassControl.observeBypass(bypass)
+                    if (accepted && !validateOnly && bypass != null) styleBypassControl.observeBypass(bypass)
                     accepted
                 } ?: false
             }
@@ -223,9 +233,13 @@ class StudioSession(context: Context) {
         payload: StylePresetNativePayload? = null,
         intensity: Float = styleIntensity,
         bypass: Boolean? = null,
+        expected: ConfigurationVersion? = null,
+        validateOnly: Boolean = false,
     ): Boolean {
         val (projectId, generation) = configurationProject ?: return false
         val revisions = AudioEngineBridge.nativeM5ConfigurationRevisions(handle) ?: return false
+        if (expected != null && (expected.projectId != projectId || expected.generation != generation ||
+                expected.revisions != revisions.toList())) return false
         val glue = configuration.glue
         val values = LongArray(6)
         val result = AudioEngineBridge.nativeSetM5Configuration(
@@ -240,11 +254,12 @@ class StudioSession(context: Context) {
                 null -> -1
                 false -> 0
                 true -> 1
-            }, intensity, values,
+            }, intensity, validateOnly, values,
         )
-        val ack = M5ConfigurationAck.decode(result, values) ?: return false
+        val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return false
         check(ack.input.generation == generation && ack.input.sourceRevision == revisions[1] &&
             ack.expectedSettingsRevision == revisions[2])
+        if (validateOnly) return true
         if (ack.changed) invalidateM5ObservationLocked()
         lifecycle.publish {
             acceptedM5Configuration = configuration

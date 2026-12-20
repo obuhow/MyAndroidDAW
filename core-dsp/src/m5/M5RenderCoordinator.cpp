@@ -20,11 +20,34 @@ M5MemoryReservation::Ledger::Usage M5MemoryReservation::Ledger::usage() const no
     return usage_;
 }
 
+bool M5MemoryReservation::Ledger::chargeMetadata(std::uint64_t bytes,
+                                                 std::uint64_t limit) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (usage_.aggregate > limit || bytes > limit - usage_.aggregate)
+        return false;
+    usage_.aggregate += bytes;
+    usage_.peakAggregate = std::max(usage_.peakAggregate, usage_.aggregate);
+    return true;
+}
+
+void M5MemoryReservation::Ledger::releaseMetadata(std::uint64_t bytes) noexcept {
+    const std::lock_guard lock(mutex_);
+    usage_.aggregate -= bytes;
+}
+
+M5MetadataAllocator<char> M5MemoryReservation::metadataAllocator() const noexcept {
+    return {ledger_, aggregateLimit_};
+}
+
 M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_ptr<Ledger> &ledger,
                                                             const Ledger::Usage &requested,
                                                             const M5RenderBudget &limits) {
-    auto worker = std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger));
-    auto resident = std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger));
+    if (requested.aggregate < requested.worker)
+        return {};
+    auto worker =
+        std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger, limits.aggregate));
+    auto resident =
+        std::shared_ptr<M5MemoryReservation>(new M5MemoryReservation(ledger, limits.aggregate));
     const std::lock_guard lock(ledger->mutex_);
     auto &used = ledger->usage_;
     const auto fits = [](std::uint64_t current, std::uint64_t bytes, std::uint64_t limit) {
@@ -145,24 +168,38 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
         addOverflow(worker, request.residentPcmBytes, requestAggregate) ||
         addOverflow(requestAggregate, request.residentTimelineBytes, requestAggregate))
         return false;
+    if (request.renderFunction) {
+        // The typed resource wrappers and the bundle are Live-only.
+        const auto streams = request.requiredStreams;
+        const auto liveMetadata =
+            sizeof(M5RenderBundle) + ((streams & M5PcmStream) ? sizeof(M5PcmResource) : 0) +
+            ((streams & M5KeysWetStream) ? sizeof(M5WetResource) : 0) +
+            ((streams & M5ModulationStream) ? sizeof(M5TimelineResource) : 0) +
+            ((streams & M5HarmonicStream) ? sizeof(M5TimelineResource) : 0);
+        if (addOverflow(requestAggregate, liveMetadata, requestAggregate))
+            return false;
+    }
     std::shared_ptr<const M5DiskReservation> diskReservation;
-    if (request.diskCacheBytes != 0) {
-        try {
+    try {
+        if (!memoryLedger_)
+            memoryLedger_ = std::make_shared<M5MemoryReservation::Ledger>();
+        if (request.diskCacheBytes != 0) {
             if (!diskLedger_)
                 diskLedger_ = std::make_shared<M5DiskReservation::Ledger>(0);
-            diskReservation =
-                M5DiskReservation::acquire(diskLedger_, request.diskCacheBytes, budget_.diskCache);
-        } catch (...) {
-            return false;
+            const auto allocator = request.renderFunction
+                                       ? M5MetadataAllocator<char>{memoryLedger_, budget_.aggregate}
+                                       : M5MetadataAllocator<char>{};
+            diskReservation = M5DiskReservation::acquire(diskLedger_, request.diskCacheBytes,
+                                                         budget_.diskCache, allocator);
+            if (!diskReservation)
+                return false;
         }
-        if (!diskReservation)
-            return false;
+    } catch (...) {
+        return false;
     }
     if (quota_ != nullptr && !quota_->reserve(worker))
         return false;
     try {
-        if (!memoryLedger_)
-            memoryLedger_ = std::make_shared<M5MemoryReservation::Ledger>();
         auto admission = M5MemoryReservation::acquire(
             memoryLedger_,
             {worker, request.residentPcmBytes, request.residentTimelineBytes, requestAggregate, 0},

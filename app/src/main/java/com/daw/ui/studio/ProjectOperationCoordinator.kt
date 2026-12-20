@@ -3,6 +3,7 @@ package com.daw.ui.studio
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,13 +25,15 @@ internal class ProjectOperationCoordinator(
     private val deletedProjects = mutableSetOf<String>()
     var generation by mutableLongStateOf(0L)
         private set
+    var presetRecoveryRequired = false
+        private set
     interface Editor {
         fun beginResourceUpdate(): Boolean
         fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean)
         fun publishProjectContext(projectId: String, generation: Long): Boolean
         fun snapshot(): ProjectSnapshot
         suspend fun prepare(file: ProjectFile): ProjectFile?
-        fun canReplace(snapshot: ProjectSnapshot): Boolean = true
+        suspend fun canReplace(snapshot: ProjectSnapshot): Boolean = true
         suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean
         /** Stages engine parameters without publishing the editor snapshot. */
         suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean
@@ -41,7 +44,21 @@ internal class ProjectOperationCoordinator(
 
     /** Queued editor callbacks belong to the project visible when the user acted. */
     suspend fun edit(expectedGeneration: Long, operation: suspend () -> Unit) = commitMutex.withLock {
-        if (expectedGeneration == generation) operation()
+        if (!presetRecoveryRequired && expectedGeneration == generation) operation()
+    }
+
+    /** The same editor boundary also serializes Play, open/replace and export capture. */
+    suspend fun deletePreset(
+        expectedGeneration: Long,
+        transaction: suspend (CoroutineContext) -> PresetDeletion.Result,
+    ): PresetDeletion.Result = commitMutex.withLock {
+        if (presetRecoveryRequired) return@withLock PresetDeletion.Result.RecoveryRequired
+        if (expectedGeneration != generation) return@withLock PresetDeletion.Result.Rejected
+        // Publish a recovery gate even if the initiating UI coroutine is cancelled.
+        val caller = currentCoroutineContext()
+        withContext(NonCancellable) {
+            transaction(caller).also { presetRecoveryRequired = it == PresetDeletion.Result.RecoveryRequired }
+        }
     }
 
     fun begin(): Long = ++requestId
@@ -57,7 +74,7 @@ internal class ProjectOperationCoordinator(
     }
 
     suspend fun publishInitialProject(editor: Editor) = commitMutex.withLock {
-        if (generation != 0L || !editor.beginResourceUpdate()) return@withLock
+        if (presetRecoveryRequired || generation != 0L || !editor.beginResourceUpdate()) return@withLock
         var handedOff = false
         try {
             generation++
@@ -66,6 +83,10 @@ internal class ProjectOperationCoordinator(
             editor.finishResourceUpdate(handedOff, replacedProject = false)
         }
         if (!handedOff) editor.status("Audio preparation context could not be published")
+    }
+
+    suspend fun requirePresetRecovery() = commitMutex.withLock {
+        presetRecoveryRequired = true
     }
 
     suspend fun open(
@@ -80,7 +101,7 @@ internal class ProjectOperationCoordinator(
         val opensActiveProject = id == activeProjectId
         val stagedFile = if (opensActiveProject) null else load(id)
         return commitMutex.withLock {
-            if (request != requestId || id in deletedProjects) return@withLock false
+            if (presetRecoveryRequired || request != requestId || id in deletedProjects) return@withLock false
             val file = if (opensActiveProject) load(id) else stagedFile
             if (request != requestId) return@withLock false
             if (file == null) {
@@ -119,7 +140,7 @@ internal class ProjectOperationCoordinator(
         editor: Editor,
         enqueue: (SaveRequest) -> Unit,
     ): Boolean = commitMutex.withLock {
-        if (request != requestId) return@withLock false
+        if (presetRecoveryRequired || request != requestId) return@withLock false
         // Once admitted, finish the write and its identity commit in this transaction.
         // An ordinary queued save stays bound to the project ID it was reserved for.
         withContext(NonCancellable) {
@@ -154,7 +175,7 @@ internal class ProjectOperationCoordinator(
         deleteFile: suspend (String) -> Boolean,
         enqueue: (SaveRequest) -> Unit,
     ): Boolean = commitMutex.withLock {
-        if (request != requestId) return@withLock false
+        if (presetRecoveryRequired || request != requestId) return@withLock false
         if (id == activeProjectId && !fresh(request, editor, enqueue)) return@withLock false
         val deleted = deleteFile(id)
         if (deleted) deletedProjects += id
@@ -176,6 +197,11 @@ internal class ProjectOperationCoordinator(
 
     fun writeSave(request: SaveRequest): Boolean =
         store.commitReservedSave(request.projectId, request.name, request.snapshot, request.revision)
+
+    suspend fun writeQueuedSave(request: SaveRequest): Boolean? = commitMutex.withLock {
+        if (presetRecoveryRequired || !store.isCurrentSave(request.projectId, request.revision)) return@withLock null
+        withContext(Dispatchers.IO) { writeSave(request) }
+    }
 
     /** Finish an admitted style edit before a same-project Open can reload its manifest. */
     suspend fun saveStyleEdit(name: String, snapshot: ProjectSnapshot, status: (String) -> Unit) {
@@ -199,7 +225,8 @@ internal class ProjectOperationCoordinator(
         accepted: () -> Unit,
     ): Boolean {
         val caller = currentCoroutineContext()
-        if (!caller.isActive || request != requestId || !editor.canReplace(candidate.snapshot)) return false
+        if (presetRecoveryRequired || !caller.isActive || request != requestId ||
+            !editor.canReplace(candidate.snapshot) || !caller.isActive || request != requestId) return false
         // JNI may already have retired tracks when cancellation or a newer open arrives.
         // Keep the commit lock until the old timeline is restored in that case.
         return withContext(NonCancellable) {

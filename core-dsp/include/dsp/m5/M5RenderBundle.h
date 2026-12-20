@@ -18,8 +18,6 @@
 
 namespace dsp::m5 {
 
-class M5MemoryReservation;
-
 enum class M5RenderStream : std::uint8_t { Pcm, Modulation, Harmonic, KeysWet };
 
 enum class M5CompletionStatus : std::uint8_t { Ready, Cancelled, Failed, ResourceLimited };
@@ -58,9 +56,10 @@ class M5FinalizedResource {
 // object alive so that a published bundle cannot outlive its backing files.
 class M5CacheDirectory final {
   public:
-    explicit M5CacheDirectory(std::filesystem::path path,
-                              std::shared_ptr<const M5DiskReservation> reservation = {}) noexcept
-        : path_(std::move(path)), diskReservation_(std::move(reservation)) {}
+    explicit M5CacheDirectory(const std::filesystem::path &path,
+                              std::shared_ptr<const M5DiskReservation> reservation = {},
+                              M5MetadataAllocator<char> allocator = {})
+        : path_(path.c_str(), allocator), diskReservation_(std::move(reservation)) {}
     ~M5CacheDirectory();
     M5CacheDirectory(const M5CacheDirectory &) = delete;
     M5CacheDirectory &operator=(const M5CacheDirectory &) = delete;
@@ -68,10 +67,11 @@ class M5CacheDirectory final {
     // Preparation only, before publication. Release the disk charge only after
     // the file has been removed.
     bool removePreparationFile(const std::filesystem::path &name, std::uint64_t reservedBytes);
-    const std::filesystem::path &path() const noexcept { return path_; }
+    std::filesystem::path path() const { return path_.c_str(); }
+    M5MetadataAllocator<char> allocator() const noexcept { return path_.get_allocator(); }
 
   private:
-    std::filesystem::path path_;
+    M5CachePath path_;
     std::shared_ptr<const M5DiskReservation> diskReservation_;
     bool created_ = false;
 };
@@ -102,8 +102,10 @@ class M5PcmResource : public M5FinalizedResource {
     M5PcmResource(Metadata metadata, M5PcmStore store, std::unique_ptr<M5PagePool> pool,
                   std::unique_ptr<M5Prefetch> prefetch, std::shared_ptr<M5CacheDirectory> directory,
                   std::uint64_t generation, std::uint32_t initialWindowFrames)
-        : M5FinalizedResource(metadata), backing_(std::make_shared<M5BackingStore<M5PcmStore>>(
-                                             std::move(directory), std::move(store))),
+        : M5FinalizedResource(metadata),
+          backing_(std::allocate_shared<M5BackingStore<M5PcmStore>>(
+              directory ? directory->allocator() : M5MetadataAllocator<char>{}, directory,
+              std::move(store))),
           pool_(std::move(pool)), prefetch_(std::move(prefetch)), generation_(generation),
           initialWindowFrames_(initialWindowFrames) {}
     bool finalized() const noexcept override { return store().valid() && store().finalized(); }
@@ -133,8 +135,10 @@ class M5TimelineResource final : public M5FinalizedResource {
                        std::unique_ptr<ModulationControlProvider> modulation,
                        std::unique_ptr<HarmonicControlProvider> harmonic, std::uint64_t generation,
                        std::uint32_t initialWindowFrames)
-        : M5FinalizedResource(metadata), backing_(std::make_shared<M5BackingStore<M5TimelineStore>>(
-                                             std::move(directory), std::move(store))),
+        : M5FinalizedResource(metadata),
+          backing_(std::allocate_shared<M5BackingStore<M5TimelineStore>>(
+              directory ? directory->allocator() : M5MetadataAllocator<char>{}, directory,
+              std::move(store))),
           pool_(std::move(pool)), prefetch_(std::move(prefetch)),
           modulation_(std::move(modulation)), harmonic_(std::move(harmonic)),
           generation_(generation), initialWindowFrames_(initialWindowFrames) {}

@@ -1,0 +1,14 @@
+{
+  "task_id": "M5-T8-R1",
+  "branch": "feat/m5-spec021-t8-persistence-ui",
+  "parent_sha": "5b3e9a097735a1c261afc259f06258213855ecce",
+  "candidate": "commit containing this status",
+  "checkpoint": "PENDING_EXACT_SHA_CI_AND_ARCHITECT_REVIEW",
+  "full_t8": "OPEN",
+  "integration": "NO_GO",
+  "handoff": "docs/handoff/HANDOFF-M5-T8.md",
+  "required_workflow": ".github/workflows/ci.yml",
+  "required_jobs": ["clang-format", "core-dsp Release", "ASan+UBSan", "TSan", "Android APK + Kotlin"],
+  "checkpoint_scope": "Stop versus pending Play; same-project Open versus admitted style save; project-owned clip gestures and history baselines",
+  "open_dependencies": ["D8 active-preset deletion and failure behavior", "D2 rejected rollback followed by admission through real repair", "T7.4 acceptance", "architect-selected combined base", "T8.1a atomic native transaction", "combined verification", "T9 device and HIL"]
+}

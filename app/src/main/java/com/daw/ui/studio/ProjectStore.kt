@@ -240,6 +240,12 @@ class ProjectStore internal constructor(
             }
         }
         val signature = json.optJSONObject("timeSignature")
+        val preset = if (json.has("appliedStyle")) {
+            StylePresetParser.parseStored(json.getJSONObject("appliedStyle")).getOrThrow()
+        } else null
+        val m5 = if (json.has("m5")) {
+            AdaptiveAcousticsJson.read(json.getJSONObject("m5"), stored = true)
+        } else M5StyleSettings()
         return ProjectFile(
             projectId = json.optString("projectId", file.parentFile?.name.orEmpty()),
             name = json.optString("name", "Untitled"),
@@ -266,6 +272,12 @@ class ProjectStore internal constructor(
                 // Spec 014: the measured vocal analysis is optional; projects without it
                 // simply have no measured formants.
                 voiceAnalysis = VoiceAnalysisParser.fromJson(json.optJSONObject("voiceAnalysis")),
+                presetId = if (json.has("presetId")) {
+                    (json.get("presetId") as? String)?.takeIf(::isStylePresetId)
+                        ?: throw IllegalArgumentException("Invalid project preset ID")
+                } else null,
+                stylePreset = preset,
+                m5 = m5,
             ),
         )
     }
@@ -311,6 +323,12 @@ class ProjectStore internal constructor(
         )
         // Spec 014: the applied style preset is re-applied when the project is opened.
         snapshot.stylePresetName?.let { json.put("stylePreset", it) }
+        snapshot.presetId?.let {
+            require(isStylePresetId(it))
+            json.put("presetId", it)
+        }
+        snapshot.stylePreset?.let { json.put("appliedStyle", StylePresetSerializer.serializeStored(it)) }
+        json.put("m5", JSONObject().also { AdaptiveAcousticsJson.writeInto(it, snapshot.m5, stored = true) })
         json.writeStyleIntensity(snapshot.styleIntensity)
         // Spec 014: the measured vocal analysis travels with the project.
         snapshot.voiceAnalysis?.let { analysis ->

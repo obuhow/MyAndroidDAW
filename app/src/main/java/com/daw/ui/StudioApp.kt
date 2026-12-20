@@ -59,6 +59,8 @@ import com.daw.ui.components.ExportWavDialog
 import com.daw.ui.components.JumpToPositionDialog
 import com.daw.ui.components.MasterLimiterDialog
 import com.daw.ui.components.MasterReverbDialog
+import com.daw.ui.components.M5Panel
+import com.daw.ui.components.UserStylePresets
 import com.daw.ui.components.NumericInputDialog
 import com.daw.ui.components.PitchRollSheet
 import com.daw.ui.components.ProjectsDialog
@@ -78,6 +80,8 @@ import com.daw.ui.studio.evaluateClipTrackMove
 import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
+import com.daw.ui.studio.AdaptiveAcousticsJson
+import com.daw.ui.studio.M5StyleSettings
 import com.daw.ui.studio.ProjectFile
 import com.daw.ui.studio.ProjectOperationCoordinator
 import com.daw.ui.studio.ProjectSnapshot
@@ -92,13 +96,24 @@ import com.daw.ui.studio.TrackUi
 import com.daw.ui.studio.UndoRedoManager
 import com.daw.ui.studio.UsbStatusUi
 import com.daw.ui.studio.parseStreamTelemetry
-import com.daw.ui.studio.restoreProjectStyle
+import com.daw.ui.studio.StoredStylePreset
+import com.daw.ui.studio.StylePreset
+import com.daw.ui.studio.StylePresetStore
+import com.daw.ui.studio.hasSameM4Settings
+import com.daw.ui.studio.commitStyleDialogEdit
+import com.daw.ui.studio.playTimeline
+import com.daw.ui.studio.syncTimelineForPlayback
+import com.daw.ui.studio.styleForSave
+import com.daw.ui.studio.withMeasuredVoice
+import com.daw.ui.studio.withoutStylePreset
 import com.daw.ui.theme.StudioColors
 import com.daw.ui.theme.StudioText
 import java.io.File
 import java.util.Locale
 import kotlin.math.log10
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.channels.Channel
@@ -109,55 +124,67 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Built-in author style presets (Spec 014). */
-private val STYLE_PRESET_FILES = listOf(
-    "intimate_vocal",
-    "wide_ambient",
-    "dry_punchy",
-    "vintage_warmth",
-)
-
 internal suspend fun restoreHistory(
     undo: Boolean,
     history: UndoRedoManager<ProjectSnapshot>,
     snapshot: () -> ProjectSnapshot,
-    applySnapshot: (ProjectSnapshot) -> Boolean,
+    applySnapshot: suspend (ProjectSnapshot) -> Boolean,
     withResourceUpdate: suspend (suspend () -> Boolean) -> Unit,
     syncTracks: suspend (List<TrackUi>, List<ClipUi>) -> Boolean,
     updateTrackMix: (TrackUi) -> Boolean,
     onRestored: () -> Unit,
+    canRestore: (ProjectSnapshot, Boolean) -> Boolean = { _, _ -> true },
+    onIncoherent: () -> Unit = {},
 ) {
+    val target = history.target(undo) ?: return
+    val caller = currentCoroutineContext()
     // Only audio geometry and source paths require reloading the lanes.
     fun audioClips(items: List<ClipUi>) = items.map {
         it.copy(name = "", waveformPeaks = emptyList(), totalFrames = 0)
     }
 
-    withResourceUpdate {
-        val before = snapshot()
-        var reload = false
-        var coherent = true
-        fun restore(target: ProjectSnapshot): Boolean {
-            reload = audioClips(before.clips) != audioClips(target.clips) ||
-                before.tracks.map { it.id } != target.tracks.map { it.id }
-            if (!reload) {
-                val previousById = before.tracks.associateBy { it.id }
-                val changed = target.tracks.filter { it != previousById[it.id] }
-                if (!changed.all(updateTrackMix) || !applySnapshot(target)) {
-                    // A rejected strip leaves the editor and history on the old snapshot.
-                    // Restore every changed strip, including any already acknowledged.
-                    coherent = changed.map { updateTrackMix(previousById.getValue(it.id)) }.all { it }
-                    return false
+    val before = snapshot()
+    val reload = audioClips(before.clips) != audioClips(target.clips) ||
+        before.tracks.map { it.id } != target.tracks.map { it.id }
+    val previousById = before.tracks.associateBy { it.id }
+    val changedTracks = target.tracks.filter { it != previousById[it.id] }
+    val changesLanes = reload || changedTracks.isNotEmpty()
+    if (!caller.isActive || !canRestore(target, changesLanes)) return
+
+    withContext(NonCancellable) {
+        suspend fun restore(): Boolean {
+            var coherent = true
+            val restored = history.restore(before, undo) { selected ->
+                var accepted = false
+                try {
+                    val lanesAccepted = if (reload) syncTracks(selected.tracks, selected.clips)
+                        else changedTracks.all(updateTrackMix)
+                    // Cancellation before admission rolls back staged lanes. Once
+                    // admitted, acknowledgement, publication and autosave finish together.
+                    accepted = lanesAccepted && caller.isActive && applySnapshot(selected)
+                    accepted
+                } finally {
+                    if (!accepted) {
+                        coherent = if (reload) syncTracks(before.tracks, before.clips)
+                            else changedTracks.map { updateTrackMix(previousById.getValue(it.id)) }.all { it }
+                        if (!coherent) onIncoherent()
+                    }
                 }
-                return true
             }
-            coherent = applySnapshot(target)
+            if (restored != null) onRestored()
             return coherent
         }
-        val restored = if (undo) history.undo(before, ::restore) else history.redo(before, ::restore)
-        if (restored == null) return@withResourceUpdate coherent
-        if (reload) coherent = syncTracks(restored.tracks, restored.clips)
-        if (coherent) onRestored()
-        coherent
+        if (changesLanes) {
+            withResourceUpdate {
+                if (!caller.isActive) {
+                    true
+                } else {
+                    restore()
+                }
+            }
+        } else if (caller.isActive) {
+            restore()
+        }
     }
 }
 
@@ -189,6 +216,11 @@ fun StudioApp() {
     }
     val snapshot = session.snapshot
     val projectStore = remember { ProjectStore(context) }
+    val presetStore = remember(context) {
+        StylePresetStore(File(context.filesDir, "presets/style")) { id ->
+            context.assets.open("presets/style/$id.json").bufferedReader().use { it.readText() }
+        }
+    }
     val undoRedo = remember { UndoRedoManager<ProjectSnapshot>(UndoRedoManager.DEFAULT_MAX_STEPS) }
 
     var selectedTab by remember { mutableStateOf(StudioTab.TIMELINE) }
@@ -207,6 +239,7 @@ fun StudioApp() {
         mutableStateOf(listOf(TrackUi(id = 1, name = "Track 1", armed = true)))
     }
     var clips by remember { mutableStateOf(emptyList<ClipUi>()) }
+    var timelineNeedsSync by remember { mutableStateOf(false) }
     val clipOperations = remember { ClipOperations() }
     val clipCommitMutex = remember { Mutex() }
     // Bumped after every history change, so the Undo / Redo buttons follow the stack.
@@ -235,8 +268,11 @@ fun StudioApp() {
     // Spec 009: the master reverb dialog.
     var reverbDialogOpen by remember { mutableStateOf(false) }
     var styleDialogOpen by remember { mutableStateOf(false) }
-    var appliedStylePresetName by remember { mutableStateOf<String?>(null) }
-    var appliedStylePreset by remember { mutableStateOf<com.daw.ui.studio.StylePreset?>(null) }
+    var presetEntries by remember { mutableStateOf(emptyList<StoredStylePreset>()) }
+    var appliedPresetId by remember { mutableStateOf<String?>(null) }
+    var appliedStylePreset by remember { mutableStateOf<StylePreset?>(null) }
+    var m5Settings by remember { mutableStateOf(M5StyleSettings()) }
+    val appliedStylePresetName = appliedStylePreset?.presetName
     // Spec 014: the measured vocal analysis (formants + problem zones). It is produced
     // by the native analyser on Dispatchers.IO and stored with the project.
     var voiceAnalysis by remember { mutableStateOf<com.daw.ui.studio.VoiceAnalysisUi?>(null) }
@@ -341,41 +377,74 @@ fun StudioApp() {
         masterLimiter = session.masterLimiter,
         // Spec 009: the reverb participates in Undo / Redo and in the JSON save.
         masterReverb = session.masterReverb,
-        // Spec 014: the style preset is restored from its name on project open.
-        stylePresetName = appliedStylePresetName,
+        stylePresetName = appliedStylePreset?.presetName,
         styleIntensity = session.styleIntensity,
         // Spec 014: the measured vocal analysis travels with the project.
         voiceAnalysis = voiceAnalysis,
+        presetId = appliedPresetId,
+        stylePreset = appliedStylePreset,
+        m5 = m5Settings,
     )
 
-    /** Loads a built-in style preset by display name; does asset I/O. */
-    fun loadStylePreset(name: String): com.daw.ui.studio.StylePreset? {
-        STYLE_PRESET_FILES.forEach { file ->
-            val json = runCatching {
-                context.assets.open("presets/style/$file.json")
-                    .bufferedReader().use { it.readText() }
-            }.getOrNull() ?: return@forEach
-            val parsed = com.daw.ui.studio.StylePresetParser.parse(json).preset
-                ?: return@forEach
-            if (parsed.presetName == name) return parsed
+    fun requestedConfiguration(state: ProjectSnapshot, replacing: Boolean, requestM5: Boolean) =
+        if (replacing || (!requestM5 && state.m5.sessionConfiguration() == m5Settings.sessionConfiguration())) {
+            session.acceptedM5Configuration
+        } else state.m5.sessionConfiguration()
+
+    fun canApplyStyleParameters(
+        state: ProjectSnapshot,
+        replacing: Boolean = false,
+        requestM5: Boolean = false,
+        reapplyM4: Boolean = false,
+        changesLanes: Boolean = false,
+    ): Boolean {
+        if (!AdaptiveAcousticsJson.validate(state.m5, stored = true)) {
+            session.updateStatus("Стиль не применён: недопустимые настройки M5.")
+            return false
         }
-        return null
+        val previous = session.acceptedM5Configuration
+        val requested = requestedConfiguration(state, replacing, requestM5)
+        if (!state.m5.supportsGhostActivation(requested)) {
+            session.updateStatus("M5 не применён: длительность Ghost Harmony меньше 150 мс. Значение сохранено.")
+            return false
+        }
+        val changesMix = changesLanes || !state.stylePreset.hasSameM4Settings(appliedStylePreset) ||
+            state.styleIntensity != session.styleIntensity ||
+            state.bpm != session.bpm || state.timeSignature != session.timeSignature ||
+            state.masterGainDb != session.masterGainDb || state.masterLimiter != session.masterLimiter ||
+            state.masterReverb != session.masterReverb ||
+            (reapplyM4 && session.styleBypass)
+        if (requested != previous && changesMix) {
+            session.updateStatus("Совместное изменение запроса M5 и микса недоступно до T8.1a. Измените запрос M5 отдельно.")
+            return false
+        }
+        return true
     }
 
-    /** Restores a saved style preset (Spec 014), or clears style-only DSP state. */
-    fun restoreStylePreset(name: String?, intensity: Float = session.styleIntensity): Boolean {
-        var restored = false
-        session.withM5ResourceUpdate {
-            restored = restoreProjectStyle(
-                name, intensity, ::loadStylePreset, session::applyStylePreset, session::updateStyleIntensity,
-            ) {
-                appliedStylePresetName = it?.presetName
-                appliedStylePreset = it
-            }
-            true // A rejected preset leaves the previous settings in place.
+    suspend fun applyStyleParameters(
+        state: ProjectSnapshot,
+        replacing: Boolean = false,
+        requestM5: Boolean = false,
+        reapplyM4: Boolean = false,
+    ): Boolean {
+        if (!canApplyStyleParameters(state, replacing, requestM5, reapplyM4)) return false
+        val requested = requestedConfiguration(state, replacing, requestM5)
+        val changesRequest = requested != session.acceptedM5Configuration
+        val changesStyle = !state.stylePreset.hasSameM4Settings(appliedStylePreset) || replacing
+        if (!changesRequest && !changesStyle && !(reapplyM4 && session.styleBypass)) return true
+        return session.updateM5Configuration(
+            requested, requireStopped = changesRequest, style = state.stylePreset,
+            applyM4 = changesStyle, reapplyM4 = reapplyM4,
+        ).also { accepted ->
+            if (!accepted) session.updateStatus("Стиль не применён. Для изменения запроса M5 остановите транспорт.")
         }
-        if (!restored) session.updateStatus("The project style could not be restored")
-        return restored
+    }
+
+    fun publishStyle(state: ProjectSnapshot) {
+        if (session.styleIntensity != state.styleIntensity) session.updateStyleIntensity(state.styleIntensity)
+        appliedStylePreset = state.stylePreset
+        appliedPresetId = state.presetId
+        m5Settings = state.m5
     }
 
     /** Records the state before an action, so the action can be undone. */
@@ -389,16 +458,23 @@ fun StudioApp() {
         enqueueSave(projectOperations.reserveSave(projectName, currentSnapshot()))
     }
 
-    fun beginProjectEdit() {
+    fun editTimeline(edit: suspend () -> Unit) {
+        val generation = projectOperations.generation
+        scope.launch { projectOperations.edit(generation, edit) }
+    }
+
+    fun beginProjectEdit() = editTimeline {
         projectEditController.begin(currentSnapshot())
     }
 
-    fun endProjectEdit() {
+    fun finishProjectEdit() {
         val before = projectEditController.finish(currentSnapshot()) ?: return
         undoRedo.push(before)
         historyState += 1
         persistProject()
     }
+
+    fun endProjectEdit() = editTimeline { finishProjectEdit() }
 
     suspend fun commitNewClip(
         identity: ClipOperations.Reservation,
@@ -408,32 +484,33 @@ fun StudioApp() {
         onAccepted: () -> Unit = {},
     ): Boolean =
         clipCommitMutex.withLock {
-            fun canCommit() = session.isReady && isCurrent() && tracks.any { it.id == clip.trackId } &&
-                clipOperations.canCommit(identity, clip.trackId, clips)
+            val caller = currentCoroutineContext()
+            fun canCommit() = caller.isActive && session.isReady && isCurrent() &&
+                tracks.any { it.id == clip.trackId } && clipOperations.canCommit(identity, clip.trackId, clips)
 
             if (!canCommit()) return@withLock false
-            var accepted = false
-            session.withM5ResourceUpdate {
-                val loaded = session.appendClip(clip, preparedToken) {
-                    isCurrent() && clipOperations.isCurrent(identity)
-                }
-                if (!loaded) return@withM5ResourceUpdate true
-                val updated = if (canCommit()) {
-                    clipOperations.commit(identity, clip, clips, ::pushUndoStep)
-                } else null
-                if (updated == null) {
-                    return@withM5ResourceUpdate session.removeUncommittedClip(clip) {
-                        clipOperations.isCurrent(identity)
+            withContext(NonCancellable) {
+                var accepted = false
+                val coherent = session.withM5ResourceUpdate {
+                    if (!session.appendClip(clip, preparedToken, ::canCommit)) return@withM5ResourceUpdate true
+                    val updated = if (canCommit()) {
+                        clipOperations.commit(identity, clip, clips, ::pushUndoStep)
+                    } else null
+                    if (updated == null) {
+                        return@withM5ResourceUpdate session.removeUncommittedClip(clip) {
+                            clipOperations.isCurrent(identity)
+                        }
                     }
+                    clips = updated
+                    onAccepted()
+                    selectedClipId = clip.id
+                    persistProject()
+                    accepted = true
+                    true
                 }
-                clips = updated
-                onAccepted()
-                selectedClipId = clip.id
-                persistProject()
-                accepted = true
-                true
+                if (!coherent) timelineNeedsSync = true
+                accepted
             }
-            accepted
         }
 
     suspend fun discardUncommittedWav(
@@ -521,57 +598,120 @@ fun StudioApp() {
     }
 
     /** Applies a snapshot from the undo history to the UI and to the engine. */
-    fun applySnapshot(state: ProjectSnapshot): Boolean {
-        if (state.stylePresetName != appliedStylePresetName) {
-            if (!restoreStylePreset(state.stylePresetName, state.styleIntensity)) return false
-        } else {
-            session.updateStyleIntensity(state.styleIntensity)
-        }
+    suspend fun applySnapshot(state: ProjectSnapshot): Boolean {
+        if (!applyStyleParameters(state)) return false
+        publishStyle(state)
         voiceAnalysisOperation.invalidate()
         pitchLoader.cancel()
         tracks = state.tracks
+        tracks.firstOrNull { it.armed }?.let { session.selectedSource = it.input.toInputSource() }
         clipOperations.observe(state.clips)
         clips = state.clips
-        session.updateBpm(state.bpm)
-        session.updateTimeSignature(
-            state.timeSignature.numerator,
-            state.timeSignature.denominator,
-        )
-        session.updateMasterGainDb(state.masterGainDb)
+        if (session.bpm != state.bpm) session.updateBpm(state.bpm)
+        if (session.timeSignature != state.timeSignature) {
+            session.updateTimeSignature(state.timeSignature.numerator, state.timeSignature.denominator)
+        }
+        if (session.masterGainDb != state.masterGainDb) session.updateMasterGainDb(state.masterGainDb)
         // Spec 008: the limiter is resynchronised immediately; every track EQ follows
         // through syncTracks() below (it pushes gain/pan/mute/solo and the EQ).
-        session.updateMasterLimiter(state.masterLimiter)
+        if (session.masterLimiter != state.masterLimiter) session.updateMasterLimiter(state.masterLimiter)
         // Spec 009: the reverb is resynchronised as well.
-        session.updateMasterReverb(state.masterReverb)
+        if (session.masterReverb != state.masterReverb) session.updateMasterReverb(state.masterReverb)
         // ... and the measured vocal analysis.
         voiceAnalysis = state.voiceAnalysis
         voiceAnalysisError = null
         return true
     }
 
-    // Resolve the edit against the same project under the same lock used by Open/Save As.
-    fun editTimeline(edit: suspend () -> Unit) {
+    suspend fun commitStyleEdit(
+        requestM5: Boolean = false,
+        reapplyM4: Boolean = false,
+        change: suspend (ProjectSnapshot) -> ProjectSnapshot,
+    ): Boolean {
         val generation = projectOperations.generation
-        scope.launch {
-            clipCommitMutex.withLock {
-                if (generation == projectOperations.generation) edit()
+        return clipCommitMutex.withLock {
+            if (generation != projectOperations.generation) {
+                session.updateStatus("Стиль не применён: проект сменился")
+                return@withLock false
+            }
+            withContext(NonCancellable) {
+                val previous = currentSnapshot()
+                val next = change(previous)
+                val accepted = commitStyleDialogEdit(
+                    previous, next,
+                    apply = { applyStyleParameters(it, requestM5 = requestM5, reapplyM4 = reapplyM4) },
+                ) { before, after ->
+                    undoRedo.push(before)
+                    publishStyle(after)
+                    historyState += 1
+                }
+                if (accepted && previous != next) {
+                    projectOperations.saveStyleEdit(projectName, currentSnapshot(), session::updateStatus)
+                }
+                accepted
             }
         }
     }
 
+    suspend fun refreshStylePresets() {
+        presetEntries = withContext(Dispatchers.IO) { presetStore.list() }
+    }
+
+    suspend fun applyLibraryPreset(entry: StoredStylePreset): Boolean = commitStyleEdit(reapplyM4 = true) {
+        val current = withContext(Dispatchers.IO) { presetStore.resolve(entry.id, null) }
+            ?: error("Пресет недоступен")
+        it.copy(
+            presetId = current.id, stylePresetName = current.preset.presetName,
+            stylePreset = current.preset, m5 = current.preset.m5,
+        )
+    }
+
+    suspend fun renameStylePreset(entry: StoredStylePreset, name: String): StoredStylePreset = clipCommitMutex.withLock {
+        withContext(NonCancellable) {
+            val renamed = withContext(Dispatchers.IO) { presetStore.rename(entry.id, name) }
+            val newName = renamed.preset.presetName
+            fun update(state: ProjectSnapshot) = if (state.presetId == entry.id) {
+                state.copy(stylePresetName = newName, stylePreset = state.stylePreset?.copy(presetName = newName))
+            } else state
+            undoRedo.rewrite(::update)
+            if (appliedPresetId == entry.id) {
+                publishStyle(update(currentSnapshot()))
+                persistProject()
+            }
+            renamed
+        }
+    }
+
+    suspend fun deleteStylePreset(entry: StoredStylePreset) = clipCommitMutex.withLock {
+        withContext(NonCancellable) {
+            val appliedId = appliedPresetId
+            withContext(Dispatchers.IO) { presetStore.delete(entry.id, appliedId) }
+            fun withoutDeletedStyle(state: ProjectSnapshot) =
+                if (state.presetId == entry.id) state.withoutStylePreset() else state
+            undoRedo.rewrite(::withoutDeletedStyle)
+            projectEditController.rewrite(::withoutDeletedStyle)
+            pendingTempoSnapshot = pendingTempoSnapshot?.let(::withoutDeletedStyle)
+        }
+    }
+
     fun restoreHistory(undo: Boolean) = editTimeline {
+        finishProjectEdit()
         restoreHistory(
             undo = undo,
             history = undoRedo,
             snapshot = ::currentSnapshot,
             applySnapshot = ::applySnapshot,
             withResourceUpdate = { update -> session.withM5ResourceUpdate { update() } },
-            syncTracks = { tracks, clips -> session.syncTracks(tracks, clips, rejectUnreadableAudio = true) },
-            updateTrackMix = session::updateTrackMix,
+            syncTracks = { tracks, clips ->
+                session.syncTracks(tracks, clips, resourceUpdateOwned = true)
+            },
+            updateTrackMix = { session.updateTrackMix(it, resourceUpdateOwned = true) },
+            canRestore = { target, changesLanes -> canApplyStyleParameters(target, changesLanes = changesLanes) },
+            onIncoherent = { timelineNeedsSync = true },
             onRestored = {
                 historyState += 1
                 persistProject()
-                session.updateStatus(if (undo) "Undo" else "Redo")
+                session.updateStatus(session.missingAudioMessage() ?: if (undo) "Undo" else "Redo")
             },
         )
     }
@@ -588,10 +728,17 @@ fun StudioApp() {
     }
 
     val projectEditor = object : ProjectOperationCoordinator.Editor {
-        override fun beginResourceUpdate() = session.beginM5ResourceUpdate()
+        private var previousBypass = false
 
-        override fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean) =
+        override fun beginResourceUpdate(): Boolean {
+            previousBypass = session.styleBypass
+            return session.beginM5ResourceUpdate()
+        }
+
+        override fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean) {
             session.finishM5ResourceUpdate(coherent, replacedProject)
+            if (!coherent) timelineNeedsSync = true
+        }
 
         override fun publishProjectContext(projectId: String, generation: Long) =
             session.publishM5ProjectContext(projectId, generation)
@@ -601,33 +748,54 @@ fun StudioApp() {
         override suspend fun prepare(file: ProjectFile): ProjectFile? {
             val state = file.snapshot
             if (!session.validateTimelineRates(state.clips)) return null
-            val restoredClips = withContext(Dispatchers.IO) {
-                state.clips.map { it.copy(waveformPeaks = session.loadClipPeaks(it)) }
+            return withContext(Dispatchers.IO) {
+                val resolved = presetStore.resolveProjectStyle(state) ?: return@withContext null
+                file.copy(snapshot = resolved.copy(
+                    tracks = state.tracks.ifEmpty { listOf(ProjectOperationCoordinator.defaultTrack()) },
+                    clips = state.clips.map { it.copy(waveformPeaks = session.loadClipPeaks(it)) },
+                ))
             }
-            return file.copy(snapshot = state.copy(
-                tracks = state.tracks.ifEmpty { listOf(ProjectOperationCoordinator.defaultTrack()) },
-                clips = restoredClips,
-            ))
         }
 
-        override suspend fun replaceTracks(snapshot: ProjectSnapshot) = session.syncTracks(
-            snapshot.tracks,
-            snapshot.clips,
-            replaceProject = true,
-            rejectUnreadableAudio = true,
-        )
+        override fun canReplace(snapshot: ProjectSnapshot): Boolean {
+            val accepted = session.acceptedM5Configuration
+            if (accepted.enabled && snapshot.m5.sessionConfiguration() != accepted) {
+                status("Перед открытием проекта с другим запросом M5 отключите M5 в панели стиля.")
+                return false
+            }
+            // While native M5 is off, reopening preserves authored intent without
+            // publishing it as part of the M4/lane replacement.
+            return canApplyStyleParameters(snapshot, replacing = true)
+        }
 
-        override fun applyParameters(snapshot: ProjectSnapshot): Boolean {
-            if (!restoreStylePreset(snapshot.stylePresetName, snapshot.styleIntensity)) return false
-            session.updateBpm(snapshot.bpm)
-            session.updateTimeSignature(snapshot.timeSignature.numerator, snapshot.timeSignature.denominator)
-            session.updateMasterGainDb(snapshot.masterGainDb)
-            session.updateMasterLimiter(snapshot.masterLimiter)
-            session.updateMasterReverb(snapshot.masterReverb)
+        override suspend fun replaceTracks(snapshot: ProjectSnapshot): Boolean {
+            // The resource gate stops active M5. Stop the ordinary mix too, so
+            // neither transport consumes lanes while the replacement is staged.
+            session.stopTransport()
+            return session.syncTracks(snapshot.tracks, snapshot.clips, replaceProject = true)
+        }
+
+        override suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean {
+            return applyStyleParameters(snapshot, replacing = true)
+        }
+
+        override suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean {
+            if (!applyParameters(snapshot)) return false
+            if (previousBypass != session.styleBypass) session.toggleStyleBypass()
             return true
         }
 
         override fun publish(file: ProjectFile, replacing: Boolean) {
+            if (replacing) {
+                val snapshot = file.snapshot
+                publishStyle(snapshot)
+                session.updateBpm(snapshot.bpm)
+                session.updateTimeSignature(snapshot.timeSignature.numerator, snapshot.timeSignature.denominator)
+                session.updateMasterGainDb(snapshot.masterGainDb)
+                session.updateMasterLimiter(snapshot.masterLimiter)
+                session.updateMasterReverb(snapshot.masterReverb)
+                timelineNeedsSync = false
+            }
             pitchLoader.cancel()
             projectId = file.projectId
             projectName = file.name
@@ -638,6 +806,7 @@ fun StudioApp() {
             voiceAnalysisError = null
             if (replacing) {
                 tracks = file.snapshot.tracks
+                tracks.firstOrNull { it.armed }?.let { session.selectedSource = it.input.toInputSource() }
                 clips = file.snapshot.clips
                 projectEditController.cancel()
                 historyState += 1
@@ -649,7 +818,10 @@ fun StudioApp() {
             }
         }
 
-        override fun status(message: String) = session.updateStatus(message)
+        override fun status(message: String) {
+            val missing = session.missingAudioMessage()
+            session.updateStatus(if (missing == null) message else "$message · $missing")
+        }
     }
 
     /** Opens a saved project and restores its clips into the engine. */
@@ -680,7 +852,7 @@ fun StudioApp() {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_PAUSE) {
-                persistProject()
+                editTimeline { persistProject() }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -710,53 +882,37 @@ fun StudioApp() {
         session.recordingCompletion.acknowledge(result)
     }
 
-    fun updateTrack(trackId: Int, transform: (TrackUi) -> TrackUi) {
-        fun apply(persist: Boolean) {
-            val before = tracks.firstOrNull { it.id == trackId } ?: return
-            val after = transform(before)
-            if (after == before || !session.updateTrackMix(after)) return
-            if (after.role != before.role) pushUndoStep()
-            tracks = tracks.map { track -> if (track.id == trackId) after else track }
-            if (persist || after.role != before.role) persistProject()
-        }
-        if (projectOperations.replacingResources) {
-            editTimeline {
-                apply(persist = true)
-            }
-        } else {
-            apply(persist = false)
-        }
+    fun updateTrack(trackId: Int, recordStep: Boolean = false, transform: (TrackUi) -> TrackUi) {
+        val before = tracks.firstOrNull { it.id == trackId } ?: return
+        val after = transform(before)
+        if (after == before || !session.updateTrackMix(after)) return
+        val record = recordStep || after.role != before.role
+        if (record) pushUndoStep()
+        tracks = tracks.map { track -> if (track.id == trackId) after else track }
+        if (record) persistProject()
     }
 
     // --- Spec 008: channel EQ / master limiter edits ---------------------------------
 
     /** Live EQ change of one track (drag): pushes to the engine instantly, no undo step. */
     fun updateTrackEq(trackId: Int, eq: ChannelEqUi) {
-        fun apply() {
-            tracks = tracks.map { track -> if (track.id == trackId) track.copy(eq = eq) else track }
-            session.updateTrackEq(trackId, eq)
-        }
-        if (projectOperations.replacingResources) {
-            editTimeline {
-                apply()
-                persistProject()
-            }
-        } else {
-            apply()
-        }
+        if (tracks.none { it.id == trackId }) return
+        tracks = tracks.map { track -> if (track.id == trackId) track.copy(eq = eq) else track }
+        session.updateTrackEq(trackId, eq)
     }
 
     /** Committed EQ change (toggle / reset / double tap reset): one undo step at once. */
-    fun commitTrackEq(trackId: Int, eq: ChannelEqUi) {
-        if (tracks.firstOrNull { it.id == trackId }?.eq == eq) return
+    fun commitTrackEq(trackId: Int, eq: ChannelEqUi) = editTimeline {
+        val before = tracks.firstOrNull { it.id == trackId } ?: return@editTimeline
+        if (before.eq == eq) return@editTimeline
         pushUndoStep()
         updateTrackEq(trackId, eq)
         persistProject()
     }
 
     /** Committed limiter change (toggle / reset): one undo step at once. */
-    fun commitMasterLimiter(limiter: MasterLimiterUi) {
-        if (session.masterLimiter == limiter) return
+    fun commitMasterLimiter(limiter: MasterLimiterUi) = editTimeline {
+        if (session.masterLimiter == limiter) return@editTimeline
         pushUndoStep()
         session.updateMasterLimiter(limiter)
         persistProject()
@@ -764,22 +920,17 @@ fun StudioApp() {
 
     // --- Spec 009: master reverb edits --------------------------------------------------
 
-    /** Live reverb change (drag): pushes to the engine instantly, no undo step. */
-    fun updateMasterReverb(reverb: MasterReverbUi) {
-        session.updateMasterReverb(reverb)
-    }
-
     /** Committed reverb change (toggle / preset / reset): one undo step at once. */
-    fun commitMasterReverb(reverb: MasterReverbUi) {
-        if (session.masterReverb == reverb) return
+    fun commitMasterReverb(reverb: MasterReverbUi) = editTimeline {
+        if (session.masterReverb == reverb) return@editTimeline
         pushUndoStep()
         session.updateMasterReverb(reverb)
         persistProject()
     }
 
-    fun commitStyleIntensity(intensity: Float) {
+    fun commitStyleIntensity(intensity: Float) = editTimeline {
         val clamped = intensity.coerceIn(0f, 2f)
-        if (session.styleIntensity == clamped) return
+        if (session.styleIntensity == clamped) return@editTimeline
         pushUndoStep()
         session.updateStyleIntensity(clamped)
         persistProject()
@@ -788,19 +939,41 @@ fun StudioApp() {
     fun selectArmedTrack(trackId: Int) {
         val target = tracks.firstOrNull { it.id == trackId } ?: return
         val arm = !target.armed
+        pushUndoStep()
         tracks = tracks.map { track ->
             track.copy(armed = arm && track.id == trackId)
         }
+        if (arm) session.selectedSource = target.input.toInputSource()
+        persistProject()
     }
 
-    fun addTrack() {
+    fun changeTrackInput(trackId: Int, input: TrackInput) = editTimeline {
+        updateTrack(trackId, recordStep = true) { it.copy(input = input) }
+        tracks.firstOrNull { it.id == trackId && it.armed }?.let { session.selectedSource = it.input.toInputSource() }
+    }
+
+    fun toggleTrackArm(trackId: Int) = editTimeline {
+        selectArmedTrack(trackId)
+    }
+
+    fun toggleTrackMute(trackId: Int) = editTimeline {
+        updateTrack(trackId, recordStep = true) { it.copy(muted = !it.muted) }
+    }
+
+    fun toggleTrackSolo(trackId: Int) = editTimeline {
+        updateTrack(trackId, recordStep = true) { it.copy(solo = !it.solo) }
+    }
+
+    fun addTrack() = editTimeline {
         if (tracks.size >= MAX_TRACKS) {
             session.updateStatus("Track limit reached: $MAX_TRACKS tracks")
-            return
+            return@editTimeline
         }
-        pushUndoStep()
         val nextId = (tracks.maxOfOrNull { it.id } ?: 0) + 1
-        tracks = tracks + TrackUi(id = nextId, name = "Track $nextId")
+        val track = TrackUi(id = nextId, name = "Track $nextId")
+        if (!session.updateTrackMix(track)) return@editTimeline
+        pushUndoStep()
+        tracks = tracks + track
         persistProject()
     }
 
@@ -818,18 +991,46 @@ fun StudioApp() {
         ) {
             return@editTimeline
         }
-        pushUndoStep()
         val updated = current.copy(
             startFrame = startFrame,
             trimStartFrames = trimStartFrames,
             lengthFrames = lengthFrames,
         )
-        clips = clips.map { if (it.id == clipId) updated else it }
-        session.withM5ResourceUpdate {
-            session.updateTrackClipGeometry(updated.trackId, updated)
+        withContext(NonCancellable) {
+            var accepted = false
+            session.withM5ResourceUpdate {
+                accepted = session.updateTrackClipGeometry(updated.trackId, updated)
+                true // The geometry setter rejects before publishing.
+            }
+            if (accepted) {
+                pushUndoStep()
+                clips = clips.map { if (it.id == clipId) updated else it }
+                persistProject()
+            }
         }
-        persistProject()
     }
+
+    suspend fun commitClipLanes(next: List<ClipUi>, trackIds: List<Int>, selection: Int?): Boolean =
+        withContext(NonCancellable) {
+            var accepted = false
+            val coherent = session.withM5ResourceUpdate {
+                val before = clips
+                if (!trackIds.all { session.syncTrackClips(it, next, resourceUpdateOwned = true) }) {
+                    return@withM5ResourceUpdate trackIds.map {
+                        session.syncTrackClips(it, before, resourceUpdateOwned = true)
+                    }.all { it }
+                }
+                pushUndoStep()
+                clips = next
+                selectedClipId = selection
+                persistProject()
+                accepted = true
+                true
+            }
+            if (!coherent) timelineNeedsSync = true
+            if (!accepted) session.updateStatus("The clip edit could not be applied")
+            accepted
+        }
 
     /**
      * Spec 013.1 (D1–D5): moves a clip onto another track — one undo step on release,
@@ -845,7 +1046,8 @@ fun StudioApp() {
         lengthFrames: Long,
     ) = editTimeline {
         val clip = clips.firstOrNull { it.id == clipId } ?: return@editTimeline
-        val recordingTrackId = if (snapshot.recordingActive) session.pendingTake?.trackId else null
+        if (tracks.none { it.id == targetTrackId }) return@editTimeline
+        val recordingTrackId = session.pendingTake?.trackId
         when (evaluateClipTrackMove(clips, clipId, targetTrackId, recordingTrackId)) {
             ClipTrackMoveStatus.OK -> Unit
             ClipTrackMoveStatus.SAME_TRACK, ClipTrackMoveStatus.NOT_FOUND -> return@editTimeline
@@ -860,23 +1062,15 @@ fun StudioApp() {
                 return@editTimeline
             }
         }
-        pushUndoStep()
         val moved = clip.copy(
             trackId = targetTrackId,
             startFrame = startFrame.coerceAtLeast(0L),
             trimStartFrames = trimStartFrames.coerceAtLeast(0L),
             lengthFrames = lengthFrames,
         )
-        clips = clips.map { if (it.id == clipId) moved else it }
-        selectedClipId = clipId
-        // D7: both affected lanes resync with the engine outside the audio callback.
-        session.withM5ResourceUpdate {
-            val source = session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
-            val target = session.syncTrackClips(targetTrackId, clips.filter { it.trackId == targetTrackId })
-            source && target
+        if (commitClipLanes(clips.map { if (it.id == clipId) moved else it }, listOf(clip.trackId, targetTrackId), clipId)) {
+            session.updateStatus("Клип перенесён на дорожку $targetTrackId")
         }
-        persistProject()
-        session.updateStatus("Клип перенесён на дорожку $targetTrackId")
     }
 
     /** Splits the selected clip at the playhead. */
@@ -893,6 +1087,7 @@ fun StudioApp() {
         }
         val identity = clipOperations.reserve() ?: return@editTimeline
         if (!clipOperations.canCommit(identity, clip.trackId, clips)) {
+            clipOperations.discard(identity)
             session.updateStatus("Track ${clip.trackId} is full")
             return@editTimeline
         }
@@ -906,16 +1101,14 @@ fun StudioApp() {
             trimStartFrames = clip.trimStartFrames + leftFrames,
         )
         val index = clips.indexOfFirst { it.id == clip.id }
-        val updated = clipOperations.commit(identity, right, clips, ::pushUndoStep) ?: return@editTimeline
-        clips = updated.toMutableList().apply {
-            removeAt(lastIndex)
+        val next = clips.toMutableList().apply {
             set(index, left)
             add(index + 1, right)
         }
-        selectedClipId = right.id
-        session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
-        persistProject()
-        session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
+        clipOperations.discard(identity) // The ID remains reserved monotonically even if the edit fails.
+        if (commitClipLanes(next, listOf(clip.trackId), right.id)) {
+            session.updateStatus("Clip split at ${snapshot.barBeatTick.format()}")
+        }
     }
 
     /** Deletes the selected clip. */
@@ -925,12 +1118,37 @@ fun StudioApp() {
             session.updateStatus("Select a clip before deleting")
             return@editTimeline
         }
-        pushUndoStep()
-        clips = clips.filterNot { it.id == clip.id }
-        selectedClipId = null
-        session.syncTrackClips(clip.trackId, clips.filter { it.trackId == clip.trackId })
-        persistProject()
-        session.updateStatus("Clip deleted")
+        if (commitClipLanes(clips.filterNot { it.id == clip.id }, listOf(clip.trackId), null)) {
+            session.updateStatus("Clip deleted")
+        }
+    }
+
+    suspend fun syncTimelineIfNeeded(): Boolean =
+        syncTimelineForPlayback(timelineNeedsSync, session::hasRestoredTimelineAudio) { repair ->
+            withContext(NonCancellable) {
+                session.syncTracks(tracks, clips, replaceProject = repair, resourceUpdateOwned = false).also {
+                    timelineNeedsSync = !it
+                }
+            }
+        }
+
+    fun play(selectedClipStart: Long? = null) {
+        val playbackRevision = session.timelinePlaybackRequests.capture()
+        editTimeline {
+            playTimeline(
+                playing = session.snapshot.transportActive,
+                selectedClipStart = selectedClipStart,
+                stop = { session.stopTransport() },
+                synchronizeIfNeeded = ::syncTimelineIfNeeded,
+                isCurrent = { session.timelinePlaybackRequests.isCurrent(playbackRevision) },
+                start = { session.startTransport(playbackRevision, it) },
+            )
+        }
+    }
+
+    fun stopPlayback() {
+        session.timelinePlaybackRequests.invalidate()
+        scope.launch { session.stopTransport() }
     }
 
     val usbStatus = remember(snapshot, session.availableInputs, session.selectedDeviceId) {
@@ -972,22 +1190,17 @@ fun StudioApp() {
                 position = snapshot.barBeatTick,
                 selectedTab = selectedTab,
                 onRewind = { scope.launch { session.rewindTransport() } },
-                onPlay = {
-                    scope.launch {
-                        val synced = clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
-                        if (!synced) return@launch
-                        if (snapshot.transportActive) session.stopTransport()
-                        session.startTransport()
-                    }
-                },
-                onStop = { scope.launch { session.stopTransport() } },
+                onPlay = { play() },
+                onStop = ::stopPlayback,
                 onRecord = {
-                    scope.launch {
-                        val pending = session.pendingTake
-                        if (pending != null) {
-                            session.stopRecording(pending.identity)
-                        } else {
-                            if (session.recordingCompletion.value != null) return@launch
+                    val pending = session.pendingTake
+                    if (pending != null) {
+                        scope.launch { session.stopRecording(pending.identity) }
+                    } else {
+                        editTimeline {
+                            if (session.pendingTake != null || session.recordingCompletion.value != null) {
+                                return@editTimeline
+                            }
                             // Radio Arm: exactly one target. If the user cleared every
                             // arm, fall back to the first track instead of refusing.
                             val target = tracks.firstOrNull { it.armed }
@@ -1007,24 +1220,23 @@ fun StudioApp() {
                                     "Track ${target.id} is full: $MAX_CLIPS_PER_TRACK clips" +
                                         " — delete a clip before recording again",
                                 )
-                                return@launch
+                                return@editTimeline
                             }
                             selectedClipId = null
-                            val identity = clipOperations.reserve() ?: return@launch
-                            clipCommitMutex.withLock {
-                                if (!clipOperations.isCurrent(identity) || session.pendingTake != null) {
-                                    return@withLock
-                                }
-                                if (!session.syncTracks(tracks, clips)) return@withLock
-                                session.startRecording(target.id, target.input.toInputSource(), identity)
+                            if (!syncTimelineIfNeeded()) return@editTimeline
+                            val identity = clipOperations.reserve() ?: return@editTimeline
+                            if (!session.startRecording(target.id, target.input.toInputSource(), identity)) {
+                                clipOperations.discard(identity)
                             }
                         }
                     }
                 },
                 onBpmClick = {
                     // A tap opens the full Tempo dialog (Tap Tempo + time signature).
-                    pendingTempoSnapshot = currentSnapshot()
-                    bpmDialogOpen = true
+                    editTimeline {
+                        pendingTempoSnapshot = currentSnapshot()
+                        bpmDialogOpen = true
+                    }
                 },
                 onBpmLongClick = {
                     // Numeric BPM entry stays available as its own explicit action.
@@ -1035,9 +1247,11 @@ fun StudioApp() {
                         max = 300f,
                         decimals = 1,
                         onCommit = { v ->
-                            pushUndoStep()
-                            session.updateBpm(v.toDouble())
-                            persistProject()
+                            editTimeline {
+                                pushUndoStep()
+                                session.updateBpm(v.toDouble())
+                                persistProject()
+                            }
                         },
                     )
                 },
@@ -1058,6 +1272,7 @@ fun StudioApp() {
             ) {
                 when (selectedTab) {
                     StudioTab.TIMELINE -> TimelineScreen(
+                        projectGeneration = projectGeneration,
                         tracks = trackLevels,
                         clips = if (preview == null) clips else clips + preview,
                         selectedClipId = selectedClipId,
@@ -1097,12 +1312,16 @@ fun StudioApp() {
                             }
                         },
                         onRedo = { redo() },
-                        onSelectClip = { selectedClipId = it },
+                        onSelectClip = { if (projectGeneration == projectOperations.generation) selectedClipId = it },
                         onClipGeometryChanged = { clipId, start, trim, length ->
-                            applyClipGeometry(clipId, start, trim, length)
+                            if (projectGeneration == projectOperations.generation) {
+                                applyClipGeometry(clipId, start, trim, length)
+                            }
                         },
                         onMoveClipToTrack = { clipId, targetTrackId, start, trim, length ->
-                            moveClipToTrack(clipId, targetTrackId, start, trim, length)
+                            if (projectGeneration == projectOperations.generation) {
+                                moveClipToTrack(clipId, targetTrackId, start, trim, length)
+                            }
                         },
                         onSeekToFrame = { frame ->
                             // Ruler scrubbing: the native seek is lock-free, so the
@@ -1111,29 +1330,10 @@ fun StudioApp() {
                         },
                         onZoomChange = { zoomDpPerBeat = it },
                         onAddTrack = { addTrack() },
-                        onTrackInputChange = { trackId, input ->
-                            pushUndoStep()
-                            updateTrack(trackId) { it.copy(input = input) }
-                            if (trackId == tracks.firstOrNull { it.armed }?.id) {
-                                session.selectedSource = input.toInputSource()
-                            }
-                            persistProject()
-                        },
-                        onToggleArm = { trackId ->
-                            pushUndoStep()
-                            selectArmedTrack(trackId)
-                            persistProject()
-                        },
-                        onToggleMute = { trackId ->
-                            pushUndoStep()
-                            updateTrack(trackId) { it.copy(muted = !it.muted) }
-                            persistProject()
-                        },
-                        onToggleSolo = { trackId ->
-                            pushUndoStep()
-                            updateTrack(trackId) { it.copy(solo = !it.solo) }
-                            persistProject()
-                        },
+                        onTrackInputChange = ::changeTrackInput,
+                        onToggleArm = ::toggleTrackArm,
+                        onToggleMute = ::toggleTrackMute,
+                        onToggleSolo = ::toggleTrackSolo,
                     )
 
                     StudioTab.MIXER -> MixerScreen(
@@ -1144,7 +1344,7 @@ fun StudioApp() {
                         masterGainDb = session.masterGainDb,
                         limiterEnabled = session.masterLimiter.enabled,
                         reverbEnabled = session.masterReverb.enabled,
-                        onMasterGainChange = { session.updateMasterGainDb(it) },
+                        onMasterGainChange = { gain -> editTimeline { session.updateMasterGainDb(gain) } },
                         onExportWav = {
                             exportResultText = null
                             exportDialogOpen = true
@@ -1157,40 +1357,21 @@ fun StudioApp() {
                         activeStylePresetName = appliedStylePresetName,
                         onMixEditStart = { beginProjectEdit() },
                         onMixEditEnd = { endProjectEdit() },
-                        onTrackInputChange = { trackId, input ->
-                            pushUndoStep()
-                            updateTrack(trackId) { it.copy(input = input) }
-                            if (trackId == tracks.firstOrNull { it.armed }?.id) {
-                                session.selectedSource = input.toInputSource()
-                            }
-                            persistProject()
-                        },
+                        onTrackInputChange = ::changeTrackInput,
                         onTrackRoleChange = { trackId, role ->
-                            updateTrack(trackId) { it.copy(role = role) }
+                            editTimeline { updateTrack(trackId) { it.copy(role = role) } }
                         },
-                        onToggleArm = { trackId ->
-                            pushUndoStep()
-                            selectArmedTrack(trackId)
-                            persistProject()
-                        },
-                        onToggleMute = { trackId ->
-                            pushUndoStep()
-                            updateTrack(trackId) { it.copy(muted = !it.muted) }
-                            persistProject()
-                        },
-                        onToggleSolo = { trackId ->
-                            pushUndoStep()
-                            updateTrack(trackId) { it.copy(solo = !it.solo) }
-                            persistProject()
-                        },
+                        onToggleArm = ::toggleTrackArm,
+                        onToggleMute = ::toggleTrackMute,
+                        onToggleSolo = ::toggleTrackSolo,
                         onTrackGainChange = { trackId, db ->
-                            updateTrack(trackId) { it.copy(gainDb = db) }
+                            editTimeline { updateTrack(trackId) { it.copy(gainDb = db) } }
                         },
                         onTrackPanChange = { trackId, pan ->
-                            updateTrack(trackId) { it.copy(pan = pan) }
+                            editTimeline { updateTrack(trackId) { it.copy(pan = pan) } }
                         },
                         onTrackReverbSendChange = { trackId, send ->
-                            updateTrack(trackId) { it.copy(reverbSend = send.coerceIn(0f, 1f)) }
+                            editTimeline { updateTrack(trackId) { it.copy(reverbSend = send.coerceIn(0f, 1f)) } }
                         },
                     )
                 }
@@ -1289,21 +1470,23 @@ fun StudioApp() {
         BpmDialog(
             bpm = session.bpm,
             timeSignature = session.timeSignature,
-            onBpmChange = { session.updateBpm(it) },
+            onBpmChange = { bpm -> editTimeline { session.updateBpm(bpm) } },
             onTimeSignatureChange = { numerator, denominator ->
-                session.updateTimeSignature(numerator, denominator)
+                editTimeline { session.updateTimeSignature(numerator, denominator) }
             },
             onDismiss = {
-                val pending = pendingTempoSnapshot
-                pendingTempoSnapshot = null
                 bpmDialogOpen = false
-                if (pending != null &&
-                    (pending.bpm != session.bpm || pending.timeSignature != session.timeSignature)
-                ) {
-                    undoRedo.push(pending)
-                    historyState += 1
-                    persistProject()
-                    session.updateStatus("Tempo changed")
+                editTimeline {
+                    val pending = pendingTempoSnapshot
+                    pendingTempoSnapshot = null
+                    if (pending != null &&
+                        (pending.bpm != session.bpm || pending.timeSignature != session.timeSignature)
+                    ) {
+                        undoRedo.push(pending)
+                        historyState += 1
+                        persistProject()
+                        session.updateStatus("Tempo changed")
+                    }
                 }
             },
         )
@@ -1326,7 +1509,7 @@ fun StudioApp() {
             ChannelEqSheet(
                 trackName = eqTrack.name,
                 eq = eqTrack.eq,
-                onEqChange = { updateTrackEq(trackId, it) },
+                onEqChange = { eq -> editTimeline { updateTrackEq(trackId, eq) } },
                 onEditStart = { beginProjectEdit() },
                 onEditEnd = { endProjectEdit() },
                 onCommit = { commitTrackEq(trackId, it) },
@@ -1355,15 +1538,11 @@ fun StudioApp() {
                 stylePresetName = appliedStylePresetName,
                 unmaskingMode = appliedStylePreset?.unmaskingMode ?: "sidechain_dynamic",
                 trackSolo = eqTrack.solo,
-                onToggleSolo = {
-                    pushUndoStep()
-                    updateTrack(trackId) { it.copy(solo = !it.solo) }
-                    persistProject()
-                },
+                onToggleSolo = { toggleTrackSolo(trackId) },
                 styleIntensity = session.styleIntensity,
-                onStyleIntensityChange = { session.updateStyleIntensity(it) },
+                onStyleIntensityChange = { value -> editTimeline { session.updateStyleIntensity(value) } },
                 styleBypass = session.styleBypass,
-                onToggleStyleBypass = session::toggleStyleBypass,
+                onToggleStyleBypass = { editTimeline { session.toggleStyleBypass() } },
                 spectrumReader = {
                     withContext(kotlinx.coroutines.Dispatchers.IO) {
                         val sr = if (usbStatus.sampleRate > 0) usbStatus.sampleRate else 48000
@@ -1399,7 +1578,7 @@ fun StudioApp() {
     if (limiterDialogOpen) {
         MasterLimiterDialog(
             limiter = session.masterLimiter,
-            onLimiterChange = { session.updateMasterLimiter(it) },
+            onLimiterChange = { limiter -> editTimeline { session.updateMasterLimiter(limiter) } },
             onEditStart = { beginProjectEdit() },
             onEditEnd = { endProjectEdit() },
             onCommit = { commitMasterLimiter(it) },
@@ -1411,7 +1590,7 @@ fun StudioApp() {
     if (reverbDialogOpen) {
         MasterReverbDialog(
             reverb = session.masterReverb,
-            onReverbChange = { session.updateMasterReverb(it) },
+            onReverbChange = { reverb -> editTimeline { session.updateMasterReverb(reverb) } },
             onEditStart = { beginProjectEdit() },
             onEditEnd = { endProjectEdit() },
             onCommit = { commitMasterReverb(it) },
@@ -1421,23 +1600,46 @@ fun StudioApp() {
     }
 
     if (styleDialogOpen) {
-        val context = androidx.compose.ui.platform.LocalContext.current
-        val presetFiles = STYLE_PRESET_FILES
-        val parsedPresets = remember {
-            presetFiles.mapNotNull { file ->
-                runCatching {
-                    val json = context.assets.open("presets/style/$file.json")
-                        .bufferedReader().use { it.readText() }
-                    com.daw.ui.studio.StylePresetParser.parse(json).preset?.let { it to file }
-                }.getOrNull()
+        var error by remember { mutableStateOf<String?>(null) }
+        var applying by remember { mutableStateOf(false) }
+        val styleDialogScope = rememberCoroutineScope()
+        val m5Status by session.m5Status.collectAsState()
+        val factoryPresets = presetEntries.filter { it.factory }
+        val selectedVocal = clips.firstOrNull { clip ->
+            clip.id == selectedClipId && !clip.wavPath.isNullOrBlank() &&
+                tracks.any { it.id == clip.trackId && it.role == com.daw.ui.studio.TrackRole.VOCAL }
+        }
+        LaunchedEffect(presetStore) {
+            try {
+                refreshStylePresets()
+            } catch (failure: java.io.IOException) {
+                error = failure.message ?: "Не удалось загрузить пресеты"
+            } catch (failure: IllegalArgumentException) {
+                error = failure.message ?: "Не удалось загрузить пресеты"
             }
         }
-        var error by remember { mutableStateOf<String?>(null) }
+        fun applyStyle(closeOnSuccess: Boolean = false, edit: suspend () -> Boolean) {
+            if (applying) return
+            applying = true
+            error = null
+            styleDialogScope.launch {
+                try {
+                    if (!edit()) error = session.status
+                    else if (closeOnSuccess) styleDialogOpen = false
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    error = failure.message ?: "Стиль не применён"
+                } finally {
+                    applying = false
+                }
+            }
+        }
         val hasKeys = tracks.any { it.role == com.daw.ui.studio.TrackRole.KEYS }
         // Spec 014: the preset whose expected formants fit the measured voice best.
         val recommendedPreset = com.daw.ui.studio.matchStylePreset(
             voiceAnalysis,
-            parsedPresets.map { it.first },
+            factoryPresets.map { it.preset },
         )
         // Spec 014: the dialog is a custom surface instead of an AlertDialog: the
         // Material alert clips its content on a tablet in landscape, so the presets
@@ -1488,15 +1690,9 @@ fun StudioApp() {
                 ) {
                     androidx.compose.material3.TextButton(
                         onClick = {
-                            val previous = currentSnapshot()
-                            if (restoreStylePreset(null)) {
-                                undoRedo.push(previous)
-                                historyState += 1
-                                persistProject()
-                                styleDialogOpen = false
-                            }
+                            applyStyle(closeOnSuccess = true) { commitStyleEdit { it.withoutStylePreset() } }
                         },
-                        enabled = appliedStylePreset != null,
+                        enabled = !applying && (appliedStylePreset != null || m5Settings != M5StyleSettings()),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("style_clear"),
@@ -1553,44 +1749,30 @@ fun StudioApp() {
                             modifier = Modifier.testTag("style_error"),
                         )
                     }
-                    parsedPresets.forEach { (preset, file) ->
-                        val isApplied = appliedStylePresetName == preset.presetName
-                        androidx.compose.material3.TextButton(
-                            onClick = {
-                                try {
-                                    val json = context.assets.open("presets/style/$file.json")
-                                        .bufferedReader().use { it.readText() }
-                                    val result = com.daw.ui.studio.StylePresetParser.parse(json)
-                                    val parsed = result.preset
-                                    val attemptedName = runCatching {
-                                        org.json.JSONObject(json).optString("presetName", file)
-                                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: file
-                                    if (parsed == null) {
-                                        val reason = result.errors.firstOrNull() ?: "невалидный пресет"
-                                        error = "Пресет не применён: $attemptedName. $reason"
-                                    } else {
-                                        val accepted =
-                                            com.daw.ui.studio.applyStylePresetIfNativeAccepted(
-                                                { session.applyStylePreset(parsed) },
-                                            ) {
-                                                pushUndoStep()
-                                                appliedStylePresetName = parsed.presetName
-                                                appliedStylePreset = parsed
-                                                persistProject()
-                                                error = null
-                                                styleDialogOpen = false
-                                            }
-                                        if (!accepted) {
-                                            error = "Пресет не применён: $attemptedName. Native validation failed"
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    error = e.message ?: "Ошибка"
+                    M5Panel(
+                        settings = m5Settings,
+                        acceptedConfiguration = session.acceptedM5Configuration,
+                        status = m5Status,
+                        transportRunning = snapshot.transportActive || snapshot.recordingActive,
+                        applying = applying,
+                        onApply = { settings ->
+                            applyStyle {
+                                commitStyleEdit(requestM5 = true) { before ->
+                                    val updated = before.copy(m5 = settings)
+                                    updated.copy(stylePreset = before.stylePreset?.let { updated.styleForSave() })
                                 }
-                            },
+                            }
+                        },
+                    )
+                    factoryPresets.forEach { entry ->
+                        val preset = entry.preset
+                        val isApplied = appliedPresetId == entry.id
+                        androidx.compose.material3.TextButton(
+                            onClick = { applyStyle(closeOnSuccess = true) { applyLibraryPreset(entry) } },
+                            enabled = !applying,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("style_preset_$file"),
+                                .testTag("style_preset_${entry.id}"),
                         ) {
                             androidx.compose.foundation.layout.Column {
                                 androidx.compose.material3.Text(
@@ -1615,6 +1797,27 @@ fun StudioApp() {
                             }
                         }
                     }
+                    UserStylePresets(
+                        store = presetStore,
+                        entries = presetEntries.filterNot { it.factory },
+                        appliedId = appliedPresetId,
+                        currentStyle = { currentSnapshot().styleForSave() },
+                        canMeasure = selectedVocal != null && !voiceAnalysisBusy,
+                        measure = { style ->
+                            val run = selectedVocal?.let(voiceAnalysisOperation::start)
+                            var measured: StylePreset? = null
+                            if (run != null) {
+                                voiceAnalysisOperation.analyze(run, { clips }, { analysis ->
+                                    if (analysis?.hasFormants == true) measured = style.withMeasuredVoice(analysis)
+                                }, autosave = {})
+                            }
+                            measured
+                        },
+                        apply = { check(applyLibraryPreset(it)) { session.status } },
+                        delete = ::deleteStylePreset,
+                        rename = ::renameStylePreset,
+                        refresh = ::refreshStylePresets,
+                    )
                 }
             }
         }
@@ -1704,8 +1907,7 @@ fun StudioApp() {
                     }
                     val result = try {
                         session.exportMix(
-                            tracks,
-                            clips,
+                            ::currentSnapshot,
                             format.nativeValue,
                             exportRange,
                             publication,
@@ -1789,7 +1991,9 @@ fun StudioApp() {
                 onClose = {
                     pitchLoader.cancel()
                     if (snapshot.transportActive) {
-                        scope.launch { session.stopTransport() }
+                        stopPlayback()
+                    } else {
+                        session.timelinePlaybackRequests.invalidate()
                     }
                     pitchSheetOpen = false
                 },
@@ -1805,17 +2009,7 @@ fun StudioApp() {
                 sampleRate = usbStatus.sampleRate,
                 isPlaying = snapshot.transportActive,
                 playheadFrames = snapshot.playheadFrames,
-                onTogglePlayClip = { startFrame ->
-                    scope.launch {
-                        if (snapshot.transportActive) {
-                            session.stopTransport()
-                        } else {
-                            clipCommitMutex.withLock { session.syncTracks(tracks, clips) }
-                            session.seekToFrame(startFrame)
-                            session.startTransport()
-                        }
-                    }
-                },
+                onTogglePlayClip = { startFrame -> play(startFrame) },
                 onSeekToFrame = { frame ->
                     scope.launch { session.seekToFrame(frame) }
                 },

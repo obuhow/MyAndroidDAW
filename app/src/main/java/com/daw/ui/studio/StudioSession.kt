@@ -180,22 +180,50 @@ class StudioSession(context: Context) {
     internal fun publishM5ProjectContext(projectId: String, generation: Long): Boolean =
         engineCommand { AudioEngineBridge.nativePublishM5ProjectContext(it, projectId, generation) } == true
 
-    /** Applies one complete native configuration. T8 will own persistence and UI. */
+    /** The single publication path for the accepted native M5 request. */
     suspend fun updateM5Configuration(configuration: M5SessionConfiguration): Boolean =
+        updateM5Configuration(configuration, requireStopped = true, style = null, applyM4 = false)
+
+    internal var acceptedM5Configuration by mutableStateOf(M5SessionConfiguration())
+        private set
+
+    internal suspend fun updateM5Configuration(
+        configuration: M5SessionConfiguration,
+        requireStopped: Boolean,
+        style: StylePreset?,
+        applyM4: Boolean,
+        reapplyM4: Boolean = false,
+    ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
                 engineCommand { handle ->
-                    val accepted = AudioEngineBridge.nativeSetM5Configuration(
-                        handle,
-                        configuration.enabled,
-                        configuration.requireModulation,
-                        configuration.requireHarmonic,
-                        configuration.keysTailEnabled,
-                        PROJECT_SAMPLE_RATE,
-                        M5_CONFIGURATION_VERSION,
+                    if (requireStopped && (AudioEngineBridge.nativeIsTransportActive(handle) ||
+                            AudioEngineBridge.nativeIsPlaybackActive(handle) ||
+                            AudioEngineBridge.nativeIsRecordingActive(handle))
+                    ) return@engineCommand false
+                    if (applyM4 && style != null && !StylePresetParser.validate(style, stored = true)) {
+                        return@engineCommand false
+                    }
+                    fun publish(config: M5SessionConfiguration): Boolean {
+                        val accepted = AudioEngineBridge.nativeSetM5Configuration(
+                            handle, config.enabled, config.requireModulation, config.requireHarmonic,
+                            config.keysTailEnabled, PROJECT_SAMPLE_RATE, M5_CONFIGURATION_VERSION,
+                        )
+                        if (accepted) invalidateM5ObservationLocked()
+                        if (accepted && !config.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
+                        return accepted
+                    }
+                    val changeStyle = styleApplicationCommand(
+                        applyM4, reapplyM4, styleBypass,
+                        applyPreset = { applyStylePresetLocked(handle, style) },
+                        clearBypass = {
+                            styleBypassControl.setBypass(false)
+                            invalidateM5ObservationLocked()
+                            true
+                        },
                     )
-                    if (accepted) invalidateM5ObservationLocked()
-                    if (accepted && !configuration.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
+                    val accepted = applyM5AndStyle(configuration, acceptedM5Configuration, ::publish, changeStyle)
+                    if (accepted) acceptedM5Configuration = configuration
                     accepted
                 } ?: false
             }
@@ -437,12 +465,21 @@ class StudioSession(context: Context) {
         Unit
     }
 
-    /** Prepares every UI track clip and mixes into the native engine before transport. */
+    private val missingTimelineAudio = MissingTimelineAudio()
+
+    internal fun missingAudioMessage(): String? = engineCommand { missingTimelineAudio.message() }
+
+    internal suspend fun hasRestoredTimelineAudio(): Boolean {
+        val paths = engineCommand { missingTimelineAudio.paths() }.orEmpty()
+        return paths.isNotEmpty() && withContext(Dispatchers.IO) { hasRecoveredAudio(paths) }
+    }
+
+    /** Rebuilds native lanes for project replacement, history or explicit recovery. */
     suspend fun syncTracks(
         tracks: List<TrackUi>,
         clips: List<ClipUi>,
         replaceProject: Boolean = false,
-        rejectUnreadableAudio: Boolean = false,
+        resourceUpdateOwned: Boolean = replaceProject,
     ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
@@ -450,6 +487,7 @@ class StudioSession(context: Context) {
                 engineCommand { engineHandle ->
                     val sync = {
                         val incomingIds = tracks.mapTo(mutableSetOf()) { it.id }
+                        missingTimelineAudio.retainTracks(incomingIds)
                         for (id in 1..MAX_TRACKS) {
                             if (replaceProject || (id in syncedTrackIds && id !in incomingIds)) {
                                 AudioEngineBridge.nativeRetireTrack(engineHandle, id - 1)
@@ -474,8 +512,15 @@ class StudioSession(context: Context) {
                         allClipsAccepted
                     }
                     // The coordinator already owns the gate and may restore the old project.
-                    val accepted = if (replaceProject) sync() else withM5ResourceUpdate(sync)
-                    accepted || !rejectUnreadableAudio
+                    if (resourceUpdateOwned) sync() else if (!beginM5ResourceUpdate()) false else {
+                        var coherent = false
+                        try {
+                            coherent = sync()
+                            coherent
+                        } finally {
+                            finishM5ResourceUpdate(coherent, replacedProject = replaceProject && coherent)
+                        }
+                    }
                 } ?: false
             }
         }
@@ -498,19 +543,20 @@ class StudioSession(context: Context) {
      * The WAV files are decoded by the engine on the control thread; a missing file only
      * leaves the clip silent, it never crashes the app.
      */
-    suspend fun syncTrackClips(trackId: Int, clips: List<ClipUi>): Boolean =
+    suspend fun syncTrackClips(trackId: Int, clips: List<ClipUi>, resourceUpdateOwned: Boolean = false): Boolean =
         readyOnIo(false) {
             val engineIndex = trackId - 1
             if (engineIndex < 0 || engineIndex >= MAX_TRACKS) {
                 return@readyOnIo false
             }
             commandMutex.withLock {
-                withM5ResourceUpdate {
-                    if (!checkTimelineRates(clips)) return@withM5ResourceUpdate false
+                if (!checkTimelineRates(clips)) return@withLock false
+                val sync = {
                     engineCommand { engineHandle ->
                         syncTrackClipsLocked(engineHandle, engineIndex, clips.filter { it.trackId == trackId })
                     } ?: false
                 }
+                if (resourceUpdateOwned) sync() else withM5ResourceUpdate(sync)
             }
         }
 
@@ -561,6 +607,7 @@ class StudioSession(context: Context) {
             }
             commandMutex.withLock {
                 engineCommand { engineHandle ->
+                    if (missingTimelineAudio.contains(trackId, clip.id)) return@engineCommand true
                     AudioEngineBridge.nativeUpdateTrackClip(
                         engineHandle,
                         engineIndex,
@@ -656,41 +703,36 @@ class StudioSession(context: Context) {
 
     private fun syncTrackClipsLocked(engineHandle: Long, engineIndex: Int, clipList: List<ClipUi>): Boolean {
         AudioEngineBridge.nativeClearTrackClips(engineHandle, engineIndex)
-        var missing = 0
-        var unreadableAudio = false
-        clipList.forEach { clip ->
-            val loaded = AudioEngineBridge.nativeAddTrackClip(
-                engineHandle,
-                engineIndex,
-                clip.id.toLong(),
-                clip.wavPath.orEmpty(),
-                clip.startFrame,
-                clip.trimStartFrames,
-                clip.lengthFrames,
-            )
-            if (!loaded) {
-                missing++
-                unreadableAudio = unreadableAudio || clip.wavPath?.let { File(it).isFile } == true
-            }
-        }
-        return !unreadableAudio
-        if (missing > 0) {
-            // A WAV file that is not on the disk anymore does not crash the app: the clip
-            // stays in the project, but it does not produce any sound.
-            updateStatus("$missing WAV file(s) could not be loaded: the affected clips stay silent")
-        }
+        val accepted = missingTimelineAudio.loadLane(
+            engineIndex + 1, clipList,
+            load = { clip ->
+                AudioEngineBridge.nativeAddTrackClip(
+                    engineHandle, engineIndex, clip.id.toLong(), clip.wavPath.orEmpty(),
+                    clip.startFrame, clip.trimStartFrames, clip.lengthFrames,
+                )
+            },
+            unreadable = { updateStatus("Could not load ${File(it).name}") },
+        )
+        if (accepted) missingTimelineAudio.message()?.let(::updateStatus)
+        return accepted
     }
 
-    /** Play: starts the transport with all prepared track clips and the metronome. */
-    suspend fun startTransport() = readyOnIo(false) {
+    internal val timelinePlaybackRequests = TimelinePlaybackRequests()
+
+    /** Play: seeks if requested and starts the prepared timeline under one engine command. */
+    internal suspend fun startTransport(playbackRevision: Long, selectedClipStart: Long?) = readyOnIo(false) {
         engineCommand { engineHandle ->
+            if (!timelinePlaybackRequests.isCurrent(playbackRevision)) return@engineCommand false
+            if (selectedClipStart != null) {
+                AudioEngineBridge.nativeSetPlayheadFrames(engineHandle, selectedClipStart.coerceAtLeast(0L))
+            }
             val hasTakeResult = pendingTake != null || recordingCompletion.value != null
             if (!AudioEngineBridge.nativeIsTransportActive(engineHandle)) {
                 finishRecordingLocked(engineHandle)
             }
             val opened = AudioEngineBridge.nativeStartTransport(engineHandle)
             if (!hasTakeResult) {
-                updateStatus(if (opened) "Transport running: tracks + metronome" else {
+                updateStatus(if (opened) missingTimelineAudio.message() ?: "Transport running: tracks + metronome" else {
                     AudioEngineBridge.nativeGetRecordingError(engineHandle)
                         .ifBlank { "Could not open the output stream for playback" }
                 })
@@ -852,14 +894,18 @@ class StudioSession(context: Context) {
     }
 
     /** Pushes every fader / pan / mute / solo change to the realtime mixer immediately. */
-    fun updateTrackMix(track: TrackUi): Boolean =
+    fun updateTrackMix(track: TrackUi, resourceUpdateOwned: Boolean = false): Boolean =
         engineCommand { engineHandle ->
             if (track.id !in 1..MAX_TRACKS) return@engineCommand false
+            fun apply(): Boolean = applyTrackNativeStateLocked(engineHandle, track).also { accepted ->
+                if (accepted) syncedTrackIds = syncedTrackIds + track.id
+            }
+            if (resourceUpdateOwned) return@engineCommand apply()
             if (!beginM5ResourceUpdate()) return@engineCommand false
             var coherent = false
             try {
                 // Role is validated first. Rejection leaves the whole strip unchanged.
-                applyTrackNativeStateLocked(engineHandle, track).also { coherent = true }
+                apply().also { coherent = true }
             } finally {
                 finishM5ResourceUpdate(coherent)
             }
@@ -953,14 +999,19 @@ class StudioSession(context: Context) {
     /** Applies one already parsed and validated author-style model. */
     fun applyStylePreset(preset: StylePreset?): Boolean = engineCommand { engineHandle ->
         if (preset != null && !StylePresetParser.validate(preset)) return@engineCommand false
+        applyStylePresetLocked(engineHandle, preset)
+    } ?: false
+
+    private fun applyStylePresetLocked(engineHandle: Long, preset: StylePreset?): Boolean {
         val payload = stylePresetPayload(preset)
         val applied = AudioEngineBridge.nativeApplyStylePreset(
             engineHandle, payload.dynamicBands, payload.unmaskBands, payload.reverb,
             payload.dynamicEnabled, payload.unmaskEnabled, payload.unmaskMode, payload.reverbEnabled,
         )
         if (applied) styleBypassControl.applyPreset { }
-        applied
-    } ?: false
+        if (applied) invalidateM5ObservationLocked()
+        return applied
+    }
 
     /** Compatibility entry point; JSON is parsed once before native state can change. */
     fun applyStylePreset(presetJson: String): Boolean {
@@ -1197,8 +1248,7 @@ class StudioSession(context: Context) {
      * `lengthFrames`), so the export matches exactly what the timeline plays.
      */
     internal suspend fun exportMix(
-        tracks: List<TrackUi>,
-        clips: List<ClipUi>,
+        snapshot: () -> ProjectSnapshot,
         formatId: Int,
         exportRange: ExportRangeUi,
         publication: ExportPublication,
@@ -1206,12 +1256,15 @@ class StudioSession(context: Context) {
         var styleToken = 0L
         var m5SnapshotToken = 0L
         try {
-            val settings = engineCommand { handle ->
-                val gain = dbToLinearGain(masterGainDb)
-                val range = exportRangeFrames(exportRange, bpm, timeSignature)
-                styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
-                m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
-                ExportSettings(gain, masterLimiter, range, styleToken, m5SnapshotToken)
+            val (project, settings) = publication.capture {
+                val project = snapshot()
+                engineCommand { handle ->
+                    val gain = dbToLinearGain(project.masterGainDb)
+                    val range = exportRangeFrames(exportRange, project.bpm, project.timeSignature)
+                    styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
+                    m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
+                    project to ExportSettings(gain, project.masterLimiter, range, styleToken, m5SnapshotToken)
+                }
             } ?: return@withContext unavailableExport
             if (styleToken == 0L) return@withContext unavailableExport
             if (m5SnapshotToken == -1L) {
@@ -1221,7 +1274,7 @@ class StudioSession(context: Context) {
                 )
             }
             renderExport(
-                tracks.toList(), clips.toList(), formatId, exportRange.auto,
+                project.tracks, project.clips, formatId, exportRange.auto,
                 settings, publication,
             )
         } finally {

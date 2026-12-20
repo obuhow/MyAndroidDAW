@@ -1,12 +1,14 @@
 package com.daw.ui.studio
 
 import android.content.SharedPreferences
+import com.daw.ui.restoreHistory
 import java.io.File
 import java.io.IOException
 import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
@@ -18,11 +20,13 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -71,6 +75,7 @@ class ProjectStoreRevisionTest {
         var failTrackName: String? = null
         var failParameters = false
         var afterTracks: suspend (String) -> Unit = {}
+        var afterParameters: suspend () -> Unit = {}
         val commands = mutableListOf<String>()
         val messages = mutableListOf<String>()
         private var updatingResources = false
@@ -93,8 +98,6 @@ class ProjectStoreRevisionTest {
 
         override fun publishProjectContext(projectId: String, generation: Long): Boolean {
             check(updatingResources)
-            assertEquals(current.projectId, projectId)
-            assertEquals(current.snapshot, native)
             if (rejectHandoff) return false
             projectContext = Triple(projectId, generation, native)
             return true
@@ -110,10 +113,11 @@ class ProjectStoreRevisionTest {
             return name != failTrackName
         }
 
-        override fun applyParameters(snapshot: ProjectSnapshot): Boolean {
+        override suspend fun applyParameters(snapshot: ProjectSnapshot): Boolean {
             commands += "parameters:${snapshot.bpm}"
             if (failParameters) return false
             native = snapshot
+            afterParameters()
             return true
         }
 
@@ -161,6 +165,41 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
+    fun reopeningActiveProjectWaitsForAdmittedStyleClearToSave() = runBlocking {
+        val store = store()
+        val preset = authoredM5Preset()
+        val applied = snapshot("A").copy(stylePresetName = preset.presetName, stylePreset = preset)
+        val cleared = applied.withoutStylePreset()
+        assertTrue(store.save("A", "A", applied))
+        val editor = Editor(ProjectFile("A", "A", 0, applied))
+        val operations = ProjectOperationCoordinator(store, Mutex(), UndoRedoManager(), "A")
+        val clearAdmitted = CompletableDeferred<Unit>()
+        val finishClear = CompletableDeferred<Unit>()
+        val clear = launch {
+            operations.edit(operations.generation) {
+                clearAdmitted.complete(Unit)
+                finishClear.await()
+                operations.saveStyleEdit("A", cleared, editor::status)
+            }
+        }
+        clearAdmitted.await()
+        var read = false
+        val open = async(start = CoroutineStart.UNDISPATCHED) {
+            operations.open(operations.begin(), "A", {
+                read = true
+                store.load(it)
+            }, editor)
+        }
+        val readBeforeClear = read
+        finishClear.complete(Unit)
+        clear.join()
+        assertTrue(open.await())
+        assertFalse(readBeforeClear)
+        assertEquals(cleared, editor.snapshot())
+        assertEquals(cleared, store.load("A")?.snapshot)
+    }
+
+    @Test
     fun failedProjectOpenPreservesCurrentState() = runBlocking {
         val store = store()
         val x = ProjectFile("X", "X", 0, snapshot("X").copy(bpm = 90.0, styleIntensity = 1.6f))
@@ -192,6 +231,83 @@ class ProjectStoreRevisionTest {
         assertEquals(1L, operations.generation)
         assertTrue(history.canUndo)
         assertEquals("X", store.lastProjectId())
+    }
+
+    @Test
+    fun m5ProjectRoundTripsThroughSaveAndNewStoreWithoutPreparedData() {
+        val store = store()
+        val preset = authoredM5Preset()
+        val state = snapshot("Vocal").copy(
+            presetId = "stable-id", stylePresetName = preset.presetName, stylePreset = preset,
+            m5 = preset.m5.copy(keysTailReturn = preset.m5.keysTailReturn.copy(enabled = false)),
+            styleIntensity = 1.4f,
+        )
+        assertTrue(store.save("A", "Adaptive", state))
+        val reopened = requireNotNull(store().load("A"))
+        assertEquals(state, reopened.snapshot)
+        val manifest = JSONObject(File(folder.root, "A/project.json").readText())
+        assertEquals(1, manifest.getInt("schemaVersion"))
+        assertEquals(AdaptiveAcousticsJson.keys, manifest.getJSONObject("m5").keys().asSequence().toSet())
+        for (key in listOf("m5Status", "requestId", "bundle", "effectiveStreams", "effectiveLatencySamples", "cachePath")) {
+            assertFalse(manifest.has(key))
+            assertFalse(manifest.getJSONObject("m5").has(key))
+        }
+        manifest.getJSONObject("m5").getJSONObject("keysTailReturn").put("holdMs", 42)
+        File(folder.root, "A/project.json").writeText(manifest.toString())
+        assertNull(store().load("A"))
+    }
+
+    @Test
+    fun rejectedM5ProjectHandoffDoesNotPublishOrClearHistory() = runBlocking {
+        val store = store()
+        val initial = ProjectFile("X", "X", 0, snapshot("X"))
+        val editor = Editor(initial)
+        val history = UndoRedoManager<ProjectSnapshot>().apply { push(initial.snapshot) }
+        val operations = ProjectOperationCoordinator(store, Mutex(), history, "X")
+        operations.publishInitialProject(editor)
+        store.setLastProjectId(initial.projectId)
+        val preset = authoredM5Preset()
+        assertTrue(store.save("A", "Adaptive", snapshot("A").copy(m5 = preset.m5, stylePreset = preset)))
+        editor.rejectHandoff = true
+        assertFalse(operations.open(operations.begin(), "A", store::load, editor))
+        assertEquals(initial, editor.current)
+        assertEquals(initial.snapshot, editor.native)
+        assertEquals(Triple("X", 1L, initial.snapshot), editor.captureContext())
+        assertEquals("X", store.lastProjectId())
+        assertTrue(history.canUndo)
+    }
+
+    @Test
+    fun m5ReplacementRollsBackWhenCancelledAfterNativeAcknowledgement() = runBlocking {
+        val store = store()
+        val initial = ProjectFile("X", "X", 0, snapshot("X"))
+        val editor = Editor(initial)
+        val history = UndoRedoManager<ProjectSnapshot>().apply { push(initial.snapshot) }
+        val operations = ProjectOperationCoordinator(store, Mutex(), history, "X")
+        operations.publishInitialProject(editor)
+        store.setLastProjectId(initial.projectId)
+        val preset = authoredM5Preset()
+        assertTrue(store.save("A", "Adaptive", snapshot("A").copy(m5 = preset.m5, stylePreset = preset)))
+        val acknowledged = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        editor.afterParameters = {
+            if (editor.native.m5.adaptiveAcoustics.enabled) {
+                acknowledged.complete(Unit)
+                resume.await()
+            }
+        }
+        val request = operations.begin()
+        val open = launch { operations.open(request, "A", store::load, editor) }
+        acknowledged.await()
+        assertEquals(initial, editor.current)
+        open.cancel()
+        resume.complete(Unit)
+        open.join()
+        assertEquals(initial, editor.current)
+        assertEquals(initial.snapshot, editor.native)
+        assertEquals(Triple("X", 1L, initial.snapshot), editor.captureContext())
+        assertEquals("X", store.lastProjectId())
+        assertTrue(history.canUndo)
     }
 
     @Test
@@ -266,6 +382,311 @@ class ProjectStoreRevisionTest {
         fun activeSave() = operations.reserveSave(editor.current.name, editor.snapshot())
 
         suspend fun open(id: String) = operations.open(operations.begin(), id, store::load, editor)
+
+        suspend fun addTrack(generation: Long) = operations.edit(generation) {
+            val before = editor.snapshot()
+            val next = before.copy(tracks = before.tracks + TrackUi(2, "Added"))
+            history.push(before)
+            editor.native = editor.native.copy(tracks = next.tracks)
+            editor.current = editor.current.copy(snapshot = next)
+            enqueue(activeSave())
+        }
+    }
+
+    @Test
+    fun suspendedUndoAndRedoOwnTheCapturedEntryUntilQueuedAddTrackCanRun() = runBlocking {
+        withTimeout(5_000) {
+            for (undo in listOf(true, false)) {
+                val root = folder.newFolder("direction-$undo")
+                val flow = Lifecycle(root)
+                val before = flow.styled
+                val selected = before.copy(clips = listOf(flow.clip.copy(startFrame = 20)))
+                val older = before.copy(bpm = 80.0)
+                if (undo) {
+                    flow.history.push(older)
+                    flow.history.push(selected)
+                } else {
+                    flow.history.push(before)
+                    assertSame(before, flow.history.undo(selected))
+                }
+                val entered = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val generation = flow.operations.generation
+                val restore = launch {
+                    flow.operations.edit(generation) {
+                        restoreHistory(
+                            undo, flow.history, flow.editor::snapshot,
+                            applySnapshot = {
+                                assertSame(selected, it)
+                                flow.editor.current = flow.editor.current.copy(snapshot = it)
+                                true
+                            },
+                            withResourceUpdate = { assertTrue(it()) },
+                            syncTracks = { tracks, clips ->
+                                flow.editor.native = before.copy(tracks = tracks, clips = clips)
+                                entered.complete(Unit)
+                                resume.await()
+                                true
+                            },
+                            updateTrackMix = { error("Geometry requires native lane sync") },
+                            onRestored = {
+                                assertSame(selected, flow.editor.snapshot())
+                                assertEquals(if (undo) 1 else 0, flow.history.redoSteps)
+                                assertSame(before, flow.history.target(undo = !undo))
+                                flow.enqueue(flow.activeSave())
+                            },
+                        )
+                    }
+                }
+                entered.await()
+                val add = launch(start = CoroutineStart.UNDISPATCHED) { flow.addTrack(generation) }
+                try {
+                    assertFalse(add.isCompleted)
+                    assertSame(before, flow.editor.snapshot())
+                    assertTrue(flow.pending.isEmpty())
+                } finally {
+                    resume.complete(Unit)
+                }
+                restore.join()
+                add.join()
+                assertEquals(2, flow.pending.size)
+                assertSame(selected, flow.pending.first().snapshot)
+                assertSame(selected, flow.history.target(undo = true))
+                assertFalse(flow.history.canRedo)
+                assertEquals(flow.editor.snapshot(), flow.editor.native)
+                assertFalse(flow.save(flow.pending.first()))
+                assertTrue(flow.save(flow.pending.last()))
+                assertEquals(flow.editor.snapshot(), store(root).load("A")?.snapshot)
+            }
+        }
+    }
+
+    @Test
+    fun rejectedOrCancelledRestoreRollsBackBeforeQueuedMutationClearsRedo() = runBlocking {
+        withTimeout(5_000) {
+            for (cancel in listOf(false, true)) {
+                val flow = Lifecycle(folder.newFolder("cancel-$cancel"))
+                val before = flow.styled
+                val target = before.copy(clips = listOf(flow.clip.copy(startFrame = 20)))
+                flow.history.push(before)
+                assertSame(before, flow.history.undo(target))
+                val entered = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val generation = flow.operations.generation
+                var parameterCalls = 0
+                val restore = launch {
+                    flow.operations.edit(generation) {
+                        restoreHistory(
+                            false, flow.history, flow.editor::snapshot,
+                            applySnapshot = { parameterCalls++; false },
+                            withResourceUpdate = { assertTrue(it()) },
+                            syncTracks = { tracks, clips ->
+                                flow.editor.native = before.copy(tracks = tracks, clips = clips)
+                                if (clips === target.clips) {
+                                    entered.complete(Unit)
+                                    resume.await()
+                                }
+                                true
+                            },
+                            updateTrackMix = { error("Unexpected mix-only change") },
+                            onRestored = { error("Rejected/cancelled restore must not autosave") },
+                        )
+                        assertSame(target, flow.history.target(undo = false))
+                        assertEquals(before, flow.editor.native)
+                    }
+                }
+                entered.await()
+                val add = launch(start = CoroutineStart.UNDISPATCHED) { flow.addTrack(generation) }
+                try {
+                    if (cancel) restore.cancel()
+                    assertFalse(add.isCompleted)
+                    assertSame(target, flow.history.target(undo = false))
+                } finally {
+                    resume.complete(Unit)
+                }
+                restore.join()
+                add.join()
+                assertEquals(if (cancel) 0 else 1, parameterCalls)
+                assertSame(before, flow.history.target(undo = true))
+                assertFalse(flow.history.canRedo)
+                assertEquals(flow.editor.snapshot(), flow.editor.native)
+                assertTrue(flow.save(flow.pending.single()))
+                assertEquals(flow.editor.snapshot(), flow.store.load("A")?.snapshot)
+            }
+        }
+    }
+
+    @Test
+    fun addAndPlayWaitForOpenCommitOrRollback() = runBlocking {
+        withTimeout(5_000) {
+            for (outcome in listOf("success", "failed", "cancelled", "superseded")) {
+                val flow = Lifecycle(folder.newFolder(outcome))
+                assertTrue(flow.store.save("B", "B", snapshot("B")))
+                val entered = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                flow.editor.afterTracks = { name ->
+                    if (name == "B") {
+                        entered.complete(Unit)
+                        resume.await()
+                    }
+                }
+                if (outcome == "failed") flow.editor.failTrackName = "B"
+                val open = async { flow.open("B") }
+                entered.await()
+                val generation = flow.operations.generation
+                val add = launch(start = CoroutineStart.UNDISPATCHED) { flow.addTrack(generation) }
+                var played: ProjectSnapshot? = null
+                val play = launch(start = CoroutineStart.UNDISPATCHED) {
+                    flow.operations.edit(generation) {
+                        playTimeline(false, null, stop = {}, synchronizeIfNeeded = { true }) {
+                            played = flow.editor.native
+                        }
+                    }
+                }
+                val lifecycle = EngineLifecycle(create = { 42 }, destroy = {})
+                lifecycle.initialize()
+                val export = async(start = CoroutineStart.UNDISPATCHED) {
+                    ExportPublication(lifecycle, flow.commitMutex, {
+                        flow.operations.isCurrent("A", generation)
+                    }, coroutineContext.job).capture {
+                        assertEquals(flow.editor.snapshot(), flow.editor.native)
+                        flow.editor.snapshot()
+                    }
+                }
+                try {
+                    if (outcome == "cancelled") open.cancel()
+                    if (outcome == "superseded") flow.operations.begin()
+                    assertFalse(add.isCompleted)
+                    assertFalse(play.isCompleted)
+                    assertFalse(export.isCompleted)
+                    assertEquals("A", flow.editor.current.projectId)
+                    assertEquals("B", flow.editor.native.tracks.single().name)
+                } finally {
+                    resume.complete(Unit)
+                }
+                if (outcome == "cancelled") open.join() else assertEquals(outcome == "success", open.await())
+                add.join()
+                play.join()
+                val captured = export.await()
+                lifecycle.release()
+                assertEquals(flow.editor.snapshot(), flow.editor.native)
+                if (outcome == "success") {
+                    assertEquals("B", flow.editor.current.projectId)
+                    assertTrue(flow.pending.isEmpty())
+                    assertNull(played)
+                    assertNull(captured)
+                    assertTrue(flow.save(flow.activeSave()))
+                } else {
+                    assertEquals("A", flow.editor.current.projectId)
+                    assertEquals(flow.editor.snapshot(), played)
+                    assertEquals(flow.editor.snapshot(), captured)
+                    assertTrue(flow.save(flow.pending.single()))
+                }
+                assertEquals(flow.editor.snapshot(), flow.store.load(flow.editor.current.projectId)?.snapshot)
+            }
+        }
+    }
+
+    @Test
+    fun missingUnreadableAndMalformedLibraryEntriesPreserveEmbeddedStyleAcrossRestartAndSave() {
+        for (failure in listOf("missing", "unreadable", "malformed", "deleted")) {
+            val root = folder.newFolder(failure)
+            val directory = File(root, "presets")
+            val library = styleLibrary(directory)
+            val entry = library.create("Embedded", authoredM5Preset())
+            val savedM5 = entry.preset.m5.copy(keysTailReturn = PresetKeysTailReturn())
+            val saved = snapshot("Vocal").copy(
+                presetId = entry.id, stylePresetName = entry.preset.presetName,
+                stylePreset = entry.preset, m5 = savedM5,
+            )
+            assertTrue(store(root).save("A", "Style", saved))
+            val path = File(directory, "${entry.id}.json")
+            when (failure) {
+                "missing" -> assertTrue(path.delete())
+                "unreadable" -> {
+                    assertTrue(path.delete())
+                    assertTrue(path.mkdir())
+                }
+                "malformed" -> path.writeText("""{"schemaVersion":5,"style":[] }""")
+                "deleted" -> library.delete(entry.id)
+            }
+            val restarted = store(root)
+            val reopened = restarted.load("A")!!.snapshot
+            val resolved = styleLibrary(directory).resolveProjectStyle(reopened)
+            assertEquals(if (failure == "deleted") saved.withoutStylePreset() else saved, resolved)
+            assertTrue(restarted.save("A", "Style", requireNotNull(resolved)))
+            assertEquals(resolved, store(root).load("A")?.snapshot)
+        }
+    }
+
+    @Test
+    fun appliedPresetDeletionRequiresClearAndDiskFailurePreservesTheEntryOnReopen() = runBlocking {
+        val root = folder.newFolder("delete")
+        val directory = File(root, "presets")
+        val library = styleLibrary(directory)
+        val entry = library.create("Active", authoredM5Preset())
+        val applied = snapshot("Vocal").copy(
+            presetId = entry.id, stylePresetName = entry.preset.presetName, stylePreset = entry.preset,
+            m5 = entry.preset.m5,
+        )
+        assertTrue(store(root).save("A", "Style", applied))
+        val request = applied.m5.sessionConfiguration()
+        val off = M5SessionConfiguration()
+        assertFalse(commitStyleDialogEdit(applied, applied.withoutStylePreset(), apply = {
+            applyM5AndStyle(off, request, { error("Combined clear cannot publish M5") }) {
+                error("Combined clear cannot publish M4")
+            }
+        }, commit = { _, _ -> error("Rejected clear must not publish") }))
+        assertFalse(commitStyleDialogEdit(applied, applied.withoutStylePreset(), apply = {
+            applyM5AndStyle(off, off, { error("No request changed") }) { false }
+        }, commit = { _, _ -> error("Rejected native clear must not publish") }))
+        assertThrows(IllegalArgumentException::class.java) { library.delete(entry.id, applied.presetId) }
+        val blockedDeletion = File(directory, "${entry.id}.deleted").apply {
+            assertTrue(mkdir())
+            File(this, "block").writeText("block rename")
+        }
+        assertThrows(IOException::class.java) { library.delete(entry.id) }
+        val reopened = { styleLibrary(directory).resolveProjectStyle(store(root).load("A")!!.snapshot) }
+        assertEquals(applied, reopened())
+        assertEquals(entry, library.resolve(entry.id, null))
+        assertTrue(File(blockedDeletion, "block").delete())
+        assertTrue(blockedDeletion.delete())
+        library.delete(entry.id)
+        assertEquals(applied.withoutStylePreset(), reopened())
+    }
+
+    @Test
+    fun previouslySavedGhostValuesRemainDormantWithoutChangingTheirExplicitValues() {
+        val directory = File(folder.root, "presets")
+        val library = styleLibrary(directory)
+        for ((sustain, ji) in listOf(0 to true, 149 to false)) {
+            val entry = library.create("Ghost $sustain", authoredM5Preset())
+            val historical = StylePresetSerializer.serialize(entry.preset)
+            historical.getJSONObject("style").getJSONObject("adaptiveAcoustics").getJSONObject("ghostHarmony")
+                .put("minSustainMs", sustain).put("justIntonation", ji)
+            File(directory, "${entry.id}.json").writeText(historical.toString())
+            assertTrue(StylePresetParser.parse(historical).isFailure)
+            val old = library.resolve(entry.id, null)!!.preset
+            assertFalse(old.m5.supportsGhostActivation(old.m5.sessionConfiguration()))
+            assertTrue(old.m5.supportsGhostActivation(M5SessionConfiguration()))
+            assertFalse(AdaptiveAcousticsJson.validate(old.m5))
+            val state = snapshot("Vocal").copy(
+                presetId = entry.id, stylePresetName = old.presetName, stylePreset = old, m5 = old.m5,
+            )
+            val id = "ghost-$sustain"
+            assertTrue(store().save(id, "Ghost", state))
+            val reopened = store().load(id)!!.snapshot
+            assertEquals(state, styleLibrary(directory).resolveProjectStyle(reopened))
+            assertTrue(store().save(id, "Ghost", reopened))
+            val ghost = store().load(id)!!.snapshot.m5.adaptiveAcoustics.ghostHarmony
+            assertEquals(sustain, ghost.minSustainMs)
+            assertEquals(ji, ghost.justIntonation)
+        }
+    }
+
+    private fun styleLibrary(directory: File) = StylePresetStore(directory) { id ->
+        listOf(File("src/main/assets"), File("app/src/main/assets"))
+            .map { File(it, "presets/style/$id.json") }.first { it.isFile }.readText()
     }
 
     @Test

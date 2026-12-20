@@ -41,9 +41,11 @@ internal class ProjectVoiceAnalysis(
     ) {
         try {
             val result = analyzer(run.clip)
-            if (!currentCoroutineContext().isActive || !isCurrent(run, clips())) return
-            publish(result?.copy(clipId = run.clip.clipId))
-            if (result != null) autosave()
+            projects.edit(run.clip.projectGeneration) {
+                if (!currentCoroutineContext().isActive || !isCurrent(run, clips())) return@edit
+                publish(result?.copy(clipId = run.clip.clipId))
+                if (result != null) autosave()
+            }
         } finally {
             if (pending === run) pending = null
         }

@@ -1063,7 +1063,7 @@ void verifyBackingMetadataAdmission() {
             const auto live = M5MemoryReservation::acquire(
                 ledger,
                 {limits.workerTemp, limits.residentPcm,
-                 occupied - limits.workerTemp - limits.residentPcm, occupied, 0},
+                 occupied - limits.workerTemp - limits.residentPcm, 0, occupied, 0},
                 limits);
             require(live.resident != nullptr, "could not arrange metadata boundary");
             bool admitted = false;
@@ -1523,7 +1523,8 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
         "production_metrics sample_rate=%lld frames=%lld streams=%u "
         "worker_owned_peak_bytes=%zu pcm_owned_peak_bytes=%zu timeline_owned_peak_bytes=%zu "
         "aggregate_owned_peak_bytes=%zu worker_reserved_bytes=%llu pcm_reserved_bytes=%llu "
-        "timeline_reserved_bytes=%llu aggregate_reserved_bytes=%llu disk_peak_bytes=%llu "
+        "timeline_reserved_bytes=%llu metadata_reserved_bytes=%llu "
+        "aggregate_reserved_bytes=%llu disk_peak_bytes=%llu "
         "export_pinned_disk_bytes=%llu export_metadata_owned_bytes=%zu "
         "snapshot_inline_bytes=%zu capture_owned_peak_bytes=%zu borrowed_source_owned_bytes=%zu "
         "retained_after_bytes=0 maxrss_kib=%ld lifecycle_pass=1 cleanup_retry_pass=1\n",
@@ -1533,6 +1534,7 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
         static_cast<unsigned long long>(overlapping.worker),
         static_cast<unsigned long long>(overlapping.pcm),
         static_cast<unsigned long long>(overlapping.timeline),
+        static_cast<unsigned long long>(overlapping.metadata),
         static_cast<unsigned long long>(overlapping.aggregate),
         static_cast<unsigned long long>(overlappingDisk),
         static_cast<unsigned long long>(pinnedDisk),

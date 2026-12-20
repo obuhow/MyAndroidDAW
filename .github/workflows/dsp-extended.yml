@@ -271,11 +271,17 @@ jobs:
           ASAN_JOB_RESULT: ${{ needs.asan.result }}
           TSAN_JOB_RESULT: ${{ needs.tsan.result }}
         run: |
+          numerical_args=()
+          if [ "${GITHUB_REF_NAME}" = "feat/m5-t8-atomic-combined" ]; then
+            numerical_args+=(--numerical-junit release-artifacts/qa-out/t8.1a-numerical.xml)
+          fi
           python3 scripts/qa/generate_report.py \
             --out verification-report.json \
             --profile "${{ needs.resolve.outputs.profile }}" \
             --candidate-sha "${{ needs.resolve.outputs.sha }}" \
             --release-dir release-artifacts \
+            --primary-junit release-artifacts/junit/core_dsp.xml \
+            "${numerical_args[@]}" \
             --asan-dir asan-artifacts \
             --tsan-dir tsan-artifacts \
             --witness-dir witness-artifacts

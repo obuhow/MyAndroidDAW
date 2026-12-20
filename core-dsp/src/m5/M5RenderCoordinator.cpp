@@ -26,12 +26,14 @@ bool M5MemoryReservation::Ledger::chargeMetadata(std::uint64_t bytes,
     if (usage_.aggregate > limit || bytes > limit - usage_.aggregate)
         return false;
     usage_.aggregate += bytes;
+    usage_.metadata += bytes;
     usage_.peakAggregate = std::max(usage_.peakAggregate, usage_.aggregate);
     return true;
 }
 
 void M5MemoryReservation::Ledger::releaseMetadata(std::uint64_t bytes) noexcept {
     const std::lock_guard lock(mutex_);
+    usage_.metadata -= bytes;
     usage_.aggregate -= bytes;
 }
 
@@ -43,7 +45,11 @@ M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_pt
                                                             const Ledger::Usage &requested,
                                                             const M5RenderBudget &limits,
                                                             bool chargeOwners) {
-    if (requested.aggregate < requested.worker)
+    if (requested.worker > requested.aggregate ||
+        requested.metadata > requested.aggregate - requested.worker)
+        return {};
+    const auto residentOnly = requested.aggregate - requested.worker - requested.metadata;
+    if (requested.pcm > residentOnly || requested.timeline != residentOnly - requested.pcm)
         return {};
     const auto allocator = chargeOwners ? M5MetadataAllocator<char>{ledger, limits.aggregate}
                                         : M5MetadataAllocator<char>{};
@@ -64,11 +70,12 @@ M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_pt
     used.worker += requested.worker;
     used.pcm += requested.pcm;
     used.timeline += requested.timeline;
+    used.metadata += requested.metadata;
     used.aggregate += requested.aggregate;
     used.peakAggregate = std::max(used.peakAggregate, used.aggregate);
-    worker->charged_ = {requested.worker, 0, 0, requested.worker, 0};
-    resident->charged_ = {0, requested.pcm, requested.timeline,
-                          requested.aggregate - requested.worker, 0};
+    worker->charged_ = {requested.worker, 0, 0, 0, requested.worker, 0};
+    resident->charged_ = {0, requested.pcm, requested.timeline, requested.metadata, residentOnly,
+                          0};
     return {std::move(worker), std::move(resident)};
 }
 
@@ -78,6 +85,7 @@ M5MemoryReservation::~M5MemoryReservation() {
     used.worker -= charged_.worker;
     used.pcm -= charged_.pcm;
     used.timeline -= charged_.timeline;
+    used.metadata -= charged_.metadata;
     used.aggregate -= charged_.aggregate;
 }
 
@@ -171,14 +179,15 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
         addOverflow(worker, request.residentPcmBytes, requestAggregate) ||
         addOverflow(requestAggregate, request.residentTimelineBytes, requestAggregate))
         return false;
+    std::uint64_t liveMetadata = 0;
     if (request.renderFunction) {
         // The typed resource wrappers and the bundle are Live-only.
         const auto streams = request.requiredStreams;
-        const auto liveMetadata =
-            sizeof(M5RenderBundle) + ((streams & M5PcmStream) ? sizeof(M5PcmResource) : 0) +
-            ((streams & M5KeysWetStream) ? sizeof(M5WetResource) : 0) +
-            ((streams & M5ModulationStream) ? sizeof(M5TimelineResource) : 0) +
-            ((streams & M5HarmonicStream) ? sizeof(M5TimelineResource) : 0);
+        liveMetadata = sizeof(M5RenderBundle) +
+                       ((streams & M5PcmStream) ? sizeof(M5PcmResource) : 0) +
+                       ((streams & M5KeysWetStream) ? sizeof(M5WetResource) : 0) +
+                       ((streams & M5ModulationStream) ? sizeof(M5TimelineResource) : 0) +
+                       ((streams & M5HarmonicStream) ? sizeof(M5TimelineResource) : 0);
         if (addOverflow(requestAggregate, liveMetadata, requestAggregate))
             return false;
     }
@@ -205,7 +214,8 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
     try {
         auto admission = M5MemoryReservation::acquire(
             memoryLedger_,
-            {worker, request.residentPcmBytes, request.residentTimelineBytes, requestAggregate, 0},
+            {worker, request.residentPcmBytes, request.residentTimelineBytes, liveMetadata,
+             requestAggregate, 0},
             budget_, static_cast<bool>(request.renderFunction));
         entry.workerReservation = std::move(admission.worker);
         entry.memoryReservation = std::move(admission.resident);

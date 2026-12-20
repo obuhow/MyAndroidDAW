@@ -37,6 +37,9 @@ class M5MemoryReservation final {
             std::uint64_t worker = 0;
             std::uint64_t pcm = 0;
             std::uint64_t timeline = 0;
+            // Aggregate-only charges: live bundle metadata plus backing
+            // allocations made through M5MetadataAllocator.
+            std::uint64_t metadata = 0;
             std::uint64_t aggregate = 0;
             std::uint64_t peakAggregate = 0;
         };

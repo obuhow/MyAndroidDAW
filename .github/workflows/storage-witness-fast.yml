@@ -140,12 +140,15 @@ jobs:
       - name: Shell and Python syntax
         run: |
           bash -n scripts/qa/run_storage_witness.sh
-          python3 -m py_compile scripts/qa/generate_report.py scripts/qa/test_generate_report.py
+          python3 -m py_compile scripts/qa/generate_report.py scripts/qa/witness_metrics.py \
+            scripts/qa/test_generate_report.py scripts/qa/test_witness_metrics.py
       - name: Workflow syntax
         run: python3 -c "import yaml; yaml.safe_load(open('.github/workflows/storage-witness-fast.yml')); yaml.safe_load(open('.github/workflows/dsp-extended.yml'))"
       - name: Fresh-directory regression
         run: bash scripts/qa/test_run_storage_witness.sh
       - name: Report parser regression
         run: python3 scripts/qa/test_generate_report.py
+      - name: Witness metrics regression
+        run: python3 scripts/qa/test_witness_metrics.py
       - name: git diff check
         run: git diff --check

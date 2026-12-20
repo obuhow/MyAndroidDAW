@@ -1,6 +1,6 @@
 {
   "task": "M5-T8.1a",
-  "status": "LOCAL T8.1a CORRECTION CHECKPOINT / SELF-VERIFIED — EXACT-SHA CI AND ACCEPTANCE BLOCKED",
+  "status": "CI EVIDENCE CONTRACT CORRECTED / EXACT-SHA CI AND ACCEPTANCE PENDING",
   "branch": "feat/m5-t8-atomic-combined",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
@@ -11,7 +11,7 @@
   "design": "docs/tasks/M5-T8.1A/M5-T8.1-DESIGN.md",
   "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
   "blockers": [
-    "GitHub authentication unavailable for the combined branch; mandatory and extended evidence on its exact SHA missing",
+    "Exact-SHA mandatory and extended CI for M5-T8.1A-CI-FIX-01 not yet completed",
     "Independent architect acceptance of the combined candidate not received"
   ],
   "local_targeted_evidence": {
@@ -19,6 +19,14 @@
     "O1": "Host editor and native boundary tests preserve project, history, saved state, Ready and export pins on late rejection",
     "C1": "Glue Mix changes Live and Export configuration while retaining the compatible prepared generation; incompatible stream request excludes old PCM",
     "D1": "Host A–R recovery and isolation matrix in handoff; device process death and power loss remain T9 evidence"
+  },
+  "ci_evidence_correction": {
+    "task": "M5-T8.1A-CI-FIX-01",
+    "base_sha": "ffc1f13748503e6ef42e2628329a6a33bf364a8d",
+    "base_tree": "eaa0272ce33fb262648c2f8ac2585c6fc6971ed2",
+    "CI-D1": "PASS locally: metadata reservation tracked separately; authentic balance 16665408 + 14084 = 16679492 B; schema 2 requires the exact sum, schema 1 remains readable",
+    "CI-D2": "PASS locally: explicit primary/numerical artifact roles; Extended CI replay primary 788/788/0 and numerical 8",
+    "exact_sha_ci": "PENDING"
   },
   "dependency_acceptance": {
     "T7.3c": "Implementation accepted at d0c24909eae336a228f4f22130bddf349868386a; separate unresolved sanitizer results on the documentation-only integration SHA",
@@ -32,5 +40,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Publish this checkpoint with authorized GitHub authentication, inspect mandatory and full extended CI artifacts on its exact SHA and tree, and submit them for independent review."
+  "next_action": "Record mandatory and full extended CI results for the M5-T8.1A-CI-FIX-01 correction commit on its exact SHA and tree, inspect the evidence artifacts, and submit them for independent review."
 }

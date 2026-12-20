@@ -69,10 +69,11 @@ def verified_witness(root, metrics_name, log_name, kind, seconds, sha):
         path = Path(name)
         try:
             data = json.loads(path.read_text())
-            if data["seconds"] != seconds:
+            if not isinstance(data, dict) or data.get("seconds") != seconds:
                 continue
             log = path.parent.parent / "logs" / log_name
-            expected = document(kind, log.read_text(), sha, data["fixture"], seconds)
+            expected = document(kind, log.read_text(), sha, data["fixture"], seconds,
+                                data.get("schema_version"))
             if json.dumps(data, sort_keys=True) != json.dumps(expected, sort_keys=True):
                 return None
             matches.append(data)
@@ -90,6 +91,10 @@ def main():
     ap.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
     ap.add_argument("--status", default="PASS")
     ap.add_argument("--release-dir", default="")
+    # Explicit artifact roles. The primary JUnit execution is matched against
+    # the CTest manifest; numerical executions are reported independently.
+    ap.add_argument("--primary-junit", action="append", default=[])
+    ap.add_argument("--numerical-junit", action="append", default=[])
     ap.add_argument("--asan-dir", default="")
     ap.add_argument("--tsan-dir", default="")
     ap.add_argument("--witness-dir", default="")
@@ -97,7 +102,6 @@ def main():
 
     missing_evidence = []
     failed_tests = []
-    skipped_tests = []
     passed_tests = 0
     sanitizer_status = {}
     leak_status = "NOT_RUN"
@@ -105,65 +109,82 @@ def main():
     manifest_expected = None
     manifest_names = []
 
-    # Release JUnit + manifest
-    junit_files = find_files(args.release_dir, ".xml")
-    if not junit_files:
-        missing_evidence.append("release-junit")
-    parsed_junit_ok = False
-    all_names = []
-    for jf in junit_files:
-        res = parse_junit(jf)
-        if res is None:
-            missing_evidence.append("malformed-junit")
-            continue
-        p, f, sk, fails, names = res
-        parsed_junit_ok = True
-        passed_tests += p
-        failed_tests.extend(fails)
-        skipped_tests.extend([n for n in names if n not in fails][:0])  # placeholder
-        # skipped names not in junit name list easily; count only
-        skipped_tests = skipped_tests  # keep count via separate? We'll store count
-        all_names.extend(names)
-    # Count skipped properly: recompute
+    # Release JUnit + manifest. Exactly one primary execution is accepted; a
+    # numerical artifact is never counted as part of it.
+    primary_paths = list(args.primary_junit)
+    if not primary_paths:
+        numerical_paths = {os.path.abspath(path) for path in args.numerical_junit}
+        primary_paths = [path for path in find_files(args.release_dir, ".xml")
+                         if os.path.abspath(path) not in numerical_paths]
     skipped_count = 0
-    for jf in junit_files:
-        res = parse_junit(jf)
-        if res is None:
-            continue
-        p, f, sk, fails, names = res
-        skipped_count += sk
-    # store skipped count in report via failed? We'll add field later
+    primary_total = None
+    primary_failed = []
+    if len(primary_paths) == 1:
+        primary = parse_junit(primary_paths[0]) if os.path.isfile(primary_paths[0]) else None
+        if primary is None:
+            missing_evidence.append("release-junit" if not os.path.isfile(primary_paths[0])
+                                    else "malformed-junit")
+        else:
+            passed_tests, _, skipped_count, primary_failed, _ = primary
+            failed_tests.extend(primary_failed)
+            primary_total = passed_tests + len(primary_failed) + skipped_count
+    elif not primary_paths:
+        missing_evidence.append("release-junit")
+    else:
+        missing_evidence.append("ambiguous-primary-junit")
 
     manifest_files = find_files(args.release_dir, "ctest-manifest.json")
-    if manifest_files:
-        for mf in manifest_files:
-            mr = parse_manifest(mf)
-            if mr is not None:
-                manifest_expected, manifest_names = mr
-                break
-    else:
-        if args.release_dir:
-            missing_evidence.append("release-manifest")
-
-    # Verify expected test count
-    test_manifest_comparison = None
-    if manifest_expected is not None:
-        total_junit = passed_tests + len(failed_tests) + skipped_count
-        test_manifest_comparison = {
-            "expected": manifest_expected,
-            "junit_total": total_junit,
-            "passed": passed_tests,
-            "failed": len(failed_tests),
-            "skipped": skipped_count,
-            "not_run": manifest_expected - total_junit,
-        }
-        if total_junit != manifest_expected:
-            missing_evidence.append("test-count-mismatch")
-    elif args.release_dir and "release-manifest" not in missing_evidence:
+    if len(manifest_files) == 1:
+        manifest = parse_manifest(manifest_files[0])
+        if manifest is None:
+            missing_evidence.append("malformed-release-manifest")
+        else:
+            manifest_expected, manifest_names = manifest
+    elif len(manifest_files) > 1:
+        missing_evidence.append("ambiguous-release-manifest")
+    elif args.release_dir:
         missing_evidence.append("release-manifest")
 
-    if args.release_dir and not parsed_junit_ok:
-        missing_evidence.append("release-junit")
+    # Match only the primary execution against the CTest manifest.
+    test_manifest_comparison = None
+    if manifest_expected is not None and primary_total is not None:
+        test_manifest_comparison = {
+            "expected": manifest_expected,
+            "executed": primary_total,
+            "junit_total": primary_total,
+            "passed": passed_tests,
+            "failed": len(primary_failed),
+            "skipped": skipped_count,
+            "not_run": manifest_expected - primary_total,
+        }
+        if primary_total != manifest_expected:
+            missing_evidence.append("test-count-mismatch")
+
+    # Auxiliary numerical executions: separate identity, separate gate.
+    numerical_execution = None
+    numerical_failed = []
+    if args.numerical_junit:
+        numerical_execution = {"artifacts": [], "executed": 0, "passed": 0,
+                               "failed": 0, "skipped": 0, "failed_tests": []}
+        for path in args.numerical_junit:
+            if not os.path.isfile(path):
+                missing_evidence.append("numerical-junit")
+                continue
+            numerical = parse_junit(path)
+            if numerical is None:
+                missing_evidence.append("malformed-numerical-junit")
+                continue
+            passed, failed, skipped, failures, _ = numerical
+            if passed + failed + skipped == 0:
+                missing_evidence.append("empty-numerical-junit")
+                continue
+            numerical_execution["artifacts"].append(path)
+            numerical_execution["passed"] += passed
+            numerical_execution["failed"] += failed
+            numerical_execution["skipped"] += skipped
+            numerical_execution["executed"] += passed + failed + skipped
+            numerical_execution["failed_tests"].extend(failures)
+            numerical_failed.extend(failures)
 
     # ASan
     asan_present = bool(args.asan_dir and os.path.isdir(args.asan_dir) and os.listdir(args.asan_dir))
@@ -245,6 +266,7 @@ def main():
         "skipped_tests": [],
         "skipped_count": skipped_count,
         "test_manifest_comparison": test_manifest_comparison,
+        "numerical_execution": numerical_execution,
         "sanitizer_configuration": sanitizer_status,
         "sanitizer_job_results": sanitizer_job_results,
         "sanitizer_execution_status": "FAIL" if sanitizer_failed else "PASS",
@@ -260,7 +282,7 @@ def main():
     }
 
     leak_failed = leak_status in ("LEAKS_DETECTED", "FAIL")
-    if missing_evidence or failed_tests or sanitizer_failed or leak_failed:
+    if missing_evidence or failed_tests or numerical_failed or sanitizer_failed or leak_failed:
         report["mandatory_gate_status"] = "FAIL"
         report["final_automated_verdict"] = "FAIL"
 

@@ -12,11 +12,10 @@ bool isStylePresetPayloadShapeValid(std::size_t dynamicSize, std::size_t unmaskS
            unmaskSize <= SidechainUnmasker::kMaxBands * kRecordSize && reverbSize == 11;
 }
 
-bool applyStylePresetTransaction(StyleSnapshotData &current, StyleSnapshot &publisher,
-                                 std::span<const float> dynamic, std::span<const float> unmask,
-                                 std::span<const float> reverb, bool dynamicEnabled,
-                                 bool unmaskEnabled, std::int32_t mode,
-                                 bool reverbEnabled) noexcept {
+bool stageStylePreset(StyleSnapshotData &current, std::span<const float> dynamic,
+                      std::span<const float> unmask, std::span<const float> reverb,
+                      bool dynamicEnabled, bool unmaskEnabled, std::int32_t mode,
+                      bool reverbEnabled) noexcept {
     constexpr std::size_t kDynamicRecord = 8;
     constexpr std::size_t kUnmaskRecord = 8;
     const auto finite = [](std::span<const float> values) {
@@ -116,7 +115,18 @@ bool applyStylePresetTransaction(StyleSnapshotData &current, StyleSnapshot &publ
     next.damping = next.styleDamping = reverb[8];
     next.wetGainDb = next.styleWetGainDb = reverb[9];
     current = next;
-    publisher.publish(next);
+    return true;
+}
+
+bool applyStylePresetTransaction(StyleSnapshotData &current, StyleSnapshot &publisher,
+                                 std::span<const float> dynamic, std::span<const float> unmask,
+                                 std::span<const float> reverb, bool dynamicEnabled,
+                                 bool unmaskEnabled, std::int32_t mode,
+                                 bool reverbEnabled) noexcept {
+    if (!stageStylePreset(current, dynamic, unmask, reverb, dynamicEnabled, unmaskEnabled, mode,
+                          reverbEnabled))
+        return false;
+    publisher.publish(current);
     return true;
 }
 } // namespace dsp

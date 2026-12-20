@@ -20,6 +20,7 @@ struct DynamicBandConfig {
     float depthDb = -6.0f;
     bool isActive = true;
     float reductionScale = 1.0f;
+    bool operator==(const DynamicBandConfig &) const noexcept = default;
 };
 
 class DynamicBiquadEQ final {

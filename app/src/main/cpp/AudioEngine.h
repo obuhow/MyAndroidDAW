@@ -105,16 +105,18 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void setMasterReverbParams(const dsp::ReverbParams &params) noexcept;
     // Spec 014: track role + style preset application (control thread only).
     void setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept;
+#ifdef AUDIO_ENGINE_HOST_TEST
     bool applyStylePreset(std::span<const float> dynamicBands, std::span<const float> unmaskBands,
                           std::span<const float> reverb, bool dynamicEnabled, bool unmaskEnabled,
                           std::int32_t unmaskMode, bool reverbEnabled) noexcept;
-    // Spec 014: "выраженность" 0..2 (0 = style bypass, 1 = preset, 2 = double depth).
     void setStyleIntensity(float intensity) noexcept;
+    void setStyleBypass(bool bypass) noexcept;
+#endif
+    // Spec 014: "выраженность" 0..2 (0 = style bypass, 1 = preset, 2 = double depth).
     [[nodiscard]] float styleIntensity() const noexcept;
     // Spec 014: A/B bypass of the whole style chain for listening. It is a live-only
     // audition switch: it is not stored in the project and does not change the saved
     // intensity. The core ramps the style amount, so the switch is click-free.
-    void setStyleBypass(bool bypass) noexcept;
     [[nodiscard]] bool styleBypass() const noexcept;
     // Applies the currently published style to an offline render. Called on the control
     // thread only; Live and Export therefore consume the same bands and reverb mode.
@@ -237,7 +239,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void finishM5ResourceUpdate(bool coherent, bool replacedProject);
     bool publishM5ProjectContext(std::string projectId, std::uint64_t sessionGeneration);
     void closeM5ProjectContext();
-    [[nodiscard]] std::optional<M5ProjectContext> m5ProjectContext() const;
+    [[nodiscard]] std::optional<M5ProjectContext>
+    m5ProjectContext(bool forConfiguration = false) const;
 
     // Non-RT. Session generation and worker request generation have distinct owners.
     // Capture supports one contributing Vocal track; its slot must be explicitly selected.
@@ -286,8 +289,48 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
-    // Native control only. The engine binds all PCM/control sources and time coordinates.
+    static constexpr std::uint32_t kM5ConfigurationWireVersion = 2;
+    static constexpr std::uint32_t kM5PreparationAlgorithmVersion = 1;
+    struct M4StyleRequest {
+        std::span<const float> dynamic;
+        std::span<const float> unmask;
+        std::span<const float> reverb;
+        bool dynamicEnabled;
+        bool unmaskEnabled;
+        std::int32_t unmaskMode;
+        bool reverbEnabled;
+    };
+    struct M5ConfigurationRequest {
+        std::string_view projectId;
+        std::uint64_t sessionGeneration;
+        std::uint64_t engineEpoch;
+        std::uint64_t sourceRevision;
+        std::uint64_t expectedSettingsRevision;
+        std::uint32_t wireVersion;
+        std::uint32_t algorithmVersion;
+        std::uint32_t cacheVersion;
+        bool enabled;
+        bool keysTailEnabled;
+        dsp::m5::GlueConfig glue;
+        std::optional<M4StyleRequest> style{};
+        std::optional<bool> bypass{};
+        std::optional<float> intensity{};
+    };
+    enum class M5ConfigurationResult { Invalid, UnsupportedVersion, Stale, Busy, NoOp, Accepted };
+    struct M5ConfigurationAck {
+        M5ConfigurationResult result;
+        std::uint64_t projectKey;
+        std::uint64_t sessionGeneration;
+        std::uint64_t sourceRevision;
+        std::uint64_t expectedSettingsRevision;
+        std::uint64_t acceptedSettingsRevision;
+        std::uint64_t configurationIdentity;
+    };
+    [[nodiscard]] M5ConfigurationAck updateM5Configuration(const M5ConfigurationRequest &);
+#ifdef AUDIO_ENGINE_HOST_TEST
+    // Low-level fixture path for exercising DSP topology outside the authored projection.
     bool setM5Configuration(dsp::m5::M5SignalPathConfig, std::uint32_t version);
+#endif
     // Canonical production request: identity and range are derived from the committed
     // native project snapshot. Only scalar context and the private cache root cross JNI.
     dsp::m5::M5RenderCoordinator::RequestResult

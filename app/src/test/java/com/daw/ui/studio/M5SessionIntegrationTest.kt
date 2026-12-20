@@ -15,16 +15,27 @@ class M5SessionIntegrationTest {
 
     @Test
     fun configurationPublishesOneCompleteRequiredStreamMask() {
-        assertEquals(M5_PCM_STREAM, M5SessionConfiguration(
-            enabled = true,
-            requireModulation = false,
-            requireHarmonic = false,
-        ).requiredStreams)
+        assertEquals(0, M5SessionConfiguration().requiredStreams)
+        assertEquals(M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM,
+            M5SessionConfiguration(enabled = true).requiredStreams)
         assertEquals(
             M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM or M5_KEYS_WET_STREAM,
             M5SessionConfiguration(enabled = true, keysTailEnabled = true).requiredStreams,
         )
-        assertEquals(1, M5_CONFIGURATION_VERSION)
+        assertEquals(2, M5_CONFIGURATION_WIRE_VERSION)
+        assertEquals(1, M5_PREPARATION_ALGORITHM_VERSION)
+        assertEquals(1, M5_CACHE_COMPATIBILITY_VERSION)
+    }
+
+    @Test
+    fun configurationAckDistinguishesNoOpFromCommit() {
+        val values = longArrayOf(9, 1, 2, 3, 3, 3)
+        assertEquals(false, M5ConfigurationAck.decode(4, values)?.changed)
+        assertNull(M5ConfigurationAck.decode(5, values))
+        values[4] = 4
+        values[5] = 4
+        assertEquals(M5PreparationInput(1, 2, 4), M5ConfigurationAck.decode(5, values)?.input)
+        assertNull(M5ConfigurationAck.decode(3, values))
     }
 
     @Test
@@ -155,6 +166,16 @@ class M5SessionIntegrationTest {
             it[17] = it[12]
         }
         assertEquals(2048L, M5PreparationStatus.decode(active)?.effectiveLatencySamples)
+        val withGlue = active.copyOf(19).also {
+            it[0] = 2
+            it[18] = 0.625f.toBits().toLong()
+        }
+        assertEquals(0.625f, M5PreparationStatus.decode(withGlue)?.effectiveGlueMix)
+        assertNull(M5PreparationStatus.decode(withGlue.copyOf().also {
+            it[3] = M5PathStatus.Invalid.ordinal.toLong()
+            it[5] = 0
+        }))
+        assertNull(M5PreparationStatus.decode(withGlue.copyOf().also { it[18] = Float.NaN.toBits().toLong() }))
     }
 
     private fun status(state: M5PreparationState = M5PreparationState.Stale) =

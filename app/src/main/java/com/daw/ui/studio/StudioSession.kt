@@ -177,57 +177,81 @@ class StudioSession(context: Context) {
         lifecycle.publish { mutableM5Status.value = null }
     }
 
+    private var configurationProject: Pair<String, Long>? = null
+
     internal fun publishM5ProjectContext(projectId: String, generation: Long): Boolean =
-        engineCommand { AudioEngineBridge.nativePublishM5ProjectContext(it, projectId, generation) } == true
+        engineCommand {
+            AudioEngineBridge.nativePublishM5ProjectContext(it, projectId, generation).also { published ->
+                if (published) configurationProject = projectId to generation
+            }
+        } == true
 
     /** The single publication path for the accepted native M5 request. */
     suspend fun updateM5Configuration(configuration: M5SessionConfiguration): Boolean =
-        updateM5Configuration(configuration, requireStopped = true, style = null, applyM4 = false)
+        updateM5Configuration(configuration, style = null, applyM4 = false)
 
     internal var acceptedM5Configuration by mutableStateOf(M5SessionConfiguration())
         private set
 
     internal suspend fun updateM5Configuration(
         configuration: M5SessionConfiguration,
-        requireStopped: Boolean,
         style: StylePreset?,
         applyM4: Boolean,
-        reapplyM4: Boolean = false,
+        intensity: Float? = null,
+        bypass: Boolean? = null,
     ): Boolean =
         readyOnIo(false) {
             commandMutex.withLock {
                 engineCommand { handle ->
-                    if (requireStopped && (AudioEngineBridge.nativeIsTransportActive(handle) ||
-                            AudioEngineBridge.nativeIsPlaybackActive(handle) ||
-                            AudioEngineBridge.nativeIsRecordingActive(handle))
-                    ) return@engineCommand false
                     if (applyM4 && style != null && !StylePresetParser.validate(style, stored = true)) {
                         return@engineCommand false
                     }
-                    fun publish(config: M5SessionConfiguration): Boolean {
-                        val accepted = AudioEngineBridge.nativeSetM5Configuration(
-                            handle, config.enabled, config.requireModulation, config.requireHarmonic,
-                            config.keysTailEnabled, PROJECT_SAMPLE_RATE, M5_CONFIGURATION_VERSION,
-                        )
-                        if (accepted) invalidateM5ObservationLocked()
-                        if (accepted && !config.enabled) AudioEngineBridge.nativeCancelM5Preparation(handle)
-                        return accepted
-                    }
-                    val changeStyle = styleApplicationCommand(
-                        applyM4, reapplyM4, styleBypass,
-                        applyPreset = { applyStylePresetLocked(handle, style) },
-                        clearBypass = {
-                            styleBypassControl.setBypass(false)
-                            invalidateM5ObservationLocked()
-                            true
-                        },
+                    val accepted = updateM5Configuration(
+                        handle, configuration, if (applyM4) stylePresetPayload(style) else null,
+                        intensity ?: styleIntensity, bypass,
                     )
-                    val accepted = applyM5AndStyle(configuration, acceptedM5Configuration, ::publish, changeStyle)
-                    if (accepted) acceptedM5Configuration = configuration
+                    if (accepted && bypass != null) styleBypassControl.observeBypass(bypass)
                     accepted
                 } ?: false
             }
         }
+
+    // Called only inside engineCommand; preference changes and preset application share this path.
+    private fun updateM5Configuration(
+        handle: Long,
+        configuration: M5SessionConfiguration = acceptedM5Configuration,
+        payload: StylePresetNativePayload? = null,
+        intensity: Float = styleIntensity,
+        bypass: Boolean? = null,
+    ): Boolean {
+        val (projectId, generation) = configurationProject ?: return false
+        val revisions = AudioEngineBridge.nativeM5ConfigurationRevisions(handle) ?: return false
+        val glue = configuration.glue
+        val values = LongArray(6)
+        val result = AudioEngineBridge.nativeSetM5Configuration(
+            handle, projectId, generation, revisions[0], revisions[1], revisions[2],
+            M5_CONFIGURATION_WIRE_VERSION, M5_PREPARATION_ALGORITHM_VERSION,
+            M5_CACHE_COMPATIBILITY_VERSION, configuration.enabled, configuration.keysTailEnabled,
+            glue.enabled, glue.driveDb, glue.bias, glue.mix, glue.oversample2x,
+            payload?.dynamicBands, payload?.unmaskBands, payload?.reverb,
+            payload?.dynamicEnabled ?: false, payload?.unmaskEnabled ?: false,
+            payload?.unmaskMode ?: 0, payload?.reverbEnabled ?: false,
+            when (bypass) {
+                null -> -1
+                false -> 0
+                true -> 1
+            }, intensity, values,
+        )
+        val ack = M5ConfigurationAck.decode(result, values) ?: return false
+        check(ack.input.generation == generation && ack.input.sourceRevision == revisions[1] &&
+            ack.expectedSettingsRevision == revisions[2])
+        if (ack.changed) invalidateM5ObservationLocked()
+        lifecycle.publish {
+            acceptedM5Configuration = configuration
+            styleIntensity = intensity
+        }
+        return true
+    }
 
     internal inline fun withM5ResourceUpdate(update: () -> Boolean): Boolean {
         if (!beginM5ResourceUpdate()) return false
@@ -971,12 +995,9 @@ class StudioSession(context: Context) {
         private set
 
     /** Scales the applied style preset in the realtime engine (Spec 014). */
-    fun updateStyleIntensity(intensity: Float) {
+    fun updateStyleIntensity(intensity: Float): Boolean {
         val clamped = if (intensity.isFinite()) intensity.coerceIn(0f, 2f) else 1f
-        engineCommand { engineHandle ->
-            AudioEngineBridge.nativeSetStyleIntensity(engineHandle, clamped)
-            lifecycle.publish { styleIntensity = clamped }
-        }
+        return engineCommand { updateM5Configuration(it, intensity = clamped) } == true
     }
 
     /**
@@ -985,39 +1006,11 @@ class StudioSession(context: Context) {
      * intensity stays untouched.
      */
     private val styleBypassControl = StyleBypassControl(publish = { lifecycle.publish(it) }) { bypass ->
-        val handle = lifecycle.readyToken()
-        if (handle != 0L) AudioEngineBridge.nativeSetStyleBypass(handle, bypass)
+        engineCommand { updateM5Configuration(it, bypass = bypass) } == true
     }
     val styleBypass: Boolean get() = styleBypassControl.bypassed
 
-    fun toggleStyleBypass() {
-        engineCommand {
-            styleBypassControl.toggle()
-        }
-    }
-
-    /** Applies one already parsed and validated author-style model. */
-    fun applyStylePreset(preset: StylePreset?): Boolean = engineCommand { engineHandle ->
-        if (preset != null && !StylePresetParser.validate(preset)) return@engineCommand false
-        applyStylePresetLocked(engineHandle, preset)
-    } ?: false
-
-    private fun applyStylePresetLocked(engineHandle: Long, preset: StylePreset?): Boolean {
-        val payload = stylePresetPayload(preset)
-        val applied = AudioEngineBridge.nativeApplyStylePreset(
-            engineHandle, payload.dynamicBands, payload.unmaskBands, payload.reverb,
-            payload.dynamicEnabled, payload.unmaskEnabled, payload.unmaskMode, payload.reverbEnabled,
-        )
-        if (applied) styleBypassControl.applyPreset { }
-        if (applied) invalidateM5ObservationLocked()
-        return applied
-    }
-
-    /** Compatibility entry point; JSON is parsed once before native state can change. */
-    fun applyStylePreset(presetJson: String): Boolean {
-        val preset = StylePresetParser.parse(presetJson).preset ?: return false
-        return applyStylePreset(preset)
-    }
+    fun toggleStyleBypass(): Boolean = engineCommand { styleBypassControl.toggle() } == true
 
     fun readSpectrumSamples(buffer: FloatArray): Int = engineCommand { engineHandle ->
         AudioEngineBridge.nativeReadSpectrumSamples(engineHandle, buffer)

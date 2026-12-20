@@ -49,7 +49,7 @@ internal fun M5Panel(
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
         Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
         Text(
-            "Движок (JNI v1) принимает запрос базового M5 и включение подготовленного хвоста. " +
+            "Движок принимает запрос базового M5, включение подготовленного хвоста и Glue (2×). " +
                 "Остальные настройки сохраняются в проекте и пресете; в этой версии они не меняют звук.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -57,7 +57,7 @@ internal fun M5Panel(
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(enabled = it))
         }
 
-        Text("Сохраняемые настройки · пока не влияют на звук", style = StudioText.Mono)
+        Text("Сохраняемые настройки · MicroTuner и профиль пока не влияют на звук", style = StudioText.Mono)
         M5Slider("Слежение за голосом", "MicroTuner подстраивает клавиши относительно вокальной опоры.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(followAmount01 = it)))
         }
@@ -143,6 +143,9 @@ private fun M5AdvancedSettings(settings: M5StyleSettings, change: (M5StyleSettin
     }
     M5Switch("Чистый строй · интервалы по простым отношениям частот", a.microTuner.justIntonation, "m5_just_intonation") {
         edit(a.copy(microTuner = a.microTuner.copy(justIntonation = it)))
+    }
+    M5Switch("Запрос движку · насыщение Glue (2×)", a.glue.enabled, "m5_glue_enabled") {
+        edit(a.copy(glue = a.glue.copy(enabled = it)))
     }
     M5Slider("Насыщение · Drive", "Добавляет гармоники и уплотняет микс.", a.glue.driveDb, 0f..12f, "m5_glue_drive", ::decibels) {
         edit(a.copy(glue = a.glue.copy(driveDb = it)))

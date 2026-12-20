@@ -51,30 +51,6 @@ internal fun StylePreset.withMeasuredVoice(analysis: VoiceAnalysisUi): StylePres
     )
 }
 
-/** v1 has two independent commits. Admit at most one before changing native state. */
-internal fun applyM5AndStyle(
-    configuration: M5SessionConfiguration,
-    previous: M5SessionConfiguration,
-    publish: (M5SessionConfiguration) -> Boolean,
-    applyStyle: (() -> Boolean)?,
-): Boolean {
-    val changed = configuration != previous
-    if (changed) return applyStyle == null && publish(configuration)
-    return applyStyle?.invoke() ?: true
-}
-
-internal fun styleApplicationCommand(
-    changeM4: Boolean,
-    explicitReapply: Boolean,
-    bypassed: Boolean,
-    applyPreset: () -> Boolean,
-    clearBypass: () -> Boolean,
-): (() -> Boolean)? = when {
-    changeM4 -> applyPreset
-    explicitReapply && bypassed -> clearBypass
-    else -> null
-}
-
 /** The Style dialog treats explicit Apply as a command even if the saved snapshot is unchanged. */
 internal suspend fun commitStyleDialogEdit(
     previous: ProjectSnapshot,

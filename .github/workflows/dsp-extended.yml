@@ -20,7 +20,10 @@ on:
         type: choice
         options: [none, asan, tsan, both]
   push:
-    branches: ['feat/m5-spec021-signal-path-integration', 'feat/m5-spec021-t7.4-resources-parity']
+    branches:
+      - 'feat/m5-spec021-signal-path-integration'
+      - 'feat/m5-spec021-t7.4-resources-parity'
+      - 'feat/m5-t8-atomic-combined'
 
 concurrency:
   group: dsp-extended-${{ github.ref }}

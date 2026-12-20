@@ -2253,6 +2253,8 @@ TEST_F(AudioEngineM5StoppedBoundary, CompleteTypedStreamsBindToOneGeneration) {
 
 class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
   protected:
+    using Engine = daw::AudioEngine;
+    using ConfigurationResult = Engine::M5ConfigurationResult;
     static constexpr std::int64_t frames = 16384;
     static constexpr std::int64_t sendEnd = 8192;
     static constexpr std::int64_t end = firstSample + frames;
@@ -2311,6 +2313,32 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
         id.modulation = 11;
         id.harmonic = 12;
         ASSERT_EQ(submitWithIdentity(id, engine->m5ProjectContext().value(), {}, {}, streams),
+                  Result::Accepted);
+        before.entered.acquire();
+        before.resume.release();
+        ASSERT_TRUE(stopped(captures.back()));
+        ASSERT_EQ(engine->advanceM5Preparation().state, State::Ready);
+    }
+
+    static Engine::M5ConfigurationRequest authoredRequest(const Engine::M5ProjectContext &context,
+                                                          float mix) {
+        return {.projectId = context.projectId,
+                .sessionGeneration = context.sessionGeneration,
+                .engineEpoch = context.engineEpoch,
+                .sourceRevision = context.sourceRevision,
+                .expectedSettingsRevision = context.settingsRevision,
+                .wireVersion = Engine::kM5ConfigurationWireVersion,
+                .algorithmVersion = Engine::kM5PreparationAlgorithmVersion,
+                .cacheVersion = dsp::m5::M5PcmStore::kFormatVersion,
+                .enabled = true,
+                .keysTailEnabled = true,
+                .glue = {.enabled = true, .driveDb = 9, .bias = 0.12, .mix = mix}};
+    }
+
+    void prepareAuthored(const Engine::M5ProjectContext &context,
+                         const std::filesystem::path &cache) {
+        ASSERT_EQ(engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
+                                                     streams, std::nullopt, cache, &context),
                   Result::Accepted);
         before.entered.acquire();
         before.resume.release();
@@ -2396,6 +2424,129 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
     const dsp::MasterLimiterParams limiter{.enabled = true, .ceilingDb = -6.0F};
     dsp::ReverbParams reverb{};
 };
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
+    std::vector<float> zeroMix, zeroMixExport;
+    for (const float mix : {0.0F, 0.625F}) {
+        const auto context = engine->m5ProjectContext().value();
+        auto request = authoredRequest(context, mix);
+        const auto ack = engine->updateM5Configuration(request);
+        ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
+        EXPECT_EQ(ack.sourceRevision, context.sourceRevision);
+        EXPECT_EQ(ack.acceptedSettingsRevision, context.settingsRevision + 1);
+        const auto committed = engine->m5ProjectContext().value();
+        ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+        const auto snapshot = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->identity.settingsRevision, ack.configurationIdentity);
+        EXPECT_EQ(snapshot->identity.leadVocal, 2u);
+        EXPECT_EQ(snapshot->config.glue.mix, mix);
+        ASSERT_TRUE(startAt());
+        const auto live = liveAudio(frames, 128, PathStatus::Ready);
+        const auto effective = engine->m5PreparationStatus();
+        ASSERT_TRUE(effective.active && effective.effective);
+        EXPECT_EQ(effective.active->identity, snapshot->identity);
+        EXPECT_EQ(effective.effective->glue.mix, mix);
+        ASSERT_GT(effective.effectiveLatencySamples, 0);
+        std::vector<float> offline;
+        ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*snapshot, offline));
+        compare(mix == 0 ? "glue_zero_mix" : "glue_nonzero_mix", live, offline, firstSample, 128,
+                257, effective.effectiveLatencySamples, false);
+        engine->stopTransport();
+        if (mix == 0) {
+            zeroMix = live;
+            zeroMixExport = offline;
+        } else {
+            ASSERT_EQ(zeroMix.size(), live.size());
+            ASSERT_EQ(zeroMixExport.size(), offline.size());
+            double peakDelta = 0;
+            double exportPeakDelta = 0;
+            double sumSquares = 0;
+            for (std::size_t i = 0; i < live.size(); ++i) {
+                const double delta = static_cast<double>(live[i]) - zeroMix[i];
+                peakDelta = std::max(peakDelta, std::abs(delta));
+                exportPeakDelta = std::max(
+                    exportPeakDelta, std::abs(static_cast<double>(offline[i]) - zeroMixExport[i]));
+                sumSquares += delta * delta;
+            }
+            RecordProperty("glue_live_ab_peak_delta", testing::PrintToString(peakDelta));
+            RecordProperty("glue_export_ab_peak_delta", testing::PrintToString(exportPeakDelta));
+            RecordProperty("glue_live_ab_rms_delta",
+                           testing::PrintToString(std::sqrt(sumSquares / live.size())));
+            EXPECT_GT(peakDelta, 1e-4);
+            EXPECT_GT(exportPeakDelta, 1e-4);
+        }
+    }
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingReadyOrExport) {
+    const auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0.625F);
+    constexpr std::array<float, 8> band{1000, 1, -20, 2, 10, 100, -6, 1};
+    constexpr std::array<float, 11> reverb{500, 6000, 25, -20, 3, 5, 150, 1.8F, .3F, -12, 0};
+    request.intensity = 1.5F;
+    request.bypass = false;
+    request.style = Engine::M4StyleRequest{band, {}, reverb, true, false, 1, false};
+    const auto ack = engine->updateM5Configuration(request);
+    ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
+    EXPECT_EQ(ack.expectedSettingsRevision, context.settingsRevision);
+    EXPECT_EQ(ack.acceptedSettingsRevision, context.settingsRevision + 1);
+    EXPECT_EQ(engine->styleIntensity(), 1.5F);
+    const auto committed = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+    const auto pinned = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pinned);
+    EXPECT_EQ(pinned->identity.settingsRevision, ack.configurationIdentity);
+
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Stale);
+    request.expectedSettingsRevision = committed.settingsRevision;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    auto invalid = request;
+    invalid.glue.mix = 0.5;
+    invalid.intensity = 0.5F;
+    invalid.style->reverb = {};
+    EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+    invalid.style = request.style;
+    invalid.glue.oversampling = 1;
+    EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+    ++invalid.wireVersion;
+    EXPECT_EQ(engine->updateM5Configuration(invalid).result,
+              ConfigurationResult::UnsupportedVersion);
+    invalid.wireVersion = request.wireVersion;
+    invalid.glue.oversampling = 2;
+    ASSERT_TRUE(startAt());
+    const auto output = Streams::output;
+    EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Busy);
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    EXPECT_EQ(Streams::output, output);
+    EXPECT_TRUE(engine->isTransportActive());
+    EXPECT_EQ(engine->styleIntensity(), 1.5F);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, committed.settingsRevision);
+    const auto active = engine->m5PreparationStatus().active;
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active->identity, pinned->identity);
+    engine->stopTransport();
+
+    const auto next = engine->updateM5Configuration(invalid);
+    ASSERT_EQ(next.result, ConfigurationResult::Accepted);
+    EXPECT_EQ(next.acceptedSettingsRevision, committed.settingsRevision + 1);
+    const auto newContext = engine->m5ProjectContext().value();
+    const auto blocked = directory.path() / "blocked";
+    std::ofstream(blocked) << "not a directory";
+    ASSERT_EQ(engine->submitCurrentM5Preparation(newContext.projectId, newContext.sessionGeneration,
+                                                 streams, std::nullopt, blocked, &newContext),
+              Result::Accepted);
+    before.entered.acquire();
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    EXPECT_EQ(engine->advanceM5Preparation().state, State::Failed);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, next.acceptedSettingsRevision);
+    EXPECT_EQ(engine->styleIntensity(), 0.5F);
+    EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Stale);
+    EXPECT_EQ(pinned->config.glue.mix, 0.625);
+    std::vector<float> offline;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*pinned, offline));
+}
 
 TEST_F(AudioEngineM5ProductionParity, IndependentlyExcitedHarmonicReturn) {
     using namespace dsp::m5;

@@ -2,6 +2,8 @@
 
 Base: `0f658a858e58537a32932a4af9256429acae314c`, integration CI [49721512400](https://github.com/obuhow/MyAndroidDAW/actions/runs/49721512400) (five successful jobs). Task branch: `feat/m5-spec021-t8-persistence-ui`.
 
+The [M5-AUTONOMOUS-04 handoff](HANDOFF-M5-AUTONOMOUS-04.md) tracks the combined development candidate, including the v2 transaction and the remaining D8 decision. The v1 behavior and assessments below describe the historical T8 checkpoints.
+
 ## M5-AUTONOMOUS-01 correction checkpoint — 2026-12-16
 
 The independent source review held R1 `5b3e9a0` despite [five successful mandatory jobs](https://github.com/obuhow/MyAndroidDAW/actions/runs/49751387394) on that SHA. This follow-up orders same-project Open behind an admitted Style save, invalidates suspended Play intent at Stop and checks it again at native start, binds clip gestures to the project generation, and removes deleted styles from pending tempo and gesture history baselines as well as the history stacks. Targeted compilation and 53 host tests passed; these tests do not establish live JNI, failure of the manifest write, or Android gesture behavior.

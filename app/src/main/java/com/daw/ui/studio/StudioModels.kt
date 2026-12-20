@@ -98,18 +98,17 @@ enum class TrackRole(val label: String, val nativeValue: Int) {
 /** Native M5 request. The project stores authored settings, not stream or cache state. */
 data class M5SessionConfiguration(
     val enabled: Boolean = false,
-    val requireModulation: Boolean = true,
-    val requireHarmonic: Boolean = true,
     val keysTailEnabled: Boolean = false,
+    val glue: PresetGlue = PresetGlue(enabled = false),
 ) {
     val requiredStreams: Int
-        get() = M5_PCM_STREAM or
-            (if (requireModulation) M5_MODULATION_STREAM else 0) or
-            (if (requireHarmonic) M5_HARMONIC_STREAM else 0) or
+        get() = if (!enabled) 0 else M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM or
             (if (keysTailEnabled) M5_KEYS_WET_STREAM else 0)
 }
 
-internal const val M5_CONFIGURATION_VERSION = 1
+internal const val M5_CONFIGURATION_WIRE_VERSION = 2
+internal const val M5_PREPARATION_ALGORITHM_VERSION = 1
+internal const val M5_CACHE_COMPATIBILITY_VERSION = 1
 internal const val M5_PCM_STREAM = 1
 internal const val M5_MODULATION_STREAM = 2
 internal const val M5_HARMONIC_STREAM = 4

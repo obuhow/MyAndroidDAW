@@ -25,6 +25,7 @@ struct GlueConfig {
     double bias = .08;
     double mix = 1;
     int oversampling = 2;
+    bool operator==(const GlueConfig &) const noexcept = default;
 };
 
 class Glue {

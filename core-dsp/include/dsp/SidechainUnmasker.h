@@ -30,6 +30,7 @@ struct SidechainBandConfig {
     float maxReductionDb = -6.0f;
     bool isActive = true;
     float reductionScale = 1.0f;
+    bool operator==(const SidechainBandConfig &) const noexcept = default;
 };
 
 std::vector<StaticCarveBand> buildStaticCarveFromFormants(const FftAnalyzer::ProblemZones &zones,

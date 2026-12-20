@@ -45,4 +45,6 @@ These findings record where a specification amendment or further owner decision 
 
 ## Resume condition
 
+The [M5-AUTONOMOUS-04 handoff](HANDOFF-M5-AUTONOMOUS-04.md) records the authorized combined development baseline and its evidence. Integration acceptance is still open.
+
 Follow Decision Record §5 and DESIGN §§3–5: accept T7.4, agree on the T8 persistence integration, and obtain explicit identification of the accepted combined SHA before starting T8.1a. Then use the [parameter traceability and vertical witness matrix](../reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md) for the single transaction, the already-supported non-neutral RT witness, and the deferred b/c/d consumers. Keep `RESOURCE-GUARD-02` and exact-SHA mandatory/extended evidence requirements.

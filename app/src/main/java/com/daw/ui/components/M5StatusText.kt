@@ -5,6 +5,7 @@ import com.daw.ui.studio.M5PreparationState
 import com.daw.ui.studio.M5PreparationStatus
 import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
+import kotlin.math.roundToInt
 
 internal fun m5StatusText(
     settings: M5StyleSettings,
@@ -25,7 +26,8 @@ internal fun m5StatusText(
         }
         M5PreparationState.Active -> when {
             status.blockResult == M5PathStatus.Ready && status.effectiveStreams == status.requestedStreams ->
-                "M5 активен · задержка ${status.effectiveLatencySamples} отсч. (PDC)"
+                "M5 активен · задержка ${status.effectiveLatencySamples} отсч. (PDC)" +
+                    (status.effectiveGlueMix?.let { " · Glue Mix ${(it * 100).roundToInt()}%" } ?: "")
             status.blockResult == null && status.effectiveStreams == status.requestedStreams ->
                 "M5 выбран · ожидание первого аудиоблока"
             else -> "Обычный микс · ${m5FallbackText(status.fallbackReason)}"

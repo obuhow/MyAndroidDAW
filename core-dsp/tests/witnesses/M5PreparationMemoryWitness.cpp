@@ -1273,25 +1273,47 @@ void setUpProductionEngine(Engine &engine) {
     const bool published = engine.publishM5ProjectContext("production-memory-witness", 1);
     engine.finishM5ResourceUpdate(published, published);
     require(published, "publish production witness project");
-    M5SignalPathConfig config{};
-    config.enabled = config.keysTailEnabled = config.requireModulation = config.requireHarmonic =
-        true;
-    require(engine.setM5Configuration(config, Engine::kM5ConfigurationVersion),
+    const auto context = engine.m5ProjectContext().value();
+    const auto ack = engine.updateM5Configuration(
+        {.projectId = context.projectId,
+         .sessionGeneration = context.sessionGeneration,
+         .engineEpoch = context.engineEpoch,
+         .sourceRevision = context.sourceRevision,
+         .expectedSettingsRevision = context.settingsRevision,
+         .wireVersion = Engine::kM5ConfigurationWireVersion,
+         .algorithmVersion = Engine::kM5PreparationAlgorithmVersion,
+         .cacheVersion = M5PcmStore::kFormatVersion,
+         .enabled = true,
+         .keysTailEnabled = true,
+         .glue = {.enabled = true, .driveDb = 12, .bias = 0.3, .mix = 1}});
+    require(ack.result == Engine::M5ConfigurationResult::Accepted,
             "set production witness configuration");
 }
 
 void printProductionLifetime(const char *stage) {
     const auto usage = Engine::m5MemoryUsageForTest();
-    const auto memory = globalSnapshot();
+    const auto disk = Engine::m5DiskCacheBytesForTest();
+    const RegistryLock lock;
+    const auto &pcm = gPcmResident.bytes;
+    const auto &timeline = gTimelineResident.bytes;
+    const auto &metadata = gAccounts[categoryIndex(Category::Metadata)].bytes;
+    const auto &memory = gPreparation.bytes;
     std::printf("production_lifetime stage=%s worker_reserved=%llu pcm_reserved=%llu "
                 "timeline_reserved=%llu aggregate_reserved=%llu disk_reserved=%llu "
-                "tracked_m5_owned=%zu\n",
+                "tracked_m5_owned=%zu tracked_m5_requested=%zu witness_headers=%zu "
+                "witness_alignment_padding=%zu worker_domain_requested=%zu "
+                "pcm_requested=%zu pcm_witness_headers=%zu pcm_witness_padding=%zu "
+                "timeline_requested=%zu timeline_witness_headers=%zu "
+                "timeline_witness_padding=%zu metadata_requested=%zu "
+                "borrowed_source_requested=%zu\n",
                 stage, static_cast<unsigned long long>(usage.worker),
                 static_cast<unsigned long long>(usage.pcm),
                 static_cast<unsigned long long>(usage.timeline),
                 static_cast<unsigned long long>(usage.aggregate),
-                static_cast<unsigned long long>(Engine::m5DiskCacheBytesForTest()),
-                memory.preparationOwnedLive);
+                static_cast<unsigned long long>(disk), memory.owned(), memory.requested,
+                memory.header, memory.padding, gNonPool.bytes.requested, pcm.requested, pcm.header,
+                pcm.padding, timeline.requested, timeline.header, timeline.padding,
+                metadata.requested, gAccounts[categoryIndex(Category::SourcePcm)].bytes.requested);
 }
 
 void verifyProductionOwnership(const std::filesystem::path &root) {
@@ -1439,6 +1461,9 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
                 overlappingDisk <= M5RenderBudget::kDiskCache,
             "production ownership or reservation exceeds a normative limit");
 
+    std::printf("production_requested_peaks worker_domain_bytes=%zu pcm_bytes=%zu "
+                "timeline_bytes=%zu aggregate_bytes=%zu allocator_internal_overhead=unmeasured\n",
+                gNonPool.peak, gPcmResident.peak, gTimelineResident.peak, gPreparation.peak);
     std::printf(
         "production_metrics sample_rate=%lld frames=%lld streams=%u "
         "worker_owned_peak_bytes=%zu pcm_owned_peak_bytes=%zu timeline_owned_peak_bytes=%zu "

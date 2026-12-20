@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 
@@ -1210,9 +1211,12 @@ bool AudioEngine::hasM5ProjectContextLocked() const noexcept {
            m5ProjectContext_.sessionGeneration != 0;
 }
 
-std::optional<AudioEngine::M5ProjectContext> AudioEngine::m5ProjectContext() const {
+std::optional<AudioEngine::M5ProjectContext>
+AudioEngine::m5ProjectContext(bool forConfiguration) const {
     const std::lock_guard lock(controlMutex_);
-    if (!hasM5ProjectContextLocked())
+    if (!hasM5ProjectContextLocked() &&
+        !(forConfiguration && m5ResourceUpdates_ > 0 && !m5ProjectClosed_ &&
+          m5ProjectContext_.sessionGeneration != 0))
         return std::nullopt;
     return m5ProjectContext_;
 }
@@ -1398,6 +1402,108 @@ bool AudioEngine::currentM5PreparationIsFreshLocked() const noexcept {
                                   current.project->sessionGeneration, current.engineEpoch);
 }
 
+AudioEngine::M5ConfigurationAck
+AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request) {
+    using namespace dsp::m5;
+    using Result = M5ConfigurationResult;
+    const std::lock_guard operation(streamOperationMutex_);
+    ControlLock lock(controlMutex_);
+    const auto acknowledge = [&](Result result) {
+        return M5ConfigurationAck{result,
+                                  m5ProjectContext_.projectKey,
+                                  m5ProjectContext_.sessionGeneration,
+                                  m5ProjectContext_.sourceRevision,
+                                  request.expectedSettingsRevision,
+                                  m5ProjectContext_.settingsRevision,
+                                  m5ProjectContext_.settingsRevision};
+    };
+    if (request.wireVersion != kM5ConfigurationWireVersion ||
+        request.algorithmVersion != kM5PreparationAlgorithmVersion ||
+        request.cacheVersion != M5PcmStore::kFormatVersion)
+        return acknowledge(Result::UnsupportedVersion);
+    const bool stagingResources =
+        m5ResourceUpdates_ > 0 && !m5ProjectClosed_ && m5ProjectContext_.sessionGeneration != 0;
+    if ((!hasM5ProjectContextLocked() && !stagingResources) ||
+        m5UnavailableState_ == M5RenderCoordinator::State::Shutdown ||
+        request.projectId != m5ProjectContext_.projectId ||
+        request.sessionGeneration != m5ProjectContext_.sessionGeneration ||
+        request.engineEpoch != m5EngineEpoch_ ||
+        request.sourceRevision != m5ProjectContext_.sourceRevision ||
+        request.expectedSettingsRevision != m5ProjectContext_.settingsRevision)
+        return acknowledge(Result::Stale);
+
+    const auto within = [](double value, double low, double high) {
+        return value >= low && value <= high;
+    };
+    const auto &glue = request.glue;
+    if (glue.sampleRate != M5RenderPreparation::kSampleRate || !within(glue.driveDb, 0, 12) ||
+        !within(glue.bias, 0, static_cast<double>(0.3F)) || !within(glue.mix, 0, 1) ||
+        (request.enabled && glue.enabled && glue.oversampling != 2))
+        return acknowledge(Result::Invalid);
+    M5SignalPathConfig next{};
+    next.enabled = request.enabled;
+    if (next.enabled) {
+        next.keysTailEnabled = request.keysTailEnabled;
+        if (glue.enabled) {
+            next.glue = glue;
+            next.glue.bias = std::min(glue.bias, 0.3);
+            next.glue.mix = std::max(0.0, glue.mix);
+        }
+    }
+
+    auto style = currentStyleSnapshot_;
+    if (const auto &preset = request.style;
+        preset && !dsp::stageStylePreset(style, preset->dynamic, preset->unmask, preset->reverb,
+                                         preset->dynamicEnabled, preset->unmaskEnabled,
+                                         preset->unmaskMode, preset->reverbEnabled))
+        return acknowledge(Result::Invalid);
+    if (request.intensity && !within(*request.intensity, 0, 2))
+        return acknowledge(Result::Invalid);
+    style.styleIntensity = request.intensity.value_or(styleIntensity());
+    style.styleBypass = request.bypass.value_or(styleBypass());
+
+    const auto styleValues = [](const dsp::StyleSnapshotData &value) {
+        return std::tie(value.dynamicEqEnabled, value.dynamicEqBandCount, value.dynamicEqBands,
+                        value.unmaskMode, value.unmaskBandCount, value.unmaskBands,
+                        value.smartReverbEnabled, value.wetHpfFreqHz, value.wetLpfFreqHz,
+                        value.preDelayMs, value.duckThresholdDb, value.duckRatio,
+                        value.duckAttackMs, value.duckReleaseMs, value.decayTime, value.damping,
+                        value.wetGainDb);
+    };
+    const bool changedStyle = styleValues(style) != styleValues(currentStyleSnapshot_);
+    const bool changedStyleControls =
+        style.styleBypass != styleBypass() || style.styleIntensity != styleIntensity();
+    const bool changedM5 =
+        next.enabled != m5RequestedConfig_.enabled ||
+        (next.enabled &&
+         (next.keysTailEnabled != m5RequestedConfig_.keysTailEnabled ||
+          next.glue != m5RequestedConfig_.glue || !m5RequestedConfig_.requireModulation ||
+          !m5RequestedConfig_.requireHarmonic || !m5RequestedConfig_.requireTunedBass));
+    if (!changedStyle && !changedStyleControls && !changedM5)
+        return acknowledge(Result::NoOp);
+    if (m5ProjectContext_.settingsRevision >=
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        return acknowledge(Result::Invalid);
+    if (changedM5 && (stagingResources || isTransportActive() || isPlaybackActive() ||
+                      workerMode_ == WorkerMode::Recording))
+        return acknowledge(Result::Busy);
+
+    // Reject and no-op above this boundary. Nothing below can reject the staged value.
+    const auto transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);
+    if (changedStyle || changedStyleControls) {
+        styleIntensity_.store(style.styleIntensity, std::memory_order_relaxed);
+        styleBypass_.store(style.styleBypass, std::memory_order_relaxed);
+        currentStyleSnapshot_ = style;
+        styleSnapshot_.publish(currentStyleSnapshot_);
+    }
+    m5RequestedConfig_ = next;
+    bumpM5SettingsRevisionLocked();
+    m5Selection_ = next.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
+    finishM5TransitionLocked(lock, transition);
+    return acknowledge(Result::Accepted);
+}
+
+#ifdef AUDIO_ENGINE_HOST_TEST
 bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::uint32_t version) {
     using namespace dsp::m5;
     if (version != kM5ConfigurationVersion ||
@@ -1422,6 +1528,7 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     m5Selection_ = config.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
     return true;
 }
+#endif
 
 dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparation(
     std::string_view projectId, std::uint64_t sessionGeneration, std::uint32_t requiredStreams,
@@ -1527,7 +1634,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         identity.microTuner = nonzero(append(offset, identity.settingsRevision));
         identity.reverb = identity.microTuner;
         identity.tail = identity.microTuner;
-        identity.algorithm = kM5ConfigurationVersion;
+        identity.algorithm = kM5PreparationAlgorithmVersion;
         identity.cacheFormat = M5PcmStore::kFormatVersion;
         engineEpoch = m5EngineEpoch_;
     }
@@ -1672,7 +1779,8 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     }
     auto config = m5RequestedConfig_;
     config.projectSample = playheadFrames_.load(std::memory_order_relaxed);
-    if (identity.sampleRate != config.sampleRate || identity.algorithm != kM5ConfigurationVersion ||
+    if (identity.sampleRate != config.sampleRate ||
+        identity.algorithm != kM5PreparationAlgorithmVersion ||
         identity.cacheFormat != M5PcmStore::kFormatVersion ||
         referenceOutputRate_.load(std::memory_order_relaxed) != config.sampleRate) {
         m5Selection_ = M5PathStatus::Invalid;
@@ -2340,6 +2448,7 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
     current.store(value, std::memory_order_relaxed);
 }
 
+#ifdef AUDIO_ENGINE_HOST_TEST
 bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<const float> unmask,
                                    std::span<const float> reverb, bool dynamicEnabled,
                                    bool unmaskEnabled, std::int32_t mode,
@@ -2347,9 +2456,8 @@ bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<con
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
     auto candidate = currentStyleSnapshot_;
-    dsp::StyleSnapshot publication;
-    if (!dsp::applyStylePresetTransaction(candidate, publication, dynamic, unmask, reverb,
-                                          dynamicEnabled, unmaskEnabled, mode, reverbEnabled))
+    if (!dsp::stageStylePreset(candidate, dynamic, unmask, reverb, dynamicEnabled, unmaskEnabled,
+                               mode, reverbEnabled))
         return false;
     const auto transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);
     currentStyleSnapshot_ = candidate;
@@ -2366,13 +2474,12 @@ void AudioEngine::setStyleIntensity(float intensity) noexcept {
     const bool changed = styleIntensity_.load() != clamped;
     const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
     styleIntensity_.store(clamped, std::memory_order_relaxed);
-    if (changed)
+    if (changed) {
+        currentStyleSnapshot_.styleIntensity = clamped;
+        styleSnapshot_.publish(currentStyleSnapshot_);
         bumpM5SettingsRevisionLocked();
+    }
     finishM5TransitionLocked(lock, transition);
-}
-
-float AudioEngine::styleIntensity() const noexcept {
-    return styleIntensity_.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::setStyleBypass(bool bypass) noexcept {
@@ -2381,9 +2488,17 @@ void AudioEngine::setStyleBypass(bool bypass) noexcept {
     const bool changed = styleBypass_.load() != bypass;
     const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
     styleBypass_.store(bypass, std::memory_order_relaxed);
-    if (changed)
+    if (changed) {
+        currentStyleSnapshot_.styleBypass = bypass;
+        styleSnapshot_.publish(currentStyleSnapshot_);
         bumpM5SettingsRevisionLocked();
+    }
     finishM5TransitionLocked(lock, transition);
+}
+#endif
+
+float AudioEngine::styleIntensity() const noexcept {
+    return styleIntensity_.load(std::memory_order_relaxed);
 }
 
 bool AudioEngine::styleBypass() const noexcept {
@@ -3197,8 +3312,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             signalPath_.process(
                 std::span<const dsp::SignalPathTrack>(spTracks.data(), activeTracks), chunkOutput,
                 chunkFrames, masterGain, limiterParams, smartReverbParams,
-                styleIntensity_.load(std::memory_order_relaxed),
-                styleBypass_.load(std::memory_order_relaxed));
+                styleSnapshot.styleIntensity, styleSnapshot.styleBypass);
             if (signalPath_.m5Applied())
                 m5LastBlock_.store(static_cast<int>(signalPath_.m5Status()),
                                    std::memory_order_relaxed);

@@ -395,7 +395,6 @@ fun StudioApp() {
         state: ProjectSnapshot,
         replacing: Boolean = false,
         requestM5: Boolean = false,
-        reapplyM4: Boolean = false,
         changesLanes: Boolean = false,
     ): Boolean {
         if (!AdaptiveAcousticsJson.validate(state.m5, stored = true)) {
@@ -408,14 +407,11 @@ fun StudioApp() {
             session.updateStatus("M5 не применён: длительность Ghost Harmony меньше 150 мс. Значение сохранено.")
             return false
         }
-        val changesMix = changesLanes || !state.stylePreset.hasSameM4Settings(appliedStylePreset) ||
-            state.styleIntensity != session.styleIntensity ||
-            state.bpm != session.bpm || state.timeSignature != session.timeSignature ||
+        val changesMix = changesLanes || state.bpm != session.bpm || state.timeSignature != session.timeSignature ||
             state.masterGainDb != session.masterGainDb || state.masterLimiter != session.masterLimiter ||
-            state.masterReverb != session.masterReverb ||
-            (reapplyM4 && session.styleBypass)
+            state.masterReverb != session.masterReverb
         if (requested != previous && changesMix) {
-            session.updateStatus("Совместное изменение запроса M5 и микса недоступно до T8.1a. Измените запрос M5 отдельно.")
+            session.updateStatus("Измените запрос M5 отдельно от дорожек, темпа и мастер-шины.")
             return false
         }
         return true
@@ -426,22 +422,25 @@ fun StudioApp() {
         replacing: Boolean = false,
         requestM5: Boolean = false,
         reapplyM4: Boolean = false,
+        restoreBypass: Boolean? = null,
     ): Boolean {
-        if (!canApplyStyleParameters(state, replacing, requestM5, reapplyM4)) return false
+        if (!canApplyStyleParameters(state, replacing, requestM5)) return false
         val requested = requestedConfiguration(state, replacing, requestM5)
         val changesRequest = requested != session.acceptedM5Configuration
         val changesStyle = !state.stylePreset.hasSameM4Settings(appliedStylePreset) || replacing
-        if (!changesRequest && !changesStyle && !(reapplyM4 && session.styleBypass)) return true
+        val bypass = restoreBypass ?: if (changesStyle || reapplyM4) false else null
+        if (!changesRequest && !changesStyle && (bypass == null || bypass == session.styleBypass) &&
+            state.styleIntensity == session.styleIntensity
+        ) return true
         return session.updateM5Configuration(
-            requested, requireStopped = changesRequest, style = state.stylePreset,
-            applyM4 = changesStyle, reapplyM4 = reapplyM4,
+            requested, style = state.stylePreset, applyM4 = changesStyle,
+            intensity = state.styleIntensity, bypass = bypass,
         ).also { accepted ->
-            if (!accepted) session.updateStatus("Стиль не применён. Для изменения запроса M5 остановите транспорт.")
+            if (!accepted) session.updateStatus("Стиль не применён: проверьте настройки и остановите транспорт.")
         }
     }
 
     fun publishStyle(state: ProjectSnapshot) {
-        if (session.styleIntensity != state.styleIntensity) session.updateStyleIntensity(state.styleIntensity)
         appliedStylePreset = state.stylePreset
         appliedPresetId = state.presetId
         m5Settings = state.m5
@@ -779,11 +778,8 @@ fun StudioApp() {
             return applyStyleParameters(snapshot, replacing = true)
         }
 
-        override suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean {
-            if (!applyParameters(snapshot)) return false
-            if (previousBypass != session.styleBypass) session.toggleStyleBypass()
-            return true
-        }
+        override suspend fun rollbackParameters(snapshot: ProjectSnapshot): Boolean =
+            applyStyleParameters(snapshot, replacing = true, restoreBypass = previousBypass)
 
         override fun publish(file: ProjectFile, replacing: Boolean) {
             if (replacing) {
@@ -931,8 +927,10 @@ fun StudioApp() {
     fun commitStyleIntensity(intensity: Float) = editTimeline {
         val clamped = intensity.coerceIn(0f, 2f)
         if (session.styleIntensity == clamped) return@editTimeline
-        pushUndoStep()
-        session.updateStyleIntensity(clamped)
+        val before = currentSnapshot()
+        if (!session.updateStyleIntensity(clamped)) return@editTimeline
+        undoRedo.push(before)
+        historyState += 1
         persistProject()
     }
 

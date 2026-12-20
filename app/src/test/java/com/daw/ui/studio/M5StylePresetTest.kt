@@ -150,7 +150,7 @@ class M5StylePresetTest {
     }
 
     @Test
-    fun m5RequestUsesOnlyV1SupportedValuesAndCombinedApplyDoesNotChangeEitherNativeInput() {
+    fun m5RequestProjectsGlueButKeepsFollowSavedOnly() {
         val off = M5SessionConfiguration()
         val on = preset.m5.sessionConfiguration()
         val changedFollow = preset.m5.copy(adaptiveAcoustics = preset.m5.adaptiveAcoustics.copy(microTuner = PresetMicroTuner()))
@@ -159,15 +159,10 @@ class M5StylePresetTest {
         assertEquals(7, preset.m5.copy(keysTailReturn = PresetKeysTailReturn()).sessionConfiguration().requiredStreams)
         assertEquals(off, preset.m5.copy(adaptiveAcoustics = AdaptiveAcoustics()).sessionConfiguration())
 
-        val requests = mutableListOf<M5SessionConfiguration>()
-        assertFalse(applyM5AndStyle(on, off, requests::add) { error("M4 must not run") })
-        assertTrue(requests.isEmpty())
-        assertFalse(applyM5AndStyle(off, off, requests::add) { false })
-        assertTrue(requests.isEmpty())
-        assertTrue(applyM5AndStyle(off, off, requests::add) { true })
-        assertTrue(requests.isEmpty())
-        assertTrue(applyM5AndStyle(on, off, requests::add, applyStyle = null))
-        assertEquals(listOf(on), requests)
+        val authored = preset.m5.copy(
+            adaptiveAcoustics = preset.m5.adaptiveAcoustics.copy(glue = PresetGlue(enabled = true, mix = 0.63f)),
+        )
+        assertEquals(0.63f, authored.sessionConfiguration().glue.mix)
     }
 
     @Test
@@ -176,17 +171,11 @@ class M5StylePresetTest {
             emptyList(), emptyList(), 120.0, TimeSignatureUi(4, 4), 0f, stylePreset = preset,
         )
         val commands = mutableListOf<String>()
-        val control = StyleBypassControl(publish = { it() }) { commands += "bypass:$it" }
-        val request = preset.m5.sessionConfiguration()
+        val control = StyleBypassControl { commands.add("bypass:$it") }
         control.setBypass(true)
         commands.clear()
         suspend fun apply() = commitStyleDialogEdit(state, state, apply = {
-            val command = styleApplicationCommand(
-                changeM4 = false, explicitReapply = true, bypassed = control.bypassed,
-                applyPreset = { error("Stored preset did not change") },
-                clearBypass = { control.setBypass(false); true },
-            )
-            applyM5AndStyle(request, request, { error("M5 request did not change") }, command)
+            !control.bypassed || control.setBypass(false)
         }, commit = { _, _ -> error("No new history or autosave for reapply") })
         assertTrue(apply())
         assertFalse(control.bypassed)
@@ -208,9 +197,10 @@ class M5StylePresetTest {
             val active = if (state == M5PreparationState.Active) 9L else 0L
             val selection = block ?: M5PathStatus.Missing
             val status = M5PreparationStatus.decode(longArrayOf(
-                1, state.ordinal.toLong(), selection.ordinal.toLong(), block?.ordinal?.toLong() ?: -1,
+                2, state.ordinal.toLong(), selection.ordinal.toLong(), block?.ordinal?.toLong() ?: -1,
                 59, if (block == M5PathStatus.Ready) 59 else 0, 1, 2, 3, requested, effective,
                 9, 1, completed, 4, if (completed == 4L) 1 else 0, active, if (active != 0L) 1 else 0,
+                if (block == M5PathStatus.Ready) 0.75f.toBits().toLong() else -1,
             ))
             return m5StatusText(preset.m5, requireNotNull(status))
         }
@@ -218,7 +208,9 @@ class M5StylePresetTest {
         assertTrue(text(M5PreparationState.Rendering, completed = 2).contains("2/4"))
         assertTrue(text(M5PreparationState.Ready, completed = 4).contains("при следующем запуске"))
         assertTrue(text(M5PreparationState.Active, effective = 15).contains("первого аудиоблока"))
-        assertTrue(text(M5PreparationState.Active, block = M5PathStatus.Ready, effective = 15).contains("59 отсч."))
+        val effective = text(M5PreparationState.Active, block = M5PathStatus.Ready, effective = 15)
+        assertTrue(effective.contains("59 отсч."))
+        assertTrue(effective.contains("Glue Mix 75%"))
         assertTrue(text(M5PreparationState.Active, block = M5PathStatus.Invalid).contains("Обычный микс"))
         assertTrue(text(M5PreparationState.Stale).contains("устарели"))
         assertTrue(text(M5PreparationState.ResourceLimited).contains("лимит ресурсов"))

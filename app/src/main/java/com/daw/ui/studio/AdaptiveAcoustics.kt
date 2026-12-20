@@ -108,8 +108,11 @@ data class M5StyleSettings(
     internal fun supportsGhostActivation(configuration: M5SessionConfiguration): Boolean =
         !configuration.enabled || adaptiveAcoustics.ghostHarmony.minSustainMs >= MIN_GHOST_SUSTAIN_MS
 
-    /** V1 can request the native baseline and wet stream. The flags are not module settings. */
+    /** Engine projection; the rest of the authored settings remain in the project and preset. */
     internal fun sessionConfiguration() = if (adaptiveAcoustics.enabled) {
-        M5SessionConfiguration(enabled = true, keysTailEnabled = keysTailReturn.enabled)
+        M5SessionConfiguration(
+            enabled = true, keysTailEnabled = keysTailReturn.enabled,
+            glue = adaptiveAcoustics.glue.takeIf { it.enabled } ?: PresetGlue(enabled = false),
+        )
     } else M5SessionConfiguration()
 }

@@ -55,15 +55,35 @@ object AudioEngineBridge {
     external fun nativeBeginM5ResourceUpdate(handle: Long): Boolean
     external fun nativeFinishM5ResourceUpdate(handle: Long, coherent: Boolean, replacedProject: Boolean)
     external fun nativePublishM5ProjectContext(handle: Long, projectId: String, sessionGeneration: Long): Boolean
+    external fun nativeM5ConfigurationRevisions(handle: Long): LongArray?
     external fun nativeSetM5Configuration(
         handle: Long,
+        projectId: String,
+        generation: Long,
+        epoch: Long,
+        sourceRevision: Long,
+        settingsRevision: Long,
+        wireVersion: Int,
+        algorithmVersion: Int,
+        cacheVersion: Int,
         enabled: Boolean,
-        requireModulation: Boolean,
-        requireHarmonic: Boolean,
         keysTailEnabled: Boolean,
-        sampleRate: Int,
-        version: Int,
-    ): Boolean
+        glueEnabled: Boolean,
+        glueDrive: Float,
+        glueBias: Float,
+        glueMix: Float,
+        glueOversample: Boolean,
+        dynamic: FloatArray?,
+        unmask: FloatArray?,
+        reverb: FloatArray?,
+        dynamicEnabled: Boolean,
+        unmaskEnabled: Boolean,
+        unmaskMode: Int,
+        reverbEnabled: Boolean,
+        bypass: Int,
+        intensity: Float,
+        acknowledgement: LongArray,
+    ): Int
     external fun nativeSubmitM5Preparation(
         handle: Long,
         sessionGeneration: Long,
@@ -197,20 +217,8 @@ object AudioEngineBridge {
     /** Spec 014: role of a track in the mix (0=Vocal..6=Other). */
     external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int): Boolean
 
-    /** Spec 014: validate and publish one complete author-style snapshot. */
-    external fun nativeApplyStylePreset(
-        handle: Long, dynamicBands: FloatArray, unmaskBands: FloatArray, reverb: FloatArray,
-        dynamicEnabled: Boolean, unmaskEnabled: Boolean, unmaskMode: Int, reverbEnabled: Boolean,
-    ): Boolean
-
     /** Spec 014: published unmasking attenuation for the UI (dB, <= 0). */
     external fun nativeGetUnmaskReductionDb(handle: Long): Float
-
-    /** Spec 014: style intensity 0..2 (1 = preset, 0 = bypass). */
-    external fun nativeSetStyleIntensity(handle: Long, intensity: Float)
-
-    /** Spec 014: A/B bypass of the style chain (listening only, not stored in a project). */
-    external fun nativeSetStyleBypass(handle: Long, bypass: Boolean)
 
     /** Spec 014: published per-band dynamic EQ reductions (dB, <= 0). */
     /** Flat [L bands..., R bands...] actual applied gain reduction (dB). */

@@ -9,27 +9,29 @@ class StyleBypassControlTest {
     @Test
     fun StylePresetActivatesWithoutAdditionalToggle() {
         val commands = mutableListOf<String>()
-        val control = StyleBypassControl { commands += "bypass=$it" }
+        val control = StyleBypassControl { commands.add("bypass=$it") }
         control.toggle()
-        control.applyPreset { commands += "apply preset" }
+        control.observeBypass(false)
 
-        assertEquals(listOf("bypass=true", "apply preset", "bypass=false"), commands)
+        assertEquals(listOf("bypass=true"), commands)
         assertFalse(control.bypassed)
     }
 
     @Test
     fun StyleBypassToggleMatchesUiState() {
         val commands = mutableListOf<Boolean>()
-        val control = StyleBypassControl { commands += it }
+        var accept = false
+        val control = StyleBypassControl { commands.add(it); accept }
         assertFalse(control.bypassed)
 
-        control.applyPreset {}
+        assertFalse(control.toggle())
         assertFalse(control.bypassed)
+        accept = true
         control.toggle()
         assertTrue(control.bypassed)
         control.toggle()
         assertFalse(control.bypassed)
 
-        assertEquals(listOf(false, true, false), commands)
+        assertEquals(listOf(true, true, false), commands)
     }
 }

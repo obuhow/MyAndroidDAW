@@ -630,16 +630,8 @@ class ProjectStoreRevisionTest {
             m5 = entry.preset.m5,
         )
         assertTrue(store(root).save("A", "Style", applied))
-        val request = applied.m5.sessionConfiguration()
-        val off = M5SessionConfiguration()
-        assertFalse(commitStyleDialogEdit(applied, applied.withoutStylePreset(), apply = {
-            applyM5AndStyle(off, request, { error("Combined clear cannot publish M5") }) {
-                error("Combined clear cannot publish M4")
-            }
-        }, commit = { _, _ -> error("Rejected clear must not publish") }))
-        assertFalse(commitStyleDialogEdit(applied, applied.withoutStylePreset(), apply = {
-            applyM5AndStyle(off, off, { error("No request changed") }) { false }
-        }, commit = { _, _ -> error("Rejected native clear must not publish") }))
+        assertFalse(commitStyleDialogEdit(applied, applied.withoutStylePreset(), apply = { false },
+            commit = { _, _ -> error("Rejected native clear must not publish") }))
         assertThrows(IllegalArgumentException::class.java) { library.delete(entry.id, applied.presetId) }
         val blockedDeletion = File(directory, "${entry.id}.deleted").apply {
             assertTrue(mkdir())

@@ -7,18 +7,18 @@ import androidx.compose.runtime.setValue
 /** Shared A/B state for all channels, with commands sent to the session's engine. */
 internal class StyleBypassControl(
     private val publish: (() -> Unit) -> Unit = { it() },
-    private val sendBypass: (Boolean) -> Unit,
+    private val sendBypass: (Boolean) -> Boolean,
 ) {
     var bypassed by mutableStateOf(false)
         private set
 
-    fun applyPreset(apply: () -> Unit) {
-        apply()
-        setBypass(false)
+    fun setBypass(bypass: Boolean): Boolean {
+        if (!sendBypass(bypass)) return false
+        observeBypass(bypass)
+        return true
     }
 
-    fun setBypass(bypass: Boolean) {
-        sendBypass(bypass)
+    fun observeBypass(bypass: Boolean) {
         publish { bypassed = bypass }
     }
 

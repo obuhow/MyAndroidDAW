@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -415,28 +416,104 @@ Java_com_daw_audio_AudioEngineBridge_nativePublishM5ProjectContext(JNIEnv *env, 
     return JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetM5Configuration(
-    JNIEnv *, jobject, jlong handle, jboolean enabled, jboolean requireModulation,
-    jboolean requireHarmonic, jboolean keysTailEnabled, jint sampleRate, jint version) try {
-    if ((enabled != JNI_TRUE && enabled != JNI_FALSE) ||
-        (requireModulation != JNI_TRUE && requireModulation != JNI_FALSE) ||
-        (requireHarmonic != JNI_TRUE && requireHarmonic != JNI_FALSE) ||
-        (keysTailEnabled != JNI_TRUE && keysTailEnabled != JNI_FALSE) || version <= 0)
-        return JNI_FALSE;
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeM5ConfigurationRevisions(JNIEnv *env, jobject,
+                                                                    jlong handle) try {
     const auto engine = fromHandle(handle);
-    if (!engine)
-        return JNI_FALSE;
-    dsp::m5::M5SignalPathConfig config;
-    config.enabled = enabled == JNI_TRUE;
-    config.requireModulation = requireModulation == JNI_TRUE;
-    config.requireHarmonic = requireHarmonic == JNI_TRUE;
-    config.requireTunedBass = true;
-    config.keysTailEnabled = keysTailEnabled == JNI_TRUE;
-    config.sampleRate = sampleRate;
-    return engine->setM5Configuration(config, static_cast<std::uint32_t>(version)) ? JNI_TRUE
-                                                                                   : JNI_FALSE;
+    const auto context =
+        engine ? engine->m5ProjectContext(/*forConfiguration=*/true) : std::nullopt;
+    if (!context)
+        return nullptr;
+    const jlong values[]{static_cast<jlong>(context->engineEpoch),
+                         static_cast<jlong>(context->sourceRevision),
+                         static_cast<jlong>(context->settingsRevision)};
+    auto result = env->NewLongArray(static_cast<jsize>(std::size(values)));
+    if (result != nullptr)
+        env->SetLongArrayRegion(result, 0, static_cast<jsize>(std::size(values)), values);
+    return result;
 } catch (...) {
-    return JNI_FALSE;
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetM5Configuration(
+    JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jlong epoch,
+    jlong sourceRevision, jlong settingsRevision, jint wireVersion, jint algorithmVersion,
+    jint cacheVersion, jboolean enabled, jboolean keysTailEnabled, jboolean glueEnabled,
+    jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample, jfloatArray dynamic,
+    jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled,
+    jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity,
+    jlongArray acknowledgement) try {
+    using Engine = daw::AudioEngine;
+    const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
+    const auto engine = fromHandle(handle);
+    if (!engine || !projectId || env->GetStringLength(projectId) > 128 || generation <= 0 ||
+        epoch <= 0 || sourceRevision <= 0 || settingsRevision <= 0 || !acknowledgement ||
+        env->GetArrayLength(acknowledgement) != 6 || bypass < -1 || bypass > 1)
+        return invalid;
+    const auto validBoolean = [](jboolean value) {
+        return value == JNI_TRUE || value == JNI_FALSE;
+    };
+    for (auto value : {enabled, keysTailEnabled, glueEnabled, glueOversample, dynamicEnabled,
+                       unmaskEnabled, reverbEnabled})
+        if (!validBoolean(value))
+            return invalid;
+
+    const auto id = copyString(env, projectId);
+    Engine::M5ConfigurationRequest request{
+        .projectId = id,
+        .sessionGeneration = static_cast<std::uint64_t>(generation),
+        .engineEpoch = static_cast<std::uint64_t>(epoch),
+        .sourceRevision = static_cast<std::uint64_t>(sourceRevision),
+        .expectedSettingsRevision = static_cast<std::uint64_t>(settingsRevision),
+        .wireVersion = static_cast<std::uint32_t>(wireVersion),
+        .algorithmVersion = static_cast<std::uint32_t>(algorithmVersion),
+        .cacheVersion = static_cast<std::uint32_t>(cacheVersion),
+        .enabled = enabled == JNI_TRUE,
+        .keysTailEnabled = keysTailEnabled == JNI_TRUE,
+        .glue = {.enabled = glueEnabled == JNI_TRUE,
+                 .driveDb = glueDrive,
+                 .bias = glueBias,
+                 .mix = glueMix,
+                 .oversampling = glueOversample == JNI_TRUE ? 2 : 1},
+        .bypass = bypass == -1 ? std::nullopt : std::optional{bypass == 1},
+        .intensity = intensity,
+    };
+    std::array<float, dsp::DynamicBiquadEQ::kMaxBands * 8> dynamicValues{};
+    std::array<float, dsp::SidechainUnmasker::kMaxBands * 8> unmaskValues{};
+    std::array<float, 11> reverbValues{};
+    if (dynamic || unmask || reverb) {
+        if (!dynamic || !unmask || !reverb)
+            return invalid;
+        const auto nd = env->GetArrayLength(dynamic);
+        const auto nu = env->GetArrayLength(unmask);
+        const auto nr = env->GetArrayLength(reverb);
+        if (!dsp::isStylePresetPayloadShapeValid(nd, nu, nr))
+            return invalid;
+        env->GetFloatArrayRegion(dynamic, 0, nd, dynamicValues.data());
+        env->GetFloatArrayRegion(unmask, 0, nu, unmaskValues.data());
+        env->GetFloatArrayRegion(reverb, 0, nr, reverbValues.data());
+        request.style =
+            Engine::M4StyleRequest{std::span(dynamicValues).first(static_cast<std::size_t>(nd)),
+                                   std::span(unmaskValues).first(static_cast<std::size_t>(nu)),
+                                   reverbValues,
+                                   dynamicEnabled == JNI_TRUE,
+                                   unmaskEnabled == JNI_TRUE,
+                                   unmaskMode,
+                                   reverbEnabled == JNI_TRUE};
+    }
+    if (env->ExceptionCheck())
+        return invalid;
+    const auto ack = engine->updateM5Configuration(request);
+    const jlong values[]{static_cast<jlong>(ack.projectKey),
+                         static_cast<jlong>(ack.sessionGeneration),
+                         static_cast<jlong>(ack.sourceRevision),
+                         static_cast<jlong>(ack.expectedSettingsRevision),
+                         static_cast<jlong>(ack.acceptedSettingsRevision),
+                         static_cast<jlong>(ack.configurationIdentity)};
+    env->SetLongArrayRegion(acknowledgement, 0, static_cast<jsize>(std::size(values)), values);
+    return static_cast<jint>(ack.result);
+} catch (...) {
+    return static_cast<jint>(daw::AudioEngine::M5ConfigurationResult::Invalid);
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSubmitM5Preparation(
@@ -477,7 +554,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
     if (!engine)
         return nullptr;
     const auto status = engine->advanceM5Preparation();
-    // V1 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
+    // V2 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
     const auto mask = [](const auto &config) -> jlong {
         using namespace dsp::m5;
         return config ? M5PcmStream | (config->requireModulation ? M5ModulationStream : 0U) |
@@ -486,7 +563,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
                       : 0;
     };
     const jlong values[] = {
-        1,
+        2,
         static_cast<jlong>(status.state),
         static_cast<jlong>(status.selection),
         status.blockResult ? static_cast<jlong>(*status.blockResult) : -1,
@@ -503,7 +580,12 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
         status.requiredStreams,
         status.ready ? 1 : 0,
         status.active ? static_cast<jlong>(status.active->identity.request) : 0,
-        status.active ? static_cast<jlong>(status.active->generation) : 0};
+        status.active ? static_cast<jlong>(status.active->generation) : 0,
+        status.blockResult == dsp::m5::M5PathStatus::Ready && status.effective &&
+                status.effective->glue.enabled
+            ? static_cast<jlong>(
+                  std::bit_cast<std::uint32_t>(static_cast<float>(status.effective->glue.mix)))
+            : -1};
     auto result = env->NewLongArray(static_cast<jsize>(std::size(values)));
     if (result != nullptr)
         env->SetLongArrayRegion(result, 0, static_cast<jsize>(std::size(values)), values);
@@ -1119,60 +1201,11 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
     return JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeApplyStylePreset(
-    JNIEnv *env, jobject, jlong handle, jfloatArray dynamicArray, jfloatArray unmaskArray,
-    jfloatArray reverbArray, jboolean dynamicEnabled, jboolean unmaskEnabled, jint mode,
-    jboolean reverbEnabled) try {
-    auto engine = fromHandle(handle);
-    if (engine == nullptr || dynamicArray == nullptr || unmaskArray == nullptr ||
-        reverbArray == nullptr || (mode != 1 && mode != 2))
-        return JNI_FALSE;
-    const auto dynamicSize = static_cast<std::size_t>(arrayLength(env, dynamicArray));
-    const auto unmaskSize = static_cast<std::size_t>(arrayLength(env, unmaskArray));
-    const auto reverbSize = static_cast<std::size_t>(arrayLength(env, reverbArray));
-    if (env->ExceptionCheck() ||
-        !dsp::isStylePresetPayloadShapeValid(dynamicSize, unmaskSize, reverbSize)) {
-        return JNI_FALSE;
-    }
-    const auto copyArray = [env](jfloatArray array, std::size_t size, std::vector<float> &out) {
-        out.resize(size);
-        if (size > 0)
-            env->GetFloatArrayRegion(array, 0, static_cast<jsize>(size), out.data());
-        return !env->ExceptionCheck();
-    };
-    std::vector<float> dynamic, unmask, reverb;
-    if (!copyArray(dynamicArray, dynamicSize, dynamic) ||
-        !copyArray(unmaskArray, unmaskSize, unmask) || !copyArray(reverbArray, reverbSize, reverb))
-        return JNI_FALSE;
-    return engine->applyStylePreset(dynamic, unmask, reverb, dynamicEnabled == JNI_TRUE,
-                                    unmaskEnabled == JNI_TRUE, mode, reverbEnabled == JNI_TRUE)
-               ? JNI_TRUE
-               : JNI_FALSE;
-} catch (...) {
-    return JNI_FALSE;
-}
-
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetUnmaskReductionDb(JNIEnv *, jobject, jlong handle) {
     if (auto engine = fromHandle(handle))
         return engine->unmaskReductionDb();
     return 0.0F;
-}
-
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleIntensity(
-    JNIEnv *, jobject, jlong handle, jfloat intensity) {
-    if (!allFinite(intensity))
-        return;
-    if (auto engine = fromHandle(handle)) {
-        engine->setStyleIntensity(intensity);
-    }
-}
-
-extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetStyleBypass(
-    JNIEnv *, jobject, jlong handle, jboolean bypass) {
-    if (auto engine = fromHandle(handle)) {
-        engine->setStyleBypass(bypass == JNI_TRUE);
-    }
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL

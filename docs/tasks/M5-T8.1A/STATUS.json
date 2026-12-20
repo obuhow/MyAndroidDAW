@@ -1,6 +1,6 @@
 {
   "task": "M5-T8.1a",
-  "status": "CI EVIDENCE CONTRACT CORRECTED / EXACT-SHA CI AND ACCEPTANCE PENDING",
+  "status": "CI EVIDENCE CONTRACT CORRECTED / EXACT-SHA CI PASSED / ACCEPTANCE PENDING",
   "branch": "feat/m5-t8-atomic-combined",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
@@ -11,7 +11,6 @@
   "design": "docs/tasks/M5-T8.1A/M5-T8.1-DESIGN.md",
   "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
   "blockers": [
-    "Exact-SHA mandatory and extended CI for M5-T8.1A-CI-FIX-01 not yet completed",
     "Independent architect acceptance of the combined candidate not received"
   ],
   "local_targeted_evidence": {
@@ -24,9 +23,16 @@
     "task": "M5-T8.1A-CI-FIX-01",
     "base_sha": "ffc1f13748503e6ef42e2628329a6a33bf364a8d",
     "base_tree": "eaa0272ce33fb262648c2f8ac2585c6fc6971ed2",
-    "CI-D1": "PASS locally: metadata reservation tracked separately; authentic balance 16665408 + 14084 = 16679492 B; schema 2 requires the exact sum, schema 1 remains readable",
-    "CI-D2": "PASS locally: explicit primary/numerical artifact roles; Extended CI replay primary 788/788/0 and numerical 8",
-    "exact_sha_ci": "PENDING"
+    "CI-D1": "PASS: metadata reservation tracked separately; authentic balance 16665408 + 14084 = 16679492 B; schema 2 requires the exact sum, schema 1 remains readable",
+    "CI-D2": "PASS: explicit primary/numerical artifact roles; Extended CI replay primary 788/788/0 and numerical 8",
+    "evidence_sha": "1d148e97d179dd68f82a8adace4faf208380177f",
+    "evidence_tree": "303aac4ba81a78c7d39eea9895f64567a5b3cab5",
+    "mandatory_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50628779936 (attempt 2, success)",
+    "extended_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50628780046 (success)",
+    "extended_artifacts": {
+      "verification-report": "sha256:6a4ef9cae8c35147077f300c07064d96883f39cd30dad9c1db4e78f147388dcf",
+      "witness-metrics": "sha256:66fde0198e6b73cb344103ae954ea093d7f47083f3cbdc997a8c90a2dd14ae0c"
+    }
   },
   "dependency_acceptance": {
     "T7.3c": "Implementation accepted at d0c24909eae336a228f4f22130bddf349868386a; separate unresolved sanitizer results on the documentation-only integration SHA",
@@ -40,5 +46,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Record mandatory and full extended CI results for the M5-T8.1A-CI-FIX-01 correction commit on its exact SHA and tree, inspect the evidence artifacts, and submit them for independent review."
+  "next_action": "Submit the exact-SHA evidence of 1d148e9 for independent acceptance review and resume the T8.1a acceptance."
 }

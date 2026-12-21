@@ -1,6 +1,6 @@
 {
   "task": "M5-T8.1a",
-  "status": "FOUNDATION CANDIDATE / MANDATORY AND FULL EXTENDED PASSED / ORIGINAL ARTIFACTS AND INDEPENDENT GO PENDING",
+  "status": "FOUNDATION CANDIDATE / MANDATORY AND FULL EXTENDED PASSED / FINAL ARTIFACTS RECEIVED / INDEPENDENT GO PENDING",
   "branch": "feat/m5-t8-foundation-final-closure",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
@@ -12,7 +12,6 @@
   "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
   "blockers": [
     "P08 remains open for T8.1e: portable role-scoped M3 EQ/Sends",
-    "Original ZIP retrieval and verification for both successful final runs remain open",
     "Independent GO is required before integration"
   ],
   "production_closure": {
@@ -75,7 +74,9 @@
     "extended_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50784604819 (attempt 1; full/both; 6/6 success)",
     "extended_launcher_sha": "34874d555b4836927fac1ce86ace0a9660d92ccb",
     "p16_a_exact_tree_trace_sha256": "bfd7c191dadc55f11e57d3bbc2a1d8ecaf5e9552b246c6f8c0a5d12183c6cad0",
-    "independent_acceptance": "Prior NO-GO remains in force. Full CI is green; final artifact verification and a renewed verdict remain pending. No source defect found in the reviewed delta."
+    "original_artifact_registry": "~/projects/ci-evidence/m5-foundation/final-artifact-registry.json",
+    "automated_verdict": "PASS (Extended artifact 17432878304; all nine original ZIP digests, sizes and CRC verified)",
+    "independent_acceptance": "Final artifacts and P16-A trace delivered for renewed independent review; integration remains gated by GO."
   },
   "local_targeted_evidence": {
     "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
@@ -110,5 +111,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Retrieve and verify original artifacts from both successful final runs. Submit them with the P16-A trace for independent delta acceptance before advancing integration."
+  "next_action": "Record the independent delta verdict on the verified original artifacts and P16-A trace before advancing integration."
 }

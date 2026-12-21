@@ -1,10 +1,10 @@
 # M5 — журнал выполнения и приёмки
 
-Снимок на 2026-12-21, 18:36 +07:00. Интеграционная ветка `feat/m5-adaptive-acoustics` закреплена на `0f658a858e58537a32932a4af9256429acae314c`.
+Снимок на 2026-12-21. Интеграционная ветка `feat/m5-adaptive-acoustics` закреплена на `0f658a858e58537a32932a4af9256429acae314c`.
 
 | Пакет | Статус | Следующая граница |
 |---|---|---|
-| A — фундамент T8.1a | Mandatory **5/5**, Full Extended **6/6**. Независимый **NO-GO** остаётся в силе до проверки оригиналов. В исходной дельте reviewer дефектов не выявил. | Сверить девять оригиналов CI на exact SHA/tree и передать P16-A trace на независимую приёмку. |
+| A — фундамент T8.1a | Mandatory **5/5**, Full Extended **6/6**. Девять оригиналов сверены с GitHub. Автоматический вердикт **PASS**; возобновлённая независимая приёмка идёт. | Получить независимый GO на exact SHA/tree и пройти интеграционный гейт. |
 | B — T8.1b/c | Ожидает принятого фундамента. | MicroTuner/Ghost, затем production routing Keys Bass/Riff, Breath и Glue. Проверить отклик параметров в stopped Live и pinned Export, включая исходный 400 мс witness и полный M4 fallback. |
 | C — T8.1d/e | Реализация впереди; P08 остаётся открытым. | Калибровка выбранного вокального клипа, проектные Manual/Auto/Section и профильные полосы; затем атомарный ролевой перенос EQ/Sends и совмещённые behavioral witnesses. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
@@ -17,7 +17,9 @@
 - Кандидат `d3a75d80eeedfe2ead5d53d2c6358f7ebca7d234`, tree `877805f61f4be5331fd173bf221756703c5b12e4`. [Чеклист дельты](../reports/M5-T8.1A-FINAL-R1.md) и [архив предыдущей приёмки](../reports/M5-T8.1A-FINAL-ACCEPTANCE.md).
 - [Mandatory 50784604804](https://github.com/obuhow/MyAndroidDAW/actions/runs/50784604804), attempt 1: **5/5**. Объявлены ASan+UBSan `17431910848`, десятикратный stopped-boundary `17430464369`, Kotlin JUnit `17431220577`, Android APK `17431700033`.
 - [Full Extended 50784604819](https://github.com/obuhow/MyAndroidDAW/actions/runs/50784604819), attempt 1: **6/6**; launcher `34874d555b4836927fac1ce86ace0a9660d92ccb`, receipt `full/both`. Успешны оба длительных прогона и preparation memory в [Storage Witness](https://github.com/obuhow/MyAndroidDAW/actions/runs/50784604819/job/156719506993), а также Aggregate report. Объявлены Release `17430582405`, ASan+UBSan `17432161052`, TSan `17430239506`, `witness-metrics` `17432788500` и `verification-report` `17432878304`.
-- В локальном каталоге хранятся оригиналы прежних запусков. Публичные API-ответы финальных запусков, включая digest, размеры и provenance девяти артефактов, сохранены в `~/projects/ci-evidence/m5-foundation/{50784604804,50784604819}/`. Загрузка финальных ZIP через API без авторизации возвращает HTTP 401. Нужны оригиналы из сессии с доступом к Actions или в `~/projects/ci-evidence/m5-foundation/<run_id>/<artifact_id>.zip`.
+- Владелец передал оба архива workflow-логов и девять оригинальных ZIP. У девяти оригиналов совпали SHA-256, размер, ZIP CRC и provenance публикации с GitHub API; по логам подтверждены также четыре скачивания артефактов в Aggregate. Проверенные копии сохранены в `~/projects/ci-evidence/m5-foundation/<run_id>/<artifact_id>.zip`; соответствие исходным файлам — в `final-artifact-registry.json`, разбор workflow-логов — в `final-workflow-logs-audit.json` рядом.
+- По workflow-логам Release, ASan+UBSan и TSan в обоих запусках выполнили одинаковые **797/797** identities, включая P16-A. В Extended отдельно прошли **17/17** обязательных численных identities. Mandatory: **10/10** stopped-boundary, QA-05 PASS. Kotlin JUnit из оригинала: **250/250** в 28 suites без ошибок и пропусков. В оригинальном APK: `d3a75d8` в DEX и `libdaw_engine.so` с ELF64 ABI `arm64-v8a` и `x86_64`.
+- Preparation: **16** пар фаз, watchdog exit `0`, остатки `0 Б`, пик production owned/reserved **12 561 718 / 16 680 566 Б**, пик disk **548 256 Б**. Storage: **14 400 000** кадров и **244 349 888 Б** пика за 5 минут; **86 400 000** кадров и **1 466 099 888 Б** за 30 минут. Строгий parser подтвердил замеры по workflow-логам. Оригинальный Aggregate `17432878304`: **PASS**, `missing_evidence=[]`; это автоматический гейт.
 
 ### P16-A — повторный trace на дереве кандидата
 
@@ -34,6 +36,6 @@
 
 ### Возобновление приёмки
 
-1. Получить и сверить все девять оригиналов двух запусков по API digest, размеру, ZIP CRC и provenance. Проверить 17 identities, фактические counts, десять повторов stopped-boundary, APK/JUnit, raw witness hashes, границы workload и лимиты. Использовать чеклист дельты.
-2. Передать reviewer финальный пакет вместе с P16-A trace. По независимому GO записать принятую пару SHA/tree, выполнить fast-forward интеграции без launcher и проверить CI на интеграционной ревизии. Следующий пакет начинать с принятой базы.
+1. Финальный пакет и P16-A trace переданы на независимую проверку по чеклисту дельты. Зафиксировать итоговый вердикт, включая проверку raw witness hashes и aggregate replay.
+2. По независимому архитектурному GO записать принятую пару SHA/tree, выполнить fast-forward интеграции без launcher и проверить CI на интеграционной ревизии. Следующий пакет начинать с принятой базы.
 3. Повторить exact-SHA проверку и независимую приёмку следующих кандидатов. Main и публикация релиза требуют явного решения владельца.

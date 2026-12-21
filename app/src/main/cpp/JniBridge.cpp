@@ -551,7 +551,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
         constexpr jsize fields = 6;
         if (nextGeneration < 0 || (nextProject && env->GetStringLength(nextProject) > 128))
             return invalid;
-        constexpr jsize stripFields = 14;
+        constexpr jsize stripFields = 15;
         constexpr jsize masterFields = 12;
         if (!trackMix || !masterMix || env->GetArrayLength(masterMix) != masterFields)
             return invalid;
@@ -577,14 +577,16 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
             return invalid;
         for (jsize i = 0; i < stripSize; i += stripFields) {
             const auto *v = stripValues.data() + i;
-            if (!integer(v[0], 0, dsp::kMaxTracks - 1) || !integer(v[5], 0, 6) || !boolean(v[3]) ||
-                !boolean(v[4]) || !boolean(v[7]) || !boolean(v[8]))
+            if (!integer(v[0], 0, dsp::kMaxTracks - 1) || !integer(v[5], 0, 6) ||
+                !integer(v[6], 0, 1) || !boolean(v[3]) || !boolean(v[4]) || !boolean(v[8]) ||
+                !boolean(v[9]))
                 return invalid;
             strips[i / stripFields] = {static_cast<std::size_t>(v[0]),
                                        {v[1], v[2], v[3] == 1, v[4] == 1},
                                        static_cast<dsp::TrackRole>(v[5]),
-                                       v[6],
-                                       {v[7] == 1, v[8] == 1, v[9], v[10], v[11], v[12], v[13]}};
+                                       v[7],
+                                       {v[8] == 1, v[9] == 1, v[10], v[11], v[12], v[13], v[14]},
+                                       static_cast<dsp::M5KeysRole>(static_cast<int>(v[6]))};
         }
         const Engine::ProjectMasterMix mix{
             master[0],
@@ -1329,6 +1331,18 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativ
     return JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetTrackM5KeysRole(
+    JNIEnv *, jobject, jlong handle, jint trackIndex, jint role) {
+    if (!validTrack(trackIndex) || (role != 0 && role != 1))
+        return JNI_FALSE;
+    if (auto engine = fromHandle(handle)) {
+        engine->setTrackM5KeysRole(static_cast<std::int32_t>(trackIndex),
+                                   role == 1 ? dsp::M5KeysRole::Bass : dsp::M5KeysRole::Riff);
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetUnmaskReductionDb(JNIEnv *, jobject, jlong handle) {
     if (auto engine = fromHandle(handle))
@@ -1659,7 +1673,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     jfloatArray eqHpfFreqHz, jfloatArray eqLowGainDb, jfloatArray eqMidGainDb,
     jfloatArray eqMidFreqHz, jfloatArray eqHighGainDb, jboolean limiterEnabled,
     jfloat limiterCeilingDb, jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles,
-    jintArray trackIndices, jlong exportStartFrame, jlong exportEndFrame, jboolean autoRange) try {
+    jintArray trackM5KeysRoles, jintArray trackIndices, jlong exportStartFrame,
+    jlong exportEndFrame, jboolean autoRange) try {
     const auto jniError = [env, m5SnapshotToken](const std::string &message,
                                                  dsp::m5::M5PathStatus reason =
                                                      dsp::m5::M5PathStatus::Invalid) -> jstring {
@@ -1677,7 +1692,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     if (wavPaths == nullptr || startFrames == nullptr || trimStartFrames == nullptr ||
         lengthFrames == nullptr || gains == nullptr || pans == nullptr || muted == nullptr ||
         solo == nullptr || outputWavPath == nullptr || trackRoles == nullptr ||
-        trackIndices == nullptr) {
+        trackM5KeysRoles == nullptr || trackIndices == nullptr) {
         return jniError("Missing export arguments");
     }
     if (formatId != 0 && formatId != 1) {
@@ -1700,10 +1715,15 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     const jsize count = arrayLength(env, wavPaths);
     constexpr auto maxClips = dsp::kMaxTracks * daw::AudioEngine::kMaxClipsPerTrack;
     const std::array requiredLengths{
-        arrayLength(env, startFrames),  arrayLength(env, trimStartFrames),
-        arrayLength(env, lengthFrames), arrayLength(env, gains),
-        arrayLength(env, pans),         arrayLength(env, muted),
-        arrayLength(env, solo),         arrayLength(env, trackRoles),
+        arrayLength(env, startFrames),
+        arrayLength(env, trimStartFrames),
+        arrayLength(env, lengthFrames),
+        arrayLength(env, gains),
+        arrayLength(env, pans),
+        arrayLength(env, muted),
+        arrayLength(env, solo),
+        arrayLength(env, trackRoles),
+        arrayLength(env, trackM5KeysRoles),
         arrayLength(env, trackIndices),
     };
     if (!validArrayShape(count, maxClips, requiredLengths)) {
@@ -1731,11 +1751,15 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         std::vector<jboolean> mutedValues(static_cast<std::size_t>(count));
         std::vector<jboolean> soloValues(static_cast<std::size_t>(count));
         std::vector<jint> roleValues(static_cast<std::size_t>(count));
+        std::vector<jint> m5KeysRoleValues(static_cast<std::size_t>(count));
         std::vector<jint> trackIndexValues(static_cast<std::size_t>(count));
         env->GetIntArrayRegion(trackIndices, 0, count, trackIndexValues.data());
         if (env->ExceptionCheck())
             return nullptr;
         env->GetIntArrayRegion(trackRoles, 0, count, roleValues.data());
+        if (env->ExceptionCheck())
+            return nullptr;
+        env->GetIntArrayRegion(trackM5KeysRoles, 0, count, m5KeysRoleValues.data());
         if (env->ExceptionCheck())
             return nullptr;
         env->GetLongArrayRegion(startFrames, 0, count, starts.data());
@@ -1828,6 +1852,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
 
             const auto slot = static_cast<std::size_t>(index);
             if (!validTrack(trackIndexValues[slot]) || !validRole(roleValues[slot]) ||
+                (m5KeysRoleValues[slot] != 0 && m5KeysRoleValues[slot] != 1) ||
                 !validGeometry(starts[slot], trims[slot], lengths[slot]) ||
                 !allFinite(gainValues[slot], panValues[slot], sendValues[slot])) {
                 return jniError("Invalid export clip parameters");
@@ -1858,6 +1883,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
             }
             spec.reverbSend = sendValues[slot];
             spec.role = static_cast<dsp::TrackRole>(roleValues[slot]);
+            spec.m5KeysRole =
+                m5KeysRoleValues[slot] == 1 ? dsp::M5KeysRole::Bass : dsp::M5KeysRole::Riff;
             specs.push_back(std::move(spec));
         }
 

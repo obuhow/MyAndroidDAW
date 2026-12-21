@@ -333,9 +333,11 @@ TEST_F(AudioEngineRecording, M5ProductionRequestBuildsCanonicalIdentityAndReject
     const auto payload = daw::AudioEngine::decodeClip(makeClip(48000));
     engine->setTrackRole(0, dsp::TrackRole::Bass);
     engine->setTrackRole(1, dsp::TrackRole::Vocal);
+    engine->setTrackRole(2, dsp::TrackRole::Keys);
     constexpr std::int64_t preparedFrames = 3168;
     ASSERT_TRUE(engine->addPreparedClip(0, 1, payload, 10, 0, preparedFrames));
     ASSERT_TRUE(engine->addPreparedClip(1, 2, payload, 10, 0, preparedFrames));
+    ASSERT_TRUE(engine->addPreparedClip(2, 3, payload, 10, 0, preparedFrames));
     ASSERT_TRUE(commitM5Project(*engine));
     M5SignalPathConfig config{
         .enabled = true, .requireModulation = false, .requireHarmonic = false};
@@ -355,6 +357,24 @@ TEST_F(AudioEngineRecording, M5ProductionRequestBuildsCanonicalIdentityAndReject
     EXPECT_EQ(status.requestedIdentity->endSample, 10 + preparedFrames);
     EXPECT_EQ(status.requestedIdentity->leadVocal, 2U);
     EXPECT_NE(status.requestedIdentity->clipGeometry, 0U);
+    const auto riffIdentity = *status.requestedIdentity;
+    EXPECT_TRUE(engine->cancelM5Preparation());
+
+    const auto riffContext = engine->m5ProjectContext().value();
+    engine->setTrackM5KeysRole(0, dsp::M5KeysRole::Bass);
+    EXPECT_EQ(engine->m5ProjectContext()->sourceRevision, riffContext.sourceRevision);
+    engine->setTrackM5KeysRole(2, dsp::M5KeysRole::Bass);
+    const auto bassContext = engine->m5ProjectContext().value();
+    EXPECT_EQ(bassContext.sourceRevision, riffContext.sourceRevision + 1);
+    ASSERT_EQ(engine->submitCurrentM5Preparation(
+                  bassContext.projectId, bassContext.sessionGeneration, M5PcmStream, 1,
+                  std::filesystem::temp_directory_path() / "android-daw-m5-production-test"),
+              M5RenderCoordinator::RequestResult::Accepted);
+    const auto bassStatus = engine->m5PreparationStatus();
+    ASSERT_TRUE(bassStatus.requestedIdentity);
+    EXPECT_NE(bassStatus.requestedIdentity->roles, riffIdentity.roles);
+    EXPECT_NE(bassStatus.requestedIdentity->harmonic, riffIdentity.harmonic);
+    EXPECT_NE(bassStatus.requestedIdentity->sourcePcm, riffIdentity.sourcePcm);
     EXPECT_EQ(engine->submitCurrentM5Preparation("stale", context.sessionGeneration, M5PcmStream, 1,
                                                  std::filesystem::temp_directory_path()),
               M5RenderCoordinator::RequestResult::Invalid);
@@ -2824,6 +2844,34 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredKeysTailRepreparesOnlyWetForLiveAn
     EXPECT_NE(offline, originalAudio);
     ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, pinnedAgain));
     EXPECT_EQ(pinnedAgain, originalAudio);
+}
+
+TEST_F(AudioEngineM5ProductionParity, KeysBassAndRiffRolesMatchLiveAndExportRouting) {
+    using namespace dsp;
+    using namespace dsp::m5;
+    engine->setTrackRole(2, TrackRole::Keys);
+    engine->setTrackM5KeysRole(2, M5KeysRole::Bass);
+    engine->setTrackRole(3, TrackRole::Keys);
+    engine->setTrackM5KeysRole(3, M5KeysRole::Riff);
+    tracks[2].role = TrackRole::Keys;
+    tracks[2].m5KeysRole = M5KeysRole::Bass;
+    tracks[3].role = TrackRole::Keys;
+    tracks[3].m5KeysRole = M5KeysRole::Riff;
+
+    const auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto committed = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+    const auto snapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(snapshot);
+    ASSERT_TRUE(startAt());
+    const auto live = liveAudio(frames, 128, PathStatus::Ready);
+    std::vector<float> offline;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*snapshot, offline));
+    compare("keys_bass_riff_role_routing", live, offline, firstSample, 128, 257,
+            engine->m5PreparationStatus().effectiveLatencySamples, false);
+    EXPECT_NE(snapshot->identity.roles, 0U);
 }
 
 TEST_F(AudioEngineM5ProductionParity, AuthoredReplacementAcknowledgesCommittedContext) {

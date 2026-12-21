@@ -291,6 +291,8 @@ AudioEngine::AudioEngine(std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> dis
     for (auto &role : trackRole_) {
         role.store(static_cast<std::uint8_t>(dsp::TrackRole::Other), std::memory_order_relaxed);
     }
+    for (auto &role : trackM5KeysRole_)
+        role.store(static_cast<std::uint8_t>(dsp::M5KeysRole::Riff), std::memory_order_relaxed);
     unmaskReductionDb_.store(0.0F, std::memory_order_relaxed);
 }
 
@@ -1330,6 +1332,11 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                     continue;
                 const auto role =
                     static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
+                const auto m5KeysRole =
+                    role == dsp::TrackRole::Keys
+                        ? static_cast<dsp::M5KeysRole>(
+                              trackM5KeysRole_[track].load(std::memory_order_relaxed))
+                        : dsp::M5KeysRole::Riff;
                 const dsp::TrackMixParams mix{
                     .gain = trackGain_[track].load(std::memory_order_relaxed),
                     .pan = trackPan_[track].load(std::memory_order_relaxed),
@@ -1347,7 +1354,8 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                     output = PreparationRole::Bass;
                     break;
                 case dsp::TrackRole::Keys:
-                    output = PreparationRole::Keys;
+                    output = m5KeysRole == dsp::M5KeysRole::Bass ? PreparationRole::Bass
+                                                                 : PreparationRole::Keys;
                     break;
                 default:
                     continue;
@@ -1355,7 +1363,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                 auto [left, right] =
                     role == dsp::TrackRole::Vocal ? std::pair{1.0F, 1.0F} : panGains(mix.pan);
                 auto gain = audible ? mix.gain : 0.0F;
-                if (role == dsp::TrackRole::Keys) {
+                if (role == dsp::TrackRole::Keys && output == PreparationRole::Keys) {
                     const auto send = trackReverbSend_[track].load(std::memory_order_relaxed);
                     gain *= std::isfinite(send) ? std::clamp(send, 0.0F, 1.0F) : 0.0F;
                 }
@@ -1676,11 +1684,11 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             (!timeline->reload && !timeline->clips.empty()))
             return acknowledge(Result::Invalid);
         std::uint32_t mixMask = 0;
-        for (const auto &[index, mix, role, send, eq] : timeline->trackMix) {
+        for (const auto &[index, mix, role, send, eq, m5KeysRole] : timeline->trackMix) {
             if (index >= dsp::kMaxTracks || !(timeline->tracks & (1U << index)) ||
                 (mixMask & (1U << index)) || role > dsp::TrackRole::Other ||
-                !std::isfinite(mix.gain) || mix.gain < 0 || !within(mix.pan, -1, 1) ||
-                !within(send, 0, 1) || !std::isfinite(eq.hpfFreqHz) ||
+                m5KeysRole > dsp::M5KeysRole::Bass || !std::isfinite(mix.gain) || mix.gain < 0 ||
+                !within(mix.pan, -1, 1) || !within(send, 0, 1) || !std::isfinite(eq.hpfFreqHz) ||
                 !std::isfinite(eq.lowGainDb) || !std::isfinite(eq.midGainDb) ||
                 !std::isfinite(eq.midFreqHz) || !std::isfinite(eq.highGainDb))
                 return acknowledge(Result::Invalid);
@@ -1789,12 +1797,14 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     if (timeline) {
         if (timeline->reload || !timeline->trackMix.empty())
             bumpM5SourceRevisionLocked();
-        for (const auto &[index, mix, role, send, eq] : timeline->trackMix) {
+        for (const auto &[index, mix, role, send, eq, m5KeysRole] : timeline->trackMix) {
             trackGain_[index].store(mix.gain, std::memory_order_relaxed);
             trackPan_[index].store(mix.pan, std::memory_order_relaxed);
             trackMuted_[index].store(mix.muted, std::memory_order_relaxed);
             trackSolo_[index].store(mix.solo, std::memory_order_relaxed);
             trackRole_[index].store(static_cast<std::uint8_t>(role), std::memory_order_relaxed);
+            trackM5KeysRole_[index].store(static_cast<std::uint8_t>(m5KeysRole),
+                                          std::memory_order_relaxed);
             trackReverbSend_[index].store(send, std::memory_order_relaxed);
             publishTrackEq(index, eq);
             m5RetiredTracks_[index] = false;
@@ -1898,7 +1908,10 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
             if (m5RetiredTracks_[track])
                 continue;
             const auto role = trackRole_[track].load(std::memory_order_relaxed);
-            roles = append(append(roles, track), role);
+            const auto m5KeysRole = role == static_cast<std::uint8_t>(dsp::TrackRole::Keys)
+                                        ? trackM5KeysRole_[track].load(std::memory_order_relaxed)
+                                        : static_cast<std::uint8_t>(dsp::M5KeysRole::Riff);
+            roles = append(append(append(roles, track), role), m5KeysRole);
             const bool audible = anySolo ? trackSolo_[track].load(std::memory_order_relaxed)
                                          : !trackMuted_[track].load(std::memory_order_relaxed);
             const auto gain = audible ? trackGain_[track].load(std::memory_order_relaxed) : 0.0F;
@@ -1914,7 +1927,11 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                 bassInput = append(append(append(bassInput, track), bits(gain)), bits(pan));
                 break;
             case dsp::TrackRole::Keys:
-                keysInput = append(append(append(keysInput, track), bits(gain * send)), bits(pan));
+                if (static_cast<dsp::M5KeysRole>(m5KeysRole) == dsp::M5KeysRole::Bass)
+                    bassInput = append(append(append(bassInput, track), bits(gain)), bits(pan));
+                else
+                    keysInput =
+                        append(append(append(keysInput, track), bits(gain * send)), bits(pan));
                 break;
             default:
                 break;
@@ -2896,6 +2913,23 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
     current.store(value, std::memory_order_relaxed);
 }
 
+void AudioEngine::setTrackM5KeysRole(std::int32_t trackIndex, dsp::M5KeysRole role) noexcept {
+    if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks))
+        return;
+    const CompetingTransportCommand command(*this);
+    const std::lock_guard operation(streamOperationMutex_);
+    ControlLock lock(controlMutex_);
+    const auto value = static_cast<std::uint8_t>(role);
+    auto &current = trackM5KeysRole_[static_cast<std::size_t>(trackIndex)];
+    const bool effective = trackRole_[static_cast<std::size_t>(trackIndex)].load() ==
+                           static_cast<std::uint8_t>(dsp::TrackRole::Keys);
+    if (current.load() != value && effective) {
+        stopActiveM5Locked(lock);
+        bumpM5SourceRevisionLocked();
+    }
+    current.store(value, std::memory_order_relaxed);
+}
+
 #ifdef AUDIO_ENGINE_HOST_TEST
 bool AudioEngine::applyStylePreset(std::span<const float> dynamic, std::span<const float> unmask,
                                    std::span<const float> reverb, bool dynamicEnabled,
@@ -3724,6 +3758,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 spt.eqActive = eqEnabled_[track].load(std::memory_order_relaxed);
                 spt.role =
                     static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
+                spt.m5KeysRole = static_cast<dsp::M5KeysRole>(
+                    trackM5KeysRole_[track].load(std::memory_order_relaxed));
                 spt.reverbSend = trackReverbSend_[track].load(std::memory_order_relaxed);
                 spt.dynamicEqBandCount = 0;
                 spt.unmaskBandCount = 0;

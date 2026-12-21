@@ -36,6 +36,8 @@ struct MixdownTrackSpec {
     float reverbSend = 0.0f;
     // Spec 014: track role in the mix (default Other).
     TrackRole role = TrackRole::Other;
+    // Authored M5 role of a Keys track. Non-Keys roles ignore this field.
+    M5KeysRole m5KeysRole = M5KeysRole::Riff;
     // Spec 014 T5: clips that share a track index are summed into one track buffer
     // before the signal path, mirroring the live engine. A negative value keeps the
     // legacy "one spec = one track" behaviour.

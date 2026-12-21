@@ -1805,6 +1805,30 @@ class ProjectStoreRevisionTest {
         assertNull(reopened.voiceAnalysis)
         assertEquals(ChannelEqUi(), reopened.tracks.single().eq)
         assertEquals(TrackRole.OTHER, reopened.tracks.single().role)
+        assertEquals(M5KeysRole.RIFF, reopened.tracks.single().m5KeysRole)
+    }
+
+    @Test
+    fun authoredKeysTrackRoleRoundTripsAndLegacyProjectsDefaultToRiff() {
+        val store = store()
+        val authored = snapshot("Keys").copy(
+            tracks = listOf(
+                TrackUi(
+                    id = 1,
+                    name = "Keys",
+                    role = TrackRole.KEYS,
+                    m5KeysRole = M5KeysRole.BASS,
+                ),
+            ),
+        )
+        assertTrue(store.save("keys-role", "Keys", authored))
+        assertEquals(M5KeysRole.BASS, store.load("keys-role")?.snapshot?.tracks?.single()?.m5KeysRole)
+
+        val manifest = File(folder.root, "keys-role/project.json")
+        val legacy = JSONObject(manifest.readText())
+        legacy.getJSONArray("tracks").getJSONObject(0).remove("m5KeysRole")
+        manifest.writeText(legacy.toString())
+        assertEquals(M5KeysRole.RIFF, store.load("keys-role")?.snapshot?.tracks?.single()?.m5KeysRole)
     }
 
     @Test

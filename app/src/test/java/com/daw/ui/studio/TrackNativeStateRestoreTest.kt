@@ -12,6 +12,7 @@ class TrackNativeStateRestoreTest {
         var eq: ChannelEqUi = ChannelEqUi(),
         var send: Float = 0f,
         var role: Int = TrackRole.OTHER.nativeValue,
+        var m5KeysRole: Int = M5KeysRole.RIFF.nativeValue,
     )
 
     private fun apply(track: TrackUi, commands: Commands) {
@@ -36,6 +37,11 @@ class TrackNativeStateRestoreTest {
             setRole = { index, role ->
                 assertEquals(0, index)
                 commands.role = role
+                true
+            },
+            setM5KeysRole = { index, role ->
+                assertEquals(0, index)
+                commands.m5KeysRole = role
                 true
             },
         )
@@ -68,6 +74,7 @@ class TrackNativeStateRestoreTest {
             eq = ChannelEqUi(enabled = true, lowGainDb = -4f, highGainDb = 5f),
             reverbSend = 0.2f,
             role = TrackRole.KEYS,
+            m5KeysRole = M5KeysRole.BASS,
         )
         val commands = Commands()
 
@@ -80,6 +87,7 @@ class TrackNativeStateRestoreTest {
         apply(keys, commands) // Project B reuses A's native DSP slot.
         assertEquals(keys.eq, commands.eq)
         assertEquals(TrackRole.KEYS.nativeValue, commands.role)
+        assertEquals(M5KeysRole.BASS.nativeValue, commands.m5KeysRole)
         assertEquals(keys.reverbSend, commands.send)
 
         history.undo(keys, { apply(it, commands); true })
@@ -88,10 +96,12 @@ class TrackNativeStateRestoreTest {
         history.redo(vocal, { apply(it, commands); true })
         assertEquals(keys.eq, commands.eq)
         assertEquals(TrackRole.KEYS.nativeValue, commands.role)
+        assertEquals(M5KeysRole.BASS.nativeValue, commands.m5KeysRole)
 
         apply(defaults, commands) // Project C clears the previous owner's EQ and role.
         assertEquals(ChannelEqUi(), commands.eq)
         assertEquals(TrackRole.OTHER.nativeValue, commands.role)
+        assertEquals(M5KeysRole.RIFF.nativeValue, commands.m5KeysRole)
         assertEquals(0f, commands.send)
     }
 }

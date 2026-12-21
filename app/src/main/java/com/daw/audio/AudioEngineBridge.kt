@@ -248,6 +248,9 @@ object AudioEngineBridge {
     /** Spec 014: role of a track in the mix (0=Vocal..6=Other). */
     external fun nativeSetTrackRole(handle: Long, trackIndex: Int, role: Int): Boolean
 
+    /** Authored M5 routing for a Keys track (0=Riff, 1=Bass). */
+    external fun nativeSetTrackM5KeysRole(handle: Long, trackIndex: Int, role: Int): Boolean
+
     /** Spec 014: published unmasking attenuation for the UI (dB, <= 0). */
     external fun nativeGetUnmaskReductionDb(handle: Long): Float
 
@@ -377,6 +380,7 @@ object AudioEngineBridge {
         limiterReleaseMs: Float,
         reverbSends: FloatArray?,
         trackRoles: IntArray,
+        trackM5KeysRoles: IntArray,
         trackIndices: IntArray,
         exportStartFrame: Long,
         exportEndFrame: Long,

@@ -106,6 +106,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Every value crosses the thread boundary through lock-free atomics like the EQ and
     // limiter parameters; the reverb tail is reset on requestFxReset().
     void setTrackReverbSend(std::int32_t trackIndex, float send) noexcept;
+    void setTrackM5KeysRole(std::int32_t trackIndex, dsp::M5KeysRole role) noexcept;
     void setMasterReverbParams(const dsp::ReverbParams &params) noexcept;
     // Spec 014: track role + style preset application (control thread only).
     void setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noexcept;
@@ -357,6 +358,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         dsp::TrackRole role;
         float reverbSend;
         dsp::ChannelEqParams eq;
+        dsp::M5KeysRole m5KeysRole = dsp::M5KeysRole::Riff;
     };
     struct ProjectMasterMix {
         double bpm;
@@ -822,6 +824,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Master reverb parameters are published through styleSnapshot_.
     std::array<std::atomic<float>, dsp::kMaxTracks> trackReverbSend_{};
     std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackRole_{};
+    std::array<std::atomic<std::uint8_t>, dsp::kMaxTracks> trackM5KeysRole_{};
     std::atomic<float> unmaskReductionDb_{0.0F};
 
     // Spec 014 style preset parameters are published as one atomic POD snapshot

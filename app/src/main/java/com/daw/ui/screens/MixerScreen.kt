@@ -44,6 +44,7 @@ import com.daw.ui.components.StudioStateButton
 import com.daw.ui.components.StudioToolButton
 import com.daw.ui.components.StudioVerticalFader
 import com.daw.ui.studio.ChannelEqUi
+import com.daw.ui.studio.M5KeysRole
 import com.daw.ui.studio.TrackInput
 import com.daw.ui.studio.TrackRole
 import com.daw.ui.studio.TrackUi
@@ -84,6 +85,7 @@ fun MixerScreen(
     onMixEditEnd: () -> Unit = {},
     onTrackInputChange: (Int, TrackInput) -> Unit,
     onTrackRoleChange: (Int, TrackRole) -> Unit = { _, _ -> },
+    onTrackM5KeysRoleChange: (Int, M5KeysRole) -> Unit = { _, _ -> },
     onToggleArm: (Int) -> Unit,
     onToggleMute: (Int) -> Unit,
     onToggleSolo: (Int) -> Unit,
@@ -107,6 +109,7 @@ fun MixerScreen(
                     track = track,
                     onInputChange = { onTrackInputChange(track.id, it) },
                     onRoleChange = { onTrackRoleChange(track.id, it) },
+                    onM5KeysRoleChange = { onTrackM5KeysRoleChange(track.id, it) },
                     onToggleArm = { onToggleArm(track.id) },
                     onToggleMute = { onToggleMute(track.id) },
                     onToggleSolo = { onToggleSolo(track.id) },
@@ -145,6 +148,7 @@ private fun ChannelStrip(
     track: TrackUi,
     onInputChange: (TrackInput) -> Unit,
     onRoleChange: (TrackRole) -> Unit,
+    onM5KeysRoleChange: (M5KeysRole) -> Unit,
     onToggleArm: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSolo: () -> Unit,
@@ -208,6 +212,44 @@ private fun ChannelStrip(
                             },
                             modifier = Modifier.testTag("track_role_option_${role.name.lowercase()}"),
                         )
+                    }
+                }
+            }
+            if (track.role == TrackRole.KEYS) {
+                var keysRoleMenuExpanded by remember { mutableStateOf(false) }
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(22.dp)
+                            .background(StudioColors.SurfaceElevated, RoundedCornerShape(4.dp))
+                            .border(1.dp, StudioColors.Border, RoundedCornerShape(4.dp))
+                            .testTag("track_m5_keys_role_${track.id}")
+                            .clickable { keysRoleMenuExpanded = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "M5 ${track.m5KeysRole.label}",
+                            style = StudioText.MonoSmall,
+                            color = StudioColors.TextMuted,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = keysRoleMenuExpanded,
+                        onDismissRequest = { keysRoleMenuExpanded = false },
+                    ) {
+                        M5KeysRole.entries.forEach { role ->
+                            DropdownMenuItem(
+                                text = { Text(role.label, style = StudioText.MonoSmall) },
+                                onClick = {
+                                    onM5KeysRoleChange(role)
+                                    keysRoleMenuExpanded = false
+                                },
+                                modifier = Modifier.testTag(
+                                    "track_m5_keys_role_option_${role.name.lowercase()}",
+                                ),
+                            )
+                        }
                     }
                 }
             }

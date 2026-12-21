@@ -71,6 +71,7 @@ struct TrackReader {
     // Post-fader reverb send (Spec 009), clamped to 0..1.
     float reverbSend = 0.0f;
     TrackRole role = TrackRole::Other;
+    M5KeysRole m5KeysRole = M5KeysRole::Riff;
     std::size_t trackKey = static_cast<std::size_t>(-1);
     DynamicBandConfig dynamicEqBands[DynamicBiquadEQ::kMaxBands]{};
     std::size_t dynamicEqBandCount = 0;
@@ -148,6 +149,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         tr->reverbSend =
             std::isfinite(spec.reverbSend) ? std::clamp(spec.reverbSend, 0.0f, 1.0f) : 0.0f;
         tr->role = spec.role;
+        tr->m5KeysRole = spec.m5KeysRole;
         std::size_t key = spec.trackIndex;
         if (key == static_cast<std::size_t>(-1))
             key = spec.trackId;
@@ -592,6 +594,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             spt.eq = firstReader->eqParams;
             spt.eqActive = firstReader->eqActive;
             spt.role = firstReader->role;
+            spt.m5KeysRole = firstReader->m5KeysRole;
             spt.reverbSend = firstReader->reverbSend;
             spt.dynamicEqBandCount = firstReader->dynamicEqBandCount;
             for (std::size_t b = 0; b < firstReader->dynamicEqBandCount; ++b)

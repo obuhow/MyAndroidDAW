@@ -43,8 +43,10 @@ internal fun applyTrackNativeState(
     setEq: (Int, ChannelEqUi) -> Unit,
     setReverbSend: (Int, Float) -> Unit,
     setRole: (Int, Int) -> Boolean,
+    setM5KeysRole: (Int, Int) -> Boolean,
 ): Boolean {
     if (!setRole(engineIndex, track.role.nativeValue)) return false
+    if (!setM5KeysRole(engineIndex, track.m5KeysRole.nativeValue)) return false
     setMix(engineIndex, dbToLinearGain(track.gainDb), track.pan, track.muted, track.solo)
     setEq(engineIndex, track.eq)
     setReverbSend(engineIndex, track.reverbSend.coerceIn(0f, 1f))
@@ -565,7 +567,8 @@ class StudioSession(context: Context) {
             listOf(
                 (track.id - 1).toFloat(), dbToLinearGain(track.gainDb), track.pan,
                 track.muted.wire(), track.solo.wire(), track.role.nativeValue.toFloat(),
-                track.reverbSend, eq.enabled.wire(), eq.hpfEnabled.wire(), eq.hpfFreqHz,
+                track.m5KeysRole.nativeValue.toFloat(), track.reverbSend, eq.enabled.wire(),
+                eq.hpfEnabled.wire(), eq.hpfFreqHz,
                 eq.lowGainDb, eq.midGainDb, eq.midFreqHz, eq.highGainDb,
             )
         }.toFloatArray()
@@ -1088,6 +1091,9 @@ class StudioSession(context: Context) {
                 AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, index, send)
             },
             setRole = { index, role -> AudioEngineBridge.nativeSetTrackRole(engineHandle, index, role) },
+            setM5KeysRole = { index, role ->
+                AudioEngineBridge.nativeSetTrackM5KeysRole(engineHandle, index, role)
+            },
         )
     }
 
@@ -1496,6 +1502,9 @@ class StudioSession(context: Context) {
         val trackRoles = IntArray(exportClips.size) {
             trackById[exportClips[it].trackId]?.role?.nativeValue ?: TrackRole.OTHER.nativeValue
         }
+        val trackM5KeysRoles = IntArray(exportClips.size) {
+            trackById[exportClips[it].trackId]?.m5KeysRole?.nativeValue ?: M5KeysRole.RIFF.nativeValue
+        }
         val trackIndices = IntArray(exportClips.size) { index ->
             exportClips[index].trackId - 1
         }
@@ -1537,6 +1546,7 @@ class StudioSession(context: Context) {
                         settings.limiter.releaseMs,
                         reverbSends,
                         trackRoles,
+                        trackM5KeysRoles,
                         trackIndices,
                         rangeStartFrame,
                         rangeEndFrame,

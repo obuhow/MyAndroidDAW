@@ -255,6 +255,7 @@ class ProjectStore internal constructor(
                     eq = parseEq(trackJson.optJSONObject("eq")),
                     reverbSend = trackJson.optDouble("reverbSend", 0.0).toFloat().coerceIn(0f, 1f),
                     role = parseRole(trackJson.optString("role", "OTHER")),
+                    m5KeysRole = parseM5KeysRole(trackJson.optString("m5KeysRole", "RIFF")),
                 ),
             )
             val clipsJson = trackJson.optJSONArray("clips") ?: JSONArray()
@@ -387,6 +388,7 @@ class ProjectStore internal constructor(
             trackJson.put("armed", track.armed)
             trackJson.put("reverbSend", track.reverbSend.toDouble())
             trackJson.put("role", track.role.name)
+            trackJson.put("m5KeysRole", track.m5KeysRole.name)
             // Spec 008: the channel EQ travels with its track. Older readers simply
             // ignore this object, so the schema stays backward compatible.
             trackJson.put(
@@ -426,6 +428,9 @@ class ProjectStore internal constructor(
 
     private fun parseRole(name: String): TrackRole =
         TrackRole.entries.firstOrNull { it.name == name } ?: TrackRole.OTHER
+
+    private fun parseM5KeysRole(name: String): M5KeysRole =
+        M5KeysRole.entries.firstOrNull { it.name == name } ?: M5KeysRole.RIFF
 
     /** EQ of a track; a missing object (legacy M2 projects) means "EQ off". */
     private fun parseEq(eqJson: JSONObject?): ChannelEqUi {

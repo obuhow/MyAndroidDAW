@@ -95,6 +95,12 @@ enum class TrackRole(val label: String, val nativeValue: Int) {
     OTHER("Other", 6),
 }
 
+/** Authored routing of a Keys track into the M5 Riff or Bass bus. */
+enum class M5KeysRole(val label: String, val nativeValue: Int) {
+    RIFF("Riff", 0),
+    BASS("Bass", 1),
+}
+
 /** Native M5 request. The project stores authored settings, not stream or cache state. */
 data class M5SessionConfiguration(
     val enabled: Boolean = false,
@@ -136,6 +142,8 @@ data class TrackUi(
     val reverbSend: Float = 0f,
     /** Role of the track in the mix (Spec 014). */
     val role: TrackRole = TrackRole.OTHER,
+    /** M5 role for a Keys track; ignored for every other track role. */
+    val m5KeysRole: M5KeysRole = M5KeysRole.RIFF,
 )
 
 data class ClipUi(

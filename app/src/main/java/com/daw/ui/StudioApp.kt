@@ -1366,6 +1366,9 @@ fun StudioApp() {
                         onTrackRoleChange = { trackId, role ->
                             editTimeline { updateTrack(trackId) { it.copy(role = role) } }
                         },
+                        onTrackM5KeysRoleChange = { trackId, role ->
+                            editTimeline { updateTrack(trackId) { it.copy(m5KeysRole = role) } }
+                        },
                         onToggleArm = ::toggleTrackArm,
                         onToggleMute = ::toggleTrackMute,
                         onToggleSolo = ::toggleTrackSolo,

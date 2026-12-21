@@ -2857,7 +2857,6 @@ TEST_F(AudioEngineM5ProductionParity, KeysBassAndRiffRolesMatchLiveAndExportRout
     tracks[2].m5KeysRole = M5KeysRole::Bass;
     tracks[3].role = TrackRole::Keys;
     tracks[3].m5KeysRole = M5KeysRole::Riff;
-
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0);
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
@@ -2872,6 +2871,63 @@ TEST_F(AudioEngineM5ProductionParity, KeysBassAndRiffRolesMatchLiveAndExportRout
     compare("keys_bass_riff_role_routing", live, offline, firstSample, 128, 257,
             engine->m5PreparationStatus().effectiveLatencySamples, false);
     EXPECT_NE(snapshot->identity.roles, 0U);
+}
+
+TEST_F(AudioEngineM5ProductionParity, KeysRoleEditRepreparesAndKeepsExportPin) {
+    using namespace dsp;
+    using namespace dsp::m5;
+    engine->setTrackRole(2, TrackRole::Keys);
+    engine->setTrackM5KeysRole(2, M5KeysRole::Bass);
+    engine->setTrackRole(3, TrackRole::Keys);
+    engine->setTrackM5KeysRole(3, M5KeysRole::Riff);
+    tracks[2].role = TrackRole::Keys;
+    tracks[2].m5KeysRole = M5KeysRole::Bass;
+    tracks[3].role = TrackRole::Keys;
+    tracks[3].m5KeysRole = M5KeysRole::Riff;
+    const auto originalTracks = tracks;
+
+    const auto initial = engine->m5ProjectContext().value();
+    auto request = authoredRequest(initial, 0);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(
+        prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
+    const auto original = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(original);
+    std::vector<float> originalAudio;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, originalAudio));
+    ASSERT_TRUE(startAt());
+    ASSERT_TRUE(engine->m5PreparationStatus().active);
+    engine->stopTransport();
+
+    const auto before = engine->m5ProjectContext().value();
+    engine->setTrackM5KeysRole(2, M5KeysRole::Riff);
+    tracks[2].m5KeysRole = M5KeysRole::Riff;
+    const auto edited = engine->m5ProjectContext().value();
+    EXPECT_EQ(edited.sourceRevision, before.sourceRevision + 1);
+    EXPECT_FALSE(engine->m5PreparationStatus().ready);
+
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(edited, directory.path() / "m5"));
+    const auto replacement = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(replacement);
+    EXPECT_NE(replacement->generation, original->generation);
+    EXPECT_NE(replacement->identity.roles, original->identity.roles);
+    EXPECT_NE(replacement->identity.harmonic, original->identity.harmonic);
+    EXPECT_NE(replacement->identity.sourcePcm, original->identity.sourcePcm);
+
+    std::vector<float> replacementAudio;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*replacement, replacementAudio));
+    EXPECT_NE(replacementAudio, originalAudio);
+    std::vector<float> pinnedAgain;
+    const auto editedTracks = tracks;
+    tracks = originalTracks;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, pinnedAgain));
+    tracks = editedTracks;
+    EXPECT_EQ(pinnedAgain, originalAudio);
+
+    ASSERT_TRUE(startAt());
+    const auto live = liveAudio(frames, 128, PathStatus::Ready);
+    compare("keys_role_edit_reprepare", live, replacementAudio, firstSample, 128, 257,
+            engine->m5PreparationStatus().effectiveLatencySamples, false);
 }
 
 TEST_F(AudioEngineM5ProductionParity, AuthoredReplacementAcknowledgesCommittedContext) {

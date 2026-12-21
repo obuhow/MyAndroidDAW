@@ -1,6 +1,6 @@
 {
   "task": "M5-T8.1a",
-  "status": "FOUNDATION CANDIDATE / MANDATORY AND FULL EXTENDED PASSED / FINAL ARTIFACTS RECEIVED / INDEPENDENT GO PENDING",
+  "status": "FOUNDATION ACCEPTED / INDEPENDENT GO / INTEGRATION CI PENDING",
   "branch": "feat/m5-t8-foundation-final-closure",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
@@ -10,10 +10,8 @@
   "milestone_execution": "docs/tasks/M5-EXECUTION.md",
   "design": "docs/tasks/M5-T8.1A/M5-T8.1-DESIGN.md",
   "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
-  "blockers": [
-    "P08 remains open for T8.1e: portable role-scoped M3 EQ/Sends",
-    "Independent GO is required before integration"
-  ],
+  "blockers": [],
+  "deferred": ["P08 remains open for T8.1e: portable role-scoped M3 EQ/Sends"],
   "production_closure": {
     "task": "M5-T8.1A-PRODUCTION-CLOSURE-01",
     "base_sha": "0e5aaf207e3c4b1955b78ddbc1e2951eb472b7fe",
@@ -76,7 +74,13 @@
     "p16_a_exact_tree_trace_sha256": "bfd7c191dadc55f11e57d3bbc2a1d8ecaf5e9552b246c6f8c0a5d12183c6cad0",
     "original_artifact_registry": "~/projects/ci-evidence/m5-foundation/final-artifact-registry.json",
     "automated_verdict": "PASS (Extended artifact 17432878304; all nine original ZIP digests, sizes and CRC verified)",
-    "independent_acceptance": "Final artifacts and P16-A trace delivered for renewed independent review; integration remains gated by GO."
+    "independent_acceptance": {
+      "verdict": "GO",
+      "date": "2026-12-21",
+      "accepted_sha": "d3a75d80eeedfe2ead5d53d2c6358f7ebca7d234",
+      "accepted_tree": "877805f61f4be5331fd173bf221756703c5b12e4",
+      "scope": "All pre-integration gates in M5-T8.1A-FINAL-R1, including final originals, exact P16-A trace, witness hashes and strict aggregate replay"
+    }
   },
   "local_targeted_evidence": {
     "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
@@ -111,5 +115,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Record the independent delta verdict on the verified original artifacts and P16-A trace before advancing integration."
+  "next_action": "Fast-forward feat/m5-adaptive-acoustics to the independently accepted SHA and verify its post-integration CI before beginning T8.1b."
 }

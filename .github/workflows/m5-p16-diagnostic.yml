@@ -1,0 +1,42 @@
+name: M5 P16 bounded diagnostic
+
+on:
+  push:
+    branches: [ci/m5-t8-p16-diagnostic]
+
+permissions:
+  contents: read
+
+jobs:
+  red-green:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: overlay
+      - uses: actions/checkout@v4
+        with:
+          ref: e25ad572ea627d482fbce1a322539286757a44da
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          ref: 0e5aaf207e3c4b1955b78ddbc1e2951eb472b7fe
+          path: historical
+      - name: Witness failure control and candidate accounting
+        timeout-minutes: 12
+        run: |
+          python3 overlay/scripts/qa/m5_p16_diagnostic.py candidate evidence/candidate \
+            e25ad572ea627d482fbce1a322539286757a44da joint
+      - name: Historical accounting control
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          python3 overlay/scripts/qa/m5_p16_diagnostic.py historical evidence/historical \
+            0e5aaf207e3c4b1955b78ddbc1e2951eb472b7fe historical
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: m5-p16-behavioral-diagnostic
+          path: evidence/
+          if-no-files-found: error

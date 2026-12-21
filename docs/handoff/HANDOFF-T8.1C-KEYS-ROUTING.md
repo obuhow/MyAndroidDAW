@@ -3,12 +3,13 @@
 ## Candidate
 
 - Branch: `feat/m5-t81c-keys-tail`
-- Implementation candidate: `f17c6b60a5de1146f59672cc2b5b6466b59e66c5`
-- Exact-SHA CI: [run 50861213570](https://github.com/obuhow/MyAndroidDAW/actions/runs/50861213570)
+- Implementation candidate: `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6`
+- Exact-SHA CI: [run 50920213287](https://github.com/obuhow/MyAndroidDAW/actions/runs/50920213287)
 - CI result: 5/5 jobs passed (`clang-format`, Release, ASan/UBSan, TSan, Android debug APK/Kotlin)
 
-This handoff records the production routing checkpoint after the exact-SHA CI
-run. It does not authorize advancement of `feat/m5-adaptive-acoustics`.
+This handoff records the production routing checkpoint after the accepted
+exact-SHA CI run. The independent acceptance below authorizes advancement of
+`feat/m5-adaptive-acoustics` to the exact candidate SHA.
 
 ## Delivered
 
@@ -46,11 +47,24 @@ Release, ASan/UBSan, TSan, formatting, and Android/Kotlin gates.
 - Mixed clip routing remains outside this checkpoint. No global `defaultRole`
   behavior was introduced for Keys clips.
 - Factory recipes, M4 bases, and legacy non-Keys routing remain unchanged.
-- Integration advancement requires independent architect acceptance / GO and
-  must use the accepted exact candidate SHA.
+- Integration advancement required independent architect acceptance / GO and
+  used the accepted exact candidate SHA.
 
-## Next Gate
+## Independent Acceptance
 
-Independent acceptance should review this handoff and the exact-SHA CI run,
-then explicitly approve or reject integration advancement. Until that GO, keep
-`feat/m5-adaptive-acoustics` unchanged.
+**Decision: GO**
+
+- Accepted implementation SHA: `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6`
+- Integration branch: `feat/m5-adaptive-acoustics`
+- Integration branch was fast-forwarded from `d3a75d80eeedfe2ead5d53d2c6358f7ebca7d234`
+  to the accepted SHA.
+- Exact-SHA integration CI: [run 50920213287](https://github.com/obuhow/MyAndroidDAW/actions/runs/50920213287), 5/5 jobs passed.
+- Independent standards review: GO.
+- Independent spec review: GO.
+- Independent architect acceptance: GO; no blocking findings.
+
+The accepted checkpoint is limited to authored Keys routing and
+vocal-conditioned Bass protection. Mixed-clip routing, global `defaultRole`,
+Android/HIL device validation, and previously documented broader M5
+transport/callback-ordering risks remain deferred and do not block this
+checkpoint.

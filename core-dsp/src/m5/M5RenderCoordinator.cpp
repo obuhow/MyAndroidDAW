@@ -394,6 +394,8 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->sourcePcm = requestValue.sourcePcm;
     entry->vocalPcm = requestValue.vocalPcm;
     entry->keysPcm = requestValue.keysPcm;
+    entry->keysSendPcm = requestValue.keysSendPcm;
+    entry->tuneKeys = requestValue.tuneKeys;
     entry->engineEpoch = requestValue.engineEpoch;
     entry->projectProvenance = requestValue.projectProvenance;
     entry->cacheRoot = requestValue.cacheRoot;
@@ -496,6 +498,8 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                               entry.diskCacheBytes},
                              entry.vocalPcm,
                              entry.keysPcm,
+                             entry.keysSendPcm,
+                             entry.tuneKeys,
                              entry.engineEpoch,
                              entry.projectProvenance,
                              entry.diskReservation,

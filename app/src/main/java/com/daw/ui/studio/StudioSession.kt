@@ -257,6 +257,7 @@ class StudioSession(context: Context) {
         val ghost = configuration.ghost
         val tuner = configuration.tuner
         val tail = configuration.keysTail
+        val keysRoles = configuration.keysRoles
         val values = LongArray(6)
         if (!canCommit()) return false
         val result = AudioEngineBridge.nativeSetM5Configuration(
@@ -272,6 +273,7 @@ class StudioSession(context: Context) {
             if (tuner.enabled) tuner.followAmount01 else 0f,
             tuner.fusionFrictionCents, tuner.maxShiftCents, tuner.slewCentsPerSec,
             tuner.justIntonation, tuner.jiScope == "note_event",
+            keysRoles.enabled, keysRoles.bassProtect01, keysRoles.riffMaxCutDb, keysRoles.riffDuckDb,
             payload?.dynamicBands, payload?.unmaskBands, payload?.reverb,
             payload?.dynamicEnabled ?: false, payload?.unmaskEnabled ?: false,
             payload?.unmaskMode ?: 0, payload?.reverbEnabled ?: false,

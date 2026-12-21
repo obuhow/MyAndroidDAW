@@ -64,6 +64,8 @@ class M5RenderCoordinator {
         M5RenderWorker::RenderFunction renderFunction;
         std::shared_ptr<const M5PreparationPcmSource> vocalPcm{};
         std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
+        std::shared_ptr<const M5PreparationPcmSource> keysSendPcm{};
+        bool tuneKeys = false;
         std::uint64_t engineEpoch = 0;
         std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
         std::shared_ptr<const M5CachePath> cacheRoot{};
@@ -193,6 +195,8 @@ class M5RenderCoordinator {
         std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
         std::shared_ptr<const M5PreparationPcmSource> vocalPcm;
         std::shared_ptr<const M5PreparationPcmSource> keysPcm;
+        std::shared_ptr<const M5PreparationPcmSource> keysSendPcm;
+        bool tuneKeys = false;
         std::uint64_t engineEpoch = 0;
         std::shared_ptr<const M5RenderProjectProvenance> projectProvenance;
         std::shared_ptr<const M5CachePath> cacheRoot;

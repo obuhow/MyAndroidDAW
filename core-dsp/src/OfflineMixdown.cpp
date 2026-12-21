@@ -440,7 +440,10 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         if (config.requireHarmonic)
             m5HarmonicProvider.emplace(*harmonic, m5Snapshot->startSample);
         config.projectSample = exportProjectStart;
-        config.tunedBass = bind(*pcm);
+        if (m5Snapshot->tunedKeys)
+            config.tunedKeys = bind(*pcm);
+        else
+            config.tunedBass = bind(*pcm);
         config.keysTail = {};
         if (config.keysTailEnabled)
             config.keysTail = bind(*wet);

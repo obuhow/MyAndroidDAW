@@ -132,6 +132,35 @@ TEST(M5SignalPathTest, ProjectBassReplacementPreservesEveryOtherDryRole) {
     EXPECT_EQ(source.reads, 3U);
 }
 
+TEST(M5SignalPathTest, KeysRoleUsesPreparedKeysPcmAndLeavesBassDry) {
+    constexpr std::size_t frames = 32;
+    std::array<float, 2 * frames> bass{}, riff{}, vocal{}, vocalKey{}, other{}, wet{}, master{};
+    std::fill(bass.begin(), bass.end(), 0.25F);
+    std::fill(riff.begin(), riff.end(), 0.75F);
+
+    ConstantPcm tunedKeys{.value = -0.5F};
+    M5SignalPathConfig config{
+        .enabled = true,
+        .requireModulation = false,
+        .requireHarmonic = false,
+        .requireTunedBass = false,
+        .requireTunedKeys = true,
+        .sampleRate = 48000,
+        .tunedKeys = {&tunedKeys, constantPcm, 1, 1, 48000, 0, frames, true},
+        .keysRolesEnabled = true,
+    };
+    M5SignalPath path;
+    ASSERT_TRUE(path.prepare(config));
+    ASSERT_EQ(path.status(), M5PathStatus::Ready);
+
+    ASSERT_EQ(path.processInterleaved(bass.data(), riff.data(), vocal.data(), vocalKey.data(),
+                                      other.data(), wet.data(), master.data(), frames),
+              M5PathStatus::Ready);
+    for (const auto sample : master)
+        EXPECT_FLOAT_EQ(sample, -0.25F);
+    EXPECT_EQ(tunedKeys.reads, 1U);
+}
+
 TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
     constexpr std::size_t frames = 256;
     constexpr float center = 0.7071067811865475244F;

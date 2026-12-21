@@ -1094,7 +1094,7 @@ struct AudioEngine::ClipPayload::PreparationPin {
 };
 
 namespace {
-enum class PreparationRole : std::size_t { Bass, Vocal, Keys };
+enum class PreparationRole : std::size_t { Bass, Vocal, KeysDry, KeysSend };
 
 struct PreparationClip {
     std::shared_ptr<const AudioEngine::ClipPayload> pcm;
@@ -1112,7 +1112,7 @@ struct PreparationSnapshot {
     std::uint64_t engineEpoch;
     std::uint32_t streams;
     std::shared_ptr<const dsp::m5::M5RenderProjectProvenance> project;
-    std::array<ClipList, 3> clips;
+    std::array<ClipList, 4> clips;
 
     const auto &clipsFor(PreparationRole role) const noexcept {
         return clips[static_cast<std::size_t>(role)];
@@ -1169,9 +1169,12 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
         };
         return matches(work.sourcePcm, PreparationRole::Bass) &&
                matches(work.vocalPcm, PreparationRole::Vocal) &&
-               (snapshot_->clipsFor(PreparationRole::Keys).empty()
+               (snapshot_->clipsFor(PreparationRole::KeysDry).empty()
                     ? !work.keysPcm
-                    : matches(work.keysPcm, PreparationRole::Keys));
+                    : matches(work.keysPcm, PreparationRole::KeysDry)) &&
+               (snapshot_->clipsFor(PreparationRole::KeysSend).empty()
+                    ? !work.keysSendPcm
+                    : matches(work.keysSendPcm, PreparationRole::KeysSend));
     }
 
   private:
@@ -1314,14 +1317,14 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
             allocator,
             M5RenderProjectProvenance{M5CachePath(projectId.begin(), projectId.end(), allocator),
                                       sessionGeneration});
-        PreparationSnapshot snapshot{id,
-                                     generation,
-                                     engineEpoch,
-                                     requiredStreams,
-                                     project,
-                                     {PreparationSnapshot::ClipList(allocator),
-                                      PreparationSnapshot::ClipList(allocator),
-                                      PreparationSnapshot::ClipList(allocator)}};
+        PreparationSnapshot snapshot{
+            id,
+            generation,
+            engineEpoch,
+            requiredStreams,
+            project,
+            {PreparationSnapshot::ClipList(allocator), PreparationSnapshot::ClipList(allocator),
+             PreparationSnapshot::ClipList(allocator), PreparationSnapshot::ClipList(allocator)}};
         {
             bool anySolo = false;
             for (std::size_t track = 0; track < trackSolo_.size(); ++track)
@@ -1343,30 +1346,36 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                     .muted = trackMuted_[track].load(std::memory_order_relaxed),
                     .solo = trackSolo_[track].load(std::memory_order_relaxed)};
                 const bool audible = trackIsAudible(mix, anySolo) && mix.gain > 0.0F;
-                PreparationRole output;
+                std::array<std::pair<PreparationRole, float>, 2> outputs{};
+                std::size_t outputCount = 1;
                 switch (role) {
                 case dsp::TrackRole::Vocal:
                     if (track != *vocalTrack && !audible)
                         continue;
-                    output = PreparationRole::Vocal;
+                    outputs[0] = {PreparationRole::Vocal, 1.0F};
                     break;
                 case dsp::TrackRole::Bass:
-                    output = PreparationRole::Bass;
+                    outputs[0] = {PreparationRole::Bass, 1.0F};
                     break;
                 case dsp::TrackRole::Keys:
-                    output = m5KeysRole == dsp::M5KeysRole::Bass ? PreparationRole::Bass
-                                                                 : PreparationRole::Keys;
+                    if (m5KeysRole == dsp::M5KeysRole::Bass) {
+                        outputs[0] = {PreparationRole::Bass, 1.0F};
+                    } else {
+                        const auto rawSend =
+                            trackReverbSend_[track].load(std::memory_order_relaxed);
+                        const auto send =
+                            std::isfinite(rawSend) ? std::clamp(rawSend, 0.0F, 1.0F) : 0.0F;
+                        outputs[0] = {PreparationRole::KeysDry, 1.0F};
+                        outputs[1] = {PreparationRole::KeysSend, send};
+                        outputCount = 2;
+                    }
                     break;
                 default:
                     continue;
                 }
                 auto [left, right] =
                     role == dsp::TrackRole::Vocal ? std::pair{1.0F, 1.0F} : panGains(mix.pan);
-                auto gain = audible ? mix.gain : 0.0F;
-                if (role == dsp::TrackRole::Keys && output == PreparationRole::Keys) {
-                    const auto send = trackReverbSend_[track].load(std::memory_order_relaxed);
-                    gain *= std::isfinite(send) ? std::clamp(send, 0.0F, 1.0F) : 0.0F;
-                }
+                const auto gain = audible ? mix.gain : 0.0F;
                 for (const auto &slot : trackClips_[track]) {
                     if (!slot.owner)
                         continue;
@@ -1410,16 +1419,21 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                         pin = std::prev(pinned.end());
                         remainingBytes -= pcm->byteSize();
                     }
-                    snapshot.clips[static_cast<std::size_t>(output)].push_back(
-                        {*pin, start, trim, end, gain * left, gain * right});
+                    for (std::size_t output = 0; output < outputCount; ++output) {
+                        const auto [roleOutput, level] = outputs[output];
+                        snapshot.clips[static_cast<std::size_t>(roleOutput)].push_back(
+                            {*pin, start, trim, end, gain * level * left, gain * level * right});
+                    }
                 }
             }
         }
 
-        const bool hasKeys = !snapshot.clipsFor(PreparationRole::Keys).empty();
+        const bool hasKeys = !snapshot.clipsFor(PreparationRole::KeysDry).empty();
+        const bool hasKeysSend = !snapshot.clipsFor(PreparationRole::KeysSend).empty();
         if (snapshot.clipsFor(PreparationRole::Bass).empty() ||
             snapshot.clipsFor(PreparationRole::Vocal).empty() ||
-            (!hasKeys && (requiredStreams & M5KeysWetStream) != 0))
+            (!hasKeys &&
+             (m5RequestedConfig_.requireTunedKeys || (requiredStreams & M5KeysWetStream) != 0)))
             return std::nullopt;
         const auto pcm =
             std::allocate_shared<const PreparationSnapshot>(allocator, std::move(snapshot));
@@ -1437,8 +1451,12 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                                  .engineEpoch = engineEpoch,
                                  .projectProvenance = std::move(project)};
         if (hasKeys)
-            work.keysPcm =
-                std::allocate_shared<const PreparationPcm>(allocator, pcm, PreparationRole::Keys);
+            work.keysPcm = std::allocate_shared<const PreparationPcm>(allocator, pcm,
+                                                                      PreparationRole::KeysDry);
+        if (hasKeysSend)
+            work.keysSendPcm = std::allocate_shared<const PreparationPcm>(
+                allocator, pcm, PreparationRole::KeysSend);
+        work.tuneKeys = m5RequestedConfig_.requireTunedKeys;
         if (M5RenderPreparation::validPcmRequest(work))
             return work;
     } catch (const std::bad_alloc &) {
@@ -1596,9 +1614,21 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             return acknowledge(Result::Invalid);
         keysTail = request.keysTail;
     }
+    if (request.enabled && (!std::isfinite(request.bassProtection01) ||
+                            request.bassProtection01 < 0.0F || request.bassProtection01 > 1.0F ||
+                            !std::isfinite(request.riffMaxCutDb) || request.riffMaxCutDb < 0.0F ||
+                            request.riffMaxCutDb > 12.0F || !std::isfinite(request.riffDuckDb) ||
+                            request.riffDuckDb < 0.0F || request.riffDuckDb > 6.0F))
+        return acknowledge(Result::Invalid);
     M5SignalPathConfig next{};
     next.enabled = request.enabled;
     if (next.enabled) {
+        next.keysRolesEnabled = request.keysRolesEnabled;
+        next.requireTunedKeys = request.keysRolesEnabled;
+        next.requireTunedBass = !request.keysRolesEnabled;
+        next.bassProtection01 = std::clamp(request.bassProtection01, 0.0F, 1.0F);
+        next.riffMaxCutDb = std::clamp(request.riffMaxCutDb, 0.0F, 12.0F);
+        next.riffDuckDb = std::clamp(request.riffDuckDb, 0.0F, 6.0F);
         next.keysTailEnabled = request.keysTailEnabled;
         if (glue.enabled) {
             next.glue = glue;
@@ -1626,14 +1656,33 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         return acknowledge(Result::Invalid);
     style.styleIntensity = request.intensity.value_or(styleIntensity());
     style.styleBypass = request.bypass.value_or(styleBypass());
+    if (next.enabled && next.keysRolesEnabled) {
+        next.riffUnmaskMode = static_cast<dsp::UnmaskingMode>(style.unmaskMode);
+        next.riffStaticBandCount =
+            std::min(style.staticCarveBandCount, dsp::SidechainUnmasker::kMaxBands);
+        next.riffSidechainBandCount =
+            std::min(style.unmaskBandCount, dsp::SidechainUnmasker::kMaxBands);
+        const auto intensity = style.styleBypass ? 0.0F
+                               : std::isfinite(style.styleIntensity)
+                                   ? std::clamp(style.styleIntensity, 0.0F, 2.0F)
+                                   : 1.0F;
+        for (std::size_t i = 0; i < next.riffStaticBandCount; ++i) {
+            next.riffStaticBands[i] = style.staticCarveBands[i];
+            next.riffStaticBands[i].gainDb *= intensity;
+        }
+        for (std::size_t i = 0; i < next.riffSidechainBandCount; ++i) {
+            next.riffSidechainBands[i] = style.unmaskBands[i];
+            next.riffSidechainBands[i].reductionScale *= intensity;
+        }
+    }
 
     const auto styleValues = [](const dsp::StyleSnapshotData &value) {
         return std::tie(value.dynamicEqEnabled, value.dynamicEqBandCount, value.dynamicEqBands,
-                        value.unmaskMode, value.unmaskBandCount, value.unmaskBands,
-                        value.smartReverbEnabled, value.wetHpfFreqHz, value.wetLpfFreqHz,
-                        value.preDelayMs, value.duckThresholdDb, value.duckRatio,
-                        value.duckAttackMs, value.duckReleaseMs, value.decayTime, value.damping,
-                        value.wetGainDb);
+                        value.unmaskMode, value.staticCarveBandCount, value.staticCarveBands,
+                        value.unmaskBandCount, value.unmaskBands, value.smartReverbEnabled,
+                        value.wetHpfFreqHz, value.wetLpfFreqHz, value.preDelayMs,
+                        value.duckThresholdDb, value.duckRatio, value.duckAttackMs,
+                        value.duckReleaseMs, value.decayTime, value.damping, value.wetGainDb);
     };
     const bool changedStyle = styleValues(style) != styleValues(currentStyleSnapshot_);
     const bool changedStyleControls =
@@ -1645,7 +1694,9 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
          (tuner != m5RequestedTuner_ ||
           next.keysTailEnabled != m5RequestedConfig_.keysTailEnabled ||
           keysTail != m5RequestedKeysTail_ || !m5RequestedConfig_.requireModulation ||
-          !m5RequestedConfig_.requireHarmonic || !m5RequestedConfig_.requireTunedBass));
+          !m5RequestedConfig_.requireHarmonic ||
+          next.requireTunedBass != m5RequestedConfig_.requireTunedBass ||
+          next.requireTunedKeys != m5RequestedConfig_.requireTunedKeys));
     const bool changedM5 =
         changedPreparation ||
         (next.enabled &&
@@ -1653,7 +1704,16 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
           next.tremolo != m5RequestedConfig_.tremolo ||
           next.microDetune != m5RequestedConfig_.microDetune ||
           next.ghost != m5RequestedConfig_.ghost ||
-          next.ghostSelector != m5RequestedConfig_.ghostSelector));
+          next.ghostSelector != m5RequestedConfig_.ghostSelector ||
+          next.keysRolesEnabled != m5RequestedConfig_.keysRolesEnabled ||
+          next.bassProtection01 != m5RequestedConfig_.bassProtection01 ||
+          next.riffMaxCutDb != m5RequestedConfig_.riffMaxCutDb ||
+          next.riffDuckDb != m5RequestedConfig_.riffDuckDb ||
+          next.riffUnmaskMode != m5RequestedConfig_.riffUnmaskMode ||
+          next.riffStaticBandCount != m5RequestedConfig_.riffStaticBandCount ||
+          next.riffSidechainBandCount != m5RequestedConfig_.riffSidechainBandCount ||
+          next.riffStaticBands != m5RequestedConfig_.riffStaticBands ||
+          next.riffSidechainBands != m5RequestedConfig_.riffSidechainBands));
     const bool changedConfiguration = changedStyle || changedStyleControls || changedM5;
     if (!timeline && !changedConfiguration)
         return acknowledge(Result::NoOp);
@@ -1826,7 +1886,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
 bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::uint32_t version) {
     using namespace dsp::m5;
     if (version != kM5ConfigurationVersion ||
-        (config.enabled && (config.sampleRate != 48000 || !config.requireTunedBass)))
+        (config.enabled &&
+         (config.sampleRate != 48000 || (!config.requireTunedBass && !config.requireTunedKeys))))
         return false;
     const CompetingTransportCommand command(*this);
     const std::lock_guard operation(streamOperationMutex_);
@@ -1842,6 +1903,7 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     config.featuresContext = nullptr;
     config.readFeatures = nullptr;
     config.tunedBass = {};
+    config.tunedKeys = {};
     config.keysTail = {};
     m5RequestedConfig_ = config.enabled ? config : M5SignalPathConfig{};
     m5RequestedTuner_ = {};
@@ -1896,6 +1958,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         std::uint64_t bassInput = sourceSeed;
         std::uint64_t vocalInput = sourceSeed;
         std::uint64_t keysInput = sourceSeed;
+        std::uint64_t keysSendInput = sourceSeed;
         std::int64_t start = std::numeric_limits<std::int64_t>::max();
         std::int64_t end = 0;
         std::optional<std::size_t> recordedVocal;
@@ -1929,9 +1992,11 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
             case dsp::TrackRole::Keys:
                 if (static_cast<dsp::M5KeysRole>(m5KeysRole) == dsp::M5KeysRole::Bass)
                     bassInput = append(append(append(bassInput, track), bits(gain)), bits(pan));
-                else
-                    keysInput =
-                        append(append(append(keysInput, track), bits(gain * send)), bits(pan));
+                else {
+                    keysInput = append(append(append(keysInput, track), bits(gain)), bits(pan));
+                    keysSendInput =
+                        append(append(append(keysSendInput, track), bits(gain * send)), bits(pan));
+                }
                 break;
             default:
                 break;
@@ -1978,8 +2043,14 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         identity.roles = nonzero(roles);
         identity.leadVocal = *vocalTrack + 1U;
         identity.modulation = nonzero(append(vocalInput, identity.leadVocal));
-        identity.harmonic = nonzero(append(keysInput, bassInput));
-        identity.sourcePcm = nonzero(append(bassInput, identity.modulation));
+        // Harmonic context follows the post-fader Keys send when one exists;
+        // its dependency must therefore include that material as well.
+        identity.harmonic = nonzero(append(append(keysInput, bassInput), keysSendInput));
+        // `sourcePcm` retains Bass as the analysis/source semantic. Keys/Riff
+        // material still participates in the dependency so a role edit cannot
+        // reuse a backing rendered from a different Keys input.
+        const auto sourceInput = append(bassInput, keysInput);
+        identity.sourcePcm = nonzero(append(sourceInput, identity.modulation));
         identity.microTuner = kM5PreparationAlgorithmVersion;
         const auto &tuner = m5RequestedTuner_;
         if (tuner.applyAuthoredCommand || tuner.followAmount01 == 0) {
@@ -1993,7 +2064,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
             identity.microTuner = nonzero(tuning);
         }
         identity.reverb = kM5PreparationAlgorithmVersion;
-        auto tailDependency = append(identity.harmonic, identity.modulation);
+        auto tailDependency = append(append(identity.harmonic, identity.modulation), keysSendInput);
         const auto &tail = m5RequestedKeysTail_;
         // Default settings render the same wet PCM as before the authored wire fields.
         if (m5RequestedConfig_.keysTailEnabled && tail != KeysTailReturnConfig{}) {
@@ -2180,7 +2251,10 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     if (config.projectSample < resources->startSample() ||
         config.projectSample >= resources->endSample())
         return;
-    config.tunedBass = bindM5Pcm(*pcm);
+    if (config.requireTunedKeys)
+        config.tunedKeys = bindM5Pcm(*pcm);
+    else
+        config.tunedBass = bindM5Pcm(*pcm);
     if (wet)
         config.keysTail = bindM5Pcm(*wet);
     config.modulationRevision = identity.modulation;
@@ -2413,6 +2487,8 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     request.sourcePcm = std::move(work->sourcePcm);
     request.vocalPcm = std::move(work->vocalPcm);
     request.keysPcm = std::move(work->keysPcm);
+    request.keysSendPcm = std::move(work->keysSendPcm);
+    request.tuneKeys = work->tuneKeys;
     request.engineEpoch = work->engineEpoch;
     request.projectProvenance = std::move(work->projectProvenance);
     request.backings = std::move(work->backings);
@@ -3040,6 +3116,7 @@ std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *
         (config.requireHarmonic && !current(harmonic)) || (config.keysTailEnabled && !current(wet)))
         return std::nullopt;
     config.tunedBass = {};
+    config.tunedKeys = {};
     config.keysTail = {};
     config.modulationRevision = published->identity.modulation;
     config.harmonicRevision = published->identity.harmonic;
@@ -3049,6 +3126,7 @@ std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *
     dsp::M5ExportSnapshot snapshot;
     snapshot.config = config;
     snapshot.bass = pcm->pinStore();
+    snapshot.tunedKeys = config.requireTunedKeys;
     if (config.keysTailEnabled)
         snapshot.keysWet = wet->pinStore();
     if (config.requireModulation)

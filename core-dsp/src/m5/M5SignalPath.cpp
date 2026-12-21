@@ -71,7 +71,14 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
         modulation_ = nullptr;
         harmonic_ = nullptr;
         tunedBass_ = {};
+        tunedKeys_ = {};
         keysTail_ = {};
+        keysRolesEnabled_ = false;
+        bassProtection01_ = 1.0F;
+        riffMaxCutDb_ = 0.0F;
+        riffDuckDb_ = 0.0F;
+        riffUnmasker_.setMode(UnmaskingMode::Off);
+        bassUnmasker_.setMode(UnmaskingMode::Off);
         keysTailEnabled_ = false;
         featuresContext_ = nullptr;
         readFeatures_ = nullptr;
@@ -89,11 +96,42 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
     modulation_ = config.modulation;
     harmonic_ = config.harmonic;
     tunedBass_ = config.tunedBass;
+    tunedKeys_ = config.tunedKeys;
     keysTail_ = config.keysTail;
     requireModulation_ = config.requireModulation;
     requireHarmonic_ = config.requireHarmonic;
     requireTunedBass_ = config.requireTunedBass;
+    requireTunedKeys_ = config.requireTunedKeys;
     keysTailEnabled_ = config.keysTailEnabled;
+    keysRolesEnabled_ = config.keysRolesEnabled;
+    bassProtection01_ = std::clamp(config.bassProtection01, 0.0F, 1.0F);
+    riffMaxCutDb_ = std::clamp(config.riffMaxCutDb, 0.0F, 12.0F);
+    riffDuckDb_ = std::clamp(config.riffDuckDb, 0.0F, 6.0F);
+    riffUnmasker_.prepare(config.sampleRate);
+    bassUnmasker_.prepare(config.sampleRate);
+    riffUnmasker_.setMode(config.riffUnmaskMode);
+    bassUnmasker_.setMode(config.riffUnmaskMode);
+    if (config.riffUnmaskMode == UnmaskingMode::StaticCarve) {
+        auto bands = config.riffStaticBands;
+        const auto count = std::min(config.riffStaticBandCount, SidechainUnmasker::kMaxBands);
+        auto bassBands = bands;
+        for (std::size_t i = 0; i < count; ++i) {
+            bassBands[i].gainDb *= 1.0F - bassProtection01_;
+            bands[i].gainDb = std::max(bands[i].gainDb, -riffMaxCutDb_);
+        }
+        bassUnmasker_.setStaticBands(bassBands.data(), count);
+        riffUnmasker_.setStaticBands(bands.data(), count);
+    } else if (config.riffUnmaskMode == UnmaskingMode::SidechainDynamic) {
+        auto bands = config.riffSidechainBands;
+        const auto count = std::min(config.riffSidechainBandCount, SidechainUnmasker::kMaxBands);
+        auto bassBands = bands;
+        for (std::size_t i = 0; i < count; ++i) {
+            bassBands[i].reductionScale *= 1.0F - bassProtection01_;
+            bands[i].maxReductionDb = std::max(bands[i].maxReductionDb, -riffMaxCutDb_);
+        }
+        bassUnmasker_.setSidechainBands(bassBands.data(), count);
+        riffUnmasker_.setSidechainBands(bands.data(), count);
+    }
     featuresContext_ = config.featuresContext;
     readFeatures_ = config.readFeatures;
 
@@ -158,18 +196,23 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
           harmonic_->identity() == harmonicRevision_ && harmonic_->sampleRate() == sampleRate_));
     const auto bassStatus =
         requireTunedBass_ ? streamStatus(tunedBass_, sampleRate_) : M5PathStatus::Ready;
+    const auto keysStatus =
+        requireTunedKeys_ ? streamStatus(tunedKeys_, sampleRate_) : M5PathStatus::Ready;
     const auto tailStatus =
         keysTailEnabled_ ? streamStatus(keysTail_, sampleRate_) : M5PathStatus::Ready;
-    status_ =
-        controlsReady && bassStatus == M5PathStatus::Ready && tailStatus == M5PathStatus::Ready
-            ? M5PathStatus::Ready
-            : (!controlsReady                      ? M5PathStatus::Missing
-               : bassStatus != M5PathStatus::Ready ? bassStatus
-                                                   : tailStatus);
+    status_ = controlsReady && bassStatus == M5PathStatus::Ready &&
+                      keysStatus == M5PathStatus::Ready && tailStatus == M5PathStatus::Ready
+                  ? M5PathStatus::Ready
+                  : (!controlsReady                      ? M5PathStatus::Missing
+                     : bassStatus != M5PathStatus::Ready ? bassStatus
+                     : keysStatus != M5PathStatus::Ready ? keysStatus
+                                                         : tailStatus);
     return true;
 }
 
 void M5SignalPath::reset() noexcept {
+    bassUnmasker_.reset();
+    riffUnmasker_.reset();
     mirror_.reset();
     breath_.reset();
     tremolo_.reset();
@@ -214,6 +257,8 @@ M5PathStatus M5SignalPath::preflight(std::size_t frames) const noexcept {
     const auto sample = projectSample_;
     const auto end = sample + static_cast<std::int64_t>(frames);
     if (requireTunedBass_ && (sample < tunedBass_.startSample || end > tunedBass_.endSample))
+        return M5PathStatus::Missing;
+    if (requireTunedKeys_ && (sample < tunedKeys_.startSample || end > tunedKeys_.endSample))
         return M5PathStatus::Missing;
     if (keysTailEnabled_ && (sample < keysTail_.startSample || end > keysTail_.endSample))
         return M5PathStatus::Missing;
@@ -271,10 +316,17 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
 
     if (postRoll_) {
         std::fill_n(pcm_.data(), 2 * frames, 0.0F);
+        std::fill_n(keysPcm_.data(), 2 * frames, 0.0F);
         std::fill_n(tailPcm_.data(), 2 * frames, 0.0F);
     } else if (requireTunedBass_) {
         const auto state =
             tunedBass_.read(tunedBass_.context, projectSample_, {pcm_.data(), 2 * frames});
+        if (state != M5PcmStatus::Ready)
+            return pcmStatus(state);
+    }
+    if (!postRoll_ && requireTunedKeys_) {
+        const auto state =
+            tunedKeys_.read(tunedKeys_.context, projectSample_, {keysPcm_.data(), 2 * frames});
         if (state != M5PcmStatus::Ready)
             return pcmStatus(state);
     }
@@ -292,14 +344,46 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
     std::copy_n(vocalKeyL, frames, vocalKeyL_.data());
     std::copy_n(vocalKeyR, frames, vocalKeyR_.data());
     for (std::size_t i = 0; i < frames; ++i) {
-        // Prepared Bass PCM is already aligned and bypasses the Riff-only
-        // adaptive chain. The Riff role always starts from the caller bus.
+        // Bass remains the caller bus. Authored MicroTuner replaces only the
+        // eligible Keys/Riff bus; genuine Bass tracks never enter this path.
         if (requireTunedBass_) {
             bassL[i] = finite(pcm_[2 * i]);
             bassR[i] = finite(pcm_[2 * i + 1]);
         }
-        scratchA_[i] = finite(riffL[i]);
-        scratchA_[kMaxFrames + i] = finite(riffR[i]);
+        if (requireTunedKeys_) {
+            scratchA_[i] = finite(keysPcm_[2 * i]);
+            scratchA_[kMaxFrames + i] = finite(keysPcm_[2 * i + 1]);
+        } else {
+            scratchA_[i] = finite(riffL[i]);
+            scratchA_[kMaxFrames + i] = finite(riffR[i]);
+        }
+    }
+
+    if (keysRolesEnabled_ && bassUnmasker_.mode() != UnmaskingMode::Off) {
+        for (std::size_t i = 0; i < frames; ++i) {
+            scratchB_[2 * i] = bassL[i];
+            scratchB_[2 * i + 1] = bassR[i];
+            scratchC_[2 * i] = vocalKeyL_[i];
+            scratchC_[2 * i + 1] = vocalKeyR_[i];
+        }
+        bassUnmasker_.processStereoInPlace(scratchC_.data(), scratchB_.data(), frames);
+        for (std::size_t i = 0; i < frames; ++i) {
+            bassL[i] = scratchB_[2 * i];
+            bassR[i] = scratchB_[2 * i + 1];
+        }
+    }
+    if (keysRolesEnabled_ && riffUnmasker_.mode() != UnmaskingMode::Off) {
+        for (std::size_t i = 0; i < frames; ++i) {
+            scratchB_[2 * i] = scratchA_[i];
+            scratchB_[2 * i + 1] = scratchA_[kMaxFrames + i];
+            scratchC_[2 * i] = vocalKeyL_[i];
+            scratchC_[2 * i + 1] = vocalKeyR_[i];
+        }
+        riffUnmasker_.processStereoInPlace(scratchC_.data(), scratchB_.data(), frames);
+        for (std::size_t i = 0; i < frames; ++i) {
+            scratchA_[i] = scratchB_[2 * i];
+            scratchA_[kMaxFrames + i] = scratchB_[2 * i + 1];
+        }
     }
 
     mirror_.setRevision(modulationRevision_);
@@ -323,6 +407,19 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                                 : 0.0;
         if (readFeatures_ != nullptr && featuresContext_ != nullptr)
             (void)readFeatures_(featuresContext_, modulation, features);
+        if (keysRolesEnabled_ && riffDuckDb_ > 0.0F &&
+            (modulation.validFlags & ModulationFrame::ValidEnvelope) &&
+            std::isfinite(modulation.vocalEnvelope)) {
+            const auto envelope = std::clamp<double>(modulation.vocalEnvelope, 0.0, 1.0);
+            const auto riffDb = -riffDuckDb_ * envelope;
+            const auto riffGain = static_cast<float>(std::pow(10.0, riffDb / 20.0));
+            scratchA_[i] *= riffGain;
+            scratchA_[kMaxFrames + i] *= riffGain;
+            const auto bassDb = riffDb * (1.0F - bassProtection01_);
+            const auto bassGain = static_cast<float>(std::pow(10.0, bassDb / 20.0));
+            bassL[i] *= bassGain;
+            bassR[i] *= bassGain;
+        }
         mirror_.process(&scratchA_[i], &scratchA_[kMaxFrames + i], 1, features);
         // The processor overload accepts planar pointers and advances its state one sample.
         breath_.process(&scratchA_[i], &scratchA_[kMaxFrames + i], &scratchB_[i],

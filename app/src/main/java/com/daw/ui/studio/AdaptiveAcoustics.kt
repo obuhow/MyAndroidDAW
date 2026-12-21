@@ -135,6 +135,7 @@ data class M5StyleSettings(
                     tuner.copy(jiScope = if (tuner.justIntonation) tuner.jiScope else "track_global")
                 } else PresetMicroTuner(enabled = false, followAmount01 = 0f)
             },
+            keysRoles = keysRoles,
         )
     } else M5SessionConfiguration()
 }

@@ -344,9 +344,9 @@ TEST_F(AudioEngineRecording, M5ProductionRequestBuildsCanonicalIdentityAndReject
     ASSERT_TRUE(engine->setM5Configuration(config, daw::AudioEngine::kM5ConfigurationVersion));
 
     const auto context = engine->m5ProjectContext().value();
-    const auto result = engine->submitCurrentM5Preparation(
-        context.projectId, context.sessionGeneration, M5PcmStream, 1,
-        std::filesystem::temp_directory_path() / "android-daw-m5-production-test");
+    const auto result =
+        engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
+                                           M5PcmStream, 1, directory.path() / "m5-production-test");
     EXPECT_EQ(result, M5RenderCoordinator::RequestResult::Accepted);
     const auto status = engine->m5PreparationStatus();
     ASSERT_TRUE(status.requestedIdentity);
@@ -366,9 +366,9 @@ TEST_F(AudioEngineRecording, M5ProductionRequestBuildsCanonicalIdentityAndReject
     engine->setTrackM5KeysRole(2, dsp::M5KeysRole::Bass);
     const auto bassContext = engine->m5ProjectContext().value();
     EXPECT_EQ(bassContext.sourceRevision, riffContext.sourceRevision + 1);
-    ASSERT_EQ(engine->submitCurrentM5Preparation(
-                  bassContext.projectId, bassContext.sessionGeneration, M5PcmStream, 1,
-                  std::filesystem::temp_directory_path() / "android-daw-m5-production-test"),
+    ASSERT_EQ(engine->submitCurrentM5Preparation(bassContext.projectId,
+                                                 bassContext.sessionGeneration, M5PcmStream, 1,
+                                                 directory.path() / "m5-production-test"),
               M5RenderCoordinator::RequestResult::Accepted);
     const auto bassStatus = engine->m5PreparationStatus();
     ASSERT_TRUE(bassStatus.requestedIdentity);
@@ -376,7 +376,7 @@ TEST_F(AudioEngineRecording, M5ProductionRequestBuildsCanonicalIdentityAndReject
     EXPECT_NE(bassStatus.requestedIdentity->harmonic, riffIdentity.harmonic);
     EXPECT_NE(bassStatus.requestedIdentity->sourcePcm, riffIdentity.sourcePcm);
     EXPECT_EQ(engine->submitCurrentM5Preparation("stale", context.sessionGeneration, M5PcmStream, 1,
-                                                 std::filesystem::temp_directory_path()),
+                                                 directory.path() / "stale-cache"),
               M5RenderCoordinator::RequestResult::Invalid);
     EXPECT_TRUE(engine->cancelM5Preparation());
 }

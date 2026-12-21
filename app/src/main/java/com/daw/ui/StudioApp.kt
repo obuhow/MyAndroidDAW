@@ -880,7 +880,7 @@ fun StudioApp() {
         if (after == before) return
         val playbackChanged = after.playbackStrip() != before.playbackStrip()
         if (playbackChanged && !session.updateTrackMix(after)) return
-        val record = recordStep || after.role != before.role
+        val record = recordStep || after.role != before.role || after.m5KeysRole != before.m5KeysRole
         if (record) pushUndoStep()
         tracks = tracks.map { track -> if (track.id == trackId) after else track }
         if (record) persistProject()

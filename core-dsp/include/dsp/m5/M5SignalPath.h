@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dsp/SidechainUnmasker.h"
 #include "dsp/m5/BreathGroove.h"
 #include "dsp/m5/DelayCompensation.h"
 #include "dsp/m5/GhostHarmony.h"
@@ -43,6 +44,7 @@ struct M5SignalPathConfig {
     bool requireModulation = true;
     bool requireHarmonic = true;
     bool requireTunedBass = true;
+    bool requireTunedKeys = false;
     bool keysTailEnabled = false;
     std::int32_t sampleRate = 48000;
     std::uint64_t modulationRevision = 0;
@@ -52,10 +54,21 @@ struct M5SignalPathConfig {
     const HarmonicControlProvider *harmonic = nullptr;
     void *featuresContext = nullptr;
     M5FeaturesRead readFeatures = nullptr;
-    // Prepared MicroTuner PCM replaces the live Bass role. Riff remains the
-    // caller-provided role bus and is the only input to the Riff processors.
+    // Legacy prepared MicroTuner PCM replacement for configurations without
+    // explicit Keys role routing.
     M5PreparedPcm tunedBass{};
+    // Authored MicroTuner PCM for eligible Keys/Riff material. Bass remains dry.
+    M5PreparedPcm tunedKeys{};
     M5PreparedPcm keysTail{};
+    bool keysRolesEnabled = false;
+    float bassProtection01 = 1.0F;
+    float riffMaxCutDb = 0.0F;
+    float riffDuckDb = 0.0F;
+    UnmaskingMode riffUnmaskMode = UnmaskingMode::Off;
+    std::array<StaticCarveBand, SidechainUnmasker::kMaxBands> riffStaticBands{};
+    std::size_t riffStaticBandCount = 0;
+    std::array<SidechainBandConfig, SidechainUnmasker::kMaxBands> riffSidechainBands{};
+    std::size_t riffSidechainBandCount = 0;
     TimbralMirrorConfig mirror{};
     BreathGrooveConfig breath{};
     TremoloConfig tremolo{};
@@ -111,7 +124,13 @@ class M5SignalPath {
     std::optional<std::int64_t> modulationFrame_, harmonicFrame_;
     const ModulationControlProvider *modulation_ = nullptr;
     const HarmonicControlProvider *harmonic_ = nullptr;
-    M5PreparedPcm tunedBass_{}, keysTail_{};
+    M5PreparedPcm tunedBass_{}, tunedKeys_{}, keysTail_{};
+    bool keysRolesEnabled_ = false;
+    float bassProtection01_ = 1.0F;
+    float riffMaxCutDb_ = 0.0F;
+    float riffDuckDb_ = 0.0F;
+    SidechainUnmasker riffUnmasker_{};
+    SidechainUnmasker bassUnmasker_{};
     TimbralMirror mirror_{};
     BreathGroove breath_{};
     Tremolo tremolo_{};
@@ -128,11 +147,13 @@ class M5SignalPath {
     bool ghostEnabled_ = false;
     DelayLine bassDelay_{}, reverbDelay_{}, otherDelay_{}, vocalDelay_{}, wetDelay_{};
     std::int64_t totalLatency_ = 0;
-    std::array<float, 2 * kMaxFrames> scratchA_{}, scratchB_{}, scratchC_{}, pcm_{}, tailPcm_{};
+    std::array<float, 2 * kMaxFrames> scratchA_{}, scratchB_{}, scratchC_{}, pcm_{}, keysPcm_{},
+        tailPcm_{};
     std::array<float, kMaxFrames> vocalLeft_{}, vocalRight_{}, wetLeft_{}, wetRight_{};
     std::array<ModulationFrame, kMaxFrames> modulationFrames_{};
     std::array<HarmonicContextFrame, kMaxFrames> harmonicFrames_{};
-    bool requireModulation_ = true, requireHarmonic_ = true, requireTunedBass_ = true;
+    bool requireModulation_ = true, requireHarmonic_ = true, requireTunedBass_ = true,
+         requireTunedKeys_ = false;
     bool keysTailEnabled_ = false;
     bool postRoll_ = false;
     void *featuresContext_ = nullptr;

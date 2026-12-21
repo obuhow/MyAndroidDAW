@@ -94,6 +94,9 @@ struct ExportRange {
 struct M5ExportSnapshot {
     m5::M5SignalPathConfig config{};
     std::shared_ptr<const m5::M5PcmStore> bass;
+    // In Keys-role mode the legacy `bass` store contains tuned Riff PCM.
+    // Keeping this flag avoids a second resident backing while preserving old fixtures.
+    bool tunedKeys = false;
     std::shared_ptr<const m5::M5PcmStore> keysWet;
     std::shared_ptr<const m5::M5TimelineStore> modulation;
     std::shared_ptr<const m5::M5TimelineStore> harmonic;

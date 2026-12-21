@@ -47,9 +47,12 @@ struct M5RenderWorkRequest {
     std::int32_t sampleRate = 0;
     std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
     M5RenderBudget budget{};
-    // Optional aligned stereo roles. Bass supplies omitted Keys, never Vocal.
+    // Optional aligned stereo roles. keysPcm is the unsent dry Riff target;
+    // keysSendPcm is the post-fader send owned by the prepared wet return.
     std::shared_ptr<const M5PreparationPcmSource> vocalPcm{};
     std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
+    std::shared_ptr<const M5PreparationPcmSource> keysSendPcm{};
+    bool tuneKeys = false;
     // Runtime provenance for AudioEngine captures; not part of the cache identity.
     std::uint64_t engineEpoch = 0;
     std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};

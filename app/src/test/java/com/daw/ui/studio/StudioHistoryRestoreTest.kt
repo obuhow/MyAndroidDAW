@@ -128,4 +128,23 @@ class StudioHistoryRestoreTest {
         replacement.restore(undo = false)
         assertEquals(bass, replacement.current)
     }
+
+    @Test
+    fun keysRoleOnlyUndoRedoCommitsNativeStripWithoutReloadingPcm() = runBlocking {
+        val riff = original.copy(
+            tracks = original.tracks.map {
+                it.copy(role = TrackRole.KEYS, m5KeysRole = M5KeysRole.RIFF)
+            },
+        )
+        val bass = riff.copy(
+            tracks = riff.tracks.map { it.copy(m5KeysRole = M5KeysRole.BASS) },
+        )
+        val editor = Editor(riff, bass)
+
+        editor.restore(undo = true)
+        assertEquals(riff, editor.current)
+        editor.restore(undo = false)
+        assertEquals(bass, editor.current)
+        assertEquals(listOf("mix:0.0", "published", "mix:0.0", "published"), editor.commands)
+    }
 }

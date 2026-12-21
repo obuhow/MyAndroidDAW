@@ -85,8 +85,9 @@ bool validateRequest(const M5RenderWorkRequest &work, std::uint64_t residentGene
         return !pcm || (pcm->covers(id.startSample, id.endSample, id.sampleRate) &&
                         pcm->matchesRequest(work, residentGeneration));
     };
-    return describeStreams(work, layout) && validSource(work.sourcePcm) &&
-           validSource(work.vocalPcm) && validSource(work.keysPcm);
+    return describeStreams(work, layout) && (!work.tuneKeys || work.keysPcm) &&
+           validSource(work.sourcePcm) && validSource(work.vocalPcm) && validSource(work.keysPcm) &&
+           validSource(work.keysSendPcm);
 }
 
 M5RenderBudget storage(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
@@ -244,9 +245,15 @@ Status analyze(const M5RenderWorkRequest &work, const Layout &layout, std::size_
         if (modulation && !modulation->consume(sample, lead, vocalBlock, &*modulationSink,
                                                TimelineSink::append<ModulationFrame>))
             return modulationSink->resourceLimited ? Status::ResourceLimited : Status::Failed;
-        if (harmonic &&
-            !harmonic->consume(sample, work.keysPcm ? keysBlock : bassBlock, bassBlock,
-                               &*harmonicSink, TimelineSink::append<HarmonicContextFrame>))
+        auto harmonicKeys =
+            work.keysPcm ? std::span<const float>(keysBlock) : std::span<const float>(bassBlock);
+        if (harmonic && work.keysSendPcm) {
+            if (!mix(*work.keysSendPcm, keysBlock))
+                return Status::Failed;
+            harmonicKeys = keysBlock;
+        }
+        if (harmonic && !harmonic->consume(sample, harmonicKeys, bassBlock, &*harmonicSink,
+                                           TimelineSink::append<HarmonicContextFrame>))
             return harmonicSink->resourceLimited ? Status::ResourceLimited : Status::Failed;
         first += count;
     }
@@ -282,12 +289,15 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
     M5_PREPARATION_MEMORY(MicroTuner);
     const auto frames = work.endSample - work.startSample;
     std::array<float, 2 * M5RenderSession::kMaxPartition> interleaved{};
+    const auto &target = work.tuneKeys ? work.keysPcm : work.sourcePcm;
+    if (!target)
+        return Status::Failed;
     if (modulation) {
         struct Input {
             const M5PreparationPcmSource &pcm;
             std::int64_t start;
             std::span<float> scratch;
-        } input{*work.sourcePcm, work.startSample, interleaved};
+        } input{*target, work.startSample, interleaved};
         RenderStereoSource source{&input, [](void *context, std::int64_t first,
                                              std::span<float> left, std::span<float> right) {
                                       auto &input = *static_cast<Input *>(context);
@@ -314,7 +324,7 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
                 return Status::Cancelled;
             const auto count = std::min<std::int64_t>(config.partition, frames - first);
             const auto block = std::span(interleaved).first(2 * count);
-            if (!work.sourcePcm->read(work.startSample + first, block) ||
+            if (!target->read(work.startSample + first, block) ||
                 !std::all_of(block.begin(), block.end(),
                              [](float x) { return std::isfinite(x); }) ||
                 !store.append(block))
@@ -401,6 +411,8 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
     if (backings.harmonic)
         pagedHarmonic.emplace(*backings.harmonic, id.startSample);
     if (layout.pcm && !backings.bass) {
+        // The filename is a legacy cache detail. In role-enabled configurations
+        // this one dry backing contains tuned Riff PCM, not Bass PCM.
         auto pcm = M5PcmStore::create(path / "bass.pcm",
                                       {id, 7, 2, pcmPageFrames, id.startSample, id.endSample},
                                       nullptr, allocator);
@@ -439,7 +451,11 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
             const M5PreparationPcmSource &keys;
             M5PcmStore &output;
             std::array<float, 2 * M5RenderSession::kMaxPartition> scratch;
-        } io{*(work.keysPcm ? work.keysPcm : work.sourcePcm), wet, {}};
+        } io{*(work.keysSendPcm ? work.keysSendPcm
+               : work.keysPcm   ? work.keysPcm
+                                : work.sourcePcm),
+             wet,
+             {}};
         const auto renderWet = [&] {
             M5_PREPARATION_MEMORY(KeysTail);
             return KeysTailRenderer::renderContinuous(

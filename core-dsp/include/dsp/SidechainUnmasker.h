@@ -18,6 +18,7 @@ struct StaticCarveBand {
     float gainDb = -3.0f;
     float q = 3.0f;
     bool isActive = true;
+    bool operator==(const StaticCarveBand &) const noexcept = default;
 };
 
 struct SidechainBandConfig {

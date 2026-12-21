@@ -971,7 +971,7 @@ std::int32_t AudioEngine::loadedTrackSampleRateLocked() const noexcept {
     return sampleRate == 0 ? kDefaultOutputSampleRate : static_cast<std::int32_t>(sampleRate);
 }
 
-void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
+void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex, bool advanceSourceRevision) {
     if (trackIndex < 0 || trackIndex >= static_cast<std::int32_t>(dsp::kMaxTracks)) {
         return;
     }
@@ -979,7 +979,7 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
     const auto occupied = std::count_if(slots.begin(), slots.end(),
                                         [](const auto &slot) { return slot.owner != nullptr; });
     retiredPayloads_.reserve(retiredPayloads_.size() + static_cast<std::size_t>(occupied));
-    if (occupied != 0)
+    if (advanceSourceRevision && occupied != 0)
         bumpM5SourceRevisionLocked();
     for (auto &slot : slots) {
         if (slot.owner) {
@@ -996,7 +996,7 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex) {
 void AudioEngine::publishClipSlotLocked(TrackClipSlot &slot,
                                         std::shared_ptr<const ClipPayload> payload,
                                         std::int64_t startFrame, std::int64_t trimStartFrames,
-                                        std::int64_t lengthFrames) {
+                                        std::int64_t lengthFrames, bool advanceSourceRevision) {
     if (slot.owner) {
         retiredPayloads_.push_back(std::move(slot.owner));
     }
@@ -1018,7 +1018,8 @@ void AudioEngine::publishClipSlotLocked(TrackClipSlot &slot,
         payload->addProjectOwner();
     slot.owner = std::move(payload);
     slot.publish({slot.owner.get(), std::max<std::int64_t>(0, startFrame), trim, length});
-    bumpM5SourceRevisionLocked();
+    if (advanceSourceRevision)
+        bumpM5SourceRevisionLocked();
 }
 
 std::shared_ptr<const AudioEngine::ClipPayload>
@@ -1678,8 +1679,10 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     if (changedPreparation)
         m5Selection_ = next.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
     if (timeline && timeline->reload) {
+        // The replacement advances source revision once for all staged lanes.
+        constexpr bool advanceSourceRevision = false;
         for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
-            clearTrackClipsLocked(static_cast<std::int32_t>(track));
+            clearTrackClipsLocked(static_cast<std::int32_t>(track), advanceSourceRevision);
             const bool retired = !(timeline->tracks & (1U << track));
             if (nextProjectKey || retired)
                 trackGeneration_[track].fetch_add(1);
@@ -1692,7 +1695,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         std::array<std::size_t, dsp::kMaxTracks> count{};
         for (const auto &clip : timeline->clips) {
             auto &slot = trackClips_[clip.track][count[clip.track]++];
-            publishClipSlotLocked(slot, clip.payload, clip.start, clip.trim, clip.length);
+            publishClipSlotLocked(slot, clip.payload, clip.start, clip.trim, clip.length,
+                                  advanceSourceRevision);
             slot.clipId = clip.id;
         }
         if (nextProjectKey) {
@@ -2742,6 +2746,14 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
 void AudioEngine::setMasterReverbParams(const dsp::ReverbParams &params) noexcept {
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
+    const auto &old = currentStyleSnapshot_.masterReverb;
+    if (old.enabled == params.enabled && old.roomSize == params.roomSize &&
+        old.damping == params.damping && old.width == params.width &&
+        old.returnGain == params.returnGain)
+        return;
+
+    // Master reverb is downstream of preparation; only the authored revision changes.
+    ++m5ProjectContext_.settingsRevision;
     currentStyleSnapshot_.masterReverb = params;
     styleSnapshot_.publish(currentStyleSnapshot_);
 }

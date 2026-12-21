@@ -512,11 +512,11 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     bool openTransportOutputLocked(ControlLock &, std::int32_t sampleRate);
     // Not noexcept: the retire list can allocate (std::bad_alloc) while a payload is
     // moved into it.
-    void clearTrackClipsLocked(std::int32_t trackIndex);
+    void clearTrackClipsLocked(std::int32_t trackIndex, bool advanceSourceRevision = true);
     void publishTrackEq(std::size_t index, const dsp::ChannelEqParams &params) noexcept;
     void publishClipSlotLocked(TrackClipSlot &slot, std::shared_ptr<const ClipPayload> payload,
                                std::int64_t startFrame, std::int64_t trimStartFrames,
-                               std::int64_t lengthFrames);
+                               std::int64_t lengthFrames, bool advanceSourceRevision = true);
     std::shared_ptr<const ClipPayload> loadClipPayloadLocked(ControlLock &, const std::string &);
     bool addPreparedClipLocked(ControlLock &, std::int32_t trackIndex, std::int64_t clipId,
                                std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,

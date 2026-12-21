@@ -467,11 +467,16 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsStaleIdentityGenerationAndSettings)
     engine->setTrackReverbSend(0, 0.5F);
     EXPECT_FALSE(capture(settings, 1));
     const auto withSend = snapshotIdentity(*engine);
+    const auto beforeReverb = engine->m5ProjectContext().value();
     engine->setMasterReverbParams({.enabled = true});
-    EXPECT_FALSE(capture(withSend, 1));
-    const auto withReverb = snapshotIdentity(*engine);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeReverb.settingsRevision + 1);
+    EXPECT_EQ(engine->submitCurrentM5Preparation("A", 1, M5PcmStream, 1, {}, &beforeReverb),
+              M5RenderCoordinator::RequestResult::Stale);
+    EXPECT_TRUE(capture(withSend, 1)); // The prepared inputs are still compatible.
+    engine->setMasterReverbParams({.enabled = true});
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeReverb.settingsRevision + 1);
     engine->setTrackEqParams(0, {.enabled = true});
-    EXPECT_FALSE(capture(withReverb, 1));
+    EXPECT_FALSE(capture(withSend, 1));
     const auto withEq = snapshotIdentity(*engine);
     engine->setStyleBypass(true);
     EXPECT_FALSE(capture(withEq, 1));
@@ -2596,6 +2601,9 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredReplacementAcknowledgesCommittedCo
         ASSERT_EQ(result.result, ConfigurationResult::Accepted);
         EXPECT_EQ(result.sourceRevision, before.sourceRevision + 1);
         EXPECT_EQ(result.acceptedSettingsRevision, before.settingsRevision + 1);
+        const auto committed = engine->m5ProjectContext().value();
+        EXPECT_EQ(result.sourceRevision, committed.sourceRevision);
+        EXPECT_EQ(result.acceptedSettingsRevision, committed.settingsRevision);
         const auto status = engine->m5PreparationStatus();
         ASSERT_TRUE(status.requested);
         EXPECT_EQ(status.requested->glue.mix, mix);
@@ -2660,6 +2668,8 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStor
     EXPECT_TRUE(reverbOnly);
     if (reverbOnly) {
         EXPECT_EQ(reverbOnly->generation, original->generation);
+        EXPECT_EQ(reverbOnly->identity, original->identity);
+        EXPECT_EQ(reverbOnly->configurationIdentity, original->configurationIdentity + 1);
     }
 
     engine->beginM5ResourceUpdate(true);

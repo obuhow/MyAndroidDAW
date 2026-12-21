@@ -27,6 +27,14 @@
     "R4": "P09, P15: reuse compatible finalized stores across preparation generations and expose effective configuration identity",
     "verification": "Local R1/R2/R4 RED and targeted GREEN witnesses are checkpoint evidence only; final candidate verification is pending. Mandatory CI runs on feature-branch push."
   },
+  "production_exact_sha_correction": {
+    "task": "M5-T8.1A-PRODUCTION-CLOSURE-R1",
+    "failed_sha": "df690a36c4f8ed15e483f094c839cb59effd4e79",
+    "failed_tree": "c00e4964054e84fdaea628da45ee694756c0ea9f",
+    "mandatory_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50717073335",
+    "red": "Release and TSan each passed 794/796: stale master-reverb configuration versus compatible preparation, and source revision advanced by per-lane mutations during one replacement. ASan+UBSan was cancelled during build before test execution.",
+    "correction": "Advance the authored settings revision without invalidating compatible master-reverb preparation; advance the source revision once for a staged lane replacement. Exact-SHA Mandatory CI 5/5 is pending."
+  },
   "local_targeted_evidence": {
     "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
     "O1": "Host editor and native boundary tests preserve project, history, saved state, Ready and export pins on late rejection",

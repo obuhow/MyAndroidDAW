@@ -12,15 +12,58 @@ constexpr std::int32_t kSampleRate = 48000;
 constexpr std::int64_t kControlHop = 512;
 constexpr std::int64_t kCancelInterval = 4096;
 
+struct HarmonicReference {
+    const HarmonicControlProvider *provider = nullptr;
+    std::uint64_t revision = 0;
+
+    double correction(const ModulationFrame &vocal, std::int64_t sample) const noexcept {
+        if (!provider || revision == 0 || provider->identity() != revision || vocal.midiNote < 0 ||
+            vocal.midiNote > 127 || !(vocal.validFlags & ModulationFrame::ValidPitch))
+            return 0.0;
+        HarmonicContextFrame harmony{};
+        if (provider->lookupAtSample(sample, harmony) != M5ControlStatus::Valid ||
+            harmony.revision != revision || harmony.frameIndex > sample)
+            return 0.0;
+        int anchor = -1;
+        if ((harmony.validFlags & HarmonicContextFrame::ValidBass) && harmony.bassMidiNote >= 0 &&
+            harmony.bassMidiNote <= 127)
+            anchor = harmony.bassMidiNote % 12;
+        else if ((harmony.validFlags & HarmonicContextFrame::ValidKey) && harmony.keyRoot < 12 &&
+                 (harmony.scale == Scale::Major || harmony.scale == Scale::Minor))
+            anchor = harmony.keyRoot;
+        if (anchor < 0)
+            return 0.0;
+        constexpr std::array<double, 12> ratios{1.0,       0.0,       0.0, 6.0 / 5.0,
+                                                5.0 / 4.0, 0.0,       0.0, 3.0 / 2.0,
+                                                8.0 / 5.0, 5.0 / 3.0, 0.0, 0.0};
+        const auto interval = (anchor + 12 - vocal.midiNote % 12) % 12;
+        const auto ratio = ratios[interval];
+        return ratio != 0.0 ? 1200.0 * std::log2(ratio) - 100.0 * interval : 0.0;
+    }
+};
+
+MicroTunerControlConfig controlConfig(const MicroTunerConfig &config, std::int32_t hop) noexcept {
+    MicroTunerControlConfig control{.sampleRate = kSampleRate,
+                                    .hopSize = hop,
+                                    .confidenceThreshold = config.confidenceThreshold,
+                                    .follow = config.followAmount01};
+    if (config.applyAuthoredCommand)
+        control.authored = MicroTunerControlConfig::AuthoredCommand{
+            config.slewCentsPerSec, config.fusionFrictionCents, config.maxShiftCents};
+    return control;
+}
+
 struct ControlCursor {
     MicroTunerControl control;
     TimelineReader reader;
+    HarmonicReference harmony;
     std::int64_t sample = 0;
     std::int64_t nextEvent = 0;
 
     double next() noexcept {
         if (sample == nextEvent) {
-            control.update(reader.read(sample), sample);
+            const auto frame = reader.read(sample);
+            control.update(frame, sample, harmony.correction(frame, sample));
             nextEvent = reader.nextBoundary(sample);
             // After the timeline ends, let T2 age the invalid segment on
             // the control grid instead of holding the last applicable frame.
@@ -39,6 +82,7 @@ struct ControlCursor {
 struct ProviderCursor {
     MicroTunerControl control;
     const ModulationControlProvider *provider = nullptr;
+    HarmonicReference harmony;
     std::int64_t sample = 0;
     std::int64_t nextEvent = 0;
     bool failed = false;
@@ -49,7 +93,8 @@ struct ProviderCursor {
             const auto status = provider == nullptr ? M5ControlStatus::Missing
                                                     : provider->lookupAtSample(sample, frame);
             if (status == M5ControlStatus::Valid || status == M5ControlStatus::Neutral) {
-                control.update(frame, status == M5ControlStatus::Valid ? frame.frameIndex : sample);
+                control.update(frame, status == M5ControlStatus::Valid ? frame.frameIndex : sample,
+                               harmony.correction(frame, sample));
             } else {
                 failed = true;
             }
@@ -71,6 +116,13 @@ float finiteUnit(float value, float fallback) noexcept {
 } // namespace
 
 VoiceMasterMicroTuner::VoiceMasterMicroTuner(const MicroTunerConfig &cfg) { setConfig(cfg); }
+
+VoiceMasterMicroTuner::VoiceMasterMicroTuner(const MicroTunerConfig &cfg,
+                                             const HarmonicControlProvider *harmonic,
+                                             std::uint64_t harmonicRevision)
+    : harmonic_(harmonic), harmonicRevision_(harmonicRevision) {
+    setConfig(cfg);
+}
 
 void VoiceMasterMicroTuner::setConfig(const MicroTunerConfig &cfg) {
     cfg_ = cfg;
@@ -182,7 +234,8 @@ VoiceMasterMicroTuner::renderWithControl(std::int64_t frames, const ModulationTi
     if (cancellation.requested())
         return PitchRenderStatus::Cancelled;
 
-    const bool enabled = cfg_.followAmount01 > 0;
+    const bool enabled =
+        cfg_.followAmount01 > 0 && (!cfg_.applyAuthoredCommand || cfg_.maxShiftCents != 0.0f);
     if (enabled && cfg_.sampleRate != kSampleRate)
         return PitchRenderStatus::UnsupportedRate;
     const bool hasControl =
@@ -194,12 +247,11 @@ VoiceMasterMicroTuner::renderWithControl(std::int64_t frames, const ModulationTi
         return result;
     }
 
-    MicroTunerControlConfig config;
-    config.sampleRate = kSampleRate;
-    config.hopSize = timeline.hopSize();
-    config.confidenceThreshold = cfg_.confidenceThreshold;
-    config.follow = cfg_.followAmount01;
-    ControlCursor cursor{MicroTunerControl(config), TimelineReader(timeline, expectedRevision)};
+    const bool ji = cfg_.applyAuthoredCommand && cfg_.justIntonation &&
+                    cfg_.jiScope == MicroTunerConfig::JiScope::TrackGlobal;
+    ControlCursor cursor{MicroTunerControl(controlConfig(cfg_, timeline.hopSize())),
+                         TimelineReader(timeline, expectedRevision),
+                         {ji ? harmonic_ : nullptr, harmonicRevision_}};
     for (std::int64_t i = 0; i < projectStart; ++i) {
         if (i % kCancelInterval == 0 && cancellation.requested())
             return PitchRenderStatus::Cancelled;
@@ -238,7 +290,8 @@ PitchRenderStatus VoiceMasterMicroTuner::renderWithProvider(
         return PitchRenderStatus::InvalidRange;
     if (cancellation.requested())
         return PitchRenderStatus::Cancelled;
-    const bool enabled = cfg_.followAmount01 > 0;
+    const bool enabled =
+        cfg_.followAmount01 > 0 && (!cfg_.applyAuthoredCommand || cfg_.maxShiftCents != 0.0f);
     if (enabled && cfg_.sampleRate != kSampleRate)
         return PitchRenderStatus::UnsupportedRate;
     const bool hasControl = provider.identity() == expectedRevision && expectedRevision != 0 &&
@@ -249,14 +302,13 @@ PitchRenderStatus VoiceMasterMicroTuner::renderWithProvider(
             reset();
         return result;
     }
-    MicroTunerControlConfig config;
-    config.sampleRate = kSampleRate;
-    config.hopSize = provider.hopSize();
-    config.confidenceThreshold = cfg_.confidenceThreshold;
-    config.follow = cfg_.followAmount01;
-    ProviderCursor cursor{MicroTunerControl(config), &provider,
+    const bool ji = cfg_.applyAuthoredCommand && cfg_.justIntonation &&
+                    cfg_.jiScope == MicroTunerConfig::JiScope::TrackGlobal;
+    ProviderCursor cursor{MicroTunerControl(controlConfig(cfg_, provider.hopSize())),
+                          &provider,
+                          {ji ? harmonic_ : nullptr, harmonicRevision_},
                           std::min(projectStart, provider.firstFrameSample()),
-                          provider.firstFrameSample(), false};
+                          provider.firstFrameSample()};
     for (auto i = cursor.sample; i < projectStart; ++i) {
         if (i % kCancelInterval == 0 && cancellation.requested())
             return PitchRenderStatus::Cancelled;

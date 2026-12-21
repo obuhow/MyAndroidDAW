@@ -278,7 +278,7 @@ struct DrySink {
 
 Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
                  M5PcmStore &store, const ModulationControlProvider *modulation,
-                 PitchRenderCancellation stop) {
+                 const HarmonicControlProvider *harmonic, PitchRenderCancellation stop) {
     M5_PREPARATION_MEMORY(MicroTuner);
     const auto frames = work.endSample - work.startSample;
     std::array<float, 2 * M5RenderSession::kMaxPartition> interleaved{};
@@ -303,9 +303,10 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
         DrySink sink{store};
         auto tuner = config.tuner;
         tuner.sampleRate = work.sampleRate;
-        if (VoiceMasterMicroTuner(tuner).renderContinuous(
-                source, {&sink, DrySink::write}, frames, *modulation, work.identity.modulation,
-                work.startSample, config.partition, stop) != PitchRenderStatus::Complete)
+        if (VoiceMasterMicroTuner(tuner, harmonic, work.identity.harmonic)
+                .renderContinuous(source, {&sink, DrySink::write}, frames, *modulation,
+                                  work.identity.modulation, work.startSample, config.partition,
+                                  stop) != PitchRenderStatus::Complete)
             return stop.requested() ? Status::Cancelled : Status::Failed;
     } else {
         for (std::int64_t first = 0; first < frames;) {
@@ -406,7 +407,8 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         if (!pcm.valid())
             return Status::Failed;
         if (const auto status =
-                renderDry(config, work, pcm, pagedModulation ? &*pagedModulation : nullptr, stop);
+                renderDry(config, work, pcm, pagedModulation ? &*pagedModulation : nullptr,
+                          pagedHarmonic ? &*pagedHarmonic : nullptr, stop);
             status != Status::Ready)
             return status;
         backings.bass = M5BackingStore<M5PcmStore>::pin(std::move(pcm), directory);

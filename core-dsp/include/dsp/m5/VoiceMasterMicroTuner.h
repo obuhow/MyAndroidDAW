@@ -26,11 +26,17 @@ struct MicroTunerConfig {
     float crossfadeMs = 20.0f;
     bool justIntonation = false;
     enum class JiScope { TrackGlobal, NoteEvent } jiScope = JiScope::TrackGlobal;
+    // Spec 016 callers retain the original T2 command unless explicitly opted in.
+    bool applyAuthoredCommand = false;
+    bool operator==(const MicroTunerConfig &) const = default;
 };
 
 class VoiceMasterMicroTuner {
   public:
     explicit VoiceMasterMicroTuner(const MicroTunerConfig &cfg = {});
+    // The caller retains the harmonic timeline for the duration of synchronous rendering.
+    VoiceMasterMicroTuner(const MicroTunerConfig &cfg, const HarmonicControlProvider *harmonic,
+                          std::uint64_t harmonicRevision);
     ~VoiceMasterMicroTuner() = default;
 
     void setConfig(const MicroTunerConfig &cfg);
@@ -81,6 +87,8 @@ class VoiceMasterMicroTuner {
                                          PitchRenderCancellation cancellation, Render render);
 
     MicroTunerConfig cfg_{};
+    const HarmonicControlProvider *harmonic_ = nullptr;
+    std::uint64_t harmonicRevision_ = 0;
     float currentShiftCents_ = 0.0f;
     float estimatedCenterCents_ = 0.0f;
 };

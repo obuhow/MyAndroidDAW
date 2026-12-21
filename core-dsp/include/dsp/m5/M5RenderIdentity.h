@@ -41,6 +41,7 @@ inline bool matchesM5PcmBacking(const M5RenderIdentity &stored, const M5RenderId
         return true;
     const auto dependency = keysWet ? current.tail : current.sourcePcm;
     return dependency != 0 && dependency == (keysWet ? stored.tail : stored.sourcePcm) &&
+           (keysWet || stored.microTuner == current.microTuner) &&
            stored.project == current.project && stored.sourceRevision == current.sourceRevision &&
            stored.sampleRate == current.sampleRate && stored.startSample == current.startSample &&
            stored.endSample == current.endSample && stored.algorithm == current.algorithm &&

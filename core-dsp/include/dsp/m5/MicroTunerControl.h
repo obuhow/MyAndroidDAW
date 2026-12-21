@@ -5,7 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <string>
+#include <optional>
 
 namespace dsp::m5 {
 
@@ -16,6 +16,12 @@ struct MicroTunerControlConfig {
     double minFreqHz = 55.0;
     double maxFreqHz = 1760.0;
     double follow = 1.0;
+    struct AuthoredCommand {
+        double slewCentsPerSec = 40.0;
+        double fusionCents = 0.0;
+        double maxShiftCents = 50.0;
+    };
+    std::optional<AuthoredCommand> authored{};
 };
 
 class MicroTunerControl {
@@ -28,7 +34,8 @@ class MicroTunerControl {
     // Control-rate update. effectiveSample is the exact effective sample timestamp
     // of the T1 ModulationFrame.
     void update(const ModulationFrame &frame) noexcept;
-    void update(const ModulationFrame &frame, std::int64_t effectiveSample) noexcept;
+    void update(const ModulationFrame &frame, std::int64_t effectiveSample,
+                double justIntonationCents = 0.0) noexcept;
 
     // Audio-rate smoothing tick. Advances the 20 ms one-pole smoother by one
     // sample and returns the current smoothed tuning command in cents.
@@ -50,6 +57,7 @@ class MicroTunerControl {
     void pushHistory(double r) noexcept;
     double medianHistory() const noexcept;
     void initFilter(double value) noexcept;
+    double authoredTarget() const noexcept;
 
     MicroTunerControlConfig cfg_{};
     double Fc_ = 93.75;
@@ -78,6 +86,11 @@ class MicroTunerControl {
 
     // Filtered residual.
     double filteredResidual_ = 0.0;
+    double slewedResidual_ = 0.0;
+    double justIntonationCents_ = 0.0;
+    double fusionCents_ = 0.0;
+    double fusionStep_ = 0.0;
+    std::int32_t fusionSamplesLeft_ = 0;
 
     // Control target.
     double targetCents_ = 0.0;

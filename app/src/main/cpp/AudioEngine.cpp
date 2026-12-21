@@ -1538,6 +1538,30 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
          !within(ghost.levelDb, -30, -24) || !within(ghost.lpfHz, 2500, 4000) ||
          !within(ghost.releaseMs, 400, 800)))
         return acknowledge(Result::Invalid);
+    MicroTunerConfig tuner{};
+    if (request.enabled && request.tuner.applyAuthoredCommand) {
+        const auto &authored = request.tuner;
+        if (!within(authored.followAmount01, 0, 1) ||
+            !within(authored.fusionFrictionCents, 0, 12) ||
+            !within(authored.maxShiftCents, 0, 50) || !std::isfinite(authored.slewCentsPerSec) ||
+            authored.slewCentsPerSec < 0)
+            return acknowledge(Result::Invalid);
+        if (authored.followAmount01 == 0 || authored.maxShiftCents == 0) {
+            // One aligned dry preparation for all effective bypass configurations.
+            tuner.followAmount01 = 0;
+        } else {
+            if (authored.slewCentsPerSec == 0 ||
+                (authored.justIntonation &&
+                 authored.jiScope != MicroTunerConfig::JiScope::TrackGlobal))
+                return acknowledge(Result::Invalid);
+            tuner.applyAuthoredCommand = true;
+            tuner.followAmount01 = authored.followAmount01;
+            tuner.fusionFrictionCents = authored.fusionFrictionCents;
+            tuner.maxShiftCents = authored.maxShiftCents;
+            tuner.slewCentsPerSec = authored.slewCentsPerSec;
+            tuner.justIntonation = authored.justIntonation;
+        }
+    }
     M5SignalPathConfig next{};
     next.enabled = request.enabled;
     if (next.enabled) {
@@ -1579,7 +1603,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     const bool changedPreparation =
         next.enabled != m5RequestedConfig_.enabled ||
         (next.enabled &&
-         (next.keysTailEnabled != m5RequestedConfig_.keysTailEnabled ||
+         (tuner != m5RequestedTuner_ ||
+          next.keysTailEnabled != m5RequestedConfig_.keysTailEnabled ||
           !m5RequestedConfig_.requireModulation || !m5RequestedConfig_.requireHarmonic ||
           !m5RequestedConfig_.requireTunedBass));
     const bool changedM5 =
@@ -1691,6 +1716,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         styleSnapshot_.publish(currentStyleSnapshot_);
     }
     m5RequestedConfig_ = next;
+    m5RequestedTuner_ = tuner;
     if (changedSettings && (changedPreparation || timeline))
         bumpM5SettingsRevisionLocked(reuseBackings);
     else if (changedSettings)
@@ -1773,6 +1799,7 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     config.tunedBass = {};
     config.keysTail = {};
     m5RequestedConfig_ = config.enabled ? config : M5SignalPathConfig{};
+    m5RequestedTuner_ = {};
     m5Selection_ = config.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
     return true;
 }
@@ -1901,6 +1928,17 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         identity.harmonic = nonzero(append(keysInput, bassInput));
         identity.sourcePcm = nonzero(append(bassInput, identity.modulation));
         identity.microTuner = kM5PreparationAlgorithmVersion;
+        const auto &tuner = m5RequestedTuner_;
+        if (tuner.applyAuthoredCommand || tuner.followAmount01 == 0) {
+            constexpr std::uint64_t authoredTunerAlgorithmVersion = 2;
+            auto tuning = append(offset, authoredTunerAlgorithmVersion);
+            tuning = append(tuning, std::bit_cast<std::uint32_t>(tuner.followAmount01));
+            tuning = append(tuning, std::bit_cast<std::uint32_t>(tuner.fusionFrictionCents));
+            tuning = append(tuning, std::bit_cast<std::uint32_t>(tuner.maxShiftCents));
+            tuning = append(tuning, std::bit_cast<std::uint32_t>(tuner.slewCentsPerSec));
+            tuning = append(tuning, tuner.justIntonation ? identity.harmonic : 0);
+            identity.microTuner = nonzero(tuning);
+        }
         identity.reverb = kM5PreparationAlgorithmVersion;
         identity.tail = nonzero(append(identity.harmonic, identity.modulation));
         identity.algorithm = kM5PreparationAlgorithmVersion;
@@ -2178,8 +2216,9 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
     if (!validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch, vocalTrack) ||
         requiredStreams == 0 || (requiredStreams & ~allStreams) != 0)
         return Result::Invalid;
-    M5PreparationIntent intent{identity,        sessionGeneration, engineEpoch,
-                               requiredStreams, *vocalTrack,       budget};
+    M5PreparationIntent intent{identity,         sessionGeneration, engineEpoch,
+                               requiredStreams,  *vocalTrack,       budget,
+                               m5RequestedTuner_};
     const auto &path = cacheRoot.native();
     if (path.size() >= intent.cacheRoot.size() || path.find('\0') != path.npos)
         return Result::Invalid;
@@ -2262,7 +2301,8 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
             (backings.harmonic && !matchesTimeline(backings.harmonic, identity.harmonic)))
             backings.harmonic.reset();
         work->backings = std::move(backings);
-        const M5RenderPreparation::Config config{.cacheRoot = {}, .budget = intent.budget};
+        const M5RenderPreparation::Config config{
+            .cacheRoot = {}, .budget = intent.budget, .tuner = intent.tuner};
         reserve = M5RenderPreparation::reservation(config, *work);
         const auto allocator = m5Coordinator_.metadataAllocator();
         // Charge the immutable path before copying it. Construct the worker's
@@ -2270,11 +2310,13 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
         request.cacheRoot =
             std::allocate_shared<M5CachePath>(allocator, intent.cacheRoot.data(), allocator);
         request.preparationLimit = intent.budget;
+        request.tuner = intent.tuner;
         request.renderFunction =
             +[](const M5RenderWorkRequest &work, const std::atomic_bool &cancel,
                 M5RenderWorker::CompletionSink sink) {
-                const M5RenderPreparation render(
-                    {.cacheRoot = work.cacheRoot->c_str(), .budget = work.preparationLimit});
+                const M5RenderPreparation render({.cacheRoot = work.cacheRoot->c_str(),
+                                                  .budget = work.preparationLimit,
+                                                  .tuner = work.tuner});
 #ifdef AUDIO_ENGINE_HOST_TEST
                 if (test::beforeM5Render)
                     test::beforeM5Render(work, cancel);
@@ -2355,6 +2397,7 @@ void AudioEngine::shutdownM5Preparation() {
             return;
         stopActiveM5Locked(lock);
         m5RequestedConfig_ = {};
+        m5RequestedTuner_ = {};
         m5Selection_ = dsp::m5::M5PathStatus::Disabled;
         invalidateM5PreparationLocked();
         m5UnavailableState_ = Coordinator::State::Shutdown;

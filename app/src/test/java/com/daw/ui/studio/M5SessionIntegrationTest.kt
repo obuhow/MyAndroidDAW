@@ -33,9 +33,26 @@ class M5SessionIntegrationTest {
             M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM or M5_KEYS_WET_STREAM,
             M5SessionConfiguration(enabled = true, keysTailEnabled = true).requiredStreams,
         )
-        assertEquals(3, M5_CONFIGURATION_WIRE_VERSION)
+        assertEquals(4, M5_CONFIGURATION_WIRE_VERSION)
         assertEquals(1, M5_PREPARATION_ALGORITHM_VERSION)
         assertEquals(1, M5_CACHE_COMPATIBILITY_VERSION)
+    }
+
+    @Test
+    fun authoredMicroTunerProjectsOnlyEffectiveSettings() {
+        val tuner = PresetMicroTuner(followAmount01 = .5f, fusionFrictionCents = 6f,
+            maxShiftCents = 30f, slewCentsPerSec = 65f, justIntonation = true)
+        val settings = M5StyleSettings(adaptiveAcoustics = AdaptiveAcoustics(enabled = true, microTuner = tuner))
+        assertEquals(tuner, settings.sessionConfiguration().tuner)
+        for (unsupported in listOf(tuner.copy(jiScope = "note_event"), tuner.copy(slewCentsPerSec = 0f))) {
+            val changed = settings.copy(adaptiveAcoustics = settings.adaptiveAcoustics.copy(microTuner = unsupported))
+            assertEquals(false, changed.supportsTunerActivation(changed.sessionConfiguration()))
+            val bypass = changed.copy(adaptiveAcoustics = changed.adaptiveAcoustics.copy(
+                microTuner = unsupported.copy(followAmount01 = 0f),
+            ))
+            assertEquals(false, bypass.sessionConfiguration().tuner.enabled)
+            assertEquals(true, bypass.supportsTunerActivation(bypass.sessionConfiguration()))
+        }
     }
 
     @Test

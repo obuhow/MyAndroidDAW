@@ -24,6 +24,51 @@ static double freqForCents(double baseMidi, double cents) {
     return f0;
 }
 
+TEST(MicroTunerControlTest, AuthoredOffsetsFollowSlewThenClampAndFollow) {
+    for (const double sign : {1.0, -1.0}) {
+        MicroTunerControlConfig config{.follow = 0.5};
+        config.authored =
+            MicroTunerControlConfig::AuthoredCommand{.slewCentsPerSec = 40, .maxShiftCents = 30};
+        MicroTunerControl control(config);
+        double previous = 0;
+        for (int i = 0; i < 48000 * 4; ++i) {
+            if (i % 512 == 0)
+                control.update(makeFrame(freqForCents(69, i < 24000 ? 0.0 : sign * 40), i), i,
+                               i < 24000 ? 0.0 : sign * 20);
+            control.tick();
+            if (i > 24000 && i % 512 != 0 && std::abs(control.targetCents()) < 15.0) {
+                ASSERT_LE(std::abs(control.targetCents() - previous), 20.0 / 48000 + 1e-10);
+            }
+            previous = control.targetCents();
+        }
+        EXPECT_NEAR(control.commandCents(), sign * 15.0, 1e-6);
+    }
+}
+
+TEST(MicroTunerControlTest, AuthoredFusionRetargetsLinearlyAndAgesWithInvalidPitch) {
+    MicroTunerControlConfig config{};
+    config.authored.emplace();
+    MicroTunerControl control(config);
+    for (int i = 0; i < 3; ++i)
+        control.update(makeFrame(440.0, i * 512), i * 512);
+    config.authored->fusionCents = 12.0;
+    control.setConfig(config);
+    control.tickBlock(2400, nullptr);
+    EXPECT_NEAR(control.targetCents(), 6.0, 1e-9);
+    config.authored->fusionCents = 0.0;
+    control.setConfig(config);
+    control.tickBlock(2400, nullptr);
+    EXPECT_NEAR(control.targetCents(), 3.0, 1e-9);
+    control.update(ModulationFrame::neutral(), 6000, 100.0);
+    control.tickBlock(2400, nullptr);
+    EXPECT_NEAR(control.targetCents(), 3.0, 1e-9);
+    control.update(ModulationFrame::neutral(), 18000);
+    EXPECT_NEAR(control.targetCents(), 3.0 * std::exp(-1.0), 1e-9);
+    control.update(ModulationFrame::neutral(), 54000);
+    EXPECT_EQ(control.targetCents(), 0.0);
+    EXPECT_FALSE(control.acquired());
+}
+
 TEST(MicroTunerControlTest, ZeroResidual) {
     MicroTunerControl c;
     for (int i = 0; i < 20; i++) {

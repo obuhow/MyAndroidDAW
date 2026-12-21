@@ -1,6 +1,7 @@
 #include "dsp/m5/VoiceMasterMicroTuner.h"
 
 #include "PitchShiftMeasurement.h"
+#include "dsp/m5/M5FeatureExtractor.h"
 #include "dsp/m5/MicroTunerControl.h"
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
+#include <tuple>
 
 namespace {
 using namespace dsp::m5;
@@ -149,6 +151,9 @@ ModulationTimeline lossTimeline(std::int64_t length, double cents, std::int64_t 
 TEST(VoiceMasterMicroTunerTest, ExactBypassFollowZero) {
     MicroTunerConfig cfg;
     cfg.followAmount01 = 0;
+    cfg.applyAuthoredCommand = true;
+    cfg.justIntonation = true;
+    cfg.fusionFrictionCents = 12;
     VoiceMasterMicroTuner tuner(cfg);
     Stereo input(4096), out(4096);
     generate(input, 440);
@@ -211,6 +216,120 @@ TEST(VoiceMasterMicroTunerTest, RMSStability) {
     const auto dominant = measure::Spectrum(samples).dominant(20);
     const auto fitted = measure::refine(samples, dominant.hz);
     EXPECT_LE(std::abs(measure::cents(fitted.hz, 440 * std::exp2(25.0 / 1200))), 0.5);
+}
+
+TEST(VoiceMasterMicroTunerTest, AuthoredTrackGlobalUsesCurrentBassThenExplicitKey) {
+    constexpr int length = 2 * kFs;
+    constexpr std::uint64_t revision = 8;
+    Stereo source(length), timelineOutput(length), providerOutput(length);
+    generate(source, 440.0);
+    const auto vocal = makeTimeline(length, 10.0); // A4 + 10 cents.
+    InMemoryModulationProvider vocalProvider(vocal);
+    MicroTunerConfig config{.followAmount01 = 0.5F,
+                            .fusionFrictionCents = 6.0F,
+                            .justIntonation = true,
+                            .applyAuthoredCommand = true};
+    const auto harmonyConfig =
+        HarmonicContextTimeline::Config{.sourceLength = length, .revision = revision};
+    const auto count = HarmonicContextTimeline::frameCountFor(harmonyConfig);
+    ASSERT_TRUE(count);
+    for (const auto &[bass, key, expectedRevision, correction] :
+         std::array{std::tuple{49, 2, revision, -13.686286}, // A to C#, Bass wins over D.
+                    std::tuple{61, 2, revision, -13.686286}, // Same pitch class an octave up.
+                    std::tuple{-1, 4, revision, 1.955001},   // A to E using the explicit key.
+                    std::tuple{-1, 1, revision, -13.686286},
+                    std::tuple{-1, 5, revision, 13.686286}, // A to F, opposite sign.
+                    std::tuple{-1, -1, revision, 0.0},      // No valid anchor.
+                    std::tuple{49, 2, revision + 1, 0.0}}) {
+        std::vector<HarmonicContextFrame> frames(*count);
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            frames[i] = {
+                .frameIndex = HarmonicContextTimeline::kWindow +
+                              static_cast<std::int64_t>(i) * HarmonicContextTimeline::kHop,
+                .revision = revision,
+                .bassMidiNote = bass,
+                .validFlags = (key >= 0 ? HarmonicContextFrame::ValidKey : 0U) |
+                              (bass >= 0 ? HarmonicContextFrame::ValidBass : 0U),
+                .keyRoot = static_cast<std::uint8_t>(std::max(key, 0)),
+                .scale = key >= 0 ? Scale::Major : Scale::Unknown,
+            };
+        }
+        const auto harmony = HarmonicContextTimeline::create(harmonyConfig, std::move(frames));
+        ASSERT_TRUE(harmony);
+        InMemoryHarmonicProvider harmonicProvider(*harmony);
+        VoiceMasterMicroTuner tuner(config, &harmonicProvider, expectedRevision);
+        ASSERT_EQ(tuner.render(source.buffers(timelineOutput), vocal, 7),
+                  PitchRenderStatus::Complete);
+        const double expected = 0.5 * (10 + 6 + correction);
+        EXPECT_NEAR(tuner.currentShiftCents(), expected, 0.002);
+        const auto samples = std::span(timelineOutput.left).subspan(kFs, kFs / 2);
+        const auto fitted = measure::refine(samples, 440.0 * std::exp2(expected / 1200));
+        EXPECT_NEAR(measure::cents(fitted.hz, 440.0), expected, 0.5);
+        ASSERT_EQ(tuner.render(source.buffers(providerOutput), vocalProvider, 7),
+                  PitchRenderStatus::Complete);
+        EXPECT_TRUE(identical(providerOutput.left, timelineOutput.left));
+        EXPECT_TRUE(identical(providerOutput.right, timelineOutput.right));
+    }
+}
+
+TEST(VoiceMasterMicroTunerTest, AuthoredSlewIgnoresWholeTonePortamento) {
+    // Documented stimulus: 200 cents over 120 ms and two seconds on the new note.
+    // Keep the singer's +17 cent intonation on both stable notes.
+    constexpr int slideStart = kFs;
+    constexpr int slideEnd = slideStart + kFs * 120 / 1000;
+    constexpr int deadline = slideEnd + kFs * 400 / 1000;
+    constexpr int length = slideEnd + 2 * kFs;
+    constexpr double cents = 17.0;
+    std::vector<float> vocal(length);
+    double phase = 0;
+    for (int i = 0; i < length; ++i) {
+        const double slide =
+            std::clamp(static_cast<double>(i - slideStart) / (slideEnd - slideStart), 0.0, 1.0);
+        phase += measure::kTurn * 440.0 * std::exp2((cents + 200.0 * slide) / 1200.0) / kFs;
+        vocal[i] = static_cast<float>(0.5 * std::sin(phase));
+    }
+    const auto modulation = M5FeatureExtractor{}.extract(7, vocal);
+    ASSERT_TRUE(modulation.valid());
+    TimelineReader reader(modulation, 7);
+    MicroTunerControlConfig config{};
+    config.authored.emplace();
+    MicroTunerControl control(config);
+    double before = 0;
+    double peakDuringSlide = 0;
+    double atDeadline = 0;
+    for (int i = 0; i < length; ++i) {
+        if (i % 512 == 0)
+            control.update(reader.read(i), i);
+        const auto shift = control.tick();
+        if (i == slideStart - 1)
+            before = shift;
+        if (i >= slideStart && i < slideEnd)
+            peakDuringSlide = std::max(peakDuringSlide, std::abs(shift - before));
+        if (i == deadline)
+            atDeadline = shift;
+    }
+    EXPECT_NEAR(before, cents, 1.0);
+    RecordProperty("slide_peak_change_cents", testing::PrintToString(peakDuringSlide));
+    RecordProperty("deadline_error_cents", testing::PrintToString(atDeadline - cents));
+    EXPECT_LE(peakDuringSlide, 5.0);
+    EXPECT_NEAR(atDeadline, cents, 1.0);
+
+    constexpr double bassHz = 110;
+    Stereo bass(length), output(length);
+    generate(bass, bassHz);
+    VoiceMasterMicroTuner tuner({.applyAuthoredCommand = true});
+    ASSERT_EQ(tuner.render(bass.buffers(output), modulation, 7), PitchRenderStatus::Complete);
+    const auto samples = std::span(output.left).subspan(deadline, kFs / 4);
+    const auto fitted = measure::refine(samples, bassHz * std::exp2(cents / 1200));
+    EXPECT_NEAR(measure::cents(fitted.hz, bassHz), cents, 1.0);
+    double peakStep = 0;
+    for (int i = slideStart; i <= deadline; ++i) {
+        peakStep =
+            std::max(peakStep, std::abs(static_cast<double>(output.left[i]) - output.left[i - 1]));
+    }
+    const double stableToneStep = 0.5 * std::sin(measure::kTurn * fitted.hz / (2 * kFs));
+    RecordProperty("slide_peak_step_ratio", testing::PrintToString(peakStep / stableToneStep));
+    EXPECT_LE(peakStep, 1.25 * stableToneStep);
 }
 
 TEST(VoiceMasterMicroTunerTest, StereoIdentical) {

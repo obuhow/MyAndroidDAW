@@ -22,6 +22,7 @@
 #include <memory>
 #include <semaphore>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -2632,6 +2633,71 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGhostChangesLiveAndPinnedExport) {
         ASSERT_NO_FATAL_FAILURE(
             exportAudio(firstSample, 257, &*bypassedPin, pinnedAgain, ghostEnd));
         EXPECT_EQ(pinnedAgain, bypassedExport);
+    }
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredTunerRepreparesBassForLiveAndPinnedExport) {
+    constexpr std::int64_t frames = 24576;
+    constexpr auto end = firstSample + frames;
+    ASSERT_TRUE(engine->removeTrackClip(0, 11));
+    ASSERT_TRUE(engine->removeTrackClip(1, 12));
+    ASSERT_NO_FATAL_FAILURE(loadTone(0, 432, frames, frames));
+    ASSERT_NO_FATAL_FAILURE(loadTone(1, 171, frames, frames)); // C# Lead, A Bass.
+
+    std::optional<Snapshot> previousPin;
+    std::vector<float> previousExport;
+    for (const auto &[label, follow, ji] :
+         {std::tuple{"tuner_dry", 0.0F, false}, std::tuple{"tuner_et", 0.5F, false},
+          std::tuple{"tuner_ji", 0.5F, true}}) {
+        const auto context = engine->m5ProjectContext().value();
+        auto request = authoredRequest(context, 0);
+        request.tuner = {.followAmount01 = follow,
+                         .fusionFrictionCents = 6,
+                         .maxShiftCents = 30,
+                         .justIntonation = ji,
+                         .applyAuthoredCommand = true};
+        if (ji) {
+            auto invalid = request;
+            invalid.tuner.justIntonation = true;
+            invalid.tuner.jiScope = dsp::m5::MicroTunerConfig::JiScope::NoteEvent;
+            EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+            invalid = request;
+            invalid.tuner.slewCentsPerSec = 0;
+            EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+            EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, context.settingsRevision);
+        }
+        ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+        ASSERT_NO_FATAL_FAILURE(
+            prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
+        const auto snapshot = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(snapshot);
+        ASSERT_TRUE(startAt());
+        const auto live = liveAudio(frames, 128, PathStatus::Ready);
+        std::vector<float> offline;
+        ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*snapshot, offline, end));
+        compare(label, live, offline, firstSample, 128, 257,
+                engine->m5PreparationStatus().effectiveLatencySamples, false);
+        engine->stopTransport();
+
+        if (previousPin) {
+            EXPECT_NE(snapshot->generation, previousPin->generation);
+            EXPECT_NE(snapshot->bass, previousPin->bass);
+            EXPECT_NE(snapshot->identity.microTuner, previousPin->identity.microTuner);
+            EXPECT_EQ(snapshot->modulation, previousPin->modulation);
+            EXPECT_EQ(snapshot->harmonic, previousPin->harmonic);
+            EXPECT_EQ(snapshot->keysWet, previousPin->keysWet);
+            ASSERT_EQ(offline.size(), previousExport.size());
+            double peakDelta = 0;
+            for (std::size_t i = 0; i < offline.size(); ++i)
+                peakDelta = std::max(peakDelta,
+                                     std::abs(static_cast<double>(offline[i]) - previousExport[i]));
+            EXPECT_GT(peakDelta, 1e-4);
+            std::vector<float> pinnedAgain;
+            ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*previousPin, pinnedAgain, end));
+            EXPECT_EQ(pinnedAgain, previousExport);
+        }
+        previousPin = snapshot;
+        previousExport = std::move(offline);
     }
 }
 

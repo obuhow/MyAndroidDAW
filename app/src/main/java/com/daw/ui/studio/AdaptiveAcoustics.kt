@@ -115,12 +115,23 @@ data class M5StyleSettings(
     internal fun supportsGhostActivation(configuration: M5SessionConfiguration): Boolean =
         !configuration.enabled || adaptiveAcoustics.ghostHarmony.minSustainMs >= MIN_GHOST_SUSTAIN_MS
 
+    internal fun supportsTunerActivation(configuration: M5SessionConfiguration): Boolean {
+        val tuner = configuration.tuner
+        return !configuration.enabled || !tuner.enabled ||
+            (tuner.slewCentsPerSec > 0f && (!tuner.justIntonation || tuner.jiScope == "track_global"))
+    }
+
     /** Engine projection; the rest of the authored settings remain in the project and preset. */
     internal fun sessionConfiguration() = if (adaptiveAcoustics.enabled) {
         M5SessionConfiguration(
             enabled = true, keysTailEnabled = keysTailReturn.enabled,
             glue = adaptiveAcoustics.glue.takeIf { it.enabled } ?: PresetGlue(enabled = false),
             ghost = adaptiveAcoustics.ghostHarmony.takeIf { it.enabled } ?: PresetGhostHarmony(enabled = false),
+            tuner = adaptiveAcoustics.microTuner.let { tuner ->
+                if (tuner.enabled && tuner.followAmount01 != 0f && tuner.maxShiftCents != 0f) {
+                    tuner.copy(jiScope = if (tuner.justIntonation) tuner.jiScope else "track_global")
+                } else PresetMicroTuner(enabled = false, followAmount01 = 0f)
+            },
         )
     } else M5SessionConfiguration()
 }

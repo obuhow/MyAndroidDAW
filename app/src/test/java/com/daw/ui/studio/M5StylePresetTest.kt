@@ -169,11 +169,13 @@ class M5StylePresetTest {
     }
 
     @Test
-    fun m5RequestProjectsGlueButKeepsFollowSavedOnly() {
+    fun m5RequestProjectsGlueAndFollowWithoutChangingRequiredStreams() {
         val off = M5SessionConfiguration()
         val on = preset.m5.sessionConfiguration()
         val changedFollow = preset.m5.copy(adaptiveAcoustics = preset.m5.adaptiveAcoustics.copy(microTuner = PresetMicroTuner()))
-        assertEquals(on, changedFollow.sessionConfiguration())
+        assertEquals(0.63f, on.tuner.followAmount01)
+        assertEquals(1f, changedFollow.sessionConfiguration().tuner.followAmount01)
+        assertEquals(on.requiredStreams, changedFollow.sessionConfiguration().requiredStreams)
         assertEquals(15, on.requiredStreams)
         assertEquals(7, preset.m5.copy(keysTailReturn = PresetKeysTailReturn()).sessionConfiguration().requiredStreams)
         assertEquals(off, preset.m5.copy(adaptiveAcoustics = AdaptiveAcoustics()).sessionConfiguration())

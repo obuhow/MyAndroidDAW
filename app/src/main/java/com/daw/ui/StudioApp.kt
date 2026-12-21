@@ -378,6 +378,10 @@ fun StudioApp() {
             session.updateStatus("M5 не применён: длительность Ghost Harmony меньше 150 мс. Значение сохранено.")
             return false
         }
+        if (!state.m5.supportsTunerActivation(requested)) {
+            session.updateStatus("M5 не применён: MicroTuner требует положительный slew и поддерживает только TrackGlobal JI.")
+            return false
+        }
         return true
     }
 

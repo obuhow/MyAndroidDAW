@@ -399,6 +399,7 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->cacheRoot = requestValue.cacheRoot;
     entry->backings = requestValue.backings;
     entry->preparationLimit = requestValue.preparationLimit;
+    entry->tuner = requestValue.tuner;
     ++residentCount_;
     setRequested(requestValue);
     return RequestResult::Accepted;
@@ -500,7 +501,8 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                              entry.memoryReservation,
                              entry.cacheRoot,
                              entry.backings,
-                             entry.preparationLimit};
+                             entry.preparationLimit,
+                             entry.tuner};
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
         return entry.submitted;

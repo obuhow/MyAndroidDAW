@@ -69,6 +69,7 @@ class M5RenderCoordinator {
         std::shared_ptr<const M5CachePath> cacheRoot{};
         M5PreparedBackings backings{};
         ResourceBudget preparationLimit{};
+        MicroTunerConfig tuner{};
     };
 
     struct PublishedBundle {
@@ -196,6 +197,7 @@ class M5RenderCoordinator {
         std::shared_ptr<const M5CachePath> cacheRoot;
         M5PreparedBackings backings;
         ResourceBudget preparationLimit{};
+        MicroTunerConfig tuner{};
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;

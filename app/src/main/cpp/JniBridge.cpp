@@ -446,11 +446,12 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jint cacheVersion, jboolean enabled, jboolean keysTailEnabled, jboolean glueEnabled,
     jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample,
     jboolean ghostEnabled, jfloat ghostLevel, jfloat ghostLpf, jint ghostSustain, jboolean ghostJi,
-    jboolean ghostSixths, jint ghostIntervalMask, jfloatArray dynamic, jfloatArray unmask,
-    jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled, jint unmaskMode,
-    jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
-    jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
-    jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix) try {
+    jboolean ghostSixths, jint ghostIntervalMask, jfloat tunerFollow, jfloat tunerFusion,
+    jfloat tunerMaxShift, jfloat tunerSlew, jboolean tunerJi, jboolean tunerNoteEvent,
+    jfloatArray dynamic, jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled,
+    jboolean unmaskEnabled, jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity,
+    jboolean validateOnly, jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes,
+    jstring nextProject, jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
@@ -461,8 +462,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     const auto validBoolean = [](jboolean value) {
         return value == JNI_TRUE || value == JNI_FALSE;
     };
-    for (auto value : {enabled, keysTailEnabled, glueEnabled, glueOversample, ghostEnabled, ghostJi,
-                       ghostSixths, dynamicEnabled, unmaskEnabled, reverbEnabled, validateOnly})
+    for (auto value :
+         {enabled, keysTailEnabled, glueEnabled, glueOversample, ghostEnabled, ghostJi, ghostSixths,
+          tunerJi, tunerNoteEvent, dynamicEnabled, unmaskEnabled, reverbEnabled, validateOnly})
         if (!validBoolean(value))
             return invalid;
 
@@ -488,6 +490,15 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
                           .minSustainMs = ghostSustain,
                           .intervalMask = ghostIntervalMask},
         .ghost = {.levelDb = ghostLevel, .enabled = ghostEnabled == JNI_TRUE, .lpfHz = ghostLpf},
+        .tuner = {.slewCentsPerSec = tunerSlew,
+                  .followAmount01 = tunerFollow,
+                  .fusionFrictionCents = tunerFusion,
+                  .maxShiftCents = tunerMaxShift,
+                  .justIntonation = tunerJi == JNI_TRUE,
+                  .jiScope = tunerNoteEvent == JNI_TRUE
+                                 ? dsp::m5::MicroTunerConfig::JiScope::NoteEvent
+                                 : dsp::m5::MicroTunerConfig::JiScope::TrackGlobal,
+                  .applyAuthoredCommand = true},
         .bypass = bypass == -1 ? std::nullopt : std::optional{bypass == 1},
         .intensity = intensity,
     };

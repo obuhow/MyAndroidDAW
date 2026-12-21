@@ -53,7 +53,7 @@ internal fun M5Panel(
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
         Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
         Text(
-            "Движок принимает запрос базового M5, Ghost Harmony, включение подготовленного хвоста и Glue (2×). " +
+            "Движок принимает запрос базового M5, MicroTuner для баса, Ghost Harmony, включение подготовленного хвоста и Glue (2×). " +
                 "Остальные настройки сохраняются в проекте и пресете; в этой версии они не меняют звук.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -61,8 +61,11 @@ internal fun M5Panel(
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(enabled = it))
         }
 
-        Text("Сохраняемые настройки · MicroTuner и профиль пока не влияют на звук", style = StudioText.Mono)
-        M5Slider("Слежение за голосом", "MicroTuner подстраивает клавиши относительно вокальной опоры.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
+        Text("MicroTuner · подготовка клавишного баса", style = StudioText.Mono)
+        M5Switch("Подстройка клавишного баса", tuner.enabled, "m5_tuner_enabled") {
+            draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(enabled = it)))
+        }
+        M5Slider("Слежение за голосом", "MicroTuner подстраивает клавишный бас относительно вокальной опоры.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(followAmount01 = it)))
         }
         Text("Профиль голоса · набор формант и полос для выбранного регистра")
@@ -106,12 +109,15 @@ internal fun M5Panel(
         }
         val requestChanged = acceptedConfiguration != draft.sessionConfiguration()
         val unsupportedGhost = !draft.supportsGhostActivation(draft.sessionConfiguration())
+        val unsupportedTuner = !draft.supportsTunerActivation(draft.sessionConfiguration())
         if (unsupportedGhost) Text("Длительность Ghost Harmony меньше 150 мс. Значение сохранено; запрос M5 недоступен.")
+        if (unsupportedTuner) Text("MicroTuner требует положительный slew и поддерживает только TrackGlobal JI.")
         if (transportRunning && requestChanged) Text("Остановите транспорт, чтобы изменить запрос M5.")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { onApply(draft) },
-                enabled = !applying && !unsupportedGhost && (draft != settings || requestChanged) &&
+                enabled = !applying && !unsupportedGhost && !unsupportedTuner &&
+                    (draft != settings || requestChanged) &&
                     !(transportRunning && requestChanged),
                 modifier = Modifier.testTag("m5_apply"),
             ) { Text(if (requestChanged) "Отправить запрос M5" else "Сохранить настройки M5") }

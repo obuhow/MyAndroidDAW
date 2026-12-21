@@ -15,23 +15,35 @@ constexpr double kSmoothTauSec = 0.020;
 } // namespace
 
 MicroTunerControl::MicroTunerControl(const MicroTunerControlConfig &cfg) noexcept {
-    cfg_ = cfg;
-    if (cfg_.sampleRate <= 0)
-        cfg_.sampleRate = 48000;
-    if (cfg_.hopSize <= 0)
-        cfg_.hopSize = 512;
-    Fc_ = static_cast<double>(cfg_.sampleRate) / static_cast<double>(cfg_.hopSize);
-    configureFilter();
-    smoothCoeff_ = std::exp(-1.0 / (static_cast<double>(cfg_.sampleRate) * kSmoothTauSec));
+    setConfig(cfg);
     reset();
 }
 
 void MicroTunerControl::setConfig(const MicroTunerControlConfig &cfg) noexcept {
+    const auto previous = cfg_.authored;
     cfg_ = cfg;
     if (cfg_.sampleRate <= 0)
         cfg_.sampleRate = 48000;
     if (cfg_.hopSize <= 0)
         cfg_.hopSize = 512;
+    if (cfg_.authored) {
+        cfg_.follow = std::isfinite(cfg_.follow) ? std::clamp(cfg_.follow, 0.0, 1.0) : 0.0;
+        auto &command = *cfg_.authored;
+        if (!std::isfinite(command.slewCentsPerSec) || command.slewCentsPerSec <= 0.0)
+            command.slewCentsPerSec = 40.0;
+        command.fusionCents =
+            std::isfinite(command.fusionCents) ? std::clamp(command.fusionCents, 0.0, 12.0) : 0.0;
+        command.maxShiftCents = std::isfinite(command.maxShiftCents)
+                                    ? std::clamp(command.maxShiftCents, 0.0, 50.0)
+                                    : 50.0;
+        if (!previous) {
+            fusionCents_ = command.fusionCents;
+            fusionSamplesLeft_ = 0;
+        } else if (previous->fusionCents != command.fusionCents) {
+            fusionSamplesLeft_ = std::max(1, cfg_.sampleRate / 10);
+            fusionStep_ = (command.fusionCents - fusionCents_) / fusionSamplesLeft_;
+        }
+    }
     Fc_ = static_cast<double>(cfg_.sampleRate) / static_cast<double>(cfg_.hopSize);
     configureFilter();
     smoothCoeff_ = std::exp(-1.0 / (static_cast<double>(cfg_.sampleRate) * kSmoothTauSec));
@@ -71,6 +83,10 @@ void MicroTunerControl::reset() noexcept {
     x1_ = x2_ = y1_ = y2_ = 0.0;
     filterInit_ = false;
     filteredResidual_ = 0.0;
+    slewedResidual_ = 0.0;
+    justIntonationCents_ = 0.0;
+    fusionCents_ = cfg_.authored ? cfg_.authored->fusionCents : 0.0;
+    fusionSamplesLeft_ = 0;
     targetCents_ = 0.0;
     invalidActive_ = false;
     invalidStartSample_ = 0;
@@ -151,8 +167,8 @@ void MicroTunerControl::update(const ModulationFrame &frame) noexcept {
     update(frame, frame.frameIndex);
 }
 
-void MicroTunerControl::update(const ModulationFrame &frame,
-                               std::int64_t effectiveSample) noexcept {
+void MicroTunerControl::update(const ModulationFrame &frame, std::int64_t effectiveSample,
+                               double justIntonationCents) noexcept {
     const bool valid = pitchValid(frame);
     lastValid_ = valid;
 
@@ -189,15 +205,17 @@ void MicroTunerControl::update(const ModulationFrame &frame,
         hasPrevMidi_ = true;
 
         // Acquisition.
-        consecutiveValid_++;
-        if (consecutiveValid_ >= 3 && !acquired_) {
+        if (!acquired_)
+            ++consecutiveValid_;
+        const bool acquiring = consecutiveValid_ == 3 && !acquired_;
+        if (acquiring) {
             acquired_ = true;
             // Initialize filter from first acquired robust residual.
             histCount_ = 0;
             histPos_ = 0;
             pushHistory(unwrapped);
             initFilter(unwrapped);
-            filteredResidual_ = unwrapped;
+            slewedResidual_ = std::clamp(unwrapped, -50.0, 50.0);
         } else if (acquired_) {
             pushHistory(unwrapped);
             const double med = medianHistory();
@@ -214,6 +232,13 @@ void MicroTunerControl::update(const ModulationFrame &frame,
             pushHistory(unwrapped);
         }
 
+        if (cfg_.authored) {
+            justIntonationCents_ = std::isfinite(justIntonationCents) ? justIntonationCents : 0.0;
+            targetCents_ = authoredTarget();
+            if (acquiring)
+                commandCents_ = targetCents_;
+            return;
+        }
         // Target cents.
         double fr = filteredResidual_;
         if (!acquired_)
@@ -223,7 +248,7 @@ void MicroTunerControl::update(const ModulationFrame &frame,
         if (fr < -50.0)
             fr = -50.0;
         targetCents_ = fr * cfg_.follow;
-        if (acquired_ && consecutiveValid_ == 3) {
+        if (acquiring) {
             commandCents_ = targetCents_;
         }
         hasHoldTarget_ = true;
@@ -233,7 +258,7 @@ void MicroTunerControl::update(const ModulationFrame &frame,
         if (!invalidActive_) {
             invalidActive_ = true;
             invalidStartSample_ = effectiveSample;
-            holdTarget_ = acquired_ ? filteredResidual_ : 0.0;
+            holdTarget_ = acquired_ ? (cfg_.authored ? targetCents_ : filteredResidual_) : 0.0;
             hasHoldTarget_ = acquired_;
         }
         const std::int64_t elapsed = effectiveSample - invalidStartSample_;
@@ -250,6 +275,11 @@ void MicroTunerControl::update(const ModulationFrame &frame,
             // reset filter state
             x1_ = x2_ = y1_ = y2_ = 0.0;
             filterInit_ = false;
+        } else if (cfg_.authored) {
+            const double seconds =
+                static_cast<double>(std::max<std::int64_t>(0, elapsed - kHoldMsSamples)) /
+                cfg_.sampleRate;
+            targetCents_ = holdTarget_ * std::exp(-seconds / kDecayTauSec);
         } else if (elapsed <= kHoldMsSamples) {
             if (hasHoldTarget_)
                 targetCents_ = holdTarget_ * cfg_.follow;
@@ -279,12 +309,32 @@ void MicroTunerControl::update(const ModulationFrame &frame,
     }
 }
 
+double MicroTunerControl::authoredTarget() const noexcept {
+    if (!acquired_)
+        return 0.0;
+    const auto limit = cfg_.authored->maxShiftCents;
+    return std::clamp(slewedResidual_ + fusionCents_ + justIntonationCents_, -limit, limit) *
+           cfg_.follow;
+}
+
 double MicroTunerControl::tick() noexcept {
+    double limit = 50.0;
+    if (cfg_.authored) {
+        if (fusionSamplesLeft_ > 0) {
+            fusionCents_ += fusionStep_;
+            if (--fusionSamplesLeft_ == 0)
+                fusionCents_ = cfg_.authored->fusionCents;
+        }
+        if (acquired_ && lastValid_) {
+            const auto step = cfg_.authored->slewCentsPerSec / cfg_.sampleRate;
+            const auto residual = std::clamp(filteredResidual_, -50.0, 50.0);
+            slewedResidual_ += std::clamp(residual - slewedResidual_, -step, step);
+            targetCents_ = authoredTarget();
+        }
+        limit = cfg_.authored->maxShiftCents * cfg_.follow;
+    }
     commandCents_ = smoothCoeff_ * commandCents_ + (1.0 - smoothCoeff_) * targetCents_;
-    if (commandCents_ > 50.0)
-        commandCents_ = 50.0;
-    if (commandCents_ < -50.0)
-        commandCents_ = -50.0;
+    commandCents_ = std::clamp(commandCents_, -limit, limit);
     return commandCents_;
 }
 

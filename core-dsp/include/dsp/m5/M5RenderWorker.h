@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dsp/m5/M5RenderBundle.h"
+#include "dsp/m5/VoiceMasterMicroTuner.h"
 
 #include <array>
 #include <atomic>
@@ -56,6 +57,7 @@ struct M5RenderWorkRequest {
     std::shared_ptr<const M5CachePath> cacheRoot{};
     M5PreparedBackings backings{};
     M5RenderBudget preparationLimit{};
+    MicroTunerConfig tuner{};
 };
 
 class M5RenderWorker {

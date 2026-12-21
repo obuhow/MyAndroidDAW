@@ -13,6 +13,7 @@ struct MicroDetuneConfig {
     double amplitudeMs = .10;
     double rateHz = .5;
     double stereoPhaseDeg = 90;
+    bool operator==(const MicroDetuneConfig &) const noexcept = default;
 };
 
 class MicroDetune {

@@ -294,7 +294,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
-    static constexpr std::uint32_t kM5ConfigurationWireVersion = 5;
+    static constexpr std::uint32_t kM5ConfigurationWireVersion = 6;
     static constexpr std::uint32_t kM5PreparationAlgorithmVersion = 1;
     struct M4StyleRequest {
         std::span<const float> dynamic;
@@ -317,6 +317,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         bool enabled;
         bool keysTailEnabled;
         dsp::m5::GlueConfig glue;
+        dsp::m5::BreathGrooveConfig breath{};
+        dsp::m5::TremoloConfig tremolo{};
+        dsp::m5::MicroDetuneConfig microDetune{};
         dsp::m5::GhostHarmonySelector::Config ghostSelector{};
         dsp::m5::GhostHarmony::Config ghost{};
         dsp::m5::MicroTunerConfig tuner{};

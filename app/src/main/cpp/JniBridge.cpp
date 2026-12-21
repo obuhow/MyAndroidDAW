@@ -446,13 +446,15 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jint cacheVersion, jboolean enabled, jboolean keysTailEnabled, jfloat keysTailFollow,
     jfloat keysTailMaxShift, jint keysTailHoldMs, jfloat keysTailLevelDb, jboolean glueEnabled,
     jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample,
-    jboolean ghostEnabled, jfloat ghostLevel, jfloat ghostLpf, jint ghostSustain, jboolean ghostJi,
-    jboolean ghostSixths, jint ghostIntervalMask, jfloat tunerFollow, jfloat tunerFusion,
-    jfloat tunerMaxShift, jfloat tunerSlew, jboolean tunerJi, jboolean tunerNoteEvent,
-    jfloatArray dynamic, jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled,
-    jboolean unmaskEnabled, jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity,
-    jboolean validateOnly, jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes,
-    jstring nextProject, jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix) try {
+    jboolean breathEnabled, jfloat breathMaxDuck, jboolean breathBellows, jfloat tremoloDepth,
+    jint tremoloDivision, jint tremoloPhase, jfloat microDetuneMs, jboolean ghostEnabled,
+    jfloat ghostLevel, jfloat ghostLpf, jint ghostSustain, jboolean ghostJi, jboolean ghostSixths,
+    jint ghostIntervalMask, jfloat tunerFollow, jfloat tunerFusion, jfloat tunerMaxShift,
+    jfloat tunerSlew, jboolean tunerJi, jboolean tunerNoteEvent, jfloatArray dynamic,
+    jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled,
+    jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
+    jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
+    jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
@@ -463,9 +465,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     const auto validBoolean = [](jboolean value) {
         return value == JNI_TRUE || value == JNI_FALSE;
     };
-    for (auto value :
-         {enabled, keysTailEnabled, glueEnabled, glueOversample, ghostEnabled, ghostJi, ghostSixths,
-          tunerJi, tunerNoteEvent, dynamicEnabled, unmaskEnabled, reverbEnabled, validateOnly})
+    for (auto value : {enabled, keysTailEnabled, glueEnabled, glueOversample, breathEnabled,
+                       breathBellows, ghostEnabled, ghostJi, ghostSixths, tunerJi, tunerNoteEvent,
+                       dynamicEnabled, unmaskEnabled, reverbEnabled, validateOnly})
         if (!validBoolean(value))
             return invalid;
 
@@ -486,6 +488,16 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
                  .bias = glueBias,
                  .mix = glueMix,
                  .oversampling = glueOversample == JNI_TRUE ? 2 : 1},
+        .breath = {.enabled = breathEnabled == JNI_TRUE,
+                   .maxDuckDb = breathMaxDuck,
+                   .bellowsPolarity = breathBellows == JNI_TRUE},
+        .tremolo = {.enabled = breathEnabled == JNI_TRUE,
+                    .depth = tremoloDepth,
+                    .division = tremoloDivision,
+                    .stereoPhaseDeg = static_cast<double>(tremoloPhase)},
+        .microDetune = {.enabled = breathEnabled == JNI_TRUE,
+                        .amplitudeMs = microDetuneMs,
+                        .stereoPhaseDeg = static_cast<double>(tremoloPhase)},
         .ghostSelector = {.allowSixths = ghostSixths == JNI_TRUE,
                           .justIntonation = ghostJi == JNI_TRUE,
                           .minSustainMs = ghostSustain,

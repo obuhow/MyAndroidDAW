@@ -188,9 +188,13 @@ class M5StylePresetTest {
         assertEquals(off, preset.m5.copy(adaptiveAcoustics = AdaptiveAcoustics()).sessionConfiguration())
 
         val authored = preset.m5.copy(
-            adaptiveAcoustics = preset.m5.adaptiveAcoustics.copy(glue = PresetGlue(enabled = true, mix = 0.63f)),
+            adaptiveAcoustics = preset.m5.adaptiveAcoustics.copy(
+                breathGroove = PresetBreathGroove(enabled = true, maxDuckDb = 2f, tremoloDepth = .5f),
+                glue = PresetGlue(enabled = true, mix = 0.63f),
+            ),
         )
         assertEquals(0.63f, authored.sessionConfiguration().glue.mix)
+        assertEquals(2f, authored.sessionConfiguration().breathGroove.maxDuckDb)
     }
 
     @Test

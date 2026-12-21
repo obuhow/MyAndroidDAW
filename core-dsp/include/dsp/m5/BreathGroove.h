@@ -16,6 +16,7 @@ struct BreathGrooveConfig {
     double filterDepth = .35;
     bool bellowsPolarity = false;
     double strength = 1;
+    bool operator==(const BreathGrooveConfig &) const noexcept = default;
 };
 
 class BreathGroove {

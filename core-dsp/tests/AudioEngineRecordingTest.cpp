@@ -2563,6 +2563,67 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
     }
 }
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredBreathChangesLiveAndExportWithoutReprepare) {
+    std::optional<Snapshot> bypassedPin;
+    std::vector<float> bypassedExport;
+    for (const double maxDuck : {0.0, 2.0}) {
+        const auto context = engine->m5ProjectContext().value();
+        auto request = authoredRequest(context, 0);
+        request.breath = {.enabled = maxDuck != 0.0, .maxDuckDb = maxDuck, .bellowsPolarity = true};
+        request.tremolo = {
+            .enabled = maxDuck != 0.0, .depth = .5, .division = 2, .stereoPhaseDeg = 90};
+        request.microDetune = {.enabled = maxDuck != 0.0, .amplitudeMs = .15, .stereoPhaseDeg = 90};
+        auto invalid = request;
+        invalid.breath.maxDuckDb = 2.5001;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        const auto ack = engine->updateM5Configuration(request);
+        ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
+        const auto committed = engine->m5ProjectContext().value();
+        if (!bypassedPin) {
+            ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+        } else {
+            ASSERT_EQ(engine->submitCurrentM5Preparation(
+                          committed.projectId, committed.sessionGeneration, streams, std::nullopt,
+                          directory.path() / "m5", &committed),
+                      Result::Coalesced);
+            EXPECT_EQ(captures.size(), 1u);
+        }
+        const auto snapshot = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->config.breath.enabled, maxDuck != 0.0);
+        EXPECT_EQ(snapshot->config.breath.maxDuckDb, maxDuck == 0 ? 2.5 : maxDuck);
+        ASSERT_TRUE(startAt());
+        const auto live = liveAudio(frames, 128, PathStatus::Ready);
+        const auto status = engine->m5PreparationStatus();
+        ASSERT_TRUE(status.effective);
+        EXPECT_EQ(status.effective->breath.maxDuckDb, maxDuck == 0 ? 2.5 : maxDuck);
+        std::vector<float> offline;
+        ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*snapshot, offline));
+        compare(maxDuck == 0 ? "breath_off" : "breath_authored", live, offline, firstSample, 128,
+                257, status.effectiveLatencySamples, false);
+        engine->stopTransport();
+
+        if (maxDuck == 0) {
+            bypassedPin = snapshot;
+            bypassedExport = std::move(offline);
+            continue;
+        }
+        EXPECT_EQ(snapshot->generation, bypassedPin->generation);
+        EXPECT_EQ(snapshot->bass, bypassedPin->bass);
+        EXPECT_EQ(snapshot->identity, bypassedPin->identity);
+        EXPECT_NE(snapshot->configurationIdentity, bypassedPin->configurationIdentity);
+        ASSERT_EQ(offline.size(), bypassedExport.size());
+        double peakDelta = 0;
+        for (std::size_t i = 0; i < offline.size(); ++i)
+            peakDelta =
+                std::max(peakDelta, std::abs(static_cast<double>(offline[i]) - bypassedExport[i]));
+        EXPECT_GT(peakDelta, 1e-4);
+        std::vector<float> pinnedAgain;
+        ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*bypassedPin, pinnedAgain));
+        EXPECT_EQ(pinnedAgain, bypassedExport);
+    }
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredGhostChangesLiveAndPinnedExport) {
     // Give both analyzers enough valid material after their causal windows.
     constexpr std::int64_t ghostFrames = 24576;

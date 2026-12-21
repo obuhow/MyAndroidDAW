@@ -1529,6 +1529,26 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         !within(glue.bias, 0, static_cast<double>(0.3F)) || !within(glue.mix, 0, 1) ||
         (request.enabled && glue.enabled && glue.oversampling != 2))
         return acknowledge(Result::Invalid);
+    const auto &breath = request.breath;
+    const auto &tremolo = request.tremolo;
+    const auto &microDetune = request.microDetune;
+    if (request.enabled &&
+        (breath.sampleRate != M5RenderPreparation::kSampleRate ||
+         !within(breath.maxDuckDb, 0, 2.5) || !within(breath.attackMs, 10, 20) ||
+         !within(breath.releaseMs, 120, 250) ||
+         !within(breath.filterMinHz, 20, breath.filterMaxHz) ||
+         breath.filterMaxHz > .45 * breath.sampleRate || !within(breath.filterDepth, 0, 1) ||
+         !within(breath.strength, 0, 1) || tremolo.sampleRate != M5RenderPreparation::kSampleRate ||
+         !within(tremolo.depth, 0, 1) || !within(tremolo.strength, 0, 1) ||
+         (tremolo.rateHz != 0 && !within(tremolo.rateHz, .5, 8)) ||
+         (tremolo.division != 1 && tremolo.division != 2 && tremolo.division != 4) ||
+         (tremolo.stereoPhaseDeg != 0 && tremolo.stereoPhaseDeg != 90 &&
+          tremolo.stereoPhaseDeg != 180) ||
+         microDetune.sampleRate != M5RenderPreparation::kSampleRate ||
+         !within(microDetune.amplitudeMs, 0, .2) || !within(microDetune.rateHz, .5, 8) ||
+         (microDetune.stereoPhaseDeg != 0 && microDetune.stereoPhaseDeg != 90 &&
+          microDetune.stereoPhaseDeg != 180)))
+        return acknowledge(Result::Invalid);
     const auto &ghost = request.ghost;
     const auto &ghostSelector = request.ghostSelector;
     if (request.enabled &&
@@ -1577,6 +1597,11 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             next.glue.bias = std::min(glue.bias, 0.3);
             next.glue.mix = std::max(0.0, glue.mix);
         }
+        if (breath.enabled) {
+            next.breath = breath;
+            next.tremolo = tremolo;
+            next.microDetune = microDetune;
+        }
         if (ghost.enabled) {
             next.ghost = ghost;
             next.ghostSelector = ghostSelector;
@@ -1616,7 +1641,10 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     const bool changedM5 =
         changedPreparation ||
         (next.enabled &&
-         (next.glue != m5RequestedConfig_.glue || next.ghost != m5RequestedConfig_.ghost ||
+         (next.glue != m5RequestedConfig_.glue || next.breath != m5RequestedConfig_.breath ||
+          next.tremolo != m5RequestedConfig_.tremolo ||
+          next.microDetune != m5RequestedConfig_.microDetune ||
+          next.ghost != m5RequestedConfig_.ghost ||
           next.ghostSelector != m5RequestedConfig_.ghostSelector));
     const bool changedConfiguration = changedStyle || changedStyleControls || changedM5;
     if (!timeline && !changedConfiguration)

@@ -100,6 +100,7 @@ data class M5SessionConfiguration(
     val enabled: Boolean = false,
     val keysTail: PresetKeysTailReturn = PresetKeysTailReturn(),
     val glue: PresetGlue = PresetGlue(enabled = false),
+    val breathGroove: PresetBreathGroove = PresetBreathGroove(enabled = false),
     val ghost: PresetGhostHarmony = PresetGhostHarmony(enabled = false),
     val tuner: PresetMicroTuner = PresetMicroTuner(enabled = false, followAmount01 = 0f),
 ) {
@@ -108,7 +109,7 @@ data class M5SessionConfiguration(
             (if (keysTail.enabled) M5_KEYS_WET_STREAM else 0)
 }
 
-internal const val M5_CONFIGURATION_WIRE_VERSION = 5
+internal const val M5_CONFIGURATION_WIRE_VERSION = 6
 internal const val M5_PREPARATION_ALGORITHM_VERSION = 1
 internal const val M5_CACHE_COMPATIBILITY_VERSION = 1
 internal const val M5_PCM_STREAM = 1

@@ -14,6 +14,7 @@ struct TremoloConfig {
     double stereoPhaseDeg = 90;
     bool vibratoFollow = false;
     double strength = 1;
+    bool operator==(const TremoloConfig &) const noexcept = default;
 };
 
 class Tremolo {

@@ -127,6 +127,8 @@ data class M5StyleSettings(
             enabled = true,
             keysTail = keysTailReturn.takeIf { it.enabled } ?: PresetKeysTailReturn(),
             glue = adaptiveAcoustics.glue.takeIf { it.enabled } ?: PresetGlue(enabled = false),
+            breathGroove = adaptiveAcoustics.breathGroove.takeIf { it.enabled }
+                ?: PresetBreathGroove(enabled = false),
             ghost = adaptiveAcoustics.ghostHarmony.takeIf { it.enabled } ?: PresetGhostHarmony(enabled = false),
             tuner = adaptiveAcoustics.microTuner.let { tuner ->
                 if (tuner.enabled && tuner.followAmount01 != 0f && tuner.maxShiftCents != 0f) {

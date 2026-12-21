@@ -251,6 +251,7 @@ class StudioSession(context: Context) {
         if (expected != null && (expected.projectId != projectId || expected.generation != generation ||
                 expected.revisions != revisions.toList())) return false
         val glue = configuration.glue
+        val breath = configuration.breathGroove
         val ghost = configuration.ghost
         val tuner = configuration.tuner
         val tail = configuration.keysTail
@@ -262,6 +263,8 @@ class StudioSession(context: Context) {
             M5_CACHE_COMPATIBILITY_VERSION, configuration.enabled, tail.enabled,
             tail.followAmount01, tail.maxShiftCents, tail.holdMs, tail.returnLevelDb,
             glue.enabled, glue.driveDb, glue.bias, glue.mix, glue.oversample2x,
+            breath.enabled, breath.maxDuckDb, breath.bellowsPolarity, breath.tremoloDepth,
+            breath.tremoloDivision, breath.stereoPhaseDeg, breath.microDetuneMs,
             ghost.enabled, ghost.levelDb, ghost.lpfHz, ghost.minSustainMs,
             ghost.justIntonation, ghost.allowSixths, ghost.intervalMask,
             if (tuner.enabled) tuner.followAmount01 else 0f,

@@ -2701,6 +2701,70 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredTunerRepreparesBassForLiveAndPinne
     }
 }
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredKeysTailRepreparesOnlyWetForLiveAndPinnedExport) {
+    using namespace dsp::m5;
+    const auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0);
+    request.keysTail = {.followAmount01 = 0.4F, .maxShiftCents = 17, .holdMs = 1500};
+    const auto cache = directory.path() / "m5";
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto original = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(original && original->keysWet);
+    std::vector<float> originalAudio;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, originalAudio));
+
+    const auto prepared = engine->m5ProjectContext().value();
+    request.expectedSettingsRevision = prepared.settingsRevision;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    auto invalid = request;
+    invalid.keysTail.holdMs = 99;
+    EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, prepared.settingsRevision);
+    ASSERT_TRUE(startAt());
+    const auto active = engine->m5PreparationStatus().active;
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active->generation, original->generation);
+    request.keysTail.returnLevelDb = -24;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Busy);
+    engine->stopTransport();
+
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto quieter = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(quieter && quieter->keysWet);
+    EXPECT_NE(quieter->generation, original->generation);
+    EXPECT_NE(quieter->identity.tail, original->identity.tail);
+    EXPECT_NE(quieter->keysWet, original->keysWet);
+    EXPECT_EQ(quieter->bass, original->bass);
+    EXPECT_EQ(quieter->modulation, original->modulation);
+    EXPECT_EQ(quieter->harmonic, original->harmonic);
+
+    std::vector<float> originalWet(2 * frames), quieterWet(2 * frames);
+    ASSERT_EQ(original->keysWet->read(firstSample, originalWet, original->identity),
+              M5CacheStatus::Ready);
+    ASSERT_EQ(quieter->keysWet->read(firstSample, quieterWet, quieter->identity),
+              M5CacheStatus::Ready);
+    const auto gain = std::pow(10.0F, (-24.0F + 6.0F) / 20.0F);
+    float peak = 0, peakError = 0;
+    for (std::size_t i = 0; i < originalWet.size(); ++i) {
+        peak = std::max(peak, std::abs(originalWet[i]));
+        peakError = std::max(peakError, std::abs(quieterWet[i] - gain * originalWet[i]));
+    }
+    EXPECT_GT(peak, 1e-4F);
+    EXPECT_LT(peakError, 1e-6F);
+
+    ASSERT_TRUE(startAt());
+    const auto live = liveAudio(frames, 128, PathStatus::Ready);
+    std::vector<float> offline, pinnedAgain;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*quieter, offline));
+    compare("authored_keys_tail_level", live, offline, firstSample, 128, 257,
+            engine->m5PreparationStatus().effectiveLatencySamples, false);
+    EXPECT_NE(offline, originalAudio);
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, pinnedAgain));
+    EXPECT_EQ(pinnedAgain, originalAudio);
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredReplacementAcknowledgesCommittedContext) {
     const auto original = engine->m5ProjectContext().value();
     auto open = [&](float mix, bool keysTail, const char *project) {

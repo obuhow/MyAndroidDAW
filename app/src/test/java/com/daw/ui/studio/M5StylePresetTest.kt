@@ -177,7 +177,14 @@ class M5StylePresetTest {
         assertEquals(1f, changedFollow.sessionConfiguration().tuner.followAmount01)
         assertEquals(on.requiredStreams, changedFollow.sessionConfiguration().requiredStreams)
         assertEquals(15, on.requiredStreams)
-        assertEquals(7, preset.m5.copy(keysTailReturn = PresetKeysTailReturn()).sessionConfiguration().requiredStreams)
+        assertEquals(preset.m5.keysTailReturn, on.keysTail)
+        val tailEdit = preset.m5.copy(keysTailReturn = preset.m5.keysTailReturn.copy(
+            followAmount01 = 0.4f, maxShiftCents = 17f, holdMs = 100, returnLevelDb = -24f,
+        ))
+        assertEquals(on.copy(keysTail = tailEdit.keysTailReturn), tailEdit.sessionConfiguration())
+        val tailOff = tailEdit.copy(keysTailReturn = tailEdit.keysTailReturn.copy(enabled = false))
+        assertEquals(on.copy(keysTail = PresetKeysTailReturn()), tailOff.sessionConfiguration())
+        assertEquals(7, tailOff.sessionConfiguration().requiredStreams)
         assertEquals(off, preset.m5.copy(adaptiveAcoustics = AdaptiveAcoustics()).sessionConfiguration())
 
         val authored = preset.m5.copy(

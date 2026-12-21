@@ -1562,6 +1562,12 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             tuner.justIntonation = authored.justIntonation;
         }
     }
+    KeysTailReturnConfig keysTail{};
+    if (request.enabled && request.keysTailEnabled) {
+        if (!KeysTailControl::validateConfig(request.keysTail, M5RenderPreparation::kSampleRate))
+            return acknowledge(Result::Invalid);
+        keysTail = request.keysTail;
+    }
     M5SignalPathConfig next{};
     next.enabled = request.enabled;
     if (next.enabled) {
@@ -1605,8 +1611,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         (next.enabled &&
          (tuner != m5RequestedTuner_ ||
           next.keysTailEnabled != m5RequestedConfig_.keysTailEnabled ||
-          !m5RequestedConfig_.requireModulation || !m5RequestedConfig_.requireHarmonic ||
-          !m5RequestedConfig_.requireTunedBass));
+          keysTail != m5RequestedKeysTail_ || !m5RequestedConfig_.requireModulation ||
+          !m5RequestedConfig_.requireHarmonic || !m5RequestedConfig_.requireTunedBass));
     const bool changedM5 =
         changedPreparation ||
         (next.enabled &&
@@ -1717,6 +1723,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     }
     m5RequestedConfig_ = next;
     m5RequestedTuner_ = tuner;
+    m5RequestedKeysTail_ = keysTail;
     if (changedSettings && (changedPreparation || timeline))
         bumpM5SettingsRevisionLocked(reuseBackings);
     else if (changedSettings)
@@ -1800,6 +1807,7 @@ bool AudioEngine::setM5Configuration(dsp::m5::M5SignalPathConfig config, std::ui
     config.keysTail = {};
     m5RequestedConfig_ = config.enabled ? config : M5SignalPathConfig{};
     m5RequestedTuner_ = {};
+    m5RequestedKeysTail_ = {};
     m5Selection_ = config.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
     return true;
 }
@@ -1940,7 +1948,18 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
             identity.microTuner = nonzero(tuning);
         }
         identity.reverb = kM5PreparationAlgorithmVersion;
-        identity.tail = nonzero(append(identity.harmonic, identity.modulation));
+        auto tailDependency = append(identity.harmonic, identity.modulation);
+        const auto &tail = m5RequestedKeysTail_;
+        // Default settings render the same wet PCM as before the authored wire fields.
+        if (m5RequestedConfig_.keysTailEnabled && tail != KeysTailReturnConfig{}) {
+            for (const float value :
+                 {tail.followAmount01, tail.maxShiftCents, tail.returnLevelDb, tail.tailHpfHz,
+                  tail.tailLpfHz, tail.holdMs, tail.releaseMs}) {
+                tailDependency =
+                    append(tailDependency, std::bit_cast<std::uint32_t>(value == 0 ? 0.0F : value));
+            }
+        }
+        identity.tail = nonzero(tailDependency);
         identity.algorithm = kM5PreparationAlgorithmVersion;
         identity.cacheFormat = M5PcmStore::kFormatVersion;
         engineEpoch = m5EngineEpoch_;
@@ -2216,9 +2235,9 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
     if (!validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch, vocalTrack) ||
         requiredStreams == 0 || (requiredStreams & ~allStreams) != 0)
         return Result::Invalid;
-    M5PreparationIntent intent{identity,         sessionGeneration, engineEpoch,
-                               requiredStreams,  *vocalTrack,       budget,
-                               m5RequestedTuner_};
+    M5PreparationIntent intent{identity,          sessionGeneration,   engineEpoch,
+                               requiredStreams,   *vocalTrack,         budget,
+                               m5RequestedTuner_, m5RequestedKeysTail_};
     const auto &path = cacheRoot.native();
     if (path.size() >= intent.cacheRoot.size() || path.find('\0') != path.npos)
         return Result::Invalid;
@@ -2311,12 +2330,15 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
             std::allocate_shared<M5CachePath>(allocator, intent.cacheRoot.data(), allocator);
         request.preparationLimit = intent.budget;
         request.tuner = intent.tuner;
+        request.keysTail = intent.keysTail;
         request.renderFunction =
             +[](const M5RenderWorkRequest &work, const std::atomic_bool &cancel,
                 M5RenderWorker::CompletionSink sink) {
-                const M5RenderPreparation render({.cacheRoot = work.cacheRoot->c_str(),
-                                                  .budget = work.preparationLimit,
-                                                  .tuner = work.tuner});
+                M5RenderPreparation::Config config{.cacheRoot = work.cacheRoot->c_str(),
+                                                   .budget = work.preparationLimit,
+                                                   .tuner = work.tuner};
+                config.wet.tail = work.keysTail;
+                const M5RenderPreparation render(std::move(config));
 #ifdef AUDIO_ENGINE_HOST_TEST
                 if (test::beforeM5Render)
                     test::beforeM5Render(work, cancel);
@@ -2398,6 +2420,7 @@ void AudioEngine::shutdownM5Preparation() {
         stopActiveM5Locked(lock);
         m5RequestedConfig_ = {};
         m5RequestedTuner_ = {};
+        m5RequestedKeysTail_ = {};
         m5Selection_ = dsp::m5::M5PathStatus::Disabled;
         invalidateM5PreparationLocked();
         m5UnavailableState_ = Coordinator::State::Shutdown;

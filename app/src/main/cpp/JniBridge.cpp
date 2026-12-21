@@ -443,7 +443,8 @@ Java_com_daw_audio_AudioEngineBridge_nativeM5ConfigurationRevisions(JNIEnv *env,
 extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetM5Configuration(
     JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jlong epoch,
     jlong sourceRevision, jlong settingsRevision, jint wireVersion, jint algorithmVersion,
-    jint cacheVersion, jboolean enabled, jboolean keysTailEnabled, jboolean glueEnabled,
+    jint cacheVersion, jboolean enabled, jboolean keysTailEnabled, jfloat keysTailFollow,
+    jfloat keysTailMaxShift, jint keysTailHoldMs, jfloat keysTailLevelDb, jboolean glueEnabled,
     jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample,
     jboolean ghostEnabled, jfloat ghostLevel, jfloat ghostLpf, jint ghostSustain, jboolean ghostJi,
     jboolean ghostSixths, jint ghostIntervalMask, jfloat tunerFollow, jfloat tunerFusion,
@@ -499,6 +500,10 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
                                  ? dsp::m5::MicroTunerConfig::JiScope::NoteEvent
                                  : dsp::m5::MicroTunerConfig::JiScope::TrackGlobal,
                   .applyAuthoredCommand = true},
+        .keysTail = {.followAmount01 = keysTailFollow,
+                     .maxShiftCents = keysTailMaxShift,
+                     .returnLevelDb = keysTailLevelDb,
+                     .holdMs = static_cast<float>(keysTailHoldMs)},
         .bypass = bypass == -1 ? std::nullopt : std::optional{bypass == 1},
         .intensity = intensity,
     };

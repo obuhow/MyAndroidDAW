@@ -294,7 +294,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
-    static constexpr std::uint32_t kM5ConfigurationWireVersion = 4;
+    static constexpr std::uint32_t kM5ConfigurationWireVersion = 5;
     static constexpr std::uint32_t kM5PreparationAlgorithmVersion = 1;
     struct M4StyleRequest {
         std::span<const float> dynamic;
@@ -320,6 +320,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         dsp::m5::GhostHarmonySelector::Config ghostSelector{};
         dsp::m5::GhostHarmony::Config ghost{};
         dsp::m5::MicroTunerConfig tuner{};
+        dsp::m5::KeysTailReturnConfig keysTail{};
         std::optional<M4StyleRequest> style{};
         std::optional<bool> bypass{};
         std::optional<float> intensity{};
@@ -648,6 +649,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::size_t vocalTrack;
         dsp::m5::M5RenderBudget budget;
         dsp::m5::MicroTunerConfig tuner{};
+        dsp::m5::KeysTailReturnConfig keysTail{};
         // Native Linux/Android path, including its terminator. No borrowed pathname.
         std::array<char, 4096> cacheRoot{};
     };
@@ -678,6 +680,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::shared_ptr<StreamCallback> outputCallback_;
     dsp::m5::M5SignalPathConfig m5RequestedConfig_{};
     dsp::m5::MicroTunerConfig m5RequestedTuner_{};
+    dsp::m5::KeysTailReturnConfig m5RequestedKeysTail_{};
     dsp::m5::M5Quota m5Quota_{dsp::m5::M5RenderBudget::kDiskCache};
     dsp::m5::M5PathStatus m5Selection_ = dsp::m5::M5PathStatus::Disabled;
     std::int64_t m5DeclaredLatency_ = 0;

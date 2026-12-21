@@ -70,6 +70,7 @@ class M5RenderCoordinator {
         M5PreparedBackings backings{};
         ResourceBudget preparationLimit{};
         MicroTunerConfig tuner{};
+        KeysTailReturnConfig keysTail{};
     };
 
     struct PublishedBundle {
@@ -198,6 +199,7 @@ class M5RenderCoordinator {
         M5PreparedBackings backings;
         ResourceBudget preparationLimit{};
         MicroTunerConfig tuner{};
+        KeysTailReturnConfig keysTail{};
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;

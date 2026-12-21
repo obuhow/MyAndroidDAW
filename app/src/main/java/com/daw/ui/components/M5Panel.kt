@@ -53,7 +53,7 @@ internal fun M5Panel(
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
         Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
         Text(
-            "Движок принимает запрос базового M5, MicroTuner для баса, Ghost Harmony, включение подготовленного хвоста и Glue (2×). " +
+            "Движок принимает запрос базового M5, MicroTuner для баса, Ghost Harmony, параметры подготовленного хвоста клавиш и Glue (2×). " +
                 "Остальные настройки сохраняются в проекте и пресете; в этой версии они не меняют звук.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -99,6 +99,12 @@ internal fun M5Panel(
             Column(Modifier.testTag("m5_advanced"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Регистр · — (движок не передаёт данные)", Modifier.testTag("m5_register_meter"))
                 M5AdvancedSettings(draft) { draft = it }
+                M5Slider("Предел сдвига хвоста", "Максимальная подстройка высоты возврата.", tail.maxShiftCents, 0f..50f, "m5_keys_tail_max_shift", { "${decimal(it)} ¢" }) {
+                    draft = draft.copy(keysTailReturn = tail.copy(maxShiftCents = it))
+                }
+                M5Slider("Удержание высоты хвоста", "Сколько хвост удерживает последнюю подстройку после потери вокальной опоры.", tail.holdMs.toFloat(), 100f..1500f, "m5_keys_tail_hold", { "${it.roundToInt()} мс" }) {
+                    draft = draft.copy(keysTailReturn = tail.copy(holdMs = it.roundToInt()))
+                }
                 M5Slider("Уровень хвоста", "Громкость подготовленного возврата.", tail.returnLevelDb, -24f..0f, "m5_keys_tail_level", ::decibels) {
                     draft = draft.copy(keysTailReturn = tail.copy(returnLevelDb = it))
                 }

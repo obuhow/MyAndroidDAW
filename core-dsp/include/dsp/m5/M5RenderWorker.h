@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dsp/m5/KeysTailControl.h"
 #include "dsp/m5/M5RenderBundle.h"
 #include "dsp/m5/VoiceMasterMicroTuner.h"
 
@@ -58,6 +59,7 @@ struct M5RenderWorkRequest {
     M5PreparedBackings backings{};
     M5RenderBudget preparationLimit{};
     MicroTunerConfig tuner{};
+    KeysTailReturnConfig keysTail{};
 };
 
 class M5RenderWorker {

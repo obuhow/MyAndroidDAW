@@ -124,7 +124,8 @@ data class M5StyleSettings(
     /** Engine projection; the rest of the authored settings remain in the project and preset. */
     internal fun sessionConfiguration() = if (adaptiveAcoustics.enabled) {
         M5SessionConfiguration(
-            enabled = true, keysTailEnabled = keysTailReturn.enabled,
+            enabled = true,
+            keysTail = keysTailReturn.takeIf { it.enabled } ?: PresetKeysTailReturn(),
             glue = adaptiveAcoustics.glue.takeIf { it.enabled } ?: PresetGlue(enabled = false),
             ghost = adaptiveAcoustics.ghostHarmony.takeIf { it.enabled } ?: PresetGhostHarmony(enabled = false),
             tuner = adaptiveAcoustics.microTuner.let { tuner ->

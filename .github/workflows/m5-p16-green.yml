@@ -1,0 +1,97 @@
+name: M5 P16 focused GREEN
+
+on:
+  push:
+    branches: [ci/m5-t8-p16-green]
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e1c6f74c8d09c9e2e3b716da1f78674ebfe574e6
+      - name: Verify focused source identity
+        run: |
+          mkdir -p evidence
+          git rev-parse HEAD HEAD^{tree} | tee evidence/source.txt
+          test "$(git rev-parse HEAD)" = e1c6f74c8d09c9e2e3b716da1f78674ebfe574e6
+          test "$(git rev-parse HEAD^{tree})" = 39c41d583e8b54ca0b2287539120c1d418bd19ac
+          printf '%s\n' "$GITHUB_WORKFLOW_SHA" > evidence/launcher.txt
+      - name: Strict Release build
+        timeout-minutes: 12
+        run: |
+          cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Release -DCORE_DSP_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror"
+          cmake --build build --target m5_preparation_memory_witness core_dsp_tests --parallel 2 \
+            > evidence/build.log 2>&1 || { tail -40 evidence/build.log; exit 1; }
+      - name: Explicit allocator failure control
+        timeout-minutes: 1
+        run: |
+          status=0
+          timeout --kill-after=2s 10s ./build/m5_preparation_memory_witness \
+            "$RUNNER_TEMP/p16-failure" --failure-control > evidence/failure-control.log 2>&1 || status=$?
+          cat evidence/failure-control.log
+          test "$status" = 1
+          grep -Fx 'preparation_memory_witness=FAIL: p16 deliberate lifetime mismatch' evidence/failure-control.log
+          ! grep -F 'preparation_memory_witness=PASS' evidence/failure-control.log
+      - name: Cache ownership and preparation lifecycle
+        timeout-minutes: 2
+        run: |
+          status=0
+          timeout --kill-after=5s 90s ./build/m5_preparation_memory_witness \
+            "$RUNNER_TEMP/p16-short" --short > evidence/preparation-short.log 2>&1 || status=$?
+          tail -35 evidence/preparation-short.log
+          python3 - <<'PY'
+          from pathlib import Path
+          log = Path("evidence/preparation-short.log").read_text().splitlines()
+          for prefix in ("cache_root_accounting ", "production_lifetime stage=active ",
+                         "production_lifetime stage=released ", "preparation_runtime "):
+              records = [line for line in log if line.startswith(prefix)]
+              if records:
+                  print(f"::notice title=M5 P16 GREEN::{'; '.join(records)}")
+          PY
+          test "$status" = 0
+          grep -F 'preparation_memory_witness=SHORT_PASS ' evidence/preparation-short.log
+      - name: Cleanup retry, PCM accounting, and export regressions
+        timeout-minutes: 2
+        run: |
+          filter='M5RenderPreparationTest.RestartReconcilesStaleDirectoriesBeforeDiskAdmission'
+          filter+=':M5RenderCoordinatorTest.ExportPinsDiskReservationUntilFinalRelease'
+          filter+=':M5RenderCoordinatorTest.ProductionLimitsIncludeDeferredLiveResources'
+          filter+=':AudioEngineM5Transition.SplitSourceIsChargedOnceAfterLastSlotRetires'
+          filter+=':AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity'
+          ./build/core_dsp_tests --gtest_filter="$filter" \
+            --gtest_output=xml:evidence/focused.xml | tee evidence/focused.log
+          grep -F '[  PASSED  ] 5 tests.' evidence/focused.log
+      - name: Watchdog timeout evidence and exit status
+        timeout-minutes: 1
+        run: |
+          cat > "$RUNNER_TEMP/hung-witness" <<'EOF'
+          #!/bin/bash
+          echo 'preparation_phase END phase=fixture elapsed_ms=0'
+          echo 'preparation_phase START phase=hang last_completed=fixture'
+          echo 'preparation_memory_witness=PASS'
+          sleep 60
+          EOF
+          chmod +x "$RUNNER_TEMP/hung-witness"
+          status=0
+          PYTHONPATH="$PWD/scripts/qa" python3 -B -c '
+          import run_preparation_witness as watchdog
+          watchdog.WITNESS_SECONDS = 2
+          raise SystemExit(watchdog.main())
+          ' "$RUNNER_TEMP/hung-witness" "$RUNNER_TEMP/unused" evidence/watchdog-probe.log || status=$?
+          test "$status" = 124
+          grep -F 'preparation_watchdog=TIMEOUT' evidence/watchdog-probe-watchdog.log
+          grep -Fx 'preparation_phase TIMEOUT last_completed=fixture' evidence/watchdog-probe-watchdog.log
+          ! grep -F 'preparation_memory_witness=PASS' evidence/watchdog-probe.log
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: m5-p16-focused-green
+          path: evidence/
+          if-no-files-found: error

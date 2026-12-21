@@ -50,6 +50,20 @@
     "mandatory_numerical_identities": 17,
     "acceptance": "Owner authorized development composition. QA-01–03 and QA-04a/b passed independent source acceptance. Joint hosted acceptance and integration approval remain open."
   },
+  "p16_memory_closure": {
+    "task": "M5-T8.1A-P16-R1",
+    "status": "CORRECTION CHECKPOINT / EXACT-SHA HOSTED VERIFICATION AND INDEPENDENT REVIEW REQUIRED",
+    "branch": "feat/m5-t8-p16-memory-closure",
+    "investigated_sha": "e25ad572ea627d482fbce1a322539286757a44da",
+    "cancelled_extended_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50736112882",
+    "behavioral_diagnostic": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50762046329",
+    "diagnostic_artifact_sha256": "33b0771e9b1f46618ba62ded1e7a46fbb8e22fa65ed43eef80bbd7e159536d13",
+    "P16-A": "The original first cache-root lease retained requested bytes outside the ledger; the original Active assertion failed after the witness lock was released. Root paths and vector capacity use aggregate metadata through the final disk-ledger owner.",
+    "P16-B": "The isolated original allocator failure path spun to the process deadline; snapshotting before diagnostics gave the expected explicit failure.",
+    "QA-06": "Full preparation workload retained. Flushed phase records; 240-second external process deadline, at most 15 seconds for diagnostics/termination and 5-minute step timeout.",
+    "QA-05": "Tracked independently.",
+    "witness_contract": "The full preparation witness also checks cache-root metadata lifetime and memory-admission rollback. No additional numerical JUnit identity; the 17 v2 identities and all resource limits remain in force."
+  },
   "local_targeted_evidence": {
     "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
     "O1": "Host editor and native boundary tests preserve project, history, saved state, Ready and export pins on late rejection",

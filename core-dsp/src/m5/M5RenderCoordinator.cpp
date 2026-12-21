@@ -245,13 +245,12 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
             memoryLedger_ = std::make_shared<M5MemoryReservation::Ledger>();
         if (request.cacheRoot || request.diskCacheBytes != 0) {
             if (!diskLedger_)
-                diskLedger_ = std::make_shared<M5DiskReservation::Ledger>(0);
+                diskLedger_ = std::make_shared<M5DiskReservation::Ledger>(0, metadataAllocator());
             const auto allocator = request.renderFunction
                                        ? M5MetadataAllocator<char>{memoryLedger_, budget_.aggregate}
                                        : M5MetadataAllocator<char>{};
             if (request.cacheRoot &&
-                !diskLedger_->reconcile(std::filesystem::path(request.cacheRoot->c_str()),
-                                        allocator))
+                !diskLedger_->reconcile(std::filesystem::path(request.cacheRoot->c_str())))
                 return false;
             if (request.diskCacheBytes != 0) {
                 diskReservation = M5DiskReservation::acquire(diskLedger_, request.diskCacheBytes,

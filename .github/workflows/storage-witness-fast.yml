@@ -112,10 +112,11 @@ jobs:
              /tmp/scratchpad/keys.wav "$SECONDS_VAL" "$QUOTA" \
              /tmp/scratchpad/vocal.wav /tmp/scratchpad/bass.wav
       - name: Run preparation memory witness
+        timeout-minutes: 5
         run: |
           mkdir -p "$WITNESS_ROOT/run/logs" "$WITNESS_ROOT/run/metrics"
-          ./build/m5_preparation_memory_witness "$WITNESS_ROOT/preparation" \
-            | tee "$WITNESS_ROOT/run/logs/preparation-memory-witness.log"
+          python3 scripts/qa/run_preparation_witness.py ./build/m5_preparation_memory_witness \
+            "$WITNESS_ROOT/preparation" "$WITNESS_ROOT/run/logs/preparation-memory-witness.log"
           python3 scripts/qa/witness_metrics.py preparation \
             "$WITNESS_ROOT/run/logs/preparation-memory-witness.log" \
             "$WITNESS_ROOT/run/metrics/preparation.json" --fixture full-2s

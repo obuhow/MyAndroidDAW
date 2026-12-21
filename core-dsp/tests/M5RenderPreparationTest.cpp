@@ -38,12 +38,14 @@ TEST(M5RenderPreparationTest, RestartReconcilesStaleDirectoriesBeforeDiskAdmissi
         file.seekp(staleBytes - 1).put('\0');
         ASSERT_TRUE(file);
     }
-    auto ledger = std::make_shared<M5DiskReservation::Ledger>(0);
+    const auto memory = std::make_shared<M5MemoryReservation::Ledger>();
+    const M5MetadataAllocator<char> allocator{memory, M5RenderBudget::kAggregate};
+    auto ledger = std::make_shared<M5DiskReservation::Ledger>(0, allocator);
     ASSERT_TRUE(ledger->reconcile(directory.path()));
     EXPECT_EQ(ledger->load(), staleBytes);
     ASSERT_TRUE(ledger->reconcile(directory.path()));
     EXPECT_EQ(ledger->load(), staleBytes);
-    M5DiskReservation::Ledger concurrent(0);
+    M5DiskReservation::Ledger concurrent(0, allocator);
     EXPECT_FALSE(concurrent.reconcile(directory.path()));
 
     using std::filesystem::perms;

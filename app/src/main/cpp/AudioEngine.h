@@ -52,6 +52,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                           public oboe::AudioStreamErrorCallback {
   public:
     AudioEngine();
+#ifdef AUDIO_ENGINE_HOST_TEST
+    explicit AudioEngine(std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> diskLedger);
+#endif
     ~AudioEngine() override;
 
     AudioEngine(const AudioEngine &) = delete;
@@ -391,6 +394,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] M5PreparationStatus m5PreparationStatus() const;
 #ifdef AUDIO_ENGINE_HOST_TEST
     bool waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity &, std::uint64_t generation);
+    static bool reconcileM5CacheRootForTest(const std::filesystem::path &root);
     static std::uint64_t m5DiskCacheBytesForTest();
     static dsp::m5::M5MemoryReservation::Ledger::Usage m5MemoryUsageForTest();
 #endif
@@ -412,6 +416,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] static dsp::m5::M5MetadataAllocator<char> m5ExportAllocator();
 
   private:
+#ifndef AUDIO_ENGINE_HOST_TEST
+    explicit AudioEngine(std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> diskLedger);
+#endif
     static constexpr std::size_t kMaxCallbackFrames = 4096;
     static constexpr std::size_t kCaptureCapacity = 1U << 20U;
     static constexpr float kChannelProbePeakThreshold = 0.003F;

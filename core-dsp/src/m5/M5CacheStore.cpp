@@ -1,4 +1,5 @@
 #include "dsp/m5/M5CacheStore.h"
+#include "M5PreparationMemoryScope.h"
 #include "dsp/m5/M5TimelineStore.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <string_view>
 #include <sys/file.h>
 #include <system_error>
 #include <unistd.h>
@@ -311,9 +313,11 @@ M5DiskReservation::Ledger::~Ledger() {
         ::close(root.lockFd);
 }
 
-bool M5DiskReservation::Ledger::reconcile(const std::filesystem::path &root,
-                                          M5MetadataAllocator<char> allocator) {
+bool M5DiskReservation::Ledger::reconcile(const std::filesystem::path &root) try {
     const std::lock_guard rootsLock(rootsMutex_);
+    const M5MetadataAllocator<char> allocator{reconciledRoots_.get_allocator()};
+    if (!allocator.accounted())
+        return false;
     std::error_code error;
     const auto absolute = std::filesystem::absolute(root, error);
     if (error)
@@ -321,7 +325,10 @@ bool M5DiskReservation::Ledger::reconcile(const std::filesystem::path &root,
     const auto normalized = std::filesystem::weakly_canonical(absolute, error);
     if (error)
         return false;
-    if (std::ranges::find(reconciledRoots_, normalized, &CacheRoot::path) != reconciledRoots_.end())
+    const auto &native = normalized.native();
+    if (std::ranges::any_of(reconciledRoots_, [&](const CacheRoot &entry) {
+            return std::string_view{entry.path} == native;
+        }))
         return true;
 
     std::filesystem::create_directories(normalized, error);
@@ -367,18 +374,27 @@ bool M5DiskReservation::Ledger::reconcile(const std::filesystem::path &root,
     if (error)
         return false;
 
-    reconciledRoots_.push_back({normalized, lease.fd});
+    M5_PREPARATION_MEMORY(Metadata);
+    M5CachePath storedPath(native.begin(), native.end(), allocator);
     auto used = used_.load();
     do {
-        if (bytes > std::numeric_limits<std::uint64_t>::max() - used) {
-            reconciledRoots_.pop_back();
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - used)
             return false;
-        }
     } while (!used_.compare_exchange_weak(used, used + bytes));
+    try {
+        // Capacity and path storage stay charged to this ledger. If the vector
+        // cannot grow, neither the directory lease nor stale charges commit.
+        reconciledRoots_.push_back({std::move(storedPath), lease.fd});
+    } catch (...) {
+        used_.fetch_sub(bytes);
+        throw;
+    }
+    lease.fd = -1;
     for (auto &entry : stale)
         enqueueCleanup(std::move(entry));
-    lease.fd = -1;
     return true;
+} catch (const std::bad_alloc &) {
+    return false;
 }
 
 std::shared_ptr<const M5DiskReservation>

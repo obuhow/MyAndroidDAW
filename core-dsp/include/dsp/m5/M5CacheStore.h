@@ -97,11 +97,13 @@ class M5DiskReservation final {
   public:
     class Ledger {
       public:
-        explicit Ledger(std::uint64_t bytes) noexcept : used_(bytes) {}
+        explicit Ledger(std::uint64_t bytes, M5MetadataAllocator<char> allocator = {}) noexcept
+            : used_(bytes), reconciledRoots_(M5MetadataAllocator<CacheRoot>{allocator}) {}
         ~Ledger();
         std::uint64_t load() const noexcept { return used_.load(); }
         // Reconcile a dedicated derived-cache root before its first admission.
-        bool reconcile(const std::filesystem::path &root, M5MetadataAllocator<char> allocator = {});
+        // The ledger's metadata allocator owns the registry and all root leases.
+        bool reconcile(const std::filesystem::path &root);
 
       private:
         friend class M5DiskReservation;
@@ -114,10 +116,10 @@ class M5DiskReservation final {
         Cleanup *last_ = nullptr;
         std::mutex rootsMutex_;
         struct CacheRoot {
-            std::filesystem::path path;
+            M5CachePath path;
             int lockFd;
         };
-        std::vector<CacheRoot> reconciledRoots_;
+        std::vector<CacheRoot, M5MetadataAllocator<CacheRoot>> reconciledRoots_;
     };
 
     static std::shared_ptr<const M5DiskReservation>

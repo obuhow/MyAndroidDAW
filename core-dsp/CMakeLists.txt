@@ -212,6 +212,7 @@ if(CORE_DSP_BUILD_TESTS)
     # enabled. Their objects precede the core_dsp archive on the link line, so
     # the archive members with the same symbols are never pulled in.
     add_library(m5_preparation_memory_witness_objects OBJECT
+        src/m5/M5CacheStore.cpp
         src/m5/M5RenderPreparation.cpp
         src/m5/M5FeatureExtractor.cpp
         src/m5/PitchShiftKernel.cpp

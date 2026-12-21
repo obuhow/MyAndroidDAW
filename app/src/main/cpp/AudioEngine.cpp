@@ -111,13 +111,15 @@ std::uint64_t allocateM5EngineEpoch() {
     throw std::overflow_error("AudioEngine epochs exhausted");
 }
 
-std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> productionM5DiskLedger() {
-    static const auto ledger = std::make_shared<dsp::m5::M5DiskReservation::Ledger>(0);
+std::shared_ptr<dsp::m5::M5MemoryReservation::Ledger> productionM5MemoryLedger() {
+    static const auto ledger = std::make_shared<dsp::m5::M5MemoryReservation::Ledger>();
     return ledger;
 }
 
-std::shared_ptr<dsp::m5::M5MemoryReservation::Ledger> productionM5MemoryLedger() {
-    static const auto ledger = std::make_shared<dsp::m5::M5MemoryReservation::Ledger>();
+std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> productionM5DiskLedger() {
+    using namespace dsp::m5;
+    static const auto ledger = std::make_shared<M5DiskReservation::Ledger>(
+        0, M5MetadataAllocator<char>{productionM5MemoryLedger(), M5RenderBudget::kAggregate});
     return ledger;
 }
 
@@ -256,9 +258,11 @@ bool trackIsAudible(const dsp::TrackMixParams &params, bool anySolo) noexcept {
 }
 } // namespace
 
-AudioEngine::AudioEngine()
+AudioEngine::AudioEngine() : AudioEngine(productionM5DiskLedger()) {}
+
+AudioEngine::AudioEngine(std::shared_ptr<dsp::m5::M5DiskReservation::Ledger> diskLedger)
     : m5EngineEpoch_(allocateM5EngineEpoch()),
-      m5Coordinator_(&m5Quota_, 2, 1, {}, productionM5DiskLedger(), productionM5MemoryLedger()) {
+      m5Coordinator_(&m5Quota_, 2, 1, {}, std::move(diskLedger), productionM5MemoryLedger()) {
     for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
         trackGain_[track].store(1.0F, std::memory_order_relaxed);
         trackPan_[track].store(0.0F, std::memory_order_relaxed);
@@ -2457,6 +2461,10 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
 }
 
 #ifdef AUDIO_ENGINE_HOST_TEST
+bool AudioEngine::reconcileM5CacheRootForTest(const std::filesystem::path &root) {
+    return productionM5DiskLedger()->reconcile(root);
+}
+
 std::uint64_t AudioEngine::m5DiskCacheBytesForTest() { return productionM5DiskLedger()->load(); }
 
 dsp::m5::M5MemoryReservation::Ledger::Usage AudioEngine::m5MemoryUsageForTest() {

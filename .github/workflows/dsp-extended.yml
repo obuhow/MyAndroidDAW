@@ -223,12 +223,12 @@ jobs:
              /tmp/scratchpad/keys.wav 300 1073741824 /tmp/scratchpad/vocal.wav /tmp/scratchpad/bass.wav
       - name: Run preparation memory witness
         if: ${{ env.PROFILE != 'smoke' }}
+        timeout-minutes: 5
         shell: bash
         run: |
           root="$WITNESS_ROOT/preparation-memory"
-          mkdir -p "$root/logs"
-          ./build/m5_preparation_memory_witness "$root/output" \
-            | tee "$root/logs/preparation-memory-witness.log"
+          python3 scripts/qa/run_preparation_witness.py ./build/m5_preparation_memory_witness \
+            "$root/output" "$root/logs/preparation-memory-witness.log"
           python3 scripts/qa/witness_metrics.py preparation "$root/logs/preparation-memory-witness.log" \
             "$root/metrics/preparation.json" --fixture full-2s
       - name: Run 30-minute witness

@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -38,6 +39,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
@@ -191,16 +193,22 @@ std::size_t registryBucket(const void *value) noexcept {
 }
 
 AllocationHeader allocationInfo(const void *value) noexcept {
-    const RegistryLock lock;
-    for (auto *header = gRegistryBuckets[registryBucket(value)]; header != nullptr;
-         header = header->next) {
-        if (header->user != value)
-            continue;
-        if (header->checksum != metadataChecksum(*header))
-            registryCorruption("allocation metadata checksum mismatch");
-        return *header;
+    AllocationHeader result;
+    {
+        const RegistryLock lock;
+        for (auto *header = gRegistryBuckets[registryBucket(value)]; header != nullptr;
+             header = header->next) {
+            if (header->user == value) {
+                result = *header;
+                break;
+            }
+        }
     }
-    registryCorruption("requested metadata is missing");
+    if (result.user == nullptr)
+        registryCorruption("requested metadata is missing");
+    if (result.checksum != metadataChecksum(result))
+        registryCorruption("allocation metadata checksum mismatch");
+    return result;
 }
 
 void creditAccount(Account &account, const AllocationHeader &header) noexcept {
@@ -290,15 +298,24 @@ void *allocate(std::size_t size, std::size_t alignment) noexcept {
     header->category = preparation_memory::category;
     header->checksum = metadataChecksum(*header);
 
-    const RegistryLock lock;
-    auto &bucket = gRegistryBuckets[registryBucket(header->user)];
-    for (auto *current = bucket; current != nullptr; current = current->next) {
-        if (current->user == header->user)
-            registryCorruption("allocation registry contains a duplicate user pointer");
+    bool duplicate = false;
+    {
+        const RegistryLock lock;
+        auto &bucket = gRegistryBuckets[registryBucket(header->user)];
+        for (auto *current = bucket; current != nullptr; current = current->next) {
+            if (current->user == header->user) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            header->next = bucket;
+            bucket = header;
+            accountAllocateLocked(*header);
+        }
     }
-    header->next = bucket;
-    bucket = header;
-    accountAllocateLocked(*header);
+    if (duplicate)
+        registryCorruption("allocation registry contains a duplicate user pointer");
     return header->user;
 }
 
@@ -308,6 +325,7 @@ void deallocate(void *value) noexcept {
 
     AllocationHeader header;
     AllocationHeader *match = nullptr;
+    bool corrupted = false;
     {
         const RegistryLock lock;
         auto &bucket = gRegistryBuckets[registryBucket(value)];
@@ -316,8 +334,10 @@ void deallocate(void *value) noexcept {
              previous = current, current = current->next) {
             if (current->user != value)
                 continue;
-            if (current->checksum != metadataChecksum(*current))
-                registryCorruption("allocation metadata checksum mismatch");
+            if (current->checksum != metadataChecksum(*current)) {
+                corrupted = true;
+                break;
+            }
             match = current;
             header = *current;
             if (previous == nullptr)
@@ -328,6 +348,8 @@ void deallocate(void *value) noexcept {
             break;
         }
     }
+    if (corrupted)
+        registryCorruption("allocation metadata checksum mismatch");
     if (match == nullptr || header.user != value)
         registryCorruption("deallocation without matching allocation metadata");
     std::free(match);
@@ -1326,42 +1348,126 @@ void setUpProductionEngine(Engine &engine) {
             "set production witness configuration");
 }
 
-void printProductionLifetime(const char *stage) {
+void printProductionLifetime(const char *stage, std::uint64_t disk) {
     const auto usage = Engine::m5MemoryUsageForTest();
-    const auto disk = Engine::m5DiskCacheBytesForTest();
-    const RegistryLock lock;
-    const auto &pcm = gPcmResident.bytes;
-    const auto &timeline = gTimelineResident.bytes;
-    const auto &metadata = gAccounts[categoryIndex(Category::Metadata)].bytes;
-    const auto &memory = gPreparation.bytes;
+    AllocationBytes pcm, timeline, metadata, memory, nonPool, source;
+    {
+        const RegistryLock lock;
+        pcm = gPcmResident.bytes;
+        timeline = gTimelineResident.bytes;
+        metadata = gAccounts[categoryIndex(Category::Metadata)].bytes;
+        memory = gPreparation.bytes;
+        nonPool = gNonPool.bytes;
+        source = gAccounts[categoryIndex(Category::SourcePcm)].bytes;
+    }
+    std::printf(
+        "production_lifetime stage=%s worker_reserved=%llu pcm_reserved=%llu "
+        "timeline_reserved=%llu aggregate_reserved=%llu disk_reserved=%llu "
+        "tracked_m5_owned=%zu tracked_m5_requested=%zu witness_headers=%zu "
+        "witness_alignment_padding=%zu worker_domain_requested=%zu "
+        "pcm_requested=%zu pcm_witness_headers=%zu pcm_witness_padding=%zu "
+        "timeline_requested=%zu timeline_witness_headers=%zu "
+        "timeline_witness_padding=%zu metadata_requested=%zu "
+        "borrowed_source_requested=%zu\n",
+        stage, static_cast<unsigned long long>(usage.worker),
+        static_cast<unsigned long long>(usage.pcm), static_cast<unsigned long long>(usage.timeline),
+        static_cast<unsigned long long>(usage.aggregate), static_cast<unsigned long long>(disk),
+        memory.owned(), memory.requested, memory.header, memory.padding, nonPool.requested,
+        pcm.requested, pcm.header, pcm.padding, timeline.requested, timeline.header,
+        timeline.padding, metadata.requested, source.requested);
+    std::fflush(stdout);
     // With no worker, the Live pools, metadata and export pins must match
     // their reservations exactly. Running work retains its bounded workspace.
     require(usage.worker ? memory.requested <= usage.aggregate
                          : memory.requested == usage.aggregate,
             stage);
-    std::printf("production_lifetime stage=%s worker_reserved=%llu pcm_reserved=%llu "
-                "timeline_reserved=%llu aggregate_reserved=%llu disk_reserved=%llu "
-                "tracked_m5_owned=%zu tracked_m5_requested=%zu witness_headers=%zu "
-                "witness_alignment_padding=%zu worker_domain_requested=%zu "
-                "pcm_requested=%zu pcm_witness_headers=%zu pcm_witness_padding=%zu "
-                "timeline_requested=%zu timeline_witness_headers=%zu "
-                "timeline_witness_padding=%zu metadata_requested=%zu "
-                "borrowed_source_requested=%zu\n",
-                stage, static_cast<unsigned long long>(usage.worker),
-                static_cast<unsigned long long>(usage.pcm),
-                static_cast<unsigned long long>(usage.timeline),
-                static_cast<unsigned long long>(usage.aggregate),
-                static_cast<unsigned long long>(disk), memory.owned(), memory.requested,
-                memory.header, memory.padding, gNonPool.bytes.requested, pcm.requested, pcm.header,
-                pcm.padding, timeline.requested, timeline.header, timeline.padding,
-                metadata.requested, gAccounts[categoryIndex(Category::SourcePcm)].bytes.requested);
+}
+
+bool canLockCacheRoot(const std::filesystem::path &root) {
+    const int descriptor = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    require(descriptor >= 0, "open cache root for independent lease check");
+    const int result = ::flock(descriptor, LOCK_EX | LOCK_NB);
+    const int lockError = errno;
+    ::close(descriptor);
+    require(result == 0 || lockError == EWOULDBLOCK, "unexpected cache root flock failure");
+    return result == 0;
+}
+
+void verifyCacheRootAccounting(const std::filesystem::path &root) {
+    const auto firstRoot = std::filesystem::canonical(root) / "accounted-first-cache-root";
+    const auto secondRoot = firstRoot.parent_path() / "accounted-second-cache-root";
+    std::filesystem::create_directory(firstRoot);
+    std::filesystem::create_directory(secondRoot);
+    const auto memory = std::make_shared<M5MemoryReservation::Ledger>();
+    const M5MetadataAllocator<char> allocator{memory, M5RenderBudget::kAggregate};
+    auto disk = std::make_shared<M5DiskReservation::Ledger>(0, allocator);
+    const auto baseline = globalSnapshot();
+    const auto index = categoryIndex(Category::Metadata);
+    const auto metadataBaseline = liveSnapshot()[index];
+    const auto metadataOwnedBaseline = ownedLiveSnapshot()[index];
+    const auto sample = [&](const char *stage, std::uint64_t diskBytes) {
+        const auto usage = memory->usage();
+        const auto requested = liveSnapshot()[index] - metadataBaseline;
+        const auto owned = ownedLiveSnapshot()[index] - metadataOwnedBaseline;
+        const auto all = globalSnapshot();
+        std::printf("cache_root_accounting stage=%s category=bundle_metadata requested=%zu "
+                    "owned=%zu reserved=%llu disk=%llu first_locked=%d second_locked=%d\n",
+                    stage, requested, owned, static_cast<unsigned long long>(usage.aggregate),
+                    static_cast<unsigned long long>(diskBytes), !canLockCacheRoot(firstRoot),
+                    !canLockCacheRoot(secondRoot));
+        std::fflush(stdout);
+        require(requested == usage.metadata && requested == usage.aggregate &&
+                    all.preparationLive == baseline.preparationLive + requested &&
+                    all.preparationOwnedLive == baseline.preparationOwnedLive + owned,
+                "root registry bytes did not match metadata-only reservation");
+        return requested;
+    };
+    require(sample("before", disk->load()) == 0, "cache root test started with a charge");
+    require(disk->reconcile(firstRoot), "reconcile first cache root");
+    const auto first = sample("first", disk->load());
+    require(first > firstRoot.native().size() + 1 && !canLockCacheRoot(firstRoot),
+            "first root path and registry storage must be charged and locked");
+    const auto ownedFirst = globalSnapshot().preparationOwnedLive;
+    require(disk->reconcile(firstRoot) && sample("repeat", disk->load()) == first &&
+                globalSnapshot().preparationOwnedLive == ownedFirst,
+            "repeat reconciliation must share the retained lease without a second charge");
+    require(disk->reconcile(secondRoot), "reconcile another cache root");
+    const auto second = sample("second", disk->load());
+    require(second > first + secondRoot.native().size() + 1 && !canLockCacheRoot(secondRoot),
+            "multiple roots must charge registry capacity growth and retain both leases");
+    require(disk->load() == 0, "empty roots must not consume disk quota");
+    auto diskPin = M5DiskReservation::acquire(disk, 7, M5RenderBudget::kDiskCache);
+    require(diskPin && disk->load() == 7, "acquire disk pin for root lease lifetime");
+    const std::weak_ptr<M5DiskReservation::Ledger> pinnedLedger = disk;
+    disk.reset();
+    require(!pinnedLedger.expired() && !canLockCacheRoot(firstRoot) &&
+                !canLockCacheRoot(secondRoot) &&
+                sample("disk_pin_only", pinnedLedger.lock()->load()) == second,
+            "last disk reservation must keep both root leases and their charges");
+    diskPin.reset();
+    require(pinnedLedger.expired() && canLockCacheRoot(firstRoot) && canLockCacheRoot(secondRoot) &&
+                sample("destruction", 0) == 0,
+            "last disk owner must release path, capacity and both descriptors");
+
+    // Allow the next path to allocate, but deny the vector's larger capacity.
+    const auto pathBytes = secondRoot.native().size() + 1;
+    const M5MetadataAllocator<char> constrained{memory, first + pathBytes};
+    M5DiskReservation::Ledger limited(0, constrained);
+    require(limited.reconcile(firstRoot), "register first root under the constrained budget");
+    require(!limited.reconcile(secondRoot) && limited.load() == 0 &&
+                sample("rollback", limited.load()) == first && !canLockCacheRoot(firstRoot) &&
+                canLockCacheRoot(secondRoot),
+            "failed capacity growth must roll back the new path, lease and disk admission");
+    require(limited.reconcile(firstRoot) && sample("rollback_repeat", limited.load()) == first,
+            "failed growth must preserve the original registry entry");
 }
 
 void verifyProductionOwnership(const std::filesystem::path &root) {
     using Result = M5RenderCoordinator::RequestResult;
     using State = M5RenderCoordinator::State;
     CompletionGate gate;
-    auto engine = std::make_unique<Engine>();
+    auto disk = std::make_shared<M5DiskReservation::Ledger>(0, Engine::m5ExportAllocator());
+    auto engine = std::make_unique<Engine>(disk);
     std::unique_ptr<Engine> replacement;
     struct ReleaseOnExit {
         CompletionGate &gate;
@@ -1380,10 +1486,14 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     };
     const auto base = ownedLiveSnapshot();
     const auto baseline = globalSnapshot();
-    require(Engine::m5MemoryUsageForTest().aggregate == 0 && Engine::m5DiskCacheBytesForTest() == 0,
+    require(Engine::m5MemoryUsageForTest().aggregate == 0 && disk->load() == 0,
             "production witness started with outstanding reservations");
     resetPeaks();
     const auto cache = root / "production";
+    require(disk->reconcile(cache), "register production root lease");
+    const auto initialLeaseBytes = Engine::m5MemoryUsageForTest().aggregate;
+    const auto initialLeaseOwned = ownedLiveSnapshot()[categoryIndex(Category::Metadata)];
+    require(initialLeaseBytes > 0, "production root lease must be charged once");
     require(submit(*engine, cache) == Result::Accepted, "admit first production generation");
     stop(*engine, engine->m5PreparationStatus());
     require(engine->advanceM5Preparation().state == State::Ready, "publish first generation");
@@ -1393,8 +1503,8 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     require(engine->startTransport() && engine->m5PreparationStatus().active,
             "activate first production generation");
     const auto active = Engine::m5MemoryUsageForTest();
-    const auto pinnedDisk = Engine::m5DiskCacheBytesForTest();
-    printProductionLifetime("active");
+    const auto pinnedDisk = disk->load();
+    printProductionLifetime("active", pinnedDisk);
     require(active.worker == 0 && active.pcm && active.timeline && pinnedDisk,
             "first production generation has incorrect Ready/Active charges");
 
@@ -1403,8 +1513,8 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     require(gate.entered.try_acquire_for(std::chrono::seconds(15)), "refresh did not build stores");
     const auto refresh = engine->m5PreparationStatus();
     const auto overlapping = Engine::m5MemoryUsageForTest();
-    const auto overlappingDisk = Engine::m5DiskCacheBytesForTest();
-    printProductionLifetime("active_and_running");
+    const auto overlappingDisk = disk->load();
+    printProductionLifetime("active_and_running", overlappingDisk);
     require(refresh.active && refresh.state == State::Rendering,
             "compatible refresh did not preserve the active generation");
     require(overlapping.worker && overlapping.pcm == 2 * active.pcm &&
@@ -1416,10 +1526,10 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
                 engine->m5PreparationStatus().state == State::Deferred,
             "third production intent must wait without capturing a third snapshot");
     require(Engine::m5MemoryUsageForTest().aggregate == overlapping.aggregate &&
-                Engine::m5DiskCacheBytesForTest() == overlappingDisk &&
+                disk->load() == overlappingDisk &&
                 ownedLiveSnapshot()[categoryIndex(Category::Capture)] == captured,
             "cancelled but running generation lost its charges or deferred intent was charged");
-    printProductionLifetime("active_cancelled_running_deferred");
+    printProductionLifetime("active_cancelled_running_deferred", disk->load());
     gate.resume.release();
     stop(*engine, refresh);
     const auto next = engine->advanceM5Preparation();
@@ -1431,16 +1541,15 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
             "publish deferred production work");
     engine->stopTransport();
     const auto retiring = Engine::m5MemoryUsageForTest();
-    printProductionLifetime("retiring_and_ready");
-    require(retiring.worker == 0 && retiring.aggregate >= 2 * active.aggregate,
+    printProductionLifetime("retiring_and_ready", disk->load());
+    require(retiring.worker == 0 && retiring.aggregate >= 2 * active.aggregate - initialLeaseBytes,
             "detached resources dropped their charges before reclamation");
     require(engine->advanceM5Preparation().state == State::Ready,
             "the deferred generation must remain Ready after reclamation");
     const auto reclaimed = Engine::m5MemoryUsageForTest();
     require(reclaimed.pcm == active.pcm && reclaimed.timeline == active.timeline &&
                 reclaimed.aggregate > active.aggregate &&
-                reclaimed.aggregate < retiring.aggregate &&
-                Engine::m5DiskCacheBytesForTest() == overlappingDisk,
+                reclaimed.aggregate < retiring.aggregate && disk->load() == overlappingDisk,
             "reclamation must release Live but preserve the pinned directory");
     auto secondPin = *pin;
     engine.reset();
@@ -1448,27 +1557,27 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     const auto exportOnly = Engine::m5MemoryUsageForTest();
     const auto exportMemory = globalSnapshot();
     require(exportOnly.worker == 0 && exportOnly.pcm == 0 && exportOnly.timeline == 0 &&
-                exportOnly.aggregate != 0 && exportOnly.aggregate == exportMemory.preparationLive &&
-                Engine::m5DiskCacheBytesForTest() == pinnedDisk,
-            "after teardown only the export backing should be reserved");
+                exportOnly.aggregate > initialLeaseBytes &&
+                exportOnly.aggregate == exportMemory.preparationLive && disk->load() == pinnedDisk,
+            "after teardown only the export backing and root lease should be reserved");
     pin.reset();
     require(Engine::m5MemoryUsageForTest().aggregate == exportOnly.aggregate &&
                 globalSnapshot().preparationOwnedLive == exportMemory.preparationOwnedLive,
             "multiple exports must share one backing charge until final release");
     const auto pinned = ownedLiveSnapshot();
-    printProductionLifetime("export_only");
-    require(pinned[categoryIndex(Category::Metadata)] > base[categoryIndex(Category::Metadata)],
+    printProductionLifetime("export_only", disk->load());
+    require(pinned[categoryIndex(Category::Metadata)] > initialLeaseOwned,
             "production export backing metadata was not measured");
     for (const auto category : {Category::PcmPool, Category::PcmPrefetch, Category::TimelinePool,
                                 Category::TimelinePrefetch})
         require(pinned[categoryIndex(category)] == base[categoryIndex(category)],
                 "production export retained a Live pool or prefetch allocation");
 
-    replacement = std::make_unique<Engine>();
+    replacement = std::make_unique<Engine>(disk);
     setUpProductionEngine(*replacement);
     const auto replacementCache = root / "replacement";
     require(submit(*replacement, replacementCache) == Result::Accepted &&
-                Engine::m5DiskCacheBytesForTest() == overlappingDisk,
+                disk->load() == overlappingDisk,
             "replacement coordinator did not count the old export's disk reservation");
     stop(*replacement, replacement->m5PreparationStatus());
     require(replacement->advanceM5Preparation().state == State::Ready, "replacement not Ready");
@@ -1479,10 +1588,10 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     std::filesystem::rename(cache, moved);
     std::filesystem::create_directory_symlink(cache.filename(), cache);
     secondPin = {};
-    require(Engine::m5DiskCacheBytesForTest() == overlappingDisk &&
+    require(disk->load() == overlappingDisk &&
                 Engine::m5MemoryUsageForTest().aggregate > active.aggregate,
             "failed disk cleanup incorrectly released the disk or cleanup path charge");
-    printProductionLifetime("replacement_and_cleanup_pending");
+    printProductionLifetime("replacement_and_cleanup_pending", disk->load());
     std::filesystem::remove(cache);
     std::filesystem::rename(moved, cache);
     require(!std::filesystem::is_empty(cache), "negative control did not retain disk data");
@@ -1493,7 +1602,13 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     require(replacement->advanceM5Preparation().state == State::Ready,
             "retry generation not Ready");
     replacement.reset();
-    printProductionLifetime("released");
+    printProductionLifetime("root_leases_only", disk->load());
+    require(disk->load() == 0 && Engine::m5MemoryUsageForTest().aggregate > initialLeaseBytes,
+            "registered roots must outlive both engines, after releasing all disk bytes");
+    const std::weak_ptr<M5DiskReservation::Ledger> leasedLedger = disk;
+    disk.reset();
+    require(leasedLedger.expired(), "disk ledger retained after final owner released");
+    printProductionLifetime("released", 0);
     const auto after = globalSnapshot();
     const auto captureIndex = categoryIndex(Category::Capture);
     const auto captures =
@@ -1501,8 +1616,7 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     const auto borrowed = base[categoryIndex(Category::SourcePcm)];
     const auto aggregate = subtractAlive(after.preparationOwnedPeak, baseline.preparationOwnedLive);
     const auto released = Engine::m5MemoryUsageForTest();
-    require(after.preparationOwnedLive == baseline.preparationOwnedLive &&
-                released.aggregate == 0 && Engine::m5DiskCacheBytesForTest() == 0,
+    require(after.preparationOwnedLive == baseline.preparationOwnedLive && released.aggregate == 0,
             "production witness leaked incremental bytes or reservations");
     require(released.peakAggregate >= overlapping.aggregate &&
                 released.peakAggregate <= M5RenderBudget::kAggregate,
@@ -1538,7 +1652,7 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
         static_cast<unsigned long long>(overlapping.aggregate),
         static_cast<unsigned long long>(overlappingDisk),
         static_cast<unsigned long long>(pinnedDisk),
-        pinned[categoryIndex(Category::Metadata)] - base[categoryIndex(Category::Metadata)],
+        pinned[categoryIndex(Category::Metadata)] - initialLeaseOwned,
         sizeof(dsp::M5ExportSnapshot), captures, borrowed, rssKiB());
     for (std::size_t index = 0; index < kCategoryCount; ++index) {
         if (isM5Category(static_cast<Category>(index))) {
@@ -1575,15 +1689,15 @@ void verifyGlobalPeakSemantics() {
     require(sequentialGlobal == 200 && sequentialCategorySum == 300 &&
                 sequentialGlobal != sequentialCategorySum,
             "global peak was confused with a sum of non-simultaneous category peaks");
+    AllocationBytes atOwnedPeak;
     {
         const RegistryLock lock;
-        const auto &atOwnedPeak = gPreparation.atOwnedPeak;
-        if (atOwnedPeak.requested != globalBaseline.preparationLive + 100 ||
-            atOwnedPeak.padding != 255 ||
-            atOwnedPeak.owned() !=
-                globalBaseline.preparationOwnedLive + 355 + sizeof(AllocationHeader))
-            registryCorruption("owned-peak breakdown combined different allocation states");
+        atOwnedPeak = gPreparation.atOwnedPeak;
     }
+    if (atOwnedPeak.requested != globalBaseline.preparationLive + 100 ||
+        atOwnedPeak.padding != 255 ||
+        atOwnedPeak.owned() != globalBaseline.preparationOwnedLive + 355 + sizeof(AllocationHeader))
+        registryCorruption("owned-peak breakdown combined different allocation states");
 
     const auto overlapBaseline = liveSnapshot();
     const auto overlapGlobalBaseline = globalSnapshot();
@@ -1792,15 +1906,17 @@ void verifyConcurrentAllocationInstrumentation() {
 }
 
 void corruptAllocationMetadata(void *value, bool changeCategory) noexcept {
-    const RegistryLock lock;
-    for (auto *header = gRegistryBuckets[registryBucket(value)]; header != nullptr;
-         header = header->next) {
-        if (header->user == value) {
-            if (changeCategory)
-                header->category = Category::MicroTuner;
-            else
-                ++header->headerBytes;
-            return;
+    {
+        const RegistryLock lock;
+        for (auto *header = gRegistryBuckets[registryBucket(value)]; header != nullptr;
+             header = header->next) {
+            if (header->user == value) {
+                if (changeCategory)
+                    header->category = Category::MicroTuner;
+                else
+                    ++header->headerBytes;
+                return;
+            }
         }
     }
     registryCorruption("negative-control allocation is missing");
@@ -1852,6 +1968,16 @@ void verifyAllocationNegativeControls() {
     expectAbort(corruptMetadataChild<false>);
     std::printf("allocation_negative_controls double_free=ABORT invalid_pointer=ABORT "
                 "wrong_category=ABORT invalid_metadata=ABORT PASS\n");
+}
+
+void failLifetimeAccounting() {
+    const auto free = [](void *value) { ::operator delete(value); };
+    std::unique_ptr<void, decltype(free)> mismatch;
+    {
+        M5_PREPARATION_MEMORY(Generation);
+        mismatch.reset(::operator new(257));
+    }
+    printProductionLifetime("p16 deliberate lifetime mismatch", 0);
 }
 
 void requireNoM5Leaks() {
@@ -1931,6 +2057,24 @@ void operator delete[](void *value, std::align_val_t, const std::nothrow_t &) no
 }
 
 int main(int argc, char **argv) {
+    const char *lastCompleted = "none";
+    const auto started = Clock::now();
+    const auto runPhase = [&](const char *name, auto &&run) {
+        const auto phaseStart = Clock::now();
+        std::printf("preparation_phase START phase=%s last_completed=%s\n", name, lastCompleted);
+        std::fflush(stdout);
+        run();
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
+        const auto memory = globalSnapshot();
+        lastCompleted = name;
+        std::printf("preparation_phase END phase=%s elapsed_ms=%lld m5_requested=%zu "
+                    "m5_owned=%zu tracked_allocations_total=%llu\n",
+                    name, static_cast<long long>(elapsed.count()), memory.preparationLive,
+                    memory.preparationOwnedLive,
+                    static_cast<unsigned long long>(memory.trackedAllocations));
+        std::fflush(stdout);
+    };
     try {
         std::filesystem::path root;
         if (argc > 1) {
@@ -1945,29 +2089,42 @@ int main(int argc, char **argv) {
         require(std::filesystem::create_directories(root, error) || !error, "create witness root");
         std::printf("witness_root=%s\n", pathText(root));
 
-        verifyContract();
+        if (argc == 3 && std::string_view(argv[2]) == "--failure-control") {
+            runPhase("lifetime_failure_control", failLifetimeAccounting);
+            return 2; // The control is only successful when the caller sees the expected failure.
+        }
+        runPhase("contract", verifyContract);
         const bool shortRun = argc == 3 && std::string_view(argv[2]) == "--short";
         if (!shortRun)
-            verifyLengthScaling(root);
-        verifyFullPreparation(root);
-        verifyDspPdcReservation();
-        verifyProductionOwnership(root);
-        verifyBackingMetadataAdmission();
-        verifyAdmission();
-        verifyLifecycle();
-        verifyCancelledButRunning();
-        verifyGlobalPeakSemantics();
-        verifyAllocationInstrumentation();
-        verifyConcurrentAllocationInstrumentation();
-        verifyAllocationNegativeControls();
-        requireNoM5Leaks();
+            runPhase("length_scaling", [&] { verifyLengthScaling(root); });
+        runPhase("full_preparation", [&] { verifyFullPreparation(root); });
+        runPhase("dsp_pdc", verifyDspPdcReservation);
+        runPhase("cache_root_accounting", [&] { verifyCacheRootAccounting(root); });
+        runPhase("production_ownership", [&] { verifyProductionOwnership(root); });
+        runPhase("backing_metadata", verifyBackingMetadataAdmission);
+        runPhase("admission", verifyAdmission);
+        runPhase("lifecycle", verifyLifecycle);
+        runPhase("cancelled_but_running", verifyCancelledButRunning);
+        runPhase("global_peaks", verifyGlobalPeakSemantics);
+        runPhase("allocation", verifyAllocationInstrumentation);
+        runPhase("concurrent_allocation", verifyConcurrentAllocationInstrumentation);
+        runPhase("allocation_negative_controls", verifyAllocationNegativeControls);
+        runPhase("final_leak_check", requireNoM5Leaks);
+        const auto rss = rssKiB();
+        runPhase("cleanup", [&] { std::filesystem::remove_all(root, error); });
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+        std::printf("preparation_runtime elapsed_ms=%lld\n",
+                    static_cast<long long>(elapsed.count()));
         std::printf("preparation_memory_witness=%s maxrss_kib=%ld\n",
-                    shortRun ? "SHORT_PASS" : "PASS", rssKiB());
-
-        std::filesystem::remove_all(root, error);
+                    shortRun ? "SHORT_PASS" : "PASS", rss);
+        std::fflush(stdout);
         return 0;
     } catch (const std::exception &exception) {
+        std::fflush(stdout);
+        std::fprintf(stderr, "preparation_phase FAIL last_completed=%s\n", lastCompleted);
         std::fprintf(stderr, "preparation_memory_witness=FAIL: %s\n", exception.what());
+        std::fflush(stderr);
         return 1;
     }
 }

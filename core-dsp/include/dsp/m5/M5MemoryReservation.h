@@ -119,6 +119,8 @@ template <class T> class M5MetadataAllocator {
         return ledger_ == other.ledger_ && limit_ == other.limit_;
     }
 
+    [[nodiscard]] bool accounted() const noexcept { return ledger_ != nullptr; }
+
   private:
     template <class U> friend class M5MetadataAllocator;
     std::shared_ptr<M5MemoryReservation::Ledger> ledger_;

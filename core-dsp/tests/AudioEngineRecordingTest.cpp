@@ -1378,6 +1378,8 @@ TEST_F(AudioEngineM5Transition, ExportSnapshotPinsReadyResourcesAcrossInvalidati
 TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity) {
     using namespace dsp;
     using namespace dsp::m5;
+    // The process-wide root lease outlives both the engine and any export pin.
+    ASSERT_TRUE(daw::AudioEngine::reconcileM5CacheRootForTest(directory.path() / "m5"));
     const auto diskBefore = daw::AudioEngine::m5DiskCacheBytesForTest();
     const auto memoryBefore = daw::AudioEngine::m5MemoryUsageForTest();
     ASSERT_TRUE(engine->setM5Configuration(configuration(), version));

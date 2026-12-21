@@ -162,9 +162,15 @@ TEST(M5SignalPathTest, KeysRoleUsesPreparedKeysPcmAndLeavesBassDry) {
 }
 
 TEST(M5SignalPathTest, StaticRiffCarveNeverAttenuatesBass) {
-    constexpr std::size_t frames = 64;
+    constexpr std::size_t frames = 256;
     std::array<float, 2 * frames> bass{}, riff{}, vocal{}, vocalKey{}, other{}, wet{}, master{};
-    std::fill(bass.begin(), bass.end(), 1.0F);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const auto phase = 2.0 * std::numbers::pi * 1000.0 * static_cast<double>(i) / 48000.0;
+        bass[2 * i] = static_cast<float>(std::sin(phase));
+        bass[2 * i + 1] = static_cast<float>(0.7 * std::sin(phase));
+        riff[2 * i] = bass[2 * i];
+        riff[2 * i + 1] = bass[2 * i + 1];
+    }
 
     M5SignalPathConfig config{.enabled = true,
                               .requireModulation = false,
@@ -172,6 +178,7 @@ TEST(M5SignalPathTest, StaticRiffCarveNeverAttenuatesBass) {
                               .requireTunedBass = false,
                               .sampleRate = 48000,
                               .keysRolesEnabled = true,
+                              .bassProtection01 = 0.5F,
                               .riffMaxCutDb = 12.0F,
                               .riffUnmaskMode = dsp::UnmaskingMode::StaticCarve,
                               .riffStaticBandCount = 1};
@@ -181,11 +188,31 @@ TEST(M5SignalPathTest, StaticRiffCarveNeverAttenuatesBass) {
     M5SignalPath path;
     ASSERT_TRUE(path.prepare(config));
     ASSERT_EQ(path.status(), M5PathStatus::Ready);
+    std::fill(riff.begin(), riff.end(), 0.0F);
     ASSERT_EQ(path.processInterleaved(bass.data(), riff.data(), vocal.data(), vocalKey.data(),
                                       other.data(), wet.data(), master.data(), frames),
               M5PathStatus::Ready);
-    for (const auto sample : master)
-        EXPECT_FLOAT_EQ(sample, 1.0F);
+    for (std::size_t i = 0; i < master.size(); ++i)
+        EXPECT_NEAR(master[i], bass[i], 1e-6F) << i;
+
+    std::fill(bass.begin(), bass.end(), 0.0F);
+    std::fill(riff.begin(), riff.end(), 0.0F);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const auto phase = 2.0 * std::numbers::pi * 1000.0 * static_cast<double>(i) / 48000.0;
+        riff[2 * i] = static_cast<float>(std::sin(phase));
+        riff[2 * i + 1] = static_cast<float>(0.7 * std::sin(phase));
+    }
+    std::fill(wet.begin(), wet.end(), 0.0F);
+    std::fill(master.begin(), master.end(), 0.0F);
+    M5SignalPath riffPath;
+    ASSERT_TRUE(riffPath.prepare(config));
+    ASSERT_EQ(riffPath.processInterleaved(bass.data(), riff.data(), vocal.data(), vocalKey.data(),
+                                          other.data(), wet.data(), master.data(), frames),
+              M5PathStatus::Ready);
+    float riffCarveError = 0.0F;
+    for (std::size_t i = 0; i < master.size(); ++i)
+        riffCarveError = std::max(riffCarveError, std::abs(master[i] - riff[i]));
+    EXPECT_GT(riffCarveError, 1e-2F);
 }
 
 TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {

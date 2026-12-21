@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "smoke": {
+      "numerical_contract": null
+    },
+    "storage-5min": {
+      "numerical_contract": null
+    },
+    "storage-30min": {
+      "numerical_contract": null
+    },
+    "full": {
+      "numerical_contract": "m5-t8.1a-full-v1"
+    }
+  },
+  "numerical_contracts": {
+    "m5-t8.1a-full-v1": {
+      "version": 1,
+      "mandatory_tests": [
+        "AudioEngineM5ProductionParity.AuthoredConfigurationRejectsWithoutLosingReadyOrExport",
+        "AudioEngineM5ProductionParity.AuthoredGlueMixChangesLiveAndExport",
+        "AudioEngineM5ProductionParity.DisabledAndCacheFailureMatchCompleteM4",
+        "AudioEngineM5ProductionParity.ExportPinReleasesPreparationOnlyDisk",
+        "AudioEngineM5ProductionParity.FullBundleAndNonzeroStoppedSeek",
+        "AudioEngineM5ProductionParity.IndependentlyExcitedHarmonicReturn",
+        "AudioEngineM5ProductionParity.StoppedSeekMatchesPreparedDiskPcmAndColdDsp",
+        "AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity"
+      ]
+    }
+  }
+}

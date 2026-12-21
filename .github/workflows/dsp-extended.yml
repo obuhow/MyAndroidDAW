@@ -41,7 +41,7 @@ jobs:
       tree: ${{ steps.sha.outputs.tree }}
       profile: ${{ steps.profile.outputs.profile }}
       sanitizer_profile: ${{ steps.sanitizer.outputs.sanitizer_profile }}
-      numerical_required: ${{ steps.numerical.outputs.required }}
+      numerical_required: ${{ steps.profile.outputs.numerical_required }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,25 +71,9 @@ jobs:
             *) echo "::error::unsupported profile: $profile"; exit 1 ;;
           esac
           echo "profile=$profile" >> $GITHUB_OUTPUT
-      - id: numerical
-        run: |
-          required=false
-          if [ "${{ steps.profile.outputs.profile }}" = "full" ] &&
-             awk '
-               /^[[:space:]]*\.\/build\/core_dsp_tests[[:space:]]/ {
-                 in_numerical_command=1
-                 next
-               }
-               in_numerical_command && /--gtest_filter=/ &&
-                 /AudioEngineM5ProductionParity\.\*:AudioEngineM5Transition\.CapturedM5SnapshotExportsFloatPcmWithLiveParity/ {
-                 found=1
-               }
-               in_numerical_command && /--gtest_output=/ { exit !found }
-               END { exit !found }
-             ' .github/workflows/dsp-extended.yml; then
-            required=true
-          fi
-          echo "required=$required" >> $GITHUB_OUTPUT
+          numerical_required=false
+          if [ "$profile" = "full" ]; then numerical_required=true; fi
+          echo "numerical_required=$numerical_required" >> $GITHUB_OUTPUT
       - id: sanitizer
         run: |
           sanitizer="${{ inputs.sanitizer_profile }}"
@@ -293,7 +277,9 @@ jobs:
         run: |
           numerical_args=()
           if [ "${{ needs.resolve.outputs.numerical_required }}" = "true" ]; then
-            numerical_args+=(--require-numerical --numerical-junit release-artifacts/qa-out/t8.1a-numerical.xml)
+            numerical_args+=(--require-numerical
+              --acceptance-contract m5-t8.1a-full-v1
+              --numerical-junit release-artifacts/qa-out/t8.1a-numerical.xml)
           fi
           python3 scripts/qa/generate_report.py \
             --out verification-report.json \

@@ -216,7 +216,110 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(data["numerical_execution"]["executed"], 8)
             self.assertEqual(data["numerical_execution"]["passed"], 8)
             self.assertEqual(data["numerical_execution"]["failed"], 0)
+            self.assertEqual(data["numerical_acceptance_contract"],
+                             {"name": "m5-t8.1a-full-v1", "version": 1})
+            contract = json.loads(
+                (SCRIPT.parent / "acceptance_contract.json").read_text())
+            self.assertEqual(contract["schema_version"], 1)
+            self.assertEqual(
+                sorted(contract["numerical_contracts"]["m5-t8.1a-full-v1"]["mandatory_tests"]),
+                sorted(f"{suite}.{name}" for suite, name in NUMERICAL))
             self.assertEqual(data["final_automated_verdict"], "PASS")
+
+    def test_primary_total_is_manifest_driven_not_hardcoded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(
+                tmp, primary=789, manifest=789, numerical=8)
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--release-dir", str(release),
+                          "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                          "--numerical-junit", str(numerical), "--require-numerical",
+                          "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            report = json.loads(out.read_text())
+            self.assertEqual(result.returncode, 0, report)
+            self.assertEqual(report["test_manifest_comparison"]["expected"], 789)
+            self.assertEqual(report["test_manifest_comparison"]["executed"], 789)
+            self.assertEqual(report["numerical_execution"]["expected"], 8)
+            self.assertEqual(report["numerical_execution"]["passed"], 8)
+
+    def test_full_profile_requires_the_normative_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp, numerical=None)
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--profile", "full",
+                          "--release-dir", str(release),
+                          "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                          "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            report = json.loads(out.read_text())
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(report["numerical_required"])
+            self.assertEqual(report["numerical_execution"]["expected"], 8)
+            self.assertIn("required-numerical-junit", report["missing_evidence"])
+
+    def test_unknown_profile_fails_explicitly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--profile", "unknown-historical-profile"])
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("unsupported verification profile", result.stderr)
+            self.assertFalse(out.exists())
+
+    def test_incompatible_candidate_profile_contract_fails_explicitly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--profile", "full",
+                          "--acceptance-contract", "m5-t8.1a-full-v2"])
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("incompatible with profile full", result.stderr)
+            self.assertFalse(out.exists())
+
+    def test_coordinated_omission_cannot_shrink_the_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=8)
+            omitted = NUMERICAL[-1]
+            omitted_identity = f"{omitted[0]}.{omitted[1]}"
+
+            manifest_path = release / "ctest-manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["tests"] = [
+                entry for entry in manifest["tests"] if entry["name"] != omitted_identity
+            ]
+            manifest_path.write_text(json.dumps(manifest))
+
+            primary_path = release / "junit" / "core_dsp.xml"
+            tree = ET.parse(primary_path)
+            for parent in tree.getroot().iter():
+                for case in list(parent):
+                    if case.tag == "testcase" and case.get("name") == omitted_identity:
+                        parent.remove(case)
+            tree.write(primary_path)
+
+            tree = ET.parse(numerical)
+            for parent in tree.getroot().iter():
+                for case in list(parent):
+                    if (case.tag == "testcase"
+                            and case.get("classname") == omitted[0]
+                            and case.get("name") == omitted[1]):
+                        parent.remove(case)
+            tree.write(numerical)
+
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--profile", "full",
+                          "--release-dir", str(release),
+                          "--primary-junit", str(primary_path),
+                          "--numerical-junit", str(numerical),
+                          "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            report = json.loads(out.read_text())
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(report["test_manifest_comparison"]["expected"], 787)
+            self.assertEqual(report["test_manifest_comparison"]["executed"], 787)
+            self.assertEqual(report["numerical_execution"]["expected"], 8)
+            self.assertEqual(report["numerical_execution"]["executed"], 7)
+            self.assertIn("missing-mandatory-numerical-manifest-test",
+                          report["missing_evidence"])
+            self.assertIn("missing-mandatory-numerical-primary-testcase",
+                          report["missing_evidence"])
+            self.assertIn("missing-numerical-testcase", report["missing_evidence"])
 
     def test_missing_primary_test_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -299,7 +402,7 @@ class ReportTests(unittest.TestCase):
             out = Path(tmp) / "report.json"
             r = run(["--out", str(out), "--release-dir", str(release),
                      "--primary-junit", str(release / "junit" / "core_dsp.xml"),
-                     "--numerical-junit", str(numerical),
+                     "--numerical-junit", str(numerical), "--require-numerical",
                      "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
             data = json.loads(out.read_text())
             self.assertEqual(r.returncode, 1)
@@ -328,7 +431,7 @@ class ReportTests(unittest.TestCase):
             out = Path(tmp) / "report.json"
             r = run(["--out", str(out), "--release-dir", str(release),
                      "--primary-junit", str(release / "junit" / "core_dsp.xml"),
-                     "--numerical-junit", str(numerical),
+                     "--numerical-junit", str(numerical), "--require-numerical",
                      "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
             data = json.loads(out.read_text())
             self.assertEqual(r.returncode, 1)
@@ -342,7 +445,7 @@ class ReportTests(unittest.TestCase):
             out = Path(tmp) / "report.json"
             r = run(["--out", str(out), "--release-dir", str(release),
                      "--primary-junit", str(release / "junit" / "core_dsp.xml"),
-                     "--numerical-junit", str(numerical),
+                     "--numerical-junit", str(numerical), "--require-numerical",
                      "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
             data = json.loads(out.read_text())
             self.assertEqual(r.returncode, 1)
@@ -362,7 +465,7 @@ class ReportTests(unittest.TestCase):
                 out = Path(tmp) / "report.json"
                 r = run(["--out", str(out), "--release-dir", str(release),
                          "--primary-junit", str(release / "junit" / "core_dsp.xml"),
-                         "--numerical-junit", str(numerical),
+                         "--numerical-junit", str(numerical), "--require-numerical",
                          "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
                 data = json.loads(out.read_text())
                 self.assertEqual(r.returncode, 1)
@@ -458,16 +561,73 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(data["numerical_execution"]["executed"], 8)
             self.assertIn("duplicate-junit-artifact", data["missing_evidence"])
 
-    def test_workflow_numerical_policy_uses_candidate_and_profile(self):
+    def test_workflow_numerical_policy_uses_profile_not_candidate_yaml(self):
         workflow = SCRIPT.parents[2] / ".github" / "workflows" / "dsp-extended.yml"
         text = workflow.read_text()
-        self.assertIn("numerical_required: ${{ steps.numerical.outputs.required }}", text)
-        self.assertIn('steps.profile.outputs.profile }}" = "full"', text)
-        self.assertIn("AudioEngineM5ProductionParity.*:AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity", text)
-        self.assertIn("in_numerical_command && /--gtest_filter=/", text)
+        self.assertIn(
+            "numerical_required: ${{ steps.profile.outputs.numerical_required }}", text)
+        self.assertIn('if [ "$profile" = "full" ]; then numerical_required=true; fi', text)
+        self.assertNotIn("awk", text)
+        self.assertNotIn(".github/workflows/dsp-extended.yml", text)
         self.assertIn("needs.resolve.outputs.numerical_required == 'true'", text)
         self.assertIn("numerical_args+=(--require-numerical", text)
-        self.assertNotIn("GITHUB_REF_NAME", text)
+        self.assertIn("--acceptance-contract m5-t8.1a-full-v1", text)
+        self.assertIn("ref: ${{ inputs.candidate_sha || github.sha }}", text)
+
+    def test_candidate_yaml_formatting_or_removal_cannot_disable_full_policy(self):
+        workflow = SCRIPT.parents[2] / ".github" / "workflows" / "dsp-extended.yml"
+        trusted_policy = workflow.read_text()
+        candidate_variants = (
+            trusted_policy.replace("--gtest_filter=", "--gtest_filter ="),
+            trusted_policy.replace("--gtest_filter=", ""),
+            trusted_policy.replace(
+                "--gtest_filter='AudioEngineM5ProductionParity.*:"
+                "AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity'",
+                ""),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp, numerical=None)
+            for index, candidate_yaml in enumerate(candidate_variants):
+                with self.subTest(candidate_yaml_changed=candidate_yaml != trusted_policy):
+                    candidate_path = Path(tmp) / f"candidate-workflow-{index}.yml"
+                    candidate_path.write_text(candidate_yaml)
+                    out = Path(tmp) / f"report-{index}.json"
+                    result = run(["--out", str(out), "--profile", "full",
+                                  "--candidate-sha", f"{index + 1:x}" * 40,
+                                  "--release-dir", str(release),
+                                  "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                                  "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+                    report = json.loads(out.read_text())
+                    self.assertEqual(result.returncode, 1)
+                    self.assertTrue(report["numerical_required"])
+                    self.assertIn("required-numerical-junit", report["missing_evidence"])
+                    self.assertNotEqual(candidate_yaml, trusted_policy)
+                    self.assertIn("full", candidate_path.read_text())
+
+        with self.subTest(trusted_workflow_policy=True):
+            self.assertIn(
+                'if [ "$profile" = "full" ]; then numerical_required=true; fi',
+                trusted_policy)
+            self.assertNotIn("awk", trusted_policy)
+            self.assertNotIn(".github/workflows/dsp-extended.yml", trusted_policy)
+
+    def test_dispatch_candidate_sha_cannot_downgrade_full_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, _ = make_role_release(tmp, numerical=None)
+            out = Path(tmp) / "report.json"
+            # This historical candidate previously lost the requirement when
+            # candidate-side workflow inspection returned false.
+            candidate_sha = "a86d9507521bf00ff091d98221dcab35cb5265c4"
+            result = run(["--out", str(out), "--profile", "full",
+                          "--candidate-sha", candidate_sha,
+                          "--release-dir", str(release),
+                          "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                          "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            report = json.loads(out.read_text())
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(report["candidate_commit_sha"], candidate_sha)
+            self.assertTrue(report["numerical_required"])
+            self.assertIn("required-numerical-junit", report["missing_evidence"])
 
     def test_ambiguous_primary_evidence_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -504,7 +664,8 @@ class ReportTests(unittest.TestCase):
                 return log, metrics
 
             def check(expected=None, candidate=sha):
-                result = run(["--out", str(out), "--profile", "full", "--candidate-sha", candidate,
+                result = run(["--out", str(out), "--profile", "storage-30min",
+                              "--candidate-sha", candidate,
                               "--release-dir", str(release), "--asan-dir", str(asan),
                               "--tsan-dir", str(tsan), "--witness-dir", str(root)])
                 data = json.loads(out.read_text())

@@ -1,6 +1,6 @@
 {
   "task": "M5-T8.1a",
-  "status": "FOUNDATION ACCEPTED / INDEPENDENT GO / INTEGRATION CI PENDING",
+  "status": "FOUNDATION ACCEPTED AND INTEGRATED / POST-INTEGRATION CI RUNNING",
   "branch": "feat/m5-t8-foundation-final-closure",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
@@ -79,7 +79,13 @@
       "date": "2026-12-21",
       "accepted_sha": "d3a75d80eeedfe2ead5d53d2c6358f7ebca7d234",
       "accepted_tree": "877805f61f4be5331fd173bf221756703c5b12e4",
-      "scope": "All pre-integration gates in M5-T8.1A-FINAL-R1, including final originals, exact P16-A trace, witness hashes and strict aggregate replay"
+      "scope": "All pre-integration gates in M5-T8.1A-FINAL-R1, including final originals, exact P16-A trace, witness hashes and strict aggregate replay",
+      "recorded_in": "bf5053e"
+    },
+    "integration": {
+      "branch": "feat/m5-adaptive-acoustics",
+      "remote_sha": "d3a75d80eeedfe2ead5d53d2c6358f7ebca7d234",
+      "mandatory_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974 (in progress at checkpoint)"
     }
   },
   "local_targeted_evidence": {
@@ -115,5 +121,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Fast-forward feat/m5-adaptive-acoustics to the independently accepted SHA and verify its post-integration CI before beginning T8.1b."
+  "next_action": "Verify the post-integration CI on feat/m5-adaptive-acoustics before beginning T8.1b."
 }

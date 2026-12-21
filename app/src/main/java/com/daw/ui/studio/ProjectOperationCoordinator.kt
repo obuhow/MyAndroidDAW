@@ -46,6 +46,11 @@ internal class ProjectOperationCoordinator(
         if (!presetRecoveryRequired && expectedGeneration == generation) operation()
     }
 
+    /** Import and recording completion share the same admission as preset deletion. */
+    suspend fun commitClip(operation: suspend () -> Boolean): Boolean = commitMutex.withLock {
+        if (presetRecoveryRequired) false else operation()
+    }
+
     /** The same editor boundary also serializes Play, open/replace and export capture. */
     suspend fun deletePreset(
         expectedGeneration: Long,
@@ -104,7 +109,7 @@ internal class ProjectOperationCoordinator(
         val stagedFile = if (opensActiveProject) null else load(id)
         return commitMutex.withLock {
             if (presetRecoveryRequired || request != requestId.get() || id in deletedProjects) return@withLock false
-            val file = if (opensActiveProject) {
+            val file = if (id == activeProjectId) {
                 val pending = pendingSave?.takeIf {
                     isCurrent(it.projectId, it.generation) && store.isCurrentSave(it.projectId, it.revision)
                 }
@@ -114,7 +119,7 @@ internal class ProjectOperationCoordinator(
                     if (!saved) return@withLock false
                 }
                 load(id)
-            } else stagedFile
+            } else if (opensActiveProject) load(id) else stagedFile
             if (request != requestId.get()) return@withLock false
             if (file == null) {
                 editor.status("The project file could not be read")

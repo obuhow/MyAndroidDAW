@@ -126,6 +126,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+private fun TrackUi.playbackStrip() =
+    copy(name = "", armed = false, input = TrackInput.IN_1, level = 0f)
+
 internal suspend fun restoreHistory(
     undo: Boolean,
     history: UndoRedoManager<ProjectSnapshot>,
@@ -140,15 +143,12 @@ internal suspend fun restoreHistory(
         it.copy(name = "", waveformPeaks = emptyList(), totalFrames = 0)
     }
 
-    fun playbackStrip(track: TrackUi) =
-        track.copy(name = "", armed = false, input = TrackInput.IN_1, level = 0f)
-
     val before = snapshot()
     val reload = audioClips(before.clips) != audioClips(target.clips) ||
         before.tracks.map { it.id } != target.tracks.map { it.id }
     val previousById = before.tracks.associateBy { it.id }
     val changedTracks = if (reload) target.tracks else target.tracks.filter { track ->
-        previousById[track.id]?.let(::playbackStrip) != playbackStrip(track)
+        previousById[track.id]?.playbackStrip() != track.playbackStrip()
     }
     if (!caller.isActive) return
 
@@ -445,13 +445,12 @@ fun StudioApp() {
         isCurrent: () -> Boolean = { true },
         onAccepted: () -> Unit = {},
     ): Boolean =
-        clipCommitMutex.withLock {
+        projectOperations.commitClip {
             val caller = currentCoroutineContext()
-            fun canCommit() = !projectOperations.presetRecoveryRequired && caller.isActive &&
-                session.isReady && isCurrent() &&
+            fun canCommit() = caller.isActive && session.isReady && isCurrent() &&
                 tracks.any { it.id == clip.trackId } && clipOperations.canCommit(identity, clip.trackId, clips)
 
-            if (!canCommit()) return@withLock false
+            if (!canCommit()) return@commitClip false
             withContext(NonCancellable) {
                 var accepted = false
                 val coherent = session.withM5ResourceUpdate {
@@ -569,7 +568,7 @@ fun StudioApp() {
     ): Boolean {
         val replacing = nextProject != null
         val expected = session.configurationVersion() ?: return false
-        val requested = state.m5.sessionConfiguration()
+        val requested = requestedConfiguration(state, requestM5 = replacing)
         if (!canApplyStyleParameters(state, requested)) return false
         val changesStyle = replacing || !state.stylePreset.hasSameM4Settings(appliedStylePreset)
         return session.commitTimeline(
@@ -875,7 +874,7 @@ fun StudioApp() {
         val before = tracks.firstOrNull { it.id == trackId } ?: return
         val after = transform(before)
         if (after == before) return
-        val playbackChanged = after.copy(input = before.input) != before
+        val playbackChanged = after.playbackStrip() != before.playbackStrip()
         if (playbackChanged && !session.updateTrackMix(after)) return
         val record = recordStep || after.role != before.role
         if (record) pushUndoStep()

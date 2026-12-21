@@ -817,9 +817,19 @@ class ProjectStoreRevisionTest {
                 val edit = launch(start = CoroutineStart.UNDISPATCHED) {
                     flow.operations.edit(generation) { observed = published }
                 }
+                var admittedClips = 0
+                val clipCompletions = List(2) {
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        flow.operations.commitClip {
+                            ++admittedClips
+                            true
+                        }
+                    }
+                }
                 try {
                     assertFalse(queued.isCompleted)
                     assertFalse(edit.isCompleted)
+                    assertTrue(clipCompletions.none { it.isCompleted })
                 } finally {
                     resume.complete(Unit)
                 }
@@ -827,6 +837,8 @@ class ProjectStoreRevisionTest {
                     else PresetDeletion.Result.RecoveryRequired, delete.await())
                 assertNull(queued.await())
                 edit.join()
+                clipCompletions.forEach { assertEquals(failure == null, it.await()) }
+                assertEquals(if (failure == null) 2 else 0, admittedClips)
                 assertEquals(if (failure == null) cleared else null, observed)
                 assertEquals(if (failure == null) cleared else applied, flow.history.target(undo = true))
                 val fresh = store(root)

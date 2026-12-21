@@ -21,7 +21,6 @@ on:
         options: [none, asan, tsan, both]
   push:
     branches:
-      - 'feat/m5-spec021-signal-path-integration'
       - 'feat/m5-spec021-t7.4-resources-parity'
       - 'feat/m5-t8-atomic-combined'
 
@@ -80,7 +79,6 @@ jobs:
           echo "sanitizer_profile=$sanitizer" >> $GITHUB_OUTPUT
 
   release:
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: Strict Release + manifest
     needs: resolve
     runs-on: ubuntu-24.04
@@ -117,7 +115,7 @@ jobs:
   asan:
     name: ASan + UBSan
     needs: resolve
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
+    if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -144,7 +142,7 @@ jobs:
   tsan:
     name: TSan
     needs: resolve
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
+    if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -163,7 +161,6 @@ jobs:
           retention-days: 14
 
   storage-witness:
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: Storage Witness
     needs: resolve
     runs-on: ubuntu-24.04
@@ -232,7 +229,7 @@ jobs:
   report:
     name: Aggregate report
     needs: [resolve, release, asan, tsan, storage-witness]
-    if: ${{ always() && !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

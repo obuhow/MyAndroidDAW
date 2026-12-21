@@ -623,6 +623,9 @@ class ReportTests(unittest.TestCase):
         self.assertIn('profile="smoke"', profile_step)
         self.assertNotIn("github.event.head_commit.message", profile_step)
         self.assertNotIn("GITHUB_REF_NAME", profile_step)
+        self.assertNotIn("head_commit.message", text)
+        self.assertNotIn("[full-ci]", text)
+        self.assertNotIn("[verify-no-storage]", text)
         self.assertNotIn("awk", text)
         self.assertNotIn(".github/workflows/dsp-extended.yml", text)
         self.assertIn("needs.resolve.outputs.numerical_required == 'true'", text)
@@ -657,6 +660,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("path: trusted-policy", report_job)
         self.assertIn("python3 trusted-policy/scripts/qa/generate_report.py", report_job)
         self.assertNotIn("inputs.candidate_sha", report_job)
+        self.assertNotIn("feat/m5-spec021-signal-path-integration", trusted_policy)
 
     def test_dispatch_candidate_sha_cannot_downgrade_full_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

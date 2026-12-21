@@ -23,6 +23,7 @@ on:
     branches:
       - 'feat/m5-spec021-t7.4-resources-parity'
       - 'feat/m5-t8-atomic-combined'
+      - 'ci/m5-t8.1a-full-verification'
 
 concurrency:
   group: dsp-extended-${{ github.ref }}
@@ -43,8 +44,13 @@ jobs:
       numerical_required: ${{ steps.profile.outputs.numerical_required }}
     steps:
       - uses: actions/checkout@v4
+        if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/ci/m5-t8.1a-full-verification' }}
         with:
           ref: ${{ inputs.candidate_sha || github.sha }}
+      - uses: actions/checkout@v4
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/ci/m5-t8.1a-full-verification' }}
+        with:
+          ref: e25ad572ea627d482fbce1a322539286757a44da
       - id: sha
         run: |
           echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
@@ -52,7 +58,9 @@ jobs:
       - id: profile
         run: |
           profile="${{ inputs.profile }}"
-          if [ -z "$profile" ]; then
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/ci/m5-t8.1a-full-verification" ]; then
+            profile="full"
+          elif [ -z "$profile" ]; then
             if [ "${{ github.event_name }}" = "push" ]; then
               profile="smoke"
             else
@@ -71,7 +79,11 @@ jobs:
       - id: sanitizer
         run: |
           sanitizer="${{ inputs.sanitizer_profile }}"
-          if [ -z "$sanitizer" ]; then sanitizer="both"; fi
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/ci/m5-t8.1a-full-verification" ]; then
+            sanitizer="both"
+          elif [ -z "$sanitizer" ]; then
+            sanitizer="both"
+          fi
           case "$sanitizer" in
             none|asan|tsan|both) ;;
             *) echo "::error::unsupported sanitizer profile: $sanitizer"; exit 1 ;;

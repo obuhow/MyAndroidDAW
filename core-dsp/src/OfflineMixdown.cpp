@@ -481,22 +481,27 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
     bool tailFinished = false;
 
     std::size_t framesProcessed = 0;
-    bool m5DetachedForTail = false;
-    // Spec 009: hard cap for the tail render, so a slow decay still terminates.
-    const std::size_t hardRenderLimit = renderReverbTail ? maxFrames + tailCapFrames : maxFrames;
-    while (framesProcessed < hardRenderLimit && (framesProcessed < maxFrames || !tailFinished)) {
+    const auto latency = static_cast<std::size_t>(signalPath.m5LatencySamples());
+    const auto postRoll = latency + (renderReverbTail ? tailCapFrames : 0);
+    if (maxFrames > std::numeric_limits<std::size_t>::max() - postRoll ||
+        (m5Snapshot && postRoll > static_cast<std::uint64_t>(
+                                      std::numeric_limits<std::int64_t>::max() -
+                                      exportProjectStart - static_cast<std::int64_t>(maxFrames)))) {
+        result.error = "Export render range is too long";
+        return result;
+    }
+    const auto alignedEnd = maxFrames + latency;
+    const auto hardRenderLimit = maxFrames + postRoll;
+    while (framesProcessed < hardRenderLimit && !tailFinished) {
         if (cancelled())
             return result;
-        if (m5Snapshot != nullptr && framesProcessed >= maxFrames && !m5DetachedForTail) {
-            // The immutable M5 snapshot covers the project window, not the
-            // post-roll of the ordinary send reverb. Detaching preserves that
-            // reverb's accumulated state while avoiding reads beyond the bundle.
-            signalPath.detachM5();
-            m5DetachedForTail = true;
-        }
+        if (m5Snapshot && framesProcessed == maxFrames)
+            signalPath.beginM5PostRoll();
         std::size_t framesThisBlock = std::min(blockSize, hardRenderLimit - framesProcessed);
-        if (m5Snapshot != nullptr && !m5DetachedForTail)
+        if (m5Snapshot && framesProcessed < maxFrames)
             framesThisBlock = std::min(framesThisBlock, maxFrames - framesProcessed);
+        if (m5Snapshot && framesProcessed < alignedEnd)
+            framesThisBlock = std::min(framesThisBlock, alignedEnd - framesProcessed);
 
         std::vector<SignalPathTrack> spTracks(trackGroups.size());
 
@@ -599,49 +604,34 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                 spt.unmaskBands[b] = firstReader->unmaskBands[b];
         }
 
-        if (m5Snapshot && !m5DetachedForTail)
+        if (m5Snapshot)
             signalPath.setM5ProjectSample(exportProjectStart +
                                           static_cast<std::int64_t>(framesProcessed));
         signalPath.process(spTracks, outputBuffer.data(), framesThisBlock, masterGain,
                            masterLimiter, smartReverbParams, styleIntensity, styleBypass);
-        if (m5Snapshot && !m5DetachedForTail && signalPath.m5Status() != m5::M5PathStatus::Ready) {
+        if (m5Snapshot && signalPath.m5Status() != m5::M5PathStatus::Ready) {
             result.error = "M5 export lost a prepared resource";
             result.fallbackReason = signalPath.m5Status();
             return result;
         }
 
-        // Tail handling: once clips are over, keep rendering until the reverb tail
-        // drops below threshold (or the 3 s cap).
-        if (renderReverbTail) {
-            float wetPeak = 0.0f;
-            for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {
-                const float absVal = std::abs(outputBuffer[i]);
-                if (absVal > wetPeak) {
-                    wetPeak = absVal;
-                }
-            }
-            if (framesProcessed + framesThisBlock >= maxFrames && wetPeak < tailThreshold) {
-                tailFinished = true;
-            }
-        } else {
-            if (framesProcessed + framesThisBlock >= maxFrames) {
-                tailFinished = true;
-            }
-        }
+        const auto skip =
+            framesProcessed < latency ? std::min(framesThisBlock, latency - framesProcessed) : 0;
+        const auto framesToWrite = framesThisBlock - skip;
+        const auto *samples = outputBuffer.data() + 2 * skip;
+        float blockPeak = 0.0f;
+        for (std::size_t i = 0; i < 2 * framesToWrite; ++i)
+            blockPeak = std::max(blockPeak, std::abs(samples[i]));
+        peakLinear = std::max(peakLinear, blockPeak);
+        if (renderReverbTail && framesProcessed + framesThisBlock >= alignedEnd)
+            tailFinished = blockPeak < tailThreshold;
 
-        for (std::size_t i = 0; i < 2 * framesThisBlock; ++i) {
-            const float absVal = std::abs(outputBuffer[i]);
-            if (absVal > peakLinear) {
-                peakLinear = absVal;
-            }
-        }
-
-        if (!writer.writeFrames(outputBuffer.data(), framesThisBlock)) {
+        if (framesToWrite != 0 && !writer.writeFrames(samples, framesToWrite)) {
             result.error = "Failed to write to output file";
             return result;
         }
 
-        totalFramesWritten += framesThisBlock;
+        totalFramesWritten += framesToWrite;
         framesProcessed += framesThisBlock;
     }
 

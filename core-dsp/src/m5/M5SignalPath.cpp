@@ -183,6 +183,7 @@ void M5SignalPath::reset() noexcept {
     modulationFrames_.fill(ModulationFrame::neutral());
     harmonicFrames_.fill(HarmonicContextFrame{});
     projectSample_ = initialSample_;
+    postRoll_ = false;
 }
 
 std::size_t M5SignalPath::preparedBytes() const noexcept { return sizeof(*this); }
@@ -200,6 +201,8 @@ M5PathStatus M5SignalPath::preflight(std::size_t frames) const noexcept {
         return status_;
     if (!hasValidBlockCoordinates(frames))
         return M5PathStatus::Invalid;
+    if (postRoll_)
+        return M5PathStatus::Ready;
     const auto sample = projectSample_;
     const auto end = sample + static_cast<std::int64_t>(frames);
     if (requireTunedBass_ && (sample < tunedBass_.startSample || end > tunedBass_.endSample))
@@ -236,7 +239,7 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
 
     for (std::size_t i = 0; i < frames; ++i) {
         const auto sample = projectSample_ + static_cast<std::int64_t>(i);
-        if (requireModulation_) {
+        if (requireModulation_ && !postRoll_) {
             auto &frame = modulationFrames_[i];
             const auto state = modulation_->lookupAtSample(sample, frame);
             if (!acceptable(state) ||
@@ -246,7 +249,7 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         } else {
             modulationFrames_[i] = ModulationFrame::neutral();
         }
-        if (requireHarmonic_) {
+        if (requireHarmonic_ && !postRoll_) {
             auto &frame = harmonicFrames_[i];
             const auto state = harmonic_->lookupAtSample(sample, frame);
             if (!acceptable(state) ||
@@ -258,13 +261,16 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         }
     }
 
-    if (requireTunedBass_) {
+    if (postRoll_) {
+        std::fill_n(pcm_.data(), 2 * frames, 0.0F);
+        std::fill_n(tailPcm_.data(), 2 * frames, 0.0F);
+    } else if (requireTunedBass_) {
         const auto state =
             tunedBass_.read(tunedBass_.context, projectSample_, {pcm_.data(), 2 * frames});
         if (state != M5PcmStatus::Ready)
             return pcmStatus(state);
     }
-    if (keysTailEnabled_) {
+    if (keysTailEnabled_ && !postRoll_) {
         const auto state =
             keysTail_.read(keysTail_.context, projectSample_, {tailPcm_.data(), 2 * frames});
         if (state != M5PcmStatus::Ready)

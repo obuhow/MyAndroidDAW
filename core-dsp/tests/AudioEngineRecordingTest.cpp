@@ -2387,11 +2387,17 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
         return pcm;
     }
 
-    void compare(const std::string &label, const std::vector<float> &live,
-                 const std::vector<float> &offline, std::int64_t start, std::size_t livePartition,
-                 std::size_t exportPartition, std::int64_t latency, bool identicalOrder) {
+    void compare(const std::string &label, std::span<const float> live,
+                 std::span<const float> offline, std::int64_t start, std::size_t livePartition,
+                 std::size_t exportPartition, std::int64_t latency, bool identicalOrder,
+                 bool projectAligned = true) {
         ASSERT_EQ(live.size(), offline.size());
-        ASSERT_FALSE(live.empty());
+        const auto skip = projectAligned ? static_cast<std::size_t>(2 * latency) : 0;
+        ASSERT_GT(live.size(), skip);
+        // Live presents raw output latency; Export writes project-aligned PCM.
+        // The range-end flush itself has an independent impulse oracle.
+        live = live.subspan(skip);
+        offline = offline.first(live.size());
         double maxAbs = 0, sumSquares = 0, peak = 0;
         std::size_t nonFinite = 0, bitDifferences = 0;
         for (std::size_t i = 0; i < live.size(); ++i) {
@@ -2889,7 +2895,7 @@ TEST_F(AudioEngineM5ProductionParity, StoppedSeekMatchesPreparedDiskPcmAndColdDs
     coldLimiter.processStereoInPlace(reference.data(), count);
     EXPECT_TRUE(std::all_of(live.begin(), live.begin() + 2 * parallelDelay,
                             [](float x) { return x == 0.0F; }));
-    compare("stopped_seek_disk_oracle", live, reference, seek, 113, count, latency, false);
+    compare("stopped_seek_disk_oracle", live, reference, seek, 113, count, latency, false, false);
 }
 
 TEST_F(AudioEngineM5ProductionParity, DisabledAndCacheFailureMatchCompleteM4) {

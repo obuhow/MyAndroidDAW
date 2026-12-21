@@ -75,6 +75,8 @@ class M5SignalPath {
     void reset() noexcept;
     void setEnabled(bool enabled) noexcept { enabled_ = enabled; }
     void setProjectSample(std::int64_t sample) noexcept { projectSample_ = sample; }
+    // Offline only: advance the existing graph with no more prepared input.
+    void beginPostRoll() noexcept { postRoll_ = true; }
     [[nodiscard]] bool hasValidBlockCoordinates(std::size_t frames) const noexcept;
     M5PathStatus status() const noexcept { return status_; }
     std::int64_t latencySamples() const noexcept { return totalLatency_; }
@@ -126,6 +128,7 @@ class M5SignalPath {
     std::array<HarmonicContextFrame, kMaxFrames> harmonicFrames_{};
     bool requireModulation_ = true, requireHarmonic_ = true, requireTunedBass_ = true;
     bool keysTailEnabled_ = false;
+    bool postRoll_ = false;
     void *featuresContext_ = nullptr;
     M5FeaturesRead readFeatures_ = nullptr;
     std::array<float, kMaxFrames> delayedBassL_{}, delayedBassR_{}, delayedOtherL_{},

@@ -120,6 +120,7 @@ class SignalPath {
             m5Path_->setProjectSample(sample);
     }
     [[nodiscard]] m5::M5PathStatus m5Status() const noexcept { return m5Status_; }
+    void beginM5PostRoll() noexcept { m5Path_->beginPostRoll(); }
     [[nodiscard]] std::int64_t m5LatencySamples() const noexcept {
         return m5Configured_ ? m5Path_->latencySamples() : 0;
     }

@@ -142,6 +142,54 @@ TEST(OfflineMixdownTest, M5RangeStartingAfterSnapshotIsRejectedBeforeResourceLoo
     EXPECT_FALSE(std::filesystem::exists(output.path()));
 }
 
+TEST(OfflineMixdownTest, M5PdcKeepsBothRangeBoundaryImpulses) {
+    TemporaryWavFile input;
+    TemporaryWavFile cache;
+    TemporaryWavFile output;
+    constexpr std::int64_t begin = 613;
+    constexpr std::int64_t count = 91;
+    constexpr auto end = begin + count;
+    std::vector<float> samples(2 * (end + 1), 0.0F);
+    samples[2 * (begin - 1)] = samples[2 * end] = 0.75F;
+    samples[2 * begin] = samples[2 * begin + 1] = 0.5F;
+    samples[2 * (end - 1)] = samples[2 * (end - 1) + 1] = -0.25F;
+    ASSERT_NO_FATAL_FAILURE(writeStereoWav(input.path(), 48000, samples, dsp::WavFormat::Float32));
+    dsp::MixdownTrackSpec track{input.pathString(), {}};
+    dsp::M5ExportSnapshot snapshot;
+    snapshot.valid = true;
+    snapshot.generation = 1;
+    snapshot.identity.project = snapshot.identity.sourceRevision = snapshot.identity.request = 1;
+    snapshot.identity.endSample = snapshot.endSample = end;
+    snapshot.config.enabled = true;
+    snapshot.config.requireModulation = snapshot.config.requireHarmonic = false;
+    snapshot.config.glue = {.enabled = true, .mix = 0.0};
+    auto store = dsp::m5::M5PcmStore::create(cache.path(), {snapshot.identity, 1, 2, 64, 0, end});
+    ASSERT_TRUE(store.append(std::vector<float>(2 * end)));
+    ASSERT_TRUE(store.finalize());
+    snapshot.bass = std::make_shared<const dsp::m5::M5PcmStore>(std::move(store));
+
+    for (int latency : {0, 47, 59}) {
+        SCOPED_TRACE(latency);
+        snapshot.config.microDetune.enabled = latency == 59;
+        for (std::size_t block : {13u, 47u, 257u}) {
+            SCOPED_TRACE(block);
+            const auto result = dsp::exportMixToWav(
+                std::span(&track, 1), output.pathString(), dsp::WavFormat::Float32, 1.0F, block, {},
+                {}, {false, begin, end}, {}, 1.0F, false, 48000, latency ? &snapshot : nullptr);
+            ASSERT_TRUE(result.ok) << result.error;
+            ASSERT_EQ(result.framesWritten, count);
+            const auto audio = readWavAllFrames(output.path());
+            ASSERT_EQ(audio.size(), 2 * count);
+            for (std::size_t frame = 0; frame < count; ++frame) {
+                const auto inputSample = frame == 0 ? 0.5F : frame == count - 1 ? -0.25F : 0.0F;
+                const auto expected = inputSample * std::sqrt(0.5F);
+                EXPECT_FLOAT_EQ(audio[2 * frame], expected) << frame;
+                EXPECT_FLOAT_EQ(audio[2 * frame + 1], expected) << frame;
+            }
+        }
+    }
+}
+
 TEST(OfflineMixdownTest, M5ExportValidatesHalfOpenWindowAndLeavesExistingDestination) {
     TemporaryWavFile input;
     TemporaryWavFile output;

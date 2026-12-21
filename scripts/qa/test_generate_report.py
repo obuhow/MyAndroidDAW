@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-import json, os, subprocess, sys, tempfile, unittest, xml.etree.ElementTree as ET
+import hashlib, json, os, subprocess, sys, tempfile, unittest, xml.etree.ElementTree as ET
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("generate_report.py")
 PY = sys.executable
+CONTRACT_SHA256 = "4501f00ec4d741ce2c62ffa1f726f82f79dd1ce4669c8bdd3c4dd5c984ff54bd"
 
 def run(args, env=None):
     return subprocess.run([PY, str(SCRIPT)] + args, capture_output=True, text=True, env=env)
@@ -217,7 +218,8 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(data["numerical_execution"]["passed"], 8)
             self.assertEqual(data["numerical_execution"]["failed"], 0)
             self.assertEqual(data["numerical_acceptance_contract"],
-                             {"name": "m5-t8.1a-full-v1", "version": 1})
+                             {"name": "m5-t8.1a-full-v1", "version": 1,
+                              "sha256": CONTRACT_SHA256})
             contract = json.loads(
                 (SCRIPT.parent / "acceptance_contract.json").read_text())
             self.assertEqual(contract["schema_version"], 1)
@@ -268,9 +270,56 @@ class ReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "report.json"
             result = run(["--out", str(out), "--profile", "full",
-                          "--acceptance-contract", "m5-t8.1a-full-v2"])
+                          "--acceptance-contract", "m5-t8.1a-full-v2",
+                          "--acceptance-contract-version", "1",
+                          "--acceptance-contract-sha256", CONTRACT_SHA256])
             self.assertEqual(result.returncode, 2)
             self.assertIn("incompatible with profile full", result.stderr)
+            self.assertFalse(out.exists())
+
+    def test_pinned_acceptance_contract_version_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--profile", "full",
+                          "--acceptance-contract", "m5-t8.1a-full-v1",
+                          "--acceptance-contract-version", "2",
+                          "--acceptance-contract-sha256", CONTRACT_SHA256])
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("does not match pinned version 2", result.stderr)
+            self.assertFalse(out.exists())
+
+    def test_correctly_pinned_full_contract_is_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release, asan, tsan, numerical = make_role_release(tmp, numerical=8)
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--profile", "full",
+                          "--policy-sha", "b" * 40,
+                          "--acceptance-contract", "m5-t8.1a-full-v1",
+                          "--acceptance-contract-version", "1",
+                          "--acceptance-contract-sha256", CONTRACT_SHA256,
+                          "--release-dir", str(release),
+                          "--primary-junit", str(release / "junit" / "core_dsp.xml"),
+                          "--numerical-junit", str(numerical),
+                          "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
+            report = json.loads(out.read_text())
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(report["numerical_acceptance_contract"],
+                             {"name": "m5-t8.1a-full-v1", "version": 1,
+                              "sha256": CONTRACT_SHA256})
+            self.assertEqual(report["policy_commit_sha"], "b" * 40)
+            self.assertEqual(report["numerical_execution"]["passed"], 8)
+            self.assertNotIn("required-numerical-junit", report["missing_evidence"])
+            self.assertIn("witness-5min-metrics", report["missing_evidence"])
+
+    def test_pinned_acceptance_contract_digest_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            result = run(["--out", str(out), "--profile", "full",
+                          "--acceptance-contract", "m5-t8.1a-full-v1",
+                          "--acceptance-contract-version", "1",
+                          "--acceptance-contract-sha256", "0" * 64])
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("acceptance contract digest mismatch", result.stderr)
             self.assertFalse(out.exists())
 
     def test_coordinated_omission_cannot_shrink_the_contract(self):
@@ -561,20 +610,31 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(data["numerical_execution"]["executed"], 8)
             self.assertIn("duplicate-junit-artifact", data["missing_evidence"])
 
-    def test_workflow_numerical_policy_uses_profile_not_candidate_yaml(self):
+    def test_workflow_numerical_policy_uses_profile_and_trusted_policy_checkout(self):
         workflow = SCRIPT.parents[2] / ".github" / "workflows" / "dsp-extended.yml"
         text = workflow.read_text()
         self.assertIn(
             "numerical_required: ${{ steps.profile.outputs.numerical_required }}", text)
-        self.assertIn('if [ "$profile" = "full" ]; then numerical_required=true; fi', text)
+        profile_step = text.split("- id: profile", maxsplit=1)[1].split(
+            "- id: sanitizer", maxsplit=1)[0]
+        self.assertIn('if [ "$profile" = "full" ]; then numerical_required=true; fi',
+                      profile_step)
+        self.assertIn('profile="${{ inputs.profile }}"', profile_step)
+        self.assertIn('profile="smoke"', profile_step)
+        self.assertNotIn("github.event.head_commit.message", profile_step)
+        self.assertNotIn("GITHUB_REF_NAME", profile_step)
         self.assertNotIn("awk", text)
         self.assertNotIn(".github/workflows/dsp-extended.yml", text)
         self.assertIn("needs.resolve.outputs.numerical_required == 'true'", text)
         self.assertIn("numerical_args+=(--require-numerical", text)
         self.assertIn("--acceptance-contract m5-t8.1a-full-v1", text)
-        self.assertIn("ref: ${{ inputs.candidate_sha || github.sha }}", text)
+        self.assertIn("--acceptance-contract-version 1", text)
+        self.assertIn(f"--acceptance-contract-sha256 {CONTRACT_SHA256}", text)
+        self.assertIn("POLICY_SHA: ${{ github.workflow_sha }}", text)
+        contract = SCRIPT.parent / "acceptance_contract.json"
+        self.assertEqual(hashlib.sha256(contract.read_bytes()).hexdigest(), CONTRACT_SHA256)
 
-    def test_candidate_yaml_formatting_or_removal_cannot_disable_full_policy(self):
+    def test_candidate_yaml_formatting_or_removal_cannot_replace_trusted_policy(self):
         workflow = SCRIPT.parents[2] / ".github" / "workflows" / "dsp-extended.yml"
         trusted_policy = workflow.read_text()
         candidate_variants = (
@@ -585,31 +645,18 @@ class ReportTests(unittest.TestCase):
                 "AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity'",
                 ""),
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            release, asan, tsan, _ = make_role_release(tmp, numerical=None)
-            for index, candidate_yaml in enumerate(candidate_variants):
-                with self.subTest(candidate_yaml_changed=candidate_yaml != trusted_policy):
-                    candidate_path = Path(tmp) / f"candidate-workflow-{index}.yml"
-                    candidate_path.write_text(candidate_yaml)
-                    out = Path(tmp) / f"report-{index}.json"
-                    result = run(["--out", str(out), "--profile", "full",
-                                  "--candidate-sha", f"{index + 1:x}" * 40,
-                                  "--release-dir", str(release),
-                                  "--primary-junit", str(release / "junit" / "core_dsp.xml"),
-                                  "--asan-dir", str(asan), "--tsan-dir", str(tsan)])
-                    report = json.loads(out.read_text())
-                    self.assertEqual(result.returncode, 1)
-                    self.assertTrue(report["numerical_required"])
-                    self.assertIn("required-numerical-junit", report["missing_evidence"])
-                    self.assertNotEqual(candidate_yaml, trusted_policy)
-                    self.assertIn("full", candidate_path.read_text())
-
-        with self.subTest(trusted_workflow_policy=True):
-            self.assertIn(
-                'if [ "$profile" = "full" ]; then numerical_required=true; fi',
-                trusted_policy)
-            self.assertNotIn("awk", trusted_policy)
-            self.assertNotIn(".github/workflows/dsp-extended.yml", trusted_policy)
+        self.assertEqual(len(candidate_variants), 3)
+        self.assertTrue(all(candidate != trusted_policy for candidate in candidate_variants))
+        self.assertTrue(all("--gtest_filter=" not in candidate
+                            for candidate in candidate_variants))
+        resolve_job = trusted_policy.split("  resolve:", maxsplit=1)[1].split(
+            "  release:", maxsplit=1)[0]
+        report_job = trusted_policy.split("  report:", maxsplit=1)[1]
+        self.assertIn("ref: ${{ inputs.candidate_sha || github.sha }}", resolve_job)
+        self.assertIn("ref: ${{ github.workflow_sha }}", report_job)
+        self.assertIn("path: trusted-policy", report_job)
+        self.assertIn("python3 trusted-policy/scripts/qa/generate_report.py", report_job)
+        self.assertNotIn("inputs.candidate_sha", report_job)
 
     def test_dispatch_candidate_sha_cannot_downgrade_full_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

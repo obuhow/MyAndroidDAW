@@ -54,17 +54,12 @@ jobs:
         run: |
           profile="${{ inputs.profile }}"
           if [ -z "$profile" ]; then
-            msg="${{ github.event.head_commit.message }}"
-            count=0
-            if echo "$msg" | grep -Fq "[storage-5min]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fq "[storage-30min]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fq "[full-ci]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fq "[verify-no-storage]"; then count=$((count+1)); fi
-            if [ "$count" -gt 1 ]; then echo "::error::conflicting profile markers"; exit 1; fi
-            if echo "$msg" | grep -Fq "[storage-5min]"; then profile="storage-5min";
-            elif echo "$msg" | grep -Fq "[storage-30min]"; then profile="storage-30min";
-            elif echo "$msg" | grep -Fq "[full-ci]"; then profile="full";
-            else profile="smoke"; fi
+            if [ "${{ github.event_name }}" = "push" ]; then
+              profile="smoke"
+            else
+              echo "::error::profile must be selected explicitly for this event"
+              exit 1
+            fi
           fi
           case "$profile" in
             smoke|storage-5min|storage-30min|full) ;;
@@ -242,7 +237,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ github.workflow_sha }}
+          path: trusted-policy
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         continue-on-error: true
@@ -271,6 +267,7 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ needs.resolve.outputs.sha }}
           TREE_SHA: ${{ needs.resolve.outputs.tree }}
+          POLICY_SHA: ${{ github.workflow_sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           ASAN_JOB_RESULT: ${{ needs.asan.result }}
           TSAN_JOB_RESULT: ${{ needs.tsan.result }}
@@ -279,9 +276,11 @@ jobs:
           if [ "${{ needs.resolve.outputs.numerical_required }}" = "true" ]; then
             numerical_args+=(--require-numerical
               --acceptance-contract m5-t8.1a-full-v1
+              --acceptance-contract-version 1
+              --acceptance-contract-sha256 4501f00ec4d741ce2c62ffa1f726f82f79dd1ce4669c8bdd3c4dd5c984ff54bd
               --numerical-junit release-artifacts/qa-out/t8.1a-numerical.xml)
           fi
-          python3 scripts/qa/generate_report.py \
+          python3 trusted-policy/scripts/qa/generate_report.py \
             --out verification-report.json \
             --profile "${{ needs.resolve.outputs.profile }}" \
             --candidate-sha "${{ needs.resolve.outputs.sha }}" \

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, json, os, platform, re, subprocess, sys, xml.etree.ElementTree as ET
+import argparse, hashlib, json, os, platform, re, subprocess, sys, xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
@@ -94,10 +94,19 @@ def map_identity(case, allowed):
     return None, "unexpected"
 
 
-def load_acceptance_contract():
+def load_acceptance_contract(expected_sha256=None):
     try:
-        data = json.loads(ACCEPTANCE_CONTRACT_PATH.read_text())
-    except (OSError, json.JSONDecodeError) as error:
+        raw = ACCEPTANCE_CONTRACT_PATH.read_bytes()
+    except OSError as error:
+        raise ValueError(f"cannot read acceptance contract: {error}") from error
+    actual_sha256 = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 and actual_sha256 != expected_sha256.lower():
+        raise ValueError(
+            "acceptance contract digest mismatch: "
+            f"expected {expected_sha256.lower()}, got {actual_sha256}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as error:
         raise ValueError(f"cannot read acceptance contract: {error}") from error
     if not isinstance(data, dict) or data.get("schema_version") != 1:
         raise ValueError("unsupported acceptance contract schema")
@@ -144,6 +153,7 @@ def load_acceptance_contract():
         "numerical_contract_name": full_contract_name,
         "numerical_contract_version": numerical_tests[full_contract_name]["version"],
         "numerical_tests": full_tests,
+        "sha256": actual_sha256,
     }
 
 
@@ -193,6 +203,7 @@ def main():
     ap.add_argument("--profile", default="smoke")
     ap.add_argument("--candidate-sha", default=os.environ.get("CANDIDATE_SHA", ""))
     ap.add_argument("--tree-sha", default=os.environ.get("TREE_SHA", ""))
+    ap.add_argument("--policy-sha", default=os.environ.get("POLICY_SHA", ""))
     ap.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
     ap.add_argument("--status", default="PASS")
     ap.add_argument("--release-dir", default="")
@@ -202,13 +213,26 @@ def main():
     ap.add_argument("--numerical-junit", action="append", default=[])
     ap.add_argument("--require-numerical", action="store_true")
     ap.add_argument("--acceptance-contract", default="")
+    ap.add_argument("--acceptance-contract-version", type=int)
+    ap.add_argument("--acceptance-contract-sha256", default="")
     ap.add_argument("--asan-dir", default="")
     ap.add_argument("--tsan-dir", default="")
     ap.add_argument("--witness-dir", default="")
     args = ap.parse_args()
 
     try:
-        acceptance_contract = load_acceptance_contract()
+        contract_pin_requested = bool(
+            args.acceptance_contract
+            or args.acceptance_contract_version is not None
+            or args.acceptance_contract_sha256)
+        if contract_pin_requested and not (
+                args.acceptance_contract
+                and args.acceptance_contract_version is not None
+                and args.acceptance_contract_sha256):
+            raise ValueError(
+                "acceptance contract pin requires name, version, and SHA-256")
+        acceptance_contract = load_acceptance_contract(
+            args.acceptance_contract_sha256 or None)
         profile_policy = acceptance_contract["profiles"].get(args.profile)
         if profile_policy is None:
             raise ValueError(f"unsupported verification profile: {args.profile}")
@@ -227,6 +251,12 @@ def main():
             numerical_contract = acceptance_contract["numerical_contracts"][numerical_contract_name]
             normative_numerical_tests = set(numerical_contract["tests"])
             numerical_contract_version = numerical_contract["version"]
+            if (args.acceptance_contract_version is not None
+                    and numerical_contract_version != args.acceptance_contract_version):
+                raise ValueError(
+                    f"acceptance contract {numerical_contract_name} version "
+                    f"{numerical_contract_version} does not match pinned version "
+                    f"{args.acceptance_contract_version}")
         else:
             numerical_contract_name = None
             normative_numerical_tests = set()
@@ -520,12 +550,17 @@ def main():
         "task_id": "CI-01",
         "candidate_commit_sha": sha,
         "source_tree_sha": args.tree_sha or git(["git", "rev-parse", "HEAD^{tree}"]),
+        "policy_commit_sha": args.policy_sha,
         "workflow_run_id": args.run_id,
         "runner_environment": platform.platform(),
         "verification_profile": args.profile,
         "numerical_required": numerical_required,
         "numerical_acceptance_contract": (
-            {"name": numerical_contract_name, "version": numerical_contract_version}
+            {
+                "name": numerical_contract_name,
+                "version": numerical_contract_version,
+                "sha256": acceptance_contract["sha256"],
+            }
             if numerical_required else None),
         "test_counts": {"passed": passed_tests, "failed": len(failed_tests), "skipped": skipped_count},
         "failed_tests": failed_tests,

@@ -37,6 +37,34 @@ struct IndexedPcm {
     M5PcmStatus status = M5PcmStatus::Ready;
 };
 
+struct TestModulationProvider final : dsp::m5::ModulationControlProvider {
+    bool vocalPresent = false;
+    float envelope = 1.0F;
+
+    std::uint64_t identity() const noexcept override { return 1; }
+    std::int64_t sourceRange() const noexcept override { return 4096; }
+    std::int32_t sampleRate() const noexcept override { return 48000; }
+    std::int32_t windowSize() const noexcept override { return 2048; }
+    std::int32_t hopSize() const noexcept override { return 512; }
+    std::uint64_t frameCount() const noexcept override { return 1; }
+    dsp::m5::M5ControlStatus lookupAtSample(std::int64_t sample,
+                                            dsp::m5::ModulationFrame &out) const noexcept override {
+        out = dsp::m5::ModulationFrame::neutral();
+        if (!vocalPresent)
+            return dsp::m5::M5ControlStatus::Neutral;
+        out.frameIndex = sample;
+        out.revision = 1;
+        out.validFlags = dsp::m5::ModulationFrame::ValidEnvelope;
+        out.vocalEnvelope = envelope;
+        return dsp::m5::M5ControlStatus::Valid;
+    }
+    dsp::m5::M5ControlStatus
+    readFrameByIndex(std::uint64_t, dsp::m5::ModulationFrame &out) const noexcept override {
+        out = dsp::m5::ModulationFrame::neutral();
+        return vocalPresent ? dsp::m5::M5ControlStatus::Valid : dsp::m5::M5ControlStatus::Neutral;
+    }
+};
+
 M5PcmStatus readyPcm(void *context, std::int64_t, std::span<float> output) noexcept {
     if (context == nullptr)
         return M5PcmStatus::Invalid;
@@ -213,6 +241,90 @@ TEST(M5SignalPathTest, StaticRiffCarveNeverAttenuatesBass) {
     for (std::size_t i = 0; i < master.size(); ++i)
         riffCarveError = std::max(riffCarveError, std::abs(master[i] - riff[i]));
     EXPECT_GT(riffCarveError, 1e-2F);
+}
+
+TEST(M5SignalPathTest, BassProtectionIsVocalConditionedInDynamicMode) {
+    constexpr std::size_t frames = 512;
+    std::array<float, 2 * frames> bass{}, riff{}, vocal{}, vocalKey{}, other{}, wet{}, master{};
+    for (std::size_t i = 0; i < frames; ++i) {
+        const auto phase = 2.0 * std::numbers::pi * 1000.0 * static_cast<double>(i) / 48000.0;
+        bass[2 * i] = static_cast<float>(std::sin(phase));
+        bass[2 * i + 1] = static_cast<float>(0.7 * std::sin(phase));
+    }
+
+    TestModulationProvider modulation;
+    const auto render = [&](bool vocalPresent, float protection, bool dynamic, float riffDuckDb) {
+        modulation.vocalPresent = vocalPresent;
+        M5SignalPathConfig config{.enabled = true,
+                                  .requireModulation = true,
+                                  .requireHarmonic = false,
+                                  .requireTunedBass = false,
+                                  .sampleRate = 48000,
+                                  .modulationRevision = 1,
+                                  .modulation = &modulation,
+                                  .keysRolesEnabled = true,
+                                  .bassProtection01 = protection,
+                                  .riffDuckDb = riffDuckDb,
+                                  .riffUnmaskMode = dynamic ? dsp::UnmaskingMode::SidechainDynamic
+                                                            : dsp::UnmaskingMode::Off,
+                                  .riffSidechainBandCount = dynamic ? 1U : 0U};
+        config.riffSidechainBands[0] = {.frequencyHz = 1000.0F,
+                                        .q = 1.0F,
+                                        .thresholdDb = -60.0F,
+                                        .ratio = 4.0F,
+                                        .attackMs = 0.5F,
+                                        .releaseMs = 5.0F,
+                                        .maxReductionDb = -12.0F,
+                                        .isActive = true};
+        std::fill(riff.begin(), riff.end(), 0.0F);
+        std::fill(vocal.begin(), vocal.end(), 0.0F);
+        for (std::size_t i = 0; i < frames; ++i) {
+            const auto phase = 2.0 * std::numbers::pi * 1000.0 * static_cast<double>(i) / 48000.0;
+            vocalKey[2 * i] = vocalPresent ? static_cast<float>(std::sin(phase)) : 0.0F;
+            vocalKey[2 * i + 1] = vocalPresent ? static_cast<float>(0.7 * std::sin(phase)) : 0.0F;
+        }
+        std::fill(other.begin(), other.end(), 0.0F);
+        std::fill(wet.begin(), wet.end(), 0.0F);
+        std::fill(master.begin(), master.end(), 0.0F);
+
+        M5SignalPath path;
+        EXPECT_TRUE(path.prepare(config));
+        EXPECT_EQ(path.status(), M5PathStatus::Ready);
+        EXPECT_EQ(path.processInterleaved(bass.data(), riff.data(), vocal.data(), vocalKey.data(),
+                                          other.data(), wet.data(), master.data(), frames),
+                  M5PathStatus::Ready);
+        return master;
+    };
+
+    const auto noVocal = render(false, 0.5F, true, 0.0F);
+    const auto fullyProtected = render(true, 1.0F, true, 0.0F);
+    const auto partiallyProtected = render(true, 0.5F, true, 0.0F);
+    const auto duckNoVocal = render(false, 0.5F, false, 6.0F);
+    const auto duckFullyProtected = render(true, 1.0F, false, 6.0F);
+    const auto duckPartiallyProtected = render(true, 0.5F, false, 6.0F);
+    float noVocalError = 0.0F;
+    float fullProtectionError = 0.0F;
+    float vocalAttenuation = 0.0F;
+    float duckNoVocalError = 0.0F;
+    float duckFullProtectionError = 0.0F;
+    float duckVocalAttenuation = 0.0F;
+    for (std::size_t i = 0; i < bass.size(); ++i) {
+        noVocalError = std::max(noVocalError, std::abs(noVocal[i] - bass[i]));
+        fullProtectionError = std::max(fullProtectionError, std::abs(fullyProtected[i] - bass[i]));
+        vocalAttenuation =
+            std::max(vocalAttenuation, std::abs(fullyProtected[i] - partiallyProtected[i]));
+        duckNoVocalError = std::max(duckNoVocalError, std::abs(duckNoVocal[i] - bass[i]));
+        duckFullProtectionError =
+            std::max(duckFullProtectionError, std::abs(duckFullyProtected[i] - bass[i]));
+        duckVocalAttenuation = std::max(
+            duckVocalAttenuation, std::abs(duckFullyProtected[i] - duckPartiallyProtected[i]));
+    }
+    EXPECT_LT(noVocalError, 1e-5F);
+    EXPECT_LT(fullProtectionError, 1e-5F);
+    EXPECT_GT(vocalAttenuation, 0.05F);
+    EXPECT_LT(duckNoVocalError, 1e-5F);
+    EXPECT_LT(duckFullProtectionError, 1e-5F);
+    EXPECT_GT(duckVocalAttenuation, 0.05F);
 }
 
 TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {

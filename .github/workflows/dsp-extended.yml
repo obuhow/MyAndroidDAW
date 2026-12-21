@@ -21,7 +21,6 @@ on:
         options: [none, asan, tsan, both]
   push:
     branches:
-      - 'feat/m5-spec021-signal-path-integration'
       - 'feat/m5-spec021-t7.4-resources-parity'
       - 'feat/m5-t8-atomic-combined'
 
@@ -41,7 +40,7 @@ jobs:
       tree: ${{ steps.sha.outputs.tree }}
       profile: ${{ steps.profile.outputs.profile }}
       sanitizer_profile: ${{ steps.sanitizer.outputs.sanitizer_profile }}
-      numerical_required: ${{ steps.numerical.outputs.required }}
+      numerical_required: ${{ steps.profile.outputs.numerical_required }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,42 +53,21 @@ jobs:
         run: |
           profile="${{ inputs.profile }}"
           if [ -z "$profile" ]; then
-            msg="${{ github.event.head_commit.message }}"
-            count=0
-            if echo "$msg" | grep -Fq "[storage-5min]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fq "[storage-30min]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fq "[full-ci]"; then count=$((count+1)); fi
-            if echo "$msg" | grep -Fq "[verify-no-storage]"; then count=$((count+1)); fi
-            if [ "$count" -gt 1 ]; then echo "::error::conflicting profile markers"; exit 1; fi
-            if echo "$msg" | grep -Fq "[storage-5min]"; then profile="storage-5min";
-            elif echo "$msg" | grep -Fq "[storage-30min]"; then profile="storage-30min";
-            elif echo "$msg" | grep -Fq "[full-ci]"; then profile="full";
-            else profile="smoke"; fi
+            if [ "${{ github.event_name }}" = "push" ]; then
+              profile="smoke"
+            else
+              echo "::error::profile must be selected explicitly for this event"
+              exit 1
+            fi
           fi
           case "$profile" in
             smoke|storage-5min|storage-30min|full) ;;
             *) echo "::error::unsupported profile: $profile"; exit 1 ;;
           esac
           echo "profile=$profile" >> $GITHUB_OUTPUT
-      - id: numerical
-        run: |
-          required=false
-          if [ "${{ steps.profile.outputs.profile }}" = "full" ] &&
-             awk '
-               /^[[:space:]]*\.\/build\/core_dsp_tests[[:space:]]/ {
-                 in_numerical_command=1
-                 next
-               }
-               in_numerical_command && /--gtest_filter=/ &&
-                 /AudioEngineM5ProductionParity\.\*:AudioEngineM5Transition\.CapturedM5SnapshotExportsFloatPcmWithLiveParity/ {
-                 found=1
-               }
-               in_numerical_command && /--gtest_output=/ { exit !found }
-               END { exit !found }
-             ' .github/workflows/dsp-extended.yml; then
-            required=true
-          fi
-          echo "required=$required" >> $GITHUB_OUTPUT
+          numerical_required=false
+          if [ "$profile" = "full" ]; then numerical_required=true; fi
+          echo "numerical_required=$numerical_required" >> $GITHUB_OUTPUT
       - id: sanitizer
         run: |
           sanitizer="${{ inputs.sanitizer_profile }}"
@@ -101,7 +79,6 @@ jobs:
           echo "sanitizer_profile=$sanitizer" >> $GITHUB_OUTPUT
 
   release:
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: Strict Release + manifest
     needs: resolve
     runs-on: ubuntu-24.04
@@ -120,11 +97,30 @@ jobs:
           ctest --test-dir build --output-on-failure --output-junit "$PWD/junit/core_dsp.xml"
       - name: Record T8.1a numerical evidence
         if: ${{ !cancelled() && needs.resolve.outputs.numerical_required == 'true' }}
+        env:
+          NUMERICAL_FILTER: >-
+            AudioEngineM5ProductionParity.AuthoredConfigurationRejectsWithoutLosingReadyOrExport:
+            AudioEngineM5ProductionParity.AuthoredGlueMixChangesLiveAndExport:
+            AudioEngineM5ProductionParity.DisabledAndCacheFailureMatchCompleteM4:
+            AudioEngineM5ProductionParity.ExportPinReleasesPreparationOnlyDisk:
+            AudioEngineM5ProductionParity.FullBundleAndNonzeroStoppedSeek:
+            AudioEngineM5ProductionParity.IndependentlyExcitedHarmonicReturn:
+            AudioEngineM5ProductionParity.StoppedSeekMatchesPreparedDiskPcmAndColdDsp:
+            AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity:
+            AudioEngineM5ProductionParity.AuthoredReplacementAcknowledgesCommittedContext:
+            AudioEngineM5ProductionParity.ReplacementClearsRetiredSoloAndAllowsTrackReuse:
+            AudioEngineM5ProductionParity.AuthoredEditReusesOnlyUnchangedBackingStores:
+            OfflineMixdownTest.M5PdcKeepsBothRangeBoundaryImpulses:
+            M5RenderPreparationTest.RestartReconcilesStaleDirectoriesBeforeDiskAdmission:
+            M5RenderCoordinatorTest.StoppedValidationScratchRollsBackOnReleaseAndRejection:
+            AudioEngineM5Transition.SplitSourceIsChargedOnceAfterLastSlotRetires:
+            HandleRegistryTest.ExportJobRetainsChargedSnapshotAfterTokenRelease:
+            AudioEngineRecording.M5CaptureRejectsStaleIdentityGenerationAndSettings
         run: |
           mkdir -p qa-out
           git rev-parse HEAD HEAD^{tree} > qa-out/t8.1a-revision.txt
           ./build/core_dsp_tests \
-            --gtest_filter='AudioEngineM5ProductionParity.*:AudioEngineM5Transition.CapturedM5SnapshotExportsFloatPcmWithLiveParity' \
+            --gtest_filter="${NUMERICAL_FILTER//[[:space:]]/}" \
             --gtest_output=xml:qa-out/t8.1a-numerical.xml
       - uses: actions/upload-artifact@v4
         if: always()
@@ -138,7 +134,7 @@ jobs:
   asan:
     name: ASan + UBSan
     needs: resolve
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
+    if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'tsan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -165,7 +161,7 @@ jobs:
   tsan:
     name: TSan
     needs: resolve
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) && needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
+    if: ${{ needs.resolve.outputs.sanitizer_profile != 'none' && needs.resolve.outputs.sanitizer_profile != 'asan' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -184,7 +180,6 @@ jobs:
           retention-days: 14
 
   storage-witness:
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: Storage Witness
     needs: resolve
     runs-on: ubuntu-24.04
@@ -253,12 +248,13 @@ jobs:
   report:
     name: Aggregate report
     needs: [resolve, release, asan, tsan, storage-witness]
-    if: ${{ always() && !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ github.workflow_sha }}
+          path: trusted-policy
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         continue-on-error: true
@@ -287,15 +283,20 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ needs.resolve.outputs.sha }}
           TREE_SHA: ${{ needs.resolve.outputs.tree }}
+          POLICY_SHA: ${{ github.workflow_sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           ASAN_JOB_RESULT: ${{ needs.asan.result }}
           TSAN_JOB_RESULT: ${{ needs.tsan.result }}
         run: |
           numerical_args=()
           if [ "${{ needs.resolve.outputs.numerical_required }}" = "true" ]; then
-            numerical_args+=(--require-numerical --numerical-junit release-artifacts/qa-out/t8.1a-numerical.xml)
+            numerical_args+=(--require-numerical
+              --acceptance-contract m5-t8.1a-full-v2
+              --acceptance-contract-version 2
+              --acceptance-contract-sha256 49753c1874b8c37112b8177a22c3cac6fdccb6b4c19fd75fc1b4406fd5a6a0ad
+              --numerical-junit release-artifacts/qa-out/t8.1a-numerical.xml)
           fi
-          python3 scripts/qa/generate_report.py \
+          python3 trusted-policy/scripts/qa/generate_report.py \
             --out verification-report.json \
             --profile "${{ needs.resolve.outputs.profile }}" \
             --candidate-sha "${{ needs.resolve.outputs.sha }}" \

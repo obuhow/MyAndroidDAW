@@ -1,7 +1,7 @@
 {
   "task": "M5-T8.1a",
-  "status": "PRODUCTION CANDIDATE / VERIFICATION PENDING / QA-FIX-02 NO-GO",
-  "branch": "feat/m5-t8-production-closure",
+  "status": "JOINT DEVELOPMENT CANDIDATE / HOSTED VERIFICATION PENDING",
+  "branch": "feat/m5-t8-joint-candidate",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
   "reviewed_documentation_checkpoint_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49740401297",
@@ -12,8 +12,8 @@
   "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
   "blockers": [
     "P08 remains open for T8.1e: portable role-scoped M3 EQ/Sends",
-    "QA-FIX-02 acceptance is NO-GO on QA-04; the correction is tracked on feat/m5-t8-qa04-closure",
-    "Integration acceptance requires owner-authorized composition and mandatory plus full extended evidence on one exact SHA"
+    "Trusted workflow authority requires an explicit full dispatch receipt on the joint candidate",
+    "Integration acceptance requires Mandatory CI 5/5 and Full Extended CI 6/6 on one exact joint SHA, artifact review, and independent acceptance"
   ],
   "production_closure": {
     "task": "M5-T8.1A-PRODUCTION-CLOSURE-01",
@@ -33,7 +33,22 @@
     "failed_tree": "c00e4964054e84fdaea628da45ee694756c0ea9f",
     "mandatory_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50717073335",
     "red": "Release and TSan each passed 794/796: stale master-reverb configuration versus compatible preparation, and source revision advanced by per-lane mutations during one replacement. ASan+UBSan was cancelled during build before test execution.",
-    "correction": "Advance the authored settings revision without invalidating compatible master-reverb preparation; advance the source revision once for a staged lane replacement. Exact-SHA Mandatory CI 5/5 is pending."
+    "correction": "Advance the authored settings revision without invalidating compatible master-reverb preparation; advance the source revision once for a staged lane replacement.",
+    "verified_sha": "80ff8d24ec1da2e3d294845eb7bf89e0640dd0a5",
+    "verified_tree": "7a61b1af61852606ad6ad242ed2449c6494c145c",
+    "verified_mandatory_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50722211766 (5/5 success; ASan+UBSan artifact 796/796 including both corrected cases and all five historical controls)"
+  },
+  "joint_candidate": {
+    "task": "M5-T8.1A-JOINT-CANDIDATE-01",
+    "production_parent": "80ff8d24ec1da2e3d294845eb7bf89e0640dd0a5",
+    "qa_parent": "e7ae5fa016b35fa448a5851175c9c2af5d3b61a9",
+    "qa_parent_tree": "23be6842d3af39cb6480fdcdc0355aafc24cc431",
+    "qa_delta_acceptance_sha256": "f76e0d3213e4f3d5ea660f40f3f2cc09cfcf7454eca60beefceaa9c422c526db",
+    "numerical_contract": "m5-t8.1a-full-v2",
+    "numerical_contract_version": 2,
+    "numerical_contract_sha256": "49753c1874b8c37112b8177a22c3cac6fdccb6b4c19fd75fc1b4406fd5a6a0ad",
+    "mandatory_numerical_identities": 17,
+    "acceptance": "Owner authorized development composition. QA-01–03 and QA-04a/b passed independent source acceptance. Joint hosted acceptance and integration approval remain open."
   },
   "local_targeted_evidence": {
     "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
@@ -68,5 +83,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Verify the production checkpoint's mandatory CI, then use the owner-authorized QA plus production composition for exact-SHA full verification and independent review."
+  "next_action": "Run Mandatory CI and explicitly dispatch Extended CI (full) from the reviewed joint revision for this exact candidate. Inspect the hosted receipt and artifacts, then request independent joint acceptance."
 }

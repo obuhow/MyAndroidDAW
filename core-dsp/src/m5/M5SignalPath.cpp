@@ -110,16 +110,17 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
     riffUnmasker_.prepare(config.sampleRate);
     bassUnmasker_.prepare(config.sampleRate);
     riffUnmasker_.setMode(config.riffUnmaskMode);
-    bassUnmasker_.setMode(config.riffUnmaskMode);
+    // Bass protection applies only to vocal-conditioned attenuation. Static
+    // carve has no detector, so it is a Riff-only stage.
+    bassUnmasker_.setMode(config.riffUnmaskMode == UnmaskingMode::SidechainDynamic
+                              ? UnmaskingMode::SidechainDynamic
+                              : UnmaskingMode::Off);
     if (config.riffUnmaskMode == UnmaskingMode::StaticCarve) {
         auto bands = config.riffStaticBands;
         const auto count = std::min(config.riffStaticBandCount, SidechainUnmasker::kMaxBands);
-        auto bassBands = bands;
         for (std::size_t i = 0; i < count; ++i) {
-            bassBands[i].gainDb *= 1.0F - bassProtection01_;
             bands[i].gainDb = std::max(bands[i].gainDb, -riffMaxCutDb_);
         }
-        bassUnmasker_.setStaticBands(bassBands.data(), count);
         riffUnmasker_.setStaticBands(bands.data(), count);
     } else if (config.riffUnmaskMode == UnmaskingMode::SidechainDynamic) {
         auto bands = config.riffSidechainBands;

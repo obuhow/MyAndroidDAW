@@ -161,6 +161,33 @@ TEST(M5SignalPathTest, KeysRoleUsesPreparedKeysPcmAndLeavesBassDry) {
     EXPECT_EQ(tunedKeys.reads, 1U);
 }
 
+TEST(M5SignalPathTest, StaticRiffCarveNeverAttenuatesBass) {
+    constexpr std::size_t frames = 64;
+    std::array<float, 2 * frames> bass{}, riff{}, vocal{}, vocalKey{}, other{}, wet{}, master{};
+    std::fill(bass.begin(), bass.end(), 1.0F);
+
+    M5SignalPathConfig config{.enabled = true,
+                              .requireModulation = false,
+                              .requireHarmonic = false,
+                              .requireTunedBass = false,
+                              .sampleRate = 48000,
+                              .keysRolesEnabled = true,
+                              .riffMaxCutDb = 12.0F,
+                              .riffUnmaskMode = dsp::UnmaskingMode::StaticCarve,
+                              .riffStaticBandCount = 1};
+    config.riffStaticBands[0] = {
+        .frequencyHz = 1000.0F, .gainDb = -12.0F, .q = 1.0F, .isActive = true};
+
+    M5SignalPath path;
+    ASSERT_TRUE(path.prepare(config));
+    ASSERT_EQ(path.status(), M5PathStatus::Ready);
+    ASSERT_EQ(path.processInterleaved(bass.data(), riff.data(), vocal.data(), vocalKey.data(),
+                                      other.data(), wet.data(), master.data(), frames),
+              M5PathStatus::Ready);
+    for (const auto sample : master)
+        EXPECT_FLOAT_EQ(sample, 1.0F);
+}
+
 TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
     constexpr std::size_t frames = 256;
     constexpr float center = 0.7071067811865475244F;

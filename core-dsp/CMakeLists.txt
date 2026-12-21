@@ -145,6 +145,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/M5SignalPathTest.cpp
         tests/M5RenderCoordinatorTest.cpp
         tests/M5RenderPreparationTest.cpp
+        tests/M5CacheRootRollbackTest.cpp
     )
     target_link_libraries(core_dsp_tests
         PRIVATE

@@ -37,6 +37,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+      - name: Check storage witness wrapper and evidence fixture
+        run: bash scripts/qa/test_run_storage_witness.sh
       - name: Configure Release
         run: >-
           cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Release

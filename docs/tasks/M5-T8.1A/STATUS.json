@@ -1,7 +1,7 @@
 {
   "task": "M5-T8.1a",
-  "status": "JOINT DEVELOPMENT CANDIDATE / HOSTED VERIFICATION PENDING",
-  "branch": "feat/m5-t8-joint-candidate",
+  "status": "FOUNDATION FINAL CLOSURE / EXACT-SHA HOSTED VERIFICATION AND INDEPENDENT GO REQUIRED",
+  "branch": "feat/m5-t8-foundation-final-closure",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
   "reviewed_documentation_checkpoint_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49740401297",
@@ -64,6 +64,17 @@
     "QA-05": "Tracked independently.",
     "witness_contract": "The full preparation witness also checks cache-root metadata lifetime and memory-admission rollback. No additional numerical JUnit identity; the 17 v2 identities and all resource limits remain in force."
   },
+  "foundation_final_r1": {
+    "base_sha": "e1c6f74c8d09c9e2e3b716da1f78674ebfe574e6",
+    "base_tree": "39c41d583e8b54ca0b2287539120c1d418bd19ac",
+    "integration_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
+    "archived_independent_acceptance": "docs/reports/M5-T8.1A-FINAL-ACCEPTANCE.md",
+    "delta_verification": "docs/reports/M5-T8.1A-FINAL-R1.md",
+    "candidate_identity": "Commit containing this checkpoint and its Git tree. The isolated Full launcher verifies both.",
+    "mandatory_ci": "One feature-branch push for the exact candidate",
+    "extended_ci": "One push on ci/m5-t8-foundation-final-closure pinned to the candidate SHA/tree; full/both",
+    "independent_acceptance": "Pending; required before integration"
+  },
   "local_targeted_evidence": {
     "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
     "O1": "Host editor and native boundary tests preserve project, history, saved state, Ready and export pins on late rejection",
@@ -97,5 +108,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Run Mandatory CI and explicitly dispatch Extended CI (full) from the reviewed joint revision for this exact candidate. Inspect the hosted receipt and artifacts, then request independent joint acceptance."
+  "next_action": "Verify Mandatory 5/5 and Full Extended 6/6 and their original artifacts on the exact final closure candidate. Complete the independent delta checklist before advancing integration."
 }

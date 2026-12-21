@@ -1,6 +1,6 @@
 {
   "task": "M5-T8.1a",
-  "status": "FOUNDATION ACCEPTED AND INTEGRATED / POST-INTEGRATION CI RUNNING",
+  "status": "FOUNDATION ACCEPTED AND INTEGRATED / POST-INTEGRATION CI PASSED",
   "branch": "feat/m5-t8-foundation-final-closure",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
@@ -85,7 +85,7 @@
     "integration": {
       "branch": "feat/m5-adaptive-acoustics",
       "remote_sha": "d3a75d80eeedfe2ead5d53d2c6358f7ebca7d234",
-      "mandatory_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974 (in progress at checkpoint)"
+      "mandatory_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974 (5/5 passed on accepted SHA)"
     }
   },
   "local_targeted_evidence": {
@@ -121,5 +121,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Verify the post-integration CI on feat/m5-adaptive-acoustics before beginning T8.1b."
+  "next_action": "Verify the T8.1b Ghost Harmony checkpoint on its exact SHA; see docs/tasks/M5-EXECUTION.md."
 }

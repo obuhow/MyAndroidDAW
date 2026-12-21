@@ -4,8 +4,8 @@
 
 | Пакет | Статус | Следующая граница |
 |---|---|---|
-| A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, оригиналы сверены и строгий агрегат воспроизведён. | Проверить [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) на принятом SHA. |
-| B — T8.1b/c | Фундамент принят; начало после проверки интеграционной ветки. | MicroTuner/Ghost, затем production routing Keys Bass/Riff, Breath и Glue. Проверить отклик параметров в stopped Live и pinned Export, включая исходный 400 мс witness и полный M4 fallback. |
+| A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
+| B — T8.1b/c | Ghost Harmony доставлен как первый чекпоинт T8.1b; [CI 50805127055](https://github.com/obuhow/MyAndroidDAW/actions/runs/50805127055) запущен. | Проверить чекпоинт на точном SHA; затем закончить MicroTuner и production routing Keys Bass/Riff, Breath и Glue. Исходный 400 мс witness и полный M4 fallback остаются обязательными. |
 | C — T8.1d/e | Реализация впереди; P08 остаётся открытым. | Калибровка выбранного вокального клипа, проектные Manual/Auto/Section и профильные полосы; затем атомарный ролевой перенос EQ/Sends и совмещённые behavioral witnesses. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
@@ -38,4 +38,11 @@
 
 Независимый вердикт от 2026-12-21: **GO** на указанную пару SHA/tree. Закрыты все гейты [финального чеклиста](../reports/M5-T8.1A-FINAL-R1.md): P16-A с промежуточным `457 → 200 Б`, исторический P16-B RED/GREEN, QA-05 и контроль QA-06. Все 17 identities сверены в manifest и обоих JUnit; хеши трёх raw witness logs совпали с metrics JSON и агрегатом. Строгий повтор агрегации дал **PASS**. P08 остаётся задачей T8.1e.
 
-После записи GO в `bf5053e` выполнен fast-forward до принятого SHA без launcher. Удалённый ref сверён; [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) запущен на том же SHA. После его проверки начать T8.1b. Для следующих пакетов повторять exact-SHA проверку и независимую приёмку. Main и публикация релиза требуют явного решения владельца.
+После записи GO в `bf5053e` выполнен fast-forward до принятого SHA без launcher. Удалённый ref сверён; [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) завершился **5/5** на том же SHA. Для следующих пакетов повторять exact-SHA проверку и независимую приёмку. Main и публикация релиза требуют явного решения владельца.
+
+## B — T8.1b, чекпоинт Ghost Harmony
+
+- Ветка [`feat/m5-t81b-ghost`](https://github.com/obuhow/MyAndroidDAW/tree/feat/m5-t81b-ghost), SHA `9219ae1281bbeebab8f06d71e1f7605bb4c129d8`, tree `e19ef0f2c8c9e28167c37e7f96837aa080a99a58`. [Mandatory CI 50805127055](https://github.com/obuhow/MyAndroidDAW/actions/runs/50805127055) подтверждён на точном SHA; итог ещё не принят.
+- Атомарный путь пресет/UI → Kotlin → JNI → native → Live/pinned Export передаёт enable, level, cutoff, sustain, JI, `allowSixths` и ограничение интервалов. При JI используется приобретённый фильтрованный центр T2, связанный с конкретной нотой и ревизией анализа вокала. Настройки Ghost не пересоздают совместимую подготовку PCM.
+- Локально: **54/54** целевых native/DSP, включая измеримое изменение Live и pinned Export с проверкой прежнего pin; **3/3** RT-проверки. JNI прошёл `-fsyntax-only -Werror` для `arm64-v8a` и `x86_64`. Полный Android билд и санитайзеры выполняются в CI.
+- Чекпоинт не закрывает весь T8.1b. Остаются production MicroTuner, отдельное согласование factory-таблиц и независимый вердикт перед продвижением интеграционной ветки.

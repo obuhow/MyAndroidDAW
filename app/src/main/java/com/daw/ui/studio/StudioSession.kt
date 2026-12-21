@@ -251,6 +251,7 @@ class StudioSession(context: Context) {
         if (expected != null && (expected.projectId != projectId || expected.generation != generation ||
                 expected.revisions != revisions.toList())) return false
         val glue = configuration.glue
+        val ghost = configuration.ghost
         val values = LongArray(6)
         if (!canCommit()) return false
         val result = AudioEngineBridge.nativeSetM5Configuration(
@@ -258,6 +259,8 @@ class StudioSession(context: Context) {
             M5_CONFIGURATION_WIRE_VERSION, M5_PREPARATION_ALGORITHM_VERSION,
             M5_CACHE_COMPATIBILITY_VERSION, configuration.enabled, configuration.keysTailEnabled,
             glue.enabled, glue.driveDb, glue.bias, glue.mix, glue.oversample2x,
+            ghost.enabled, ghost.levelDb, ghost.lpfHz, ghost.minSustainMs,
+            ghost.justIntonation, ghost.allowSixths, ghost.intervalMask,
             payload?.dynamicBands, payload?.unmaskBands, payload?.reverb,
             payload?.dynamicEnabled ?: false, payload?.unmaskEnabled ?: false,
             payload?.unmaskMode ?: 0, payload?.reverbEnabled ?: false,

@@ -7,6 +7,7 @@
 #include "dsp/m5/Glue.h"
 #include "dsp/m5/M5ControlProvider.h"
 #include "dsp/m5/MicroDetune.h"
+#include "dsp/m5/MicroTunerControl.h"
 #include "dsp/m5/SympatheticResonator.h"
 #include "dsp/m5/TimbralMirror.h"
 #include "dsp/m5/Tremolo.h"
@@ -118,12 +119,17 @@ class M5SignalPath {
     Glue glue_{};
     SympatheticResonator resonator_{};
     GhostHarmonySelector selector_{};
+    MicroTunerControl ghostCenter_{};
     GhostHarmony ghost_{};
+    std::int64_t nextGhostPitchSample_ = -1;
+    int ghostCenterNote_ = -1;
+    int ghostVocalHop_ = 512;
+    int ghostHarmonicHop_ = 512;
+    bool ghostEnabled_ = false;
     DelayLine bassDelay_{}, reverbDelay_{}, otherDelay_{}, vocalDelay_{}, wetDelay_{};
     std::int64_t totalLatency_ = 0;
     std::array<float, 2 * kMaxFrames> scratchA_{}, scratchB_{}, scratchC_{}, pcm_{}, tailPcm_{};
     std::array<float, kMaxFrames> vocalLeft_{}, vocalRight_{}, wetLeft_{}, wetRight_{};
-    std::array<GhostCommand, kMaxFrames> ghostCommands_{};
     std::array<ModulationFrame, kMaxFrames> modulationFrames_{};
     std::array<HarmonicContextFrame, kMaxFrames> harmonicFrames_{};
     bool requireModulation_ = true, requireHarmonic_ = true, requireTunedBass_ = true;

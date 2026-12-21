@@ -117,6 +117,11 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
     selectorConfig.sampleRate = config.sampleRate;
     auto ghostConfig = config.ghost;
     ghostConfig.sampleRate = config.sampleRate;
+    ghostEnabled_ = ghostConfig.enabled;
+    ghostVocalHop_ = modulation_ ? std::clamp(modulation_->hopSize(), 1, 512) : 512;
+    ghostHarmonicHop_ = harmonic_ ? std::clamp(harmonic_->hopSize(), 1, 512) : 512;
+    ghostCenter_.setConfig(
+        {.sampleRate = config.sampleRate, .hopSize = ghostVocalHop_, .follow = 0.0});
 
     if (!breath_.prepare(breathConfig) || !tremolo_.prepare(tremoloConfig) ||
         !microDetune_.prepare(detuneConfig) || !glue_.prepare(glueConfig) ||
@@ -135,7 +140,7 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
         }
     }
     totalLatency_ = microLatency + glue_.latencySamples();
-    selector_.setRevision(modulationRevision_);
+    selector_.setRevisions(modulationRevision_, harmonicRevision_);
     ghost_.setRevision(modulationRevision_);
     resonator_.setRevision(harmonicRevision_);
     breath_.setRevision(modulationRevision_);
@@ -172,6 +177,9 @@ void M5SignalPath::reset() noexcept {
     glue_.reset();
     resonator_.reset();
     selector_.reset();
+    ghostCenter_.reset();
+    nextGhostPitchSample_ = -1;
+    ghostCenterNote_ = -1;
     ghost_.reset();
     bassDelay_.reset();
     reverbDelay_.reset();
@@ -326,7 +334,6 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                          scratchA_.data() + kMaxFrames, frames);
 
     resonator_.setRevision(harmonicRevision_);
-    selector_.setRevision(modulationRevision_);
     for (std::size_t i = 0; i < frames; ++i) {
         const auto sample = projectSample_ + static_cast<std::int64_t>(i);
         const auto &modulation = modulationFrames_[i];
@@ -335,33 +342,41 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
             harmonicFrame_ = harmonic.frameIndex;
             resonator_.updateContext(harmonic, sample);
         }
-        if (modulation.frameIndex == sample) {
-            GhostHarmonySelector::TuningCenter center{};
-            center.revision = modulation.revision;
-            center.midi = modulation.midiNote;
-            center.residualCents = modulation.centsDeviation;
-            center.reliable = (modulation.validFlags & ModulationFrame::ValidPitch) != 0;
-            selector_.updateVocal(modulation, sample, 512, center);
-        }
-        if (harmonic.frameIndex == sample) {
-            // Keep the exclusive harmonic validity end inside the representable
-            // int64 project domain. KeysTailControl::kMaxProjectSample
-            // (INT32_MAX) is only a prepared-tail coordinate bound; the general
-            // project domain may address up to INT64_MAX, so the effective hop
-            // is limited by the interval that remains after this sample.
-            const auto remaining = std::numeric_limits<std::int64_t>::max() - sample;
-            const auto hop = std::min<std::int64_t>(512, remaining);
-            selector_.updateContext(harmonic, sample, sample + hop);
-        }
         wetLeft_[i] = 0.0F;
         wetRight_[i] = 0.0F;
         resonator_.process(vocalKeyL_.data() + i, vocalKeyR_.data() + i, wetLeft_.data() + i,
                            wetRight_.data() + i, 1);
-        const auto command = selector_.tick(sample);
-        ghostCommands_[i] = command;
-        const float harmony = ghost_.tick(command);
-        wetLeft_[i] += harmony;
-        wetRight_[i] += harmony;
+        if (ghostEnabled_) {
+            const auto remaining = std::numeric_limits<std::int64_t>::max() - sample;
+            if (modulation.frameIndex == sample || sample >= nextGhostPitchSample_) {
+                const bool current =
+                    modulation.frameIndex == sample && modulation.revision == modulationRevision_;
+                const int note = current && (modulation.validFlags & ModulationFrame::ValidPitch)
+                                     ? modulation.midiNote
+                                     : -1;
+                // The prior note's filter history cannot establish the new note's center.
+                if (note != ghostCenterNote_) {
+                    ghostCenter_.reset();
+                    ghostCenterNote_ = note;
+                }
+                ghostCenter_.update(current ? modulation : ModulationFrame::neutral(), sample);
+                const auto hop = std::min<std::int64_t>(ghostVocalHop_, remaining);
+                nextGhostPitchSample_ = sample + hop;
+                if (current) {
+                    selector_.updateVocal(modulation, sample, static_cast<int>(hop),
+                                          {modulation.revision, modulation.midiNote,
+                                           ghostCenter_.filteredResidual(),
+                                           ghostCenter_.acquired() && ghostCenter_.validPitch()});
+                }
+            }
+            if (harmonic.frameIndex == sample) {
+                const auto hop = std::min<std::int64_t>(ghostHarmonicHop_, remaining);
+                selector_.updateContext(harmonic, sample, sample + hop);
+            }
+            const float harmony = ghost_.tick(selector_.tick(sample));
+            wetLeft_[i] += harmony;
+            wetRight_[i] += harmony;
+        }
         if (keysTailEnabled_) {
             wetLeft_[i] += tailPcm_[2 * i];
             wetRight_[i] += tailPcm_[2 * i + 1];

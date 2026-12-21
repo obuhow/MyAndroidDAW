@@ -23,7 +23,7 @@ bool midiValid(int midi) noexcept { return midi >= 0 && midi <= 127; }
 } // namespace
 
 GhostCandidate GhostHarmonySelector::choose(int vocal, int bass, int root, Scale scale, bool sixths,
-                                            GhostCandidate previous) noexcept {
+                                            GhostCandidate previous, int intervalMask) noexcept {
     if (!midiValid(vocal) || !midiValid(bass)) {
         return {};
     }
@@ -37,6 +37,9 @@ GhostCandidate GhostHarmonySelector::choose(int vocal, int bass, int root, Scale
     GhostCandidate retained{};
     for (std::size_t i = 0; i < (sixths ? kIntervals.size() : 2); ++i) {
         const int interval = kIntervals[i];
+        if (!(intervalMask & (1 << interval))) {
+            continue;
+        }
         const int original = vocal + interval;
         const int folded = original > 84   ? original - 12 * ((original - 84 + 11) / 12)
                            : original < 48 ? original + 12 * ((48 - original + 11) / 12)
@@ -72,11 +75,12 @@ GhostCandidate GhostHarmonySelector::choose(int vocal, int bass, int root, Scale
 }
 
 bool GhostHarmonySelector::prepare(const Config &config) noexcept {
-    if (!detail::supportedRate(config.sampleRate)) {
+    if (!detail::supportedRate(config.sampleRate) || config.minSustainMs < 150 ||
+        (config.intervalMask & ~kAllIntervals) != 0) {
         return false;
     }
     config_ = config;
-    sustain_ = config.sampleRate * 15 / 100;
+    sustain_ = (static_cast<std::int64_t>(config.sampleRate) * config.minSustainMs + 999) / 1000;
     for (std::size_t i = 0; i < jiCents_.size(); ++i) {
         jiCents_[i] = 1200 * std::log2(kJustRatios[i]) - 100 * kIntervals[i];
     }
@@ -107,9 +111,10 @@ void GhostHarmonySelector::reset() noexcept {
     scale_ = Scale::Unknown;
 }
 
-void GhostHarmonySelector::setRevision(std::uint64_t revision) noexcept {
-    if (revision != revision_) {
-        revision_ = revision;
+void GhostHarmonySelector::setRevisions(std::uint64_t vocal, std::uint64_t harmonic) noexcept {
+    if (vocal != revision_ || harmonic != harmonicRevision_) {
+        revision_ = vocal;
+        harmonicRevision_ = harmonic;
         reset();
     }
 }
@@ -145,7 +150,7 @@ void GhostHarmonySelector::updateVocal(const ModulationFrame &frame, std::int64_
 
 void GhostHarmonySelector::updateContext(const HarmonicContextFrame &frame, std::int64_t sample,
                                          std::int64_t validUntil) noexcept {
-    if (revision_ == 0 || frame.revision != revision_ || frame.frameIndex < 0 ||
+    if (harmonicRevision_ == 0 || frame.revision != harmonicRevision_ || frame.frameIndex < 0 ||
         frame.frameIndex > sample || sample >= validUntil ||
         validUntil - frame.frameIndex > kMaxHop ||
         !(frame.validFlags & HarmonicContextFrame::ValidBass) || !midiValid(frame.bassMidiNote)) {
@@ -193,7 +198,7 @@ GhostCommand GhostHarmonySelector::tick(std::int64_t sample) noexcept {
     if (dirty_) {
         const bool unchanged = vocalMidi_ == previousVocal_ && bassMidi_ == previousBass_;
         selected_ = choose(vocalMidi_, bassMidi_, keyRoot_, scale_, config_.allowSixths,
-                           unchanged ? selected_ : GhostCandidate{});
+                           unchanged ? selected_ : GhostCandidate{}, config_.intervalMask);
         previousVocal_ = vocalMidi_;
         previousBass_ = bassMidi_;
         dirty_ = false;
@@ -201,11 +206,11 @@ GhostCommand GhostHarmonySelector::tick(std::int64_t sample) noexcept {
     if (selected_.midi < 0) {
         return {};
     }
-    double correction = residual_;
+    double correction = 0;
     if (config_.justIntonation) {
         const auto index = std::find(kIntervals.begin(), kIntervals.end(), selected_.interval) -
                            kIntervals.begin();
-        correction += jiCents_[index];
+        correction = residual_ + jiCents_[index];
     }
     return {selected_, revision_, std::clamp(correction, -50.0, 50.0), envelope_};
 }

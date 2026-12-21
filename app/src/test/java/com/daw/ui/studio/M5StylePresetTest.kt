@@ -3,6 +3,7 @@ package com.daw.ui.studio
 import com.daw.ui.components.m5StatusText
 import java.io.File
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -259,5 +260,26 @@ class M5StylePresetTest {
         val ghost = StylePresetParser.parse(migrated).getOrThrow().m5.adaptiveAcoustics.ghostHarmony
         assertFalse(ghost.justIntonation)
         assertEquals(150, ghost.minSustainMs)
+    }
+
+    @Test
+    fun ghostPresetRoundTripProjectsAuthoredValuesIntoSessionConfiguration() {
+        val ghost = PresetGhostHarmony(
+            enabled = true, levelDb = -25f, lpfHz = 2700f, minSustainMs = 211,
+            justIntonation = true, allowSixths = false, allowedIntervals = listOf(3, 8),
+        )
+        val preset = StylePreset(presetName = "Ghost", m5 = M5StyleSettings(
+            adaptiveAcoustics = AdaptiveAcoustics(enabled = true, ghostHarmony = ghost),
+        ))
+        val restored = StylePresetParser.parse(StylePresetSerializer.serializeToString(preset)).getOrThrow()
+        assertEquals(ghost, restored.m5.sessionConfiguration().ghost)
+        assertEquals((1 shl 3) or (1 shl 8), restored.m5.sessionConfiguration().ghost.intervalMask)
+
+        val json = JSONObject(StylePresetSerializer.serializeToString(preset))
+        val section = json.getJSONObject("style").getJSONObject("adaptiveAcoustics").getJSONObject("ghostHarmony")
+        for (invalid in listOf("[3,3]", "[7]", "[3.5]", """["3"]""")) {
+            section.put("allowedIntervals", JSONArray(invalid))
+            assertTrue(StylePresetParser.parse(json.toString()).isFailure)
+        }
     }
 }

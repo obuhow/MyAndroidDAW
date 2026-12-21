@@ -21,7 +21,8 @@ double interpolate(const auto &values, double position) noexcept {
 bool GhostHarmony::prepare(const Config &config) noexcept {
     if (!detail::supportedRate(config.sampleRate) || !std::isfinite(config.levelDb) ||
         config.levelDb < -30 || config.levelDb > -24 || !std::isfinite(config.releaseMs) ||
-        config.releaseMs < 400 || config.releaseMs > 800) {
+        config.releaseMs < 400 || config.releaseMs > 800 ||
+        !(config.lpfHz >= 2500 && config.lpfHz <= 4000)) {
         return false;
     }
     for (int i = 0; i < kSineEntries; ++i) {
@@ -41,7 +42,7 @@ bool GhostHarmony::prepare(const Config &config) noexcept {
         limiter_[i] = std::min(1.0, u / normalization);
     }
     hpf_ = detail::butterworth(200, config.sampleRate, true);
-    lpf_ = detail::butterworth(3000, config.sampleRate, false);
+    lpf_ = detail::butterworth(config.lpfHz, config.sampleRate, false);
     attack_ = std::exp(std::log(.05) / (.150 * config.sampleRate));
     release_ = std::exp(std::log(.001) / (config.releaseMs * .001 * config.sampleRate));
     gain_ = detail::preparedWetGain(config.levelDb);

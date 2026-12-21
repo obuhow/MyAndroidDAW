@@ -27,7 +27,8 @@ internal fun m5StatusText(
         M5PreparationState.Active -> when {
             status.blockResult == M5PathStatus.Ready && status.effectiveStreams == status.requestedStreams ->
                 "M5 активен · задержка ${status.effectiveLatencySamples} отсч. (PDC)" +
-                    (status.effectiveGlueMix?.let { " · Glue Mix ${(it * 100).roundToInt()}%" } ?: "")
+                    (status.effectiveGlueMix?.let { " · Glue Mix ${(it * 100).roundToInt()}%" } ?: "") +
+                    (status.effectiveGhostEnabled?.let { if (it) " · Ghost включён" else " · Ghost выключен" } ?: "")
             status.blockResult == null && status.effectiveStreams == status.requestedStreams ->
                 "M5 выбран · ожидание первого аудиоблока"
             else -> "Обычный микс · ${m5FallbackText(status.fallbackReason)}"

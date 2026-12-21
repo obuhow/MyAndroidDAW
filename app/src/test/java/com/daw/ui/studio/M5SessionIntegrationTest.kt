@@ -33,7 +33,7 @@ class M5SessionIntegrationTest {
             M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM or M5_KEYS_WET_STREAM,
             M5SessionConfiguration(enabled = true, keysTailEnabled = true).requiredStreams,
         )
-        assertEquals(2, M5_CONFIGURATION_WIRE_VERSION)
+        assertEquals(3, M5_CONFIGURATION_WIRE_VERSION)
         assertEquals(1, M5_PREPARATION_ALGORITHM_VERSION)
         assertEquals(1, M5_CACHE_COMPATIBILITY_VERSION)
     }
@@ -187,6 +187,14 @@ class M5SessionIntegrationTest {
             it[5] = 0
         }))
         assertNull(M5PreparationStatus.decode(withGlue.copyOf().also { it[18] = Float.NaN.toBits().toLong() }))
+        val withGhost = withGlue.copyOf(21).also {
+            it[0] = 4
+            it[19] = 7
+            it[20] = 1
+        }
+        assertEquals(true, M5PreparationStatus.decode(withGhost)?.effectiveGhostEnabled)
+        assertEquals(false, M5PreparationStatus.decode(withGhost.copyOf().also { it[20] = 0 })?.effectiveGhostEnabled)
+        assertNull(M5PreparationStatus.decode(withGhost.copyOf().also { it[20] = -1 }))
     }
 
     private fun status(state: M5PreparationState = M5PreparationState.Stale) =

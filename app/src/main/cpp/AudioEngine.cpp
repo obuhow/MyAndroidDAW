@@ -1529,6 +1529,15 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         !within(glue.bias, 0, static_cast<double>(0.3F)) || !within(glue.mix, 0, 1) ||
         (request.enabled && glue.enabled && glue.oversampling != 2))
         return acknowledge(Result::Invalid);
+    const auto &ghost = request.ghost;
+    const auto &ghostSelector = request.ghostSelector;
+    if (request.enabled &&
+        (ghost.sampleRate != M5RenderPreparation::kSampleRate ||
+         ghostSelector.sampleRate != ghost.sampleRate || ghostSelector.minSustainMs < 150 ||
+         (ghostSelector.intervalMask & ~GhostHarmonySelector::kAllIntervals) != 0 ||
+         !within(ghost.levelDb, -30, -24) || !within(ghost.lpfHz, 2500, 4000) ||
+         !within(ghost.releaseMs, 400, 800)))
+        return acknowledge(Result::Invalid);
     M5SignalPathConfig next{};
     next.enabled = request.enabled;
     if (next.enabled) {
@@ -1537,6 +1546,10 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             next.glue = glue;
             next.glue.bias = std::min(glue.bias, 0.3);
             next.glue.mix = std::max(0.0, glue.mix);
+        }
+        if (ghost.enabled) {
+            next.ghost = ghost;
+            next.ghostSelector = ghostSelector;
         }
     }
 
@@ -1562,8 +1575,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     const bool changedStyle = styleValues(style) != styleValues(currentStyleSnapshot_);
     const bool changedStyleControls =
         style.styleBypass != styleBypass() || style.styleIntensity != styleIntensity();
-    // The authored preparation inputs are the stream declarations. Glue and
-    // the staged M4 preset are applied downstream of the prepared stores.
+    // Glue, Ghost and the staged M4 preset run downstream of the prepared stores.
     const bool changedPreparation =
         next.enabled != m5RequestedConfig_.enabled ||
         (next.enabled &&
@@ -1571,7 +1583,10 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
           !m5RequestedConfig_.requireModulation || !m5RequestedConfig_.requireHarmonic ||
           !m5RequestedConfig_.requireTunedBass));
     const bool changedM5 =
-        changedPreparation || (next.enabled && next.glue != m5RequestedConfig_.glue);
+        changedPreparation ||
+        (next.enabled &&
+         (next.glue != m5RequestedConfig_.glue || next.ghost != m5RequestedConfig_.ghost ||
+          next.ghostSelector != m5RequestedConfig_.ghostSelector));
     const bool changedConfiguration = changedStyle || changedStyleControls || changedM5;
     if (!timeline && !changedConfiguration)
         return acknowledge(Result::NoOp);

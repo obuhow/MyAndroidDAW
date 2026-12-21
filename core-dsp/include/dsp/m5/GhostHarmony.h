@@ -11,6 +11,8 @@ class GhostHarmony {
         double levelDb = -27;
         double releaseMs = 600;
         bool enabled = false;
+        double lpfHz = 3000;
+        bool operator==(const Config &) const = default;
     };
 
     struct OscillatorStatus {

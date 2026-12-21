@@ -32,9 +32,10 @@ double peakFrequency(const std::vector<double> &pcm, double expected, int fs) {
     return (low + high) / 2;
 }
 
-std::vector<double> spectralFixture(int fs, int midi, double cents, int seconds = 2) {
+std::vector<double> spectralFixture(int fs, int midi, double cents, int seconds = 2,
+                                    double lpfHz = 3000) {
     GhostHarmony synth;
-    EXPECT_TRUE(synth.prepare({.sampleRate = fs, .levelDb = -24, .enabled = true}));
+    EXPECT_TRUE(synth.prepare({.sampleRate = fs, .levelDb = -24, .enabled = true, .lpfHz = lpfHz}));
     synth.setRevision(7);
     const auto note = command(midi, cents);
     std::vector<double> pcm(fs);
@@ -48,6 +49,23 @@ std::vector<double> spectralFixture(int fs, int midi, double cents, int seconds 
         }
     }
     return pcm;
+}
+
+TEST(GhostHarmony, AuthoredLpfAttenuatesUpperHarmonicAtMatchedLevel) {
+    GhostHarmony synth;
+    EXPECT_FALSE(synth.prepare({.lpfHz = 2499}));
+    EXPECT_FALSE(synth.prepare({.lpfHz = 4001}));
+    EXPECT_FALSE(synth.prepare({.lpfHz = std::numeric_limits<double>::quiet_NaN()}));
+    for (const int rate : {44100, 48000}) {
+        const auto closed = spectralFixture(rate, 84, 0, 2, 2500);
+        const auto open = spectralFixture(rate, 84, 0, 2, 4000);
+        const auto fundamental = ref::midi(84);
+        const auto relativeThird = [&](const auto &pcm) {
+            return std::abs(ref::project(pcm, 3 * fundamental, rate)) /
+                   std::abs(ref::project(pcm, fundamental, rate));
+        };
+        EXPECT_LT(relativeThird(closed), 0.8 * relativeThird(open));
+    }
 }
 
 TEST(GhostHarmony, MeasuredEtJiAndFoldedPitchMatchIndependentRatios) {

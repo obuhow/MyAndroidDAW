@@ -5,9 +5,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -20,8 +22,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.daw.ui.studio.M5PreparationStatus
+import com.daw.ui.studio.MIN_GHOST_SUSTAIN_MS
 import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
 import com.daw.ui.studio.VoiceProfile
@@ -49,7 +53,7 @@ internal fun M5Panel(
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
         Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
         Text(
-            "Движок принимает запрос базового M5, включение подготовленного хвоста и Glue (2×). " +
+            "Движок принимает запрос базового M5, Ghost Harmony, включение подготовленного хвоста и Glue (2×). " +
                 "Остальные настройки сохраняются в проекте и пресете; в этой версии они не меняют звук.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -140,6 +144,31 @@ private fun M5AdvancedSettings(settings: M5StyleSettings, change: (M5StyleSettin
     }
     M5Slider("Уровень гармонии", "Громкость второго голоса.", a.ghostHarmony.levelDb, -30f..-24f, "m5_ghost_level", ::decibels) {
         edit(a.copy(ghostHarmony = a.ghostHarmony.copy(levelDb = it)))
+    }
+    M5Slider("Фильтр гармонии", "Верхняя граница частот второго голоса.", a.ghostHarmony.lpfHz, 2500f..4000f, "m5_ghost_lpf", { "${it.roundToInt()} Гц" }) {
+        edit(a.copy(ghostHarmony = a.ghostHarmony.copy(lpfHz = it)))
+    }
+    val sustain = a.ghostHarmony.minSustainMs
+    OutlinedTextField(
+        value = if (sustain == 0) "" else sustain.toString(),
+        onValueChange = { text ->
+            val duration = if (text.isEmpty()) 0 else text.toIntOrNull()
+            if (duration != null && duration >= 0) {
+                edit(a.copy(ghostHarmony = a.ghostHarmony.copy(minSustainMs = duration)))
+            }
+        },
+        label = { Text("Удержание Ghost Harmony, мс") },
+        supportingText = { Text("Минимум $MIN_GHOST_SUSTAIN_MS мс") },
+        isError = sustain < MIN_GHOST_SUSTAIN_MS,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier.fillMaxWidth().testTag("m5_ghost_sustain"),
+    )
+    M5Switch("Чистый строй Ghost Harmony", a.ghostHarmony.justIntonation, "m5_ghost_ji") {
+        edit(a.copy(ghostHarmony = a.ghostHarmony.copy(justIntonation = it)))
+    }
+    M5Switch("Разрешить сексты Ghost Harmony", a.ghostHarmony.allowSixths, "m5_ghost_sixths") {
+        edit(a.copy(ghostHarmony = a.ghostHarmony.copy(allowSixths = it)))
     }
     M5Switch("Чистый строй · интервалы по простым отношениям частот", a.microTuner.justIntonation, "m5_just_intonation") {
         edit(a.copy(microTuner = a.microTuner.copy(justIntonation = it)))

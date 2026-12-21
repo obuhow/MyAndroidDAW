@@ -141,6 +141,38 @@ TEST(GhostHarmonySelector, AcquiresAtExactSustainAndRejectsSubthresholdConfidenc
     }
 }
 
+TEST(GhostHarmonySelector, AuthoredSustainRoundsUpAndEtIgnoresFilteredCenter) {
+    GhostHarmonySelector selector;
+    EXPECT_FALSE(selector.prepare({.minSustainMs = 149}));
+    ASSERT_TRUE(selector.prepare({.sampleRate = 44100, .minSustainMs = 151}));
+    selector.setRevision(kRevision);
+    constexpr int firstEligible = 6660; // ceil(44100 * 151 / 1000)
+    for (int sample = 0; sample <= firstEligible; ++sample) {
+        if (sample % 512 == 0) {
+            selector.updateVocal(vocalAt(sample), sample, 512, {kRevision, 60, 17, true});
+            selector.updateContext(contextAt(sample), sample, sample + 512);
+        }
+        const auto command = selector.tick(sample);
+        EXPECT_EQ(command.candidate.midi, sample == firstEligible ? 63 : -1);
+        EXPECT_DOUBLE_EQ(command.correctionCents, 0);
+    }
+}
+
+TEST(GhostHarmonySelector, RecipeRestrictsCandidatesBeforeScoringAndRetention) {
+    using Selector = GhostHarmonySelector;
+    const auto minor = Selector::choose(60, 48, 0, Scale::Unknown, true, {}, 1 << 3);
+    EXPECT_EQ(minor.interval, 3);
+    EXPECT_EQ(Selector::choose(60, 48, 0, Scale::Unknown, true, minor, 1 << 4).interval, 4);
+    EXPECT_EQ(Selector::choose(60, 48, 0, Scale::Minor, true, minor, 1 << 4).midi, -1);
+    EXPECT_EQ(
+        Selector::choose(60, 48, 0, Scale::Unknown, true, minor, (1 << 8) | (1 << 9)).interval, 8);
+    EXPECT_EQ(Selector::choose(60, 48, 0, Scale::Unknown, false, minor, (1 << 8) | (1 << 9)).midi,
+              -1);
+    EXPECT_EQ(Selector::choose(60, 48, 0, Scale::Unknown, true, minor, 0).midi, -1);
+    Selector selector;
+    EXPECT_FALSE(selector.prepare({.intervalMask = 1 << 7}));
+}
+
 TEST(GhostHarmonySelector, StaleMissingNonfiniteAndMismatchedInputsCannotSustain) {
     for (int failure = 0; failure < 8; ++failure) {
         GhostHarmonySelector selector;

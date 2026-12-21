@@ -100,13 +100,14 @@ data class M5SessionConfiguration(
     val enabled: Boolean = false,
     val keysTailEnabled: Boolean = false,
     val glue: PresetGlue = PresetGlue(enabled = false),
+    val ghost: PresetGhostHarmony = PresetGhostHarmony(enabled = false),
 ) {
     val requiredStreams: Int
         get() = if (!enabled) 0 else M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM or
             (if (keysTailEnabled) M5_KEYS_WET_STREAM else 0)
 }
 
-internal const val M5_CONFIGURATION_WIRE_VERSION = 2
+internal const val M5_CONFIGURATION_WIRE_VERSION = 3
 internal const val M5_PREPARATION_ALGORITHM_VERSION = 1
 internal const val M5_CACHE_COMPATIBILITY_VERSION = 1
 internal const val M5_PCM_STREAM = 1

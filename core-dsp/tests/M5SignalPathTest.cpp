@@ -1381,13 +1381,15 @@ TEST(M5SignalPathTest, ActiveSignalPathUsesCurrentPrePanVocalKeyAndExcludesMuted
     }
 }
 
-TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
+void checkHarmonicReturns(bool justIntonation) {
     using namespace dsp::m5;
     constexpr int rate = 48000;
     constexpr std::int64_t start = 8192, end = start + 8192, hop = 512;
     // Harmonic context uses an exclusive source end, unlike modulation.
     constexpr std::int64_t harmonyEnd = end + 1;
     constexpr std::uint64_t revision = 7;
+    const auto harmonicRevision = justIntonation ? revision + 1 : revision;
+    const double measuredResidual = justIntonation ? 17.0 : 0.0;
     std::vector<ModulationFrame> vocalFrames;
     std::vector<HarmonicContextFrame> harmonyFrames;
     for (std::int64_t sample = 2048; sample <= end; sample += hop) {
@@ -1396,7 +1398,10 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
         frame.revision = revision;
         frame.validFlags = ModulationFrame::ValidPitch | ModulationFrame::ValidEnvelope;
         frame.voiced = true;
-        frame.freqHz = 261.6256F;
+        frame.freqHz = justIntonation
+                           ? static_cast<float>(261.6255653006 * std::exp2(measuredResidual / 1200))
+                           : 261.6256F;
+        frame.centsDeviation = justIntonation ? -25.0F : 0.0F;
         frame.midiNote = 60;
         frame.pitchConfidence = 1.0F;
         frame.vocalEnvelope = 0.6F;
@@ -1404,7 +1409,7 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
         if (sample >= start) {
             HarmonicContextFrame harmony{};
             harmony.frameIndex = sample;
-            harmony.revision = revision;
+            harmony.revision = harmonicRevision;
             harmony.validFlags =
                 HarmonicContextFrame::ValidBass | HarmonicContextFrame::ValidActiveNotes;
             harmony.bassMidiNote = 48;
@@ -1416,7 +1421,7 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
     const auto modulation =
         ModulationTimeline::fromFrames({.revision = revision, .sourceLength = end}, vocalFrames);
     const auto harmony =
-        HarmonicContextTimeline::create({.sourceLength = harmonyEnd, .revision = revision},
+        HarmonicContextTimeline::create({.sourceLength = harmonyEnd, .revision = harmonicRevision},
                                         std::vector<HarmonicContextFrame>(harmonyFrames));
     ASSERT_TRUE(modulation.valid());
     ASSERT_TRUE(harmony.has_value());
@@ -1427,10 +1432,12 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
     config.enabled = true;
     config.requireTunedBass = false;
     config.projectSample = start;
-    config.modulationRevision = config.harmonicRevision = revision;
+    config.modulationRevision = revision;
+    config.harmonicRevision = harmonicRevision;
     config.modulation = &modulationProvider;
     config.harmonic = &harmonyProvider;
     config.resonator.enabled = config.ghost.enabled = true;
+    config.ghostSelector.justIntonation = justIntonation;
     config.microDetune = {.enabled = true, .amplitudeMs = 0.0};
     dsp::SignalPath path;
     path.prepare(rate);
@@ -1443,8 +1450,8 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
     ASSERT_TRUE(resonator.prepare(config.resonator));
     ASSERT_TRUE(selector.prepare(config.ghostSelector));
     ASSERT_TRUE(ghost.prepare(config.ghost));
-    resonator.setRevision(revision);
-    selector.setRevision(revision);
+    resonator.setRevision(harmonicRevision);
+    selector.setRevisions(revision, harmonicRevision);
     ghost.setRevision(revision);
     constexpr std::size_t frames = end - start, delay = 12, block = hop;
     std::vector<float> vocal(2 * frames), expected(vocal.size()), output(vocal.size());
@@ -1457,7 +1464,7 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
             const auto &context = harmonyFrames[i / hop];
             const auto &key = vocalFrames[(sample - 2048) / hop];
             resonator.updateContext(context, sample);
-            selector.updateVocal(key, sample, hop, {revision, 60, 0, true});
+            selector.updateVocal(key, sample, hop, {revision, 60, measuredResidual, true});
             selector.updateContext(context, sample, sample + hop);
         }
         float left = 0.0F, right = 0.0F;
@@ -1480,6 +1487,14 @@ TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
     }
     for (std::size_t i = 0; i < output.size(); ++i)
         ASSERT_NEAR(output[i], expected[i], 2e-6F) << "sample " << i;
+}
+
+TEST(M5SignalPathTest, HarmonicReturnsAreSummedOnceAndAlignedWithDryVocal) {
+    ASSERT_NO_FATAL_FAILURE(checkHarmonicReturns(false));
+}
+
+TEST(M5SignalPathTest, GhostJiUsesFilteredVocalCenterWithIndependentHarmonicRevision) {
+    ASSERT_NO_FATAL_FAILURE(checkHarmonicReturns(true));
 }
 
 // Control sources for the representable-endpoint witness. Frames are constant

@@ -98,6 +98,7 @@ internal object AdaptiveAcousticsJson {
                 number("lpfHz", ghost.lpfHz, 2500f..4000f),
                 integer("minSustainMs", ghost.minSustainMs, minimum..Int.MAX_VALUE),
                 bool("justIntonation", ghost.justIntonation), bool("allowSixths", ghost.allowSixths),
+                optionalIntegers("allowedIntervals", ghost.allowedIntervals, GHOST_INTERVALS),
             )
         },
     )
@@ -180,14 +181,29 @@ internal object AdaptiveAcousticsJson {
         fun integer(key: String, default: Int, values: Set<Int>) = integer(key, default) { it in values }
 
         private fun integer(key: String, default: Int, supported: (Int) -> Boolean): Int {
-            val number = field(key, default) as? Number ?: invalid(key, "integer")
-            val int = try {
+            val int = exactInteger(key, field(key, default))
+            if (!supported(int)) invalid(key, "supported integer")
+            return int
+        }
+
+        private fun exactInteger(key: String, raw: Any?): Int {
+            val number = raw as? Number ?: invalid(key, "integer")
+            return try {
                 number.toString().toBigDecimalOrNull()?.intValueExact() ?: invalid(key, "integer")
             } catch (_: ArithmeticException) {
                 invalid(key, "integer")
             }
-            if (!supported(int)) invalid(key, "supported integer")
-            return int
+        }
+
+        fun optionalIntegers(key: String, values: List<Int>?, allowed: Set<Int>): List<Int>? {
+            val raw = field(key, values?.let { JSONArray(it) }) ?: return null
+            val array = raw as? JSONArray ?: invalid(key, "array")
+            if (array.length() > allowed.size) invalid(key, "a subset of $allowed")
+            val result = List(array.length()) { exactInteger("$key[$it]", array.get(it)) }
+            if (result.any { it !in allowed } || result.distinct().size != result.size) {
+                invalid(key, "a subset of $allowed")
+            }
+            return result
         }
 
         fun <T> section(key: String, block: Fields.() -> T): T {

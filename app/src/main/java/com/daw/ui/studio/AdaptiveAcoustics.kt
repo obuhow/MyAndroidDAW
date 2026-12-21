@@ -56,6 +56,7 @@ data class PresetGlue(
 )
 
 internal const val MIN_GHOST_SUSTAIN_MS = 150
+internal val GHOST_INTERVALS = setOf(3, 4, 8, 9)
 
 data class PresetGhostHarmony(
     val enabled: Boolean = true,
@@ -64,7 +65,13 @@ data class PresetGhostHarmony(
     val minSustainMs: Int = MIN_GHOST_SUSTAIN_MS,
     val justIntonation: Boolean = false,
     val allowSixths: Boolean = true,
-)
+    val allowedIntervals: List<Int>? = null,
+) {
+    internal val intervalMask: Int
+        get() = (allowedIntervals ?: GHOST_INTERVALS).fold(0) { mask, semitones ->
+            mask or (1 shl semitones)
+        }
+}
 
 data class VoiceProfile(
     val id: String,
@@ -113,6 +120,7 @@ data class M5StyleSettings(
         M5SessionConfiguration(
             enabled = true, keysTailEnabled = keysTailReturn.enabled,
             glue = adaptiveAcoustics.glue.takeIf { it.enabled } ?: PresetGlue(enabled = false),
+            ghost = adaptiveAcoustics.ghostHarmony.takeIf { it.enabled } ?: PresetGhostHarmony(enabled = false),
         )
     } else M5SessionConfiguration()
 }

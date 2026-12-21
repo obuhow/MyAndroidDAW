@@ -444,9 +444,11 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jlong epoch,
     jlong sourceRevision, jlong settingsRevision, jint wireVersion, jint algorithmVersion,
     jint cacheVersion, jboolean enabled, jboolean keysTailEnabled, jboolean glueEnabled,
-    jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample, jfloatArray dynamic,
-    jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled,
-    jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
+    jfloat glueDrive, jfloat glueBias, jfloat glueMix, jboolean glueOversample,
+    jboolean ghostEnabled, jfloat ghostLevel, jfloat ghostLpf, jint ghostSustain, jboolean ghostJi,
+    jboolean ghostSixths, jint ghostIntervalMask, jfloatArray dynamic, jfloatArray unmask,
+    jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled, jint unmaskMode,
+    jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
     jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
     jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix) try {
     using Engine = daw::AudioEngine;
@@ -459,8 +461,8 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     const auto validBoolean = [](jboolean value) {
         return value == JNI_TRUE || value == JNI_FALSE;
     };
-    for (auto value : {enabled, keysTailEnabled, glueEnabled, glueOversample, dynamicEnabled,
-                       unmaskEnabled, reverbEnabled, validateOnly})
+    for (auto value : {enabled, keysTailEnabled, glueEnabled, glueOversample, ghostEnabled, ghostJi,
+                       ghostSixths, dynamicEnabled, unmaskEnabled, reverbEnabled, validateOnly})
         if (!validBoolean(value))
             return invalid;
 
@@ -481,6 +483,11 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
                  .bias = glueBias,
                  .mix = glueMix,
                  .oversampling = glueOversample == JNI_TRUE ? 2 : 1},
+        .ghostSelector = {.allowSixths = ghostSixths == JNI_TRUE,
+                          .justIntonation = ghostJi == JNI_TRUE,
+                          .minSustainMs = ghostSustain,
+                          .intervalMask = ghostIntervalMask},
+        .ghost = {.levelDb = ghostLevel, .enabled = ghostEnabled == JNI_TRUE, .lpfHz = ghostLpf},
         .bypass = bypass == -1 ? std::nullopt : std::optional{bypass == 1},
         .intensity = intensity,
     };
@@ -643,7 +650,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
     if (!engine)
         return nullptr;
     const auto status = engine->advanceM5Preparation();
-    // V3 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
+    // V4 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
     const auto mask = [](const auto &config) -> jlong {
         using namespace dsp::m5;
         return config ? M5PcmStream | (config->requireModulation ? M5ModulationStream : 0U) |
@@ -652,7 +659,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
                       : 0;
     };
     const jlong values[] = {
-        3,
+        4,
         static_cast<jlong>(status.state),
         static_cast<jlong>(status.selection),
         status.blockResult ? static_cast<jlong>(*status.blockResult) : -1,
@@ -675,7 +682,10 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
             ? static_cast<jlong>(
                   std::bit_cast<std::uint32_t>(static_cast<float>(status.effective->glue.mix)))
             : -1,
-        static_cast<jlong>(status.effectiveConfigurationIdentity)};
+        static_cast<jlong>(status.effectiveConfigurationIdentity),
+        status.blockResult == dsp::m5::M5PathStatus::Ready && status.effective
+            ? (status.effective->ghost.enabled ? 1 : 0)
+            : -1};
     auto result = env->NewLongArray(static_cast<jsize>(std::size(values)));
     if (result != nullptr)
         env->SetLongArrayRegion(result, 0, static_cast<jsize>(std::size(values)), values);

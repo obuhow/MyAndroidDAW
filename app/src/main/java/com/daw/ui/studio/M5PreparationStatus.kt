@@ -52,6 +52,7 @@ data class M5PreparationStatus(
     val activeGeneration: Long,
     val effectiveGlueMix: Float? = null,
     val effectiveConfigurationIdentity: Long? = null,
+    val effectiveGhostEnabled: Boolean? = null,
 ) {
     val fallbackReason: M5PathStatus?
         get() = if (requestedStreams != 0 && effectiveStreams == 0) {
@@ -66,6 +67,7 @@ data class M5PreparationStatus(
                 1L -> 18
                 2L -> 19
                 3L -> 20
+                4L -> 21
                 else -> return null
             }
             if (values == null || values.size != width) return null
@@ -93,12 +95,17 @@ data class M5PreparationStatus(
             if (effectiveConfiguration != null &&
                 (effectiveConfiguration < 0 || (effectiveConfiguration == 0L) != (values[10] == 0L))
             ) return null
+            val ghost = values.getOrNull(20)
+            if (ghost != null && (ghost !in -1L..1L ||
+                    (ghost != -1L) != (block == M5PathStatus.Ready && values[10] != 0L))
+            ) return null
             return M5PreparationStatus(
                 state, selection, block, values[4], values[5],
                 values[6].takeIf { it != 0L }?.let { M5PreparationInput(it, values[7], values[8]) },
                 values[9].toInt(), values[10].toInt(), values[11], values[12], values[13].toInt(),
                 values[14].toInt(), values[15] == 1L, values[16], values[17], glueMix,
                 effectiveConfiguration?.takeIf { it != 0L },
+                ghost?.takeIf { it != -1L }?.let { it == 1L },
             )
         }
     }

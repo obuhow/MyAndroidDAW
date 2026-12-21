@@ -2330,22 +2330,27 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
             engine->setTrackRole(track, spec.role);
             engine->setTrackMixParams(track, spec.params.gain, spec.params.pan, false, false);
             engine->setTrackReverbSend(track, spec.reverbSend);
-            std::vector<float> pcm(2 * frames);
-            for (std::int64_t frame = 0; frame < sendEnd; ++frame) {
-                const auto phase = 6.283185307179586 * (frame % periods[track]) / periods[track];
-                pcm[2 * frame] = static_cast<float>(0.32 * std::sin(phase));
-                pcm[2 * frame + 1] = static_cast<float>(0.29 * std::sin(phase + 0.17));
-            }
             spec.wavPath = (directory.path() / (std::to_string(track) + ".wav")).string();
-            dsp::WavWriter writer;
-            ASSERT_TRUE(writer.open(spec.wavPath, 48000, 2, dsp::WavFormat::Float32));
-            ASSERT_TRUE(writer.writeFrames(pcm.data(), frames));
-            ASSERT_TRUE(writer.close());
-            auto payload = std::make_shared<const Payload>(std::move(pcm), 48000, 2, frames);
-            ASSERT_TRUE(
-                engine->addPreparedClip(track, track + 11, payload, firstSample, 0, frames));
+            ASSERT_NO_FATAL_FAILURE(loadTone(track, periods[track], sendEnd));
         }
         engine->setMasterLimiterParams(limiter);
+    }
+
+    void loadTone(std::size_t track, int period, std::int64_t toneEnd,
+                  std::int64_t totalFrames = frames) {
+        std::vector<float> pcm(2 * totalFrames);
+        for (std::int64_t frame = 0; frame < toneEnd; ++frame) {
+            const auto phase = 6.283185307179586 * (frame % period) / period;
+            pcm[2 * frame] = static_cast<float>(0.32 * std::sin(phase));
+            pcm[2 * frame + 1] = static_cast<float>(0.29 * std::sin(phase + 0.17));
+        }
+        dsp::WavWriter writer;
+        ASSERT_TRUE(writer.open(tracks[track].wavPath, 48000, 2, dsp::WavFormat::Float32));
+        ASSERT_TRUE(writer.writeFrames(pcm.data(), totalFrames));
+        ASSERT_TRUE(writer.close());
+        auto payload = std::make_shared<const Payload>(std::move(pcm), 48000, 2, totalFrames);
+        ASSERT_TRUE(
+            engine->addPreparedClip(track, track + 11, payload, firstSample, 0, totalFrames));
     }
 
     void prepareFull(bool enabled = true, bool harmonicReturns = true, bool ghost = true) {
@@ -2397,11 +2402,11 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
     }
 
     void exportAudio(std::int64_t start, std::size_t partition, const Snapshot *snapshot,
-                     std::vector<float> &pcm) {
+                     std::vector<float> &pcm, std::int64_t endSample = end) {
         const auto output = (directory.path() / "production-export.wav").string();
-        const auto result =
-            dsp::exportMixToWav(tracks, output, dsp::WavFormat::Float32, 1.0F, partition, limiter,
-                                reverb, {false, start, end}, {}, 1.0F, false, 48000, snapshot);
+        const auto result = dsp::exportMixToWav(
+            tracks, output, dsp::WavFormat::Float32, 1.0F, partition, limiter, reverb,
+            {false, start, endSample}, {}, 1.0F, false, 48000, snapshot);
         ASSERT_TRUE(result.ok) << result.error;
         EXPECT_EQ(result.effective,
                   snapshot ? dsp::ExportProcessing::M5 : dsp::ExportProcessing::M4);
@@ -2453,9 +2458,10 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
                 std::bit_cast<std::uint32_t>(live[i]) != std::bit_cast<std::uint32_t>(offline[i]);
         }
         const double threshold = identicalOrder ? 0.0 : 2e-6;
-        RecordProperty(label + "_fixture", label.starts_with("resonator_")
-                                               ? "keys-a4-vocal-e5-16384-v1"
-                                               : "four-tone-stereo-16384-v1");
+        const auto fixture = label.starts_with("resonator_") ? "keys-a4-vocal-e5-16384-v1"
+                             : label.starts_with("ghost_")   ? "bass-a2-vocal-a3-24576-v1"
+                                                             : "four-tone-stereo-16384-v1";
+        RecordProperty(label + "_fixture", fixture);
         RecordProperty(label + "_sample_rate_hz", 48000);
         RecordProperty(label + "_start_frame", std::to_string(start));
         RecordProperty(label + "_live_partition_frames", std::to_string(livePartition));
@@ -2553,6 +2559,79 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
             EXPECT_GT(peakDelta, 1e-4);
             EXPECT_GT(exportPeakDelta, 1e-4);
         }
+    }
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredGhostChangesLiveAndPinnedExport) {
+    // Give both analyzers enough valid material after their causal windows.
+    constexpr std::int64_t ghostFrames = 24576;
+    constexpr auto ghostEnd = firstSample + ghostFrames;
+    ASSERT_TRUE(engine->removeTrackClip(0, 11));
+    ASSERT_TRUE(engine->removeTrackClip(1, 12));
+    ASSERT_NO_FATAL_FAILURE(loadTone(0, 432, ghostFrames, ghostFrames));
+    ASSERT_NO_FATAL_FAILURE(loadTone(1, 216, ghostFrames, ghostFrames));
+
+    std::optional<Snapshot> bypassedPin;
+    std::vector<float> bypassedExport;
+    for (const bool enabled : {false, true}) {
+        const auto context = engine->m5ProjectContext().value();
+        auto request = authoredRequest(context, 0);
+        request.ghost = {.levelDb = -24, .enabled = enabled, .lpfHz = 2500};
+        request.ghostSelector = {.allowSixths = false,
+                                 .justIntonation = true,
+                                 .minSustainMs = 151,
+                                 .intervalMask = 1 << 3};
+        auto invalid = request;
+        invalid.ghostSelector.minSustainMs = 149;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        invalid = request;
+        invalid.ghost.lpfHz = 4001;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        invalid = request;
+        invalid.ghostSelector.intervalMask = 1 << 7;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        const auto ack = engine->updateM5Configuration(request);
+        ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
+        EXPECT_EQ(ack.acceptedSettingsRevision, context.settingsRevision + 1);
+        if (!bypassedPin) {
+            ASSERT_NO_FATAL_FAILURE(
+                prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
+        }
+        const auto snapshot = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->config.ghost.enabled, enabled);
+        EXPECT_EQ(snapshot->configurationIdentity, ack.configurationIdentity);
+        ASSERT_TRUE(startAt());
+        const auto live = liveAudio(ghostFrames, 128, PathStatus::Ready);
+        const auto status = engine->m5PreparationStatus();
+        ASSERT_TRUE(status.effective);
+        EXPECT_EQ(status.effective->ghost.enabled, enabled);
+        std::vector<float> offline;
+        ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*snapshot, offline, ghostEnd));
+        compare(enabled ? "ghost_ji" : "ghost_off", live, offline, firstSample, 128, 257,
+                status.effectiveLatencySamples, false);
+        engine->stopTransport();
+
+        if (!enabled) {
+            bypassedPin = snapshot;
+            bypassedExport = std::move(offline);
+            continue;
+        }
+        EXPECT_EQ(snapshot->config.ghost, request.ghost);
+        EXPECT_EQ(snapshot->config.ghostSelector, request.ghostSelector);
+        EXPECT_EQ(snapshot->generation, bypassedPin->generation);
+        EXPECT_EQ(snapshot->bass, bypassedPin->bass);
+        ASSERT_EQ(offline.size(), bypassedExport.size());
+        double peakDelta = 0;
+        for (std::size_t i = 0; i < offline.size(); ++i) {
+            peakDelta =
+                std::max(peakDelta, std::abs(static_cast<double>(offline[i]) - bypassedExport[i]));
+        }
+        EXPECT_GT(peakDelta, 1e-4);
+        std::vector<float> pinnedAgain;
+        ASSERT_NO_FATAL_FAILURE(
+            exportAudio(firstSample, 257, &*bypassedPin, pinnedAgain, ghostEnd));
+        EXPECT_EQ(pinnedAgain, bypassedExport);
     }
 }
 

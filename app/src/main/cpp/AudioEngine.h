@@ -339,12 +339,28 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::int64_t id, start, trim, length;
         std::shared_ptr<const ClipPayload> payload;
     };
+    struct ProjectTrackMix {
+        std::size_t track;
+        dsp::TrackMixParams mix;
+        dsp::TrackRole role;
+        float reverbSend;
+        dsp::ChannelEqParams eq;
+    };
+    struct ProjectMasterMix {
+        double bpm;
+        dsp::TimeSignature signature;
+        float gain;
+        dsp::MasterLimiterParams limiter;
+        dsp::ReverbParams reverb;
+    };
     struct M5TimelineUpdate {
         bool reload;
         std::uint32_t tracks;
         std::span<const PreparedLaneClip> clips;
         std::string projectId; // Empty for history within the same project.
         std::uint64_t generation;
+        std::span<const ProjectTrackMix> trackMix{};
+        std::optional<ProjectMasterMix> masterMix{};
     };
     [[nodiscard]] M5ConfigurationAck updateM5Configuration(const M5ConfigurationRequest &,
                                                            bool validateOnly = false,
@@ -487,6 +503,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Not noexcept: the retire list can allocate (std::bad_alloc) while a payload is
     // moved into it.
     void clearTrackClipsLocked(std::int32_t trackIndex);
+    void publishTrackEq(std::size_t index, const dsp::ChannelEqParams &params) noexcept;
     void publishClipSlotLocked(TrackClipSlot &slot, std::shared_ptr<const ClipPayload> payload,
                                std::int64_t startFrame, std::int64_t trimStartFrames,
                                std::int64_t lengthFrames);

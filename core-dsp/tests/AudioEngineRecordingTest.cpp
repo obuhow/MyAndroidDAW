@@ -2509,6 +2509,43 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
     }
 }
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredReplacementAcknowledgesCommittedContext) {
+    const auto original = engine->m5ProjectContext().value();
+    auto open = [&](float mix, bool keysTail, const char *project) {
+        const auto input = engine->m5ProjectContext().value();
+        auto request = authoredRequest(input, mix);
+        request.keysTailEnabled = keysTail;
+        Engine::M5TimelineUpdate lanes{true, 1, {}, project, input.sessionGeneration + 1};
+        const auto ack = engine->updateM5Configuration(request, false, &lanes);
+        EXPECT_EQ(ack.result, ConfigurationResult::Accepted);
+        const auto output = engine->m5ProjectContext().value();
+        EXPECT_EQ(output.projectId, project);
+        EXPECT_EQ(ack.projectKey, output.projectKey);
+        EXPECT_EQ(ack.sessionGeneration, output.sessionGeneration);
+        EXPECT_EQ(ack.sourceRevision, output.sourceRevision);
+        EXPECT_EQ(ack.expectedSettingsRevision, input.settingsRevision);
+        EXPECT_EQ(ack.acceptedSettingsRevision, output.settingsRevision);
+    };
+    open(0.625F, true, "cold-open");
+    open(0.25F, false, "different-request");
+    open(0.25F, false, "same-request");
+    EXPECT_GT(engine->m5ProjectContext()->sourceRevision, original.sourceRevision);
+
+    const auto input = engine->m5ProjectContext().value();
+    auto request = authoredRequest(input, 0.25F);
+    request.keysTailEnabled = false;
+    Engine::M5TimelineUpdate geometry{true, 1, {}, {}, 0};
+    const auto ack = engine->updateM5Configuration(request, false, &geometry);
+    ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
+    const auto output = engine->m5ProjectContext().value();
+    EXPECT_EQ(ack.sessionGeneration, input.sessionGeneration);
+    EXPECT_EQ(ack.sourceRevision, output.sourceRevision);
+    EXPECT_GT(ack.sourceRevision, input.sourceRevision);
+    EXPECT_EQ(ack.acceptedSettingsRevision, input.settingsRevision);
+    request.sourceRevision = output.sourceRevision;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingReadyOrExport) {
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0.625F);
@@ -2621,11 +2658,9 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingR
     const Engine::PreparedLaneClip clip{0, 1, 0, 0, 8, payload};
     Engine::M5TimelineUpdate replacement{
         true, 1, {&clip, 1}, "replacement", newContext.sessionGeneration + 1};
-    EXPECT_EQ(
-        engine->updateM5Configuration(invalid, false, &replacement).result,
-        ConfigurationResult::NoOp); // The lane transaction applied; configuration did not change.
+    EXPECT_EQ(engine->updateM5Configuration(invalid, false, &replacement).result,
+              ConfigurationResult::Accepted);
     EXPECT_FALSE(engine->captureM5ExportSnapshot());
-    engine->finishM5ResourceUpdate(true, true);
     const auto replacementContext = engine->m5ProjectContext();
     ASSERT_TRUE(replacementContext);
     EXPECT_EQ(replacementContext->projectId, "replacement");

@@ -62,12 +62,13 @@ internal class StylePresetStore(
 
     @Synchronized
     fun create(name: String, preset: StylePreset): StoredStylePreset {
-        require(StylePresetParser.validate(preset)) { "Проверьте значения пресета перед сохранением в библиотеку" }
-        return insert(preset.copy(
+        val candidate = preset.copy(
             presetName = name.trim(),
             createdAt = Instant.now().toString(),
             presetOrigin = if (preset.presetOrigin == "measured") "measured" else "user",
-        ))
+        )
+        require(StylePresetParser.validate(candidate)) { "Проверьте значения пресета перед сохранением в библиотеку" }
+        return insert(candidate)
     }
 
     @Synchronized

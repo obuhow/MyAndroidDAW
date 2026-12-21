@@ -199,6 +199,8 @@ class StudioSession(context: Context) {
         val tracks: Int,
         val preparedLanes: LongArray?,
         val nextProject: Pair<String, Long>?,
+        val trackMix: FloatArray,
+        val masterMix: DoubleArray,
     )
 
     internal fun configurationVersion(): ConfigurationVersion? = engineCommand { handle ->
@@ -265,11 +267,13 @@ class StudioSession(context: Context) {
                 true -> 1
             }, intensity, validateOnly, values,
             timeline?.tracks ?: -1, timeline?.preparedLanes, timeline?.nextProject?.first,
-            timeline?.nextProject?.second ?: 0L,
+            timeline?.nextProject?.second ?: 0L, timeline?.trackMix, timeline?.masterMix,
         )
         val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return false
-        check(ack.input.generation == generation && ack.input.sourceRevision == revisions[1] &&
-            ack.expectedSettingsRevision == revisions[2])
+        val outputGeneration = if (validateOnly) generation else timeline?.nextProject?.second ?: generation
+        check(ack.committed.generation == outputGeneration && ack.expectedSettingsRevision == revisions[2])
+        check(if (timeline == null || validateOnly) ack.committed.sourceRevision == revisions[1]
+            else ack.changed && ack.committed.sourceRevision >= revisions[1])
         if (validateOnly) return true
         if (ack.changed) invalidateM5ObservationLocked()
         lifecycle.publish {
@@ -540,6 +544,28 @@ class StudioSession(context: Context) {
         ) return false
         val payload = if (applyM4) stylePresetPayload(state.stylePreset) else null
         val trackMask = trackIds.fold(0) { mask, id -> mask or (1 shl (id - 1)) }
+        val rebuildMix = reload || changedTracks.isNotEmpty() || bpm != state.bpm ||
+            timeSignature != state.timeSignature || masterGainDb != state.masterGainDb ||
+            masterLimiter != state.masterLimiter || masterReverb != state.masterReverb
+        fun Boolean.wire() = if (this) 1f else 0f
+        val trackMix = changedTracks.flatMap { track ->
+            val eq = track.eq
+            listOf(
+                (track.id - 1).toFloat(), dbToLinearGain(track.gainDb), track.pan,
+                track.muted.wire(), track.solo.wire(), track.role.nativeValue.toFloat(),
+                track.reverbSend, eq.enabled.wire(), eq.hpfEnabled.wire(), eq.hpfFreqHz,
+                eq.lowGainDb, eq.midGainDb, eq.midFreqHz, eq.highGainDb,
+            )
+        }.toFloatArray()
+        val limiter = state.masterLimiter
+        val reverb = state.masterReverb
+        val masterMix = doubleArrayOf(
+            state.bpm, state.timeSignature.numerator.toDouble(), state.timeSignature.denominator.toDouble(),
+            dbToLinearGain(state.masterGainDb).toDouble(),
+            limiter.enabled.wire().toDouble(), limiter.ceilingDb.toDouble(), limiter.releaseMs.toDouble(),
+            reverb.enabled.wire().toDouble(), reverb.roomSize.toDouble(), reverb.damping.toDouble(),
+            reverb.width.toDouble(), reverb.returnGain.toDouble(),
+        )
         val tokens = mutableMapOf<String, Long>()
         val stagedMissing = MissingTimelineAudio()
         try {
@@ -564,9 +590,8 @@ class StudioSession(context: Context) {
             return withContext(Dispatchers.IO) {
                 commandMutex.withLock { synchronized(engineLock) {
                     val handle = lifecycle.readyToken()
-                    val timeline = if (reload || changedTracks.isNotEmpty()) {
-                        TimelineUpdate(trackMask, lanes, nextProject)
-                    } else null
+                    val timeline = if (rebuildMix) TimelineUpdate(trackMask, lanes, nextProject, trackMix, masterMix)
+                        else null
                     if (handle == 0L || (timeline != null && pendingTake != null)) {
                         return@synchronized false
                     }
@@ -574,33 +599,20 @@ class StudioSession(context: Context) {
                     // Once JNI acknowledges, the caller must publish even if it was cancelled.
                     if (!updateM5Configuration(handle, configuration, payload, state.styleIntensity,
                             bypass, expected, timeline = timeline, canCommit = canCommit)) return@synchronized false
-                    try {
-                        if (nextProject != null) configurationProject = nextProject
-                        if (bypass != null) styleBypassControl.observeBypass(bypass)
-                        if (reload) {
-                            missingTimelineAudio = stagedMissing
-                            syncedTrackIds = trackIds
-                        }
-                        for (track in changedTracks) {
-                            // Track IDs are checked above; role is a closed enum.
-                            check(applyTrackNativeStateLocked(handle, track))
-                        }
-                        if (bpm != state.bpm) updateBpm(state.bpm)
-                        if (timeSignature != state.timeSignature) {
-                            updateTimeSignature(state.timeSignature.numerator, state.timeSignature.denominator)
-                        }
-                        if (masterGainDb != state.masterGainDb) updateMasterGainDb(state.masterGainDb)
-                        if (masterLimiter != state.masterLimiter) updateMasterLimiter(state.masterLimiter)
-                        if (masterReverb != state.masterReverb) updateMasterReverb(state.masterReverb)
-                        if (reload) {
-                            openCalibrationRoute = null
-                            lifecycle.publish { autoLatencyAvailable = false }
-                        }
-                    } finally {
-                        if (timeline != null) {
-                            AudioEngineBridge.nativeFinishM5ResourceUpdate(handle, true, nextProject != null)
-                            invalidateM5ObservationLocked()
-                        }
+                    if (nextProject != null) configurationProject = nextProject
+                    if (bypass != null) styleBypassControl.observeBypass(bypass)
+                    if (reload) {
+                        missingTimelineAudio = stagedMissing
+                        syncedTrackIds = trackIds
+                        openCalibrationRoute = null
+                    }
+                    if (timeline != null) lifecycle.publish {
+                        bpm = state.bpm
+                        timeSignature = state.timeSignature
+                        masterGainDb = state.masterGainDb
+                        masterLimiter = state.masterLimiter
+                        masterReverb = state.masterReverb
+                        if (reload) autoLatencyAvailable = false
                     }
                     true
                 } }

@@ -131,7 +131,7 @@ internal suspend fun restoreHistory(
     history: UndoRedoManager<ProjectSnapshot>,
     snapshot: () -> ProjectSnapshot,
     commit: suspend (ProjectSnapshot, Boolean, List<TrackUi>, () -> Boolean) -> Boolean,
-    onRestored: () -> Unit,
+    onRestored: suspend () -> Unit,
 ) {
     val target = history.target(undo) ?: return
     val caller = currentCoroutineContext()
@@ -140,11 +140,16 @@ internal suspend fun restoreHistory(
         it.copy(name = "", waveformPeaks = emptyList(), totalFrames = 0)
     }
 
+    fun playbackStrip(track: TrackUi) =
+        track.copy(name = "", armed = false, input = TrackInput.IN_1, level = 0f)
+
     val before = snapshot()
     val reload = audioClips(before.clips) != audioClips(target.clips) ||
         before.tracks.map { it.id } != target.tracks.map { it.id }
     val previousById = before.tracks.associateBy { it.id }
-    val changedTracks = if (reload) target.tracks else target.tracks.filter { it != previousById[it.id] }
+    val changedTracks = if (reload) target.tracks else target.tracks.filter { track ->
+        previousById[track.id]?.let(::playbackStrip) != playbackStrip(track)
+    }
     if (!caller.isActive) return
 
     withContext(NonCancellable) {
@@ -356,32 +361,21 @@ fun StudioApp() {
         m5 = m5Settings,
     )
 
-    fun requestedConfiguration(state: ProjectSnapshot, replacing: Boolean, requestM5: Boolean) =
-        if (replacing || (!requestM5 && state.m5.sessionConfiguration() == m5Settings.sessionConfiguration())) {
+    fun requestedConfiguration(state: ProjectSnapshot, requestM5: Boolean) =
+        if (!requestM5 && state.m5.sessionConfiguration() == m5Settings.sessionConfiguration()) {
             session.acceptedM5Configuration
         } else state.m5.sessionConfiguration()
 
     fun canApplyStyleParameters(
         state: ProjectSnapshot,
-        replacing: Boolean = false,
-        requestM5: Boolean = false,
-        changesLanes: Boolean = false,
+        requested: M5SessionConfiguration,
     ): Boolean {
         if (!AdaptiveAcousticsJson.validate(state.m5, stored = true)) {
             session.updateStatus("Стиль не применён: недопустимые настройки M5.")
             return false
         }
-        val previous = session.acceptedM5Configuration
-        val requested = requestedConfiguration(state, replacing, requestM5)
         if (!state.m5.supportsGhostActivation(requested)) {
             session.updateStatus("M5 не применён: длительность Ghost Harmony меньше 150 мс. Значение сохранено.")
-            return false
-        }
-        val changesMix = changesLanes || state.bpm != session.bpm || state.timeSignature != session.timeSignature ||
-            state.masterGainDb != session.masterGainDb || state.masterLimiter != session.masterLimiter ||
-            state.masterReverb != session.masterReverb
-        if (requested != previous && changesMix) {
-            session.updateStatus("Измените запрос M5 отдельно от дорожек, темпа и мастер-шины.")
             return false
         }
         return true
@@ -392,8 +386,8 @@ fun StudioApp() {
         requestM5: Boolean = false,
         reapplyM4: Boolean = false,
     ): Boolean {
-        if (!canApplyStyleParameters(state, requestM5 = requestM5)) return false
-        val requested = requestedConfiguration(state, replacing = false, requestM5)
+        val requested = requestedConfiguration(state, requestM5)
+        if (!canApplyStyleParameters(state, requested)) return false
         val changesRequest = requested != session.acceptedM5Configuration
         val changesStyle = !state.stylePreset.hasSameM4Settings(appliedStylePreset)
         val bypass = if (changesStyle || reapplyM4) false else null
@@ -453,7 +447,8 @@ fun StudioApp() {
     ): Boolean =
         clipCommitMutex.withLock {
             val caller = currentCoroutineContext()
-            fun canCommit() = caller.isActive && session.isReady && isCurrent() &&
+            fun canCommit() = !projectOperations.presetRecoveryRequired && caller.isActive &&
+                session.isReady && isCurrent() &&
                 tracks.any { it.id == clip.trackId } && clipOperations.canCommit(identity, clip.trackId, clips)
 
             if (!canCommit()) return@withLock false
@@ -574,12 +569,11 @@ fun StudioApp() {
     ): Boolean {
         val replacing = nextProject != null
         val expected = session.configurationVersion() ?: return false
-        if (!canApplyStyleParameters(state, replacing, changesLanes = reload || changedTracks.isNotEmpty())) {
-            return false
-        }
+        val requested = state.m5.sessionConfiguration()
+        if (!canApplyStyleParameters(state, requested)) return false
         val changesStyle = replacing || !state.stylePreset.hasSameM4Settings(appliedStylePreset)
         return session.commitTimeline(
-            state, changedTracks, reload, nextProject, requestedConfiguration(state, replacing, false),
+            state, changedTracks, reload, nextProject, requested,
             applyM4 = changesStyle, bypass = if (changesStyle) false else null, expected, canCommit,
         )
     }
@@ -732,8 +726,8 @@ fun StudioApp() {
             },
             onRestored = {
                 historyState += 1
-                persistProject()
                 session.updateStatus(session.missingAudioMessage() ?: if (undo) "Undo" else "Redo")
+                projectOperations.saveStyleEdit(projectName, currentSnapshot(), session::updateStatus)
             },
         )
     }
@@ -776,11 +770,6 @@ fun StudioApp() {
 
         override suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): Boolean {
             val snapshot = file.snapshot
-            val accepted = session.acceptedM5Configuration
-            if (accepted.enabled && snapshot.m5.sessionConfiguration() != accepted) {
-                status("Перед открытием проекта с другим запросом M5 отключите M5 в панели стиля.")
-                return false
-            }
             return commitSnapshot(snapshot, true, snapshot.tracks, file.projectId to generation, canCommit)
         }
 
@@ -885,7 +874,9 @@ fun StudioApp() {
     fun updateTrack(trackId: Int, recordStep: Boolean = false, transform: (TrackUi) -> TrackUi) {
         val before = tracks.firstOrNull { it.id == trackId } ?: return
         val after = transform(before)
-        if (after == before || !session.updateTrackMix(after)) return
+        if (after == before) return
+        val playbackChanged = after.copy(input = before.input) != before
+        if (playbackChanged && !session.updateTrackMix(after)) return
         val record = recordStep || after.role != before.role
         if (record) pushUndoStep()
         tracks = tracks.map { track -> if (track.id == trackId) after else track }

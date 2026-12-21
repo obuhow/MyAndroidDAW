@@ -427,6 +427,52 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
+    fun sameProjectOpenWaitingBehindUndoAndRedoReadsTheRestoredManifest() = runBlocking {
+        withTimeout(5_000) {
+            for (undo in listOf(true, false)) {
+                val root = folder.newFolder()
+                val flow = Lifecycle(root)
+                val before = flow.styled
+                val target = before.copy(bpm = 96.0)
+                assertTrue(store(root).save("A", "A", before))
+                if (undo) {
+                    flow.history.push(target)
+                } else {
+                    flow.history.push(before)
+                    assertSame(before, flow.history.undo(target))
+                }
+                val entered = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val restore = launch {
+                    flow.operations.edit(flow.operations.generation) {
+                        restoreHistory(undo, flow.history, flow.editor::snapshot,
+                            commit = { state, _, _, _ ->
+                                entered.complete(Unit)
+                                resume.await()
+                                flow.editor.native = state
+                                flow.editor.current = flow.editor.current.copy(snapshot = state)
+                                true
+                            },
+                            onRestored = { flow.enqueue(flow.activeSave()) },
+                        )
+                    }
+                }
+                entered.await()
+                val open = async(start = CoroutineStart.UNDISPATCHED) { flow.open("A") }
+                assertFalse(open.isCompleted)
+                resume.complete(Unit)
+                restore.join()
+                assertTrue(open.await())
+                assertEquals(target, flow.editor.snapshot())
+                assertEquals(target, flow.editor.native)
+                assertEquals(target, store(root).load("A")?.snapshot)
+                assertFalse(flow.history.canUndo)
+                assertFalse(flow.history.canRedo)
+            }
+        }
+    }
+
+    @Test
     fun suspendedUndoAndRedoOwnTheCapturedEntryUntilQueuedAddTrackCanRun() = runBlocking {
         withTimeout(5_000) {
             for (undo in listOf(true, false)) {

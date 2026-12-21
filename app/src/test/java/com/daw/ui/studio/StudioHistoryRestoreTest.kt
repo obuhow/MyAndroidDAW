@@ -59,6 +59,17 @@ class StudioHistoryRestoreTest {
     }
 
     @Test
+    fun undoAndRedoArmAndInputWithoutTouchingPlaybackStrips() = runBlocking {
+        val edited = original.copy(tracks = original.tracks.map { it.copy(armed = true, input = TrackInput.IN_2) })
+        val editor = Editor(original, edited)
+        editor.restore(undo = true)
+        assertEquals(original, editor.current)
+        editor.restore(undo = false)
+        assertEquals(edited, editor.current)
+        assertEquals(listOf("published", "published"), editor.commands)
+    }
+
+    @Test
     fun undoAndRedoRestoreMixWithoutReloadingUnchangedPcm() = runBlocking {
         val edited = original.copy(tracks = original.tracks.map { it.copy(gainDb = -6f) })
         val editor = Editor(original, edited)

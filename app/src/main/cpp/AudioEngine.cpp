@@ -1510,12 +1510,15 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     const bool changedConfiguration = changedStyle || changedStyleControls || changedM5;
     if (!timeline && !changedConfiguration)
         return acknowledge(Result::NoOp);
-    if (m5ProjectContext_.settingsRevision >
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) -
-            static_cast<unsigned>(changedConfiguration) - static_cast<unsigned>(replacing))
+    const bool changedSettings =
+        changedConfiguration ||
+        (timeline && (replacing || timeline->masterMix || !timeline->trackMix.empty()));
+    if (changedSettings && m5ProjectContext_.settingsRevision ==
+                               static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
         return acknowledge(Result::Invalid);
-    if (changedM5 && (timeline || stagingResources || isTransportActive() || isPlaybackActive() ||
-                      workerMode_ == WorkerMode::Recording))
+    if (changedM5 && !timeline &&
+        (stagingResources || isTransportActive() || isPlaybackActive() ||
+         workerMode_ == WorkerMode::Recording))
         return acknowledge(Result::Busy);
     std::uint64_t nextProjectKey = 0;
     if (timeline) {
@@ -1533,6 +1536,29 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         if ((timeline->tracks >> dsp::kMaxTracks) != 0 ||
             (!timeline->reload && !timeline->clips.empty()))
             return acknowledge(Result::Invalid);
+        std::uint32_t mixMask = 0;
+        for (const auto &[index, mix, role, send, eq] : timeline->trackMix) {
+            if (index >= dsp::kMaxTracks || !(timeline->tracks & (1U << index)) ||
+                (mixMask & (1U << index)) || role > dsp::TrackRole::Other ||
+                !std::isfinite(mix.gain) || mix.gain < 0 || !within(mix.pan, -1, 1) ||
+                !within(send, 0, 1) || !std::isfinite(eq.hpfFreqHz) ||
+                !std::isfinite(eq.lowGainDb) || !std::isfinite(eq.midGainDb) ||
+                !std::isfinite(eq.midFreqHz) || !std::isfinite(eq.highGainDb))
+                return acknowledge(Result::Invalid);
+            mixMask |= 1U << index;
+        }
+        if (const auto &mix = timeline->masterMix) {
+            if ((timeline->reload && mixMask != timeline->tracks) ||
+                !within(mix->bpm, dsp::kMinBpm, dsp::kMaxBpm) ||
+                !within(mix->signature.numerator, 1, 16) ||
+                !within(mix->signature.denominator, 1, 16) || !std::isfinite(mix->gain) ||
+                mix->gain < 0 || !std::isfinite(mix->limiter.ceilingDb) ||
+                !std::isfinite(mix->limiter.releaseMs) || !std::isfinite(mix->reverb.roomSize) ||
+                !std::isfinite(mix->reverb.damping) || !std::isfinite(mix->reverb.width) ||
+                !std::isfinite(mix->reverb.returnGain))
+                return acknowledge(Result::Invalid);
+            style.masterReverb = mix->reverb;
+        }
         std::array<std::array<std::int64_t, kMaxClipsPerTrack>, dsp::kMaxTracks> ids{};
         std::array<std::size_t, dsp::kMaxTracks> counts{};
         for (const auto &clip : timeline->clips) {
@@ -1567,39 +1593,35 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     // Reject and no-op above this boundary. Nothing below can reject the staged value.
     std::optional<M5TransitionIntent> transition;
     if (timeline) {
-        if (timeline->reload)
-            stopPlaybackLocked(lock);
-        else
-            stopActiveM5Locked(lock);
-        ++m5ResourceUpdates_;
+        stopPlaybackLocked(lock);
         invalidateM5PreparationLocked();
     } else {
         transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);
     }
-    if (changedStyle || changedStyleControls) {
+    if (changedStyle || changedStyleControls || (timeline && timeline->masterMix)) {
         styleIntensity_.store(style.styleIntensity, std::memory_order_relaxed);
         styleBypass_.store(style.styleBypass, std::memory_order_relaxed);
         currentStyleSnapshot_ = style;
         styleSnapshot_.publish(currentStyleSnapshot_);
     }
     m5RequestedConfig_ = next;
-    if (changedPreparation) {
+    if (changedSettings && (changedPreparation || timeline))
         bumpM5SettingsRevisionLocked();
-        m5Selection_ = next.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
-    } else if (changedConfiguration) {
+    else if (changedSettings)
         ++m5ProjectContext_.settingsRevision;
-    }
-    const auto ack = acknowledge(changedConfiguration ? Result::Accepted : Result::NoOp);
+    if (changedPreparation)
+        m5Selection_ = next.enabled ? M5PathStatus::Missing : M5PathStatus::Disabled;
     if (timeline && timeline->reload) {
         for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
             clearTrackClipsLocked(static_cast<std::int32_t>(track));
-            if (nextProjectKey || !(timeline->tracks & (1U << track))) {
+            const bool retired = !(timeline->tracks & (1U << track));
+            if (nextProjectKey || retired)
                 trackGeneration_[track].fetch_add(1);
-                if (!m5RetiredTracks_[track]) {
-                    m5RetiredTracks_[track] = true;
-                    bumpM5SourceRevisionLocked();
-                }
+            if (retired) {
+                trackSolo_[track].store(false, std::memory_order_relaxed);
+                trackMuted_[track].store(false, std::memory_order_relaxed);
             }
+            m5RetiredTracks_[track] = retired;
         }
         std::array<std::size_t, dsp::kMaxTracks> count{};
         for (const auto &clip : timeline->clips) {
@@ -1611,12 +1633,33 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             m5ProjectContext_.projectId = std::move(timeline->projectId);
             m5ProjectContext_.projectKey = nextProjectKey;
             m5ProjectContext_.sessionGeneration = timeline->generation;
+            m5ResourcesCoherent_ = true;
+        }
+    }
+    if (timeline) {
+        if (timeline->reload || !timeline->trackMix.empty())
             bumpM5SourceRevisionLocked();
-            bumpM5SettingsRevisionLocked();
+        for (const auto &[index, mix, role, send, eq] : timeline->trackMix) {
+            trackGain_[index].store(mix.gain, std::memory_order_relaxed);
+            trackPan_[index].store(mix.pan, std::memory_order_relaxed);
+            trackMuted_[index].store(mix.muted, std::memory_order_relaxed);
+            trackSolo_[index].store(mix.solo, std::memory_order_relaxed);
+            trackRole_[index].store(static_cast<std::uint8_t>(role), std::memory_order_relaxed);
+            trackReverbSend_[index].store(send, std::memory_order_relaxed);
+            publishTrackEq(index, eq);
+            m5RetiredTracks_[index] = false;
+        }
+        if (const auto &mix = timeline->masterMix) {
+            metronome_.setBpm(mix->bpm);
+            tempoGrid_.setBpm(mix->bpm);
+            metronome_.setTimeSignature(mix->signature);
+            tempoGrid_.setTimeSignature(mix->signature);
+            setMasterGain(mix->gain);
+            setMasterLimiterParams(mix->limiter);
         }
     }
     finishM5TransitionLocked(lock, transition);
-    return ack;
+    return acknowledge(Result::Accepted);
 }
 
 #ifdef AUDIO_ENGINE_HOST_TEST
@@ -2375,6 +2418,8 @@ void AudioEngine::retireTrack(std::int32_t trackIndex) {
     stopActiveM5Locked(lock);
     clearTrackClipsLocked(trackIndex);
     const auto index = static_cast<std::size_t>(trackIndex);
+    trackSolo_[index].store(false, std::memory_order_relaxed);
+    trackMuted_[index].store(false, std::memory_order_relaxed);
     if (!m5RetiredTracks_[index]) {
         m5RetiredTracks_[index] = true;
         bumpM5SourceRevisionLocked();
@@ -2512,6 +2557,13 @@ void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
                                    eqHighGainDb_[index].load()};
     const bool changed = old != params;
     const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
+    publishTrackEq(index, params);
+    if (changed)
+        bumpM5SettingsRevisionLocked();
+    finishM5TransitionLocked(lock, transition);
+}
+
+void AudioEngine::publishTrackEq(std::size_t index, const dsp::ChannelEqParams &params) noexcept {
     // The DSP-side setters clamp every field; the atomics only carry the raw values.
     eqEnabled_[index].store(params.enabled, std::memory_order_relaxed);
     eqHpfEnabled_[index].store(params.hpfEnabled, std::memory_order_relaxed);
@@ -2520,9 +2572,6 @@ void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
     eqMidGainDb_[index].store(params.midGainDb, std::memory_order_relaxed);
     eqMidFreqHz_[index].store(params.midFreqHz, std::memory_order_relaxed);
     eqHighGainDb_[index].store(params.highGainDb, std::memory_order_relaxed);
-    if (changed)
-        bumpM5SettingsRevisionLocked();
-    finishM5TransitionLocked(lock, transition);
 }
 
 void AudioEngine::setMasterLimiterParams(const dsp::MasterLimiterParams &params) noexcept {

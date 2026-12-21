@@ -12,7 +12,7 @@ data class M5PreparationInput(val generation: Long, val sourceRevision: Long, va
 internal data class M5ConfigurationAck(
     val changed: Boolean,
     val projectKey: Long,
-    val input: M5PreparationInput,
+    val committed: M5PreparationInput,
     val expectedSettingsRevision: Long,
     val configurationIdentity: Long,
 ) {
@@ -23,8 +23,9 @@ internal data class M5ConfigurationAck(
             val (project, generation, source, expected, accepted) = values
             val identity = values[5]
             val changed = result == 5
-            if (project == 0L || generation <= 0 || source <= 0 || expected <= 0 ||
-                accepted <= 0 || accepted != expected + (if (changed) 1 else 0) || identity != accepted
+            // A geometry-only commit is Accepted and can leave the settings revision intact.
+            if (project == 0L || generation <= 0 || source <= 0 || expected <= 0 || identity != accepted ||
+                (accepted != expected && (!changed || accepted - 1 != expected))
             ) return null
             return M5ConfigurationAck(
                 changed, project, M5PreparationInput(generation, source, accepted), expected, identity,

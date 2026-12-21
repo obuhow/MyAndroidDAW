@@ -88,6 +88,8 @@ object AudioEngineBridge {
         preparedLanes: LongArray?,
         nextProjectId: String?,
         nextGeneration: Long,
+        trackMix: FloatArray?,
+        masterMix: DoubleArray?,
     ): Int
     external fun nativeSubmitM5Preparation(
         handle: Long,

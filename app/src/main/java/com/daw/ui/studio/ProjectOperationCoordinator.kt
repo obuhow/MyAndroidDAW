@@ -28,6 +28,7 @@ internal class ProjectOperationCoordinator(
         private set
     var presetRecoveryRequired = false
         private set
+    private var pendingSave: SaveRequest? = null
     interface Editor {
         fun beginResourceUpdate(): Boolean
         fun finishResourceUpdate(coherent: Boolean, replacedProject: Boolean)
@@ -67,7 +68,10 @@ internal class ProjectOperationCoordinator(
     private fun publish(candidate: ProjectFile, editor: Editor, replacing: Boolean) {
         activeProjectId = candidate.projectId
         generation++
-        if (replacing) history.clear()
+        if (replacing) {
+            pendingSave = null
+            history.clear()
+        }
         editor.publish(candidate, replacing)
     }
 
@@ -100,7 +104,17 @@ internal class ProjectOperationCoordinator(
         val stagedFile = if (opensActiveProject) null else load(id)
         return commitMutex.withLock {
             if (presetRecoveryRequired || request != requestId.get() || id in deletedProjects) return@withLock false
-            val file = if (opensActiveProject) load(id) else stagedFile
+            val file = if (opensActiveProject) {
+                val pending = pendingSave?.takeIf {
+                    isCurrent(it.projectId, it.generation) && store.isCurrentSave(it.projectId, it.revision)
+                }
+                if (pending != null) {
+                    val saved = withContext(Dispatchers.IO) { writeSave(pending) }
+                    finishSave(pending, saved, editor::status)
+                    if (!saved) return@withLock false
+                }
+                load(id)
+            } else stagedFile
             if (request != requestId.get()) return@withLock false
             if (file == null) {
                 editor.status("The project file could not be read")
@@ -191,7 +205,7 @@ internal class ProjectOperationCoordinator(
 
     fun reserveSave(name: String, snapshot: ProjectSnapshot) = SaveRequest(
         activeProjectId, name, snapshot, generation, store.reserveSave(activeProjectId),
-    )
+    ).also { pendingSave = it }
 
     fun writeSave(request: SaveRequest): Boolean =
         store.commitReservedSave(request.projectId, request.name, request.snapshot, request.revision)
@@ -212,8 +226,12 @@ internal class ProjectOperationCoordinator(
         if (!isCurrent(request.projectId, request.generation) ||
             !store.isCurrentSave(request.projectId, request.revision)
         ) return
-        if (saved) store.setLastProjectId(request.projectId)
-        else status("Project could not be saved; retry to save your changes")
+        if (saved) {
+            if (pendingSave == request) pendingSave = null
+            store.setLastProjectId(request.projectId)
+        } else {
+            status("Project could not be saved; retry to save your changes")
+        }
     }
 
     private suspend fun replace(

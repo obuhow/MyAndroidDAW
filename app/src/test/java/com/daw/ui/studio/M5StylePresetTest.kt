@@ -84,6 +84,24 @@ class M5StylePresetTest {
     }
 
     @Test
+    fun saveAsAndMeasureFromNoStylePersistTheNamedCandidate() {
+        val directory = folder.newFolder()
+        val library = store(directory)
+        val project = ProjectSnapshot(emptyList(), emptyList(), 120.0, TimeSignatureUi(4, 4), 0f)
+        val source = project.styleForSave()
+        val saved = library.create("  Saved  ", source)
+        val measuredSource = source.withMeasuredVoice(VoiceAnalysisUi(formants = listOf(670f)))
+        val measured = library.create("Measured", measuredSource)
+
+        val reopened = store(directory)
+        assertEquals(source.copy(presetName = "Saved", createdAt = saved.preset.createdAt,
+            presetOrigin = "user"), reopened.resolve(saved.id, null)?.preset)
+        assertEquals(measuredSource.copy(presetName = "Measured", createdAt = measured.preset.createdAt),
+            reopened.resolve(measured.id, null)?.preset)
+        assertThrows(IllegalArgumentException::class.java) { library.create("   ", source) }
+    }
+
+    @Test
     fun storeCrudAndTransferUseStableIdentityAndProtectFactoryFiles() {
         val directory = folder.newFolder()
         val library = store(directory)

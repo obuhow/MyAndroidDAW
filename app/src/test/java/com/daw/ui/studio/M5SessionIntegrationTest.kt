@@ -31,10 +31,10 @@ class M5SessionIntegrationTest {
     fun configurationAckDistinguishesNoOpFromCommit() {
         val values = longArrayOf(9, 1, 2, 3, 3, 3)
         assertEquals(false, M5ConfigurationAck.decode(4, values)?.changed)
-        assertNull(M5ConfigurationAck.decode(5, values))
+        assertEquals(M5PreparationInput(1, 2, 3), M5ConfigurationAck.decode(5, values)?.committed)
         values[4] = 4
         values[5] = 4
-        assertEquals(M5PreparationInput(1, 2, 4), M5ConfigurationAck.decode(5, values)?.input)
+        assertEquals(M5PreparationInput(1, 2, 4), M5ConfigurationAck.decode(5, values)?.committed)
         assertNull(M5ConfigurationAck.decode(3, values))
     }
 

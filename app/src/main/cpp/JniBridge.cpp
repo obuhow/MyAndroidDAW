@@ -443,7 +443,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled,
     jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
     jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
-    jlong nextGeneration) try {
+    jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
@@ -505,11 +505,54 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     if (env->ExceptionCheck())
         return invalid;
     std::vector<Engine::PreparedLaneClip> clips;
+    std::array<Engine::ProjectTrackMix, dsp::kMaxTracks> strips{};
     std::optional<Engine::M5TimelineUpdate> timeline;
     if (trackMask >= 0) {
         constexpr jsize fields = 6;
         if (nextGeneration < 0 || (nextProject && env->GetStringLength(nextProject) > 128))
             return invalid;
+        constexpr jsize stripFields = 14;
+        constexpr jsize masterFields = 12;
+        if (!trackMix || !masterMix || env->GetArrayLength(masterMix) != masterFields)
+            return invalid;
+        const auto stripSize = env->GetArrayLength(trackMix);
+        std::array<jfloat, dsp::kMaxTracks * stripFields> stripValues{};
+        std::array<jdouble, masterFields> master{};
+        if (stripSize % stripFields != 0 || stripSize > std::ssize(stripValues))
+            return invalid;
+        env->GetFloatArrayRegion(trackMix, 0, stripSize, stripValues.data());
+        env->GetDoubleArrayRegion(masterMix, 0, masterFields, master.data());
+        const auto boolean = [](double value) { return value == 0 || value == 1; };
+        const auto integer = [](double value, int min, int max) {
+            return value >= min && value <= max && std::trunc(value) == value;
+        };
+        if (env->ExceptionCheck() ||
+            !std::ranges::all_of(master,
+                                 [](double v) {
+                                     return std::isfinite(v) &&
+                                            std::isfinite(static_cast<float>(v));
+                                 }) ||
+            !integer(master[1], 1, 16) || !integer(master[2], 1, 16) || !boolean(master[4]) ||
+            !boolean(master[7]))
+            return invalid;
+        for (jsize i = 0; i < stripSize; i += stripFields) {
+            const auto *v = stripValues.data() + i;
+            if (!integer(v[0], 0, dsp::kMaxTracks - 1) || !integer(v[5], 0, 6) || !boolean(v[3]) ||
+                !boolean(v[4]) || !boolean(v[7]) || !boolean(v[8]))
+                return invalid;
+            strips[i / stripFields] = {static_cast<std::size_t>(v[0]),
+                                       {v[1], v[2], v[3] == 1, v[4] == 1},
+                                       static_cast<dsp::TrackRole>(v[5]),
+                                       v[6],
+                                       {v[7] == 1, v[8] == 1, v[9], v[10], v[11], v[12], v[13]}};
+        }
+        const Engine::ProjectMasterMix mix{
+            master[0],
+            {static_cast<std::uint32_t>(master[1]), static_cast<std::uint32_t>(master[2])},
+            static_cast<float>(master[3]),
+            {master[4] == 1, static_cast<float>(master[5]), static_cast<float>(master[6])},
+            {master[7] == 1, static_cast<float>(master[8]), static_cast<float>(master[9]),
+             static_cast<float>(master[10]), static_cast<float>(master[11])}};
         if (preparedLanes) {
             const auto size = env->GetArrayLength(preparedLanes);
             if (size % fields != 0 ||
@@ -535,10 +578,12 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
         timeline.emplace(Engine::M5TimelineUpdate{
             preparedLanes != nullptr, static_cast<std::uint32_t>(trackMask), clips,
             nextProject ? copyString(env, nextProject) : std::string{},
-            static_cast<std::uint64_t>(nextGeneration)});
+            static_cast<std::uint64_t>(nextGeneration),
+            std::span(strips).first(static_cast<std::size_t>(stripSize / stripFields)), mix});
         if (env->ExceptionCheck())
             return invalid;
-    } else if (trackMask != -1 || preparedLanes || nextProject || nextGeneration != 0) {
+    } else if (trackMask != -1 || preparedLanes || nextProject || nextGeneration != 0 || trackMix ||
+               masterMix) {
         return invalid;
     }
     const auto ack = engine->updateM5Configuration(request, validateOnly == JNI_TRUE,

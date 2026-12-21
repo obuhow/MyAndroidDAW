@@ -53,6 +53,7 @@ struct M5RenderWorkRequest {
     std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
     std::shared_ptr<const M5DiskReservation> diskReservation{};
     std::shared_ptr<const M5MemoryReservation> memoryReservation{};
+    std::shared_ptr<const M5CachePath> cacheRoot{};
 };
 
 class M5RenderWorker {

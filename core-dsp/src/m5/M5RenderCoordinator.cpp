@@ -23,7 +23,8 @@ M5MemoryReservation::Ledger::Usage M5MemoryReservation::Ledger::usage() const no
 bool M5MemoryReservation::Ledger::chargeMetadata(std::uint64_t bytes,
                                                  std::uint64_t limit) noexcept {
     const std::lock_guard lock(mutex_);
-    if (usage_.aggregate > limit || bytes > limit - usage_.aggregate)
+    const auto committed = usage_.aggregate + borrowedPcm_;
+    if (committed > limit || bytes > limit - committed)
         return false;
     usage_.aggregate += bytes;
     usage_.metadata += bytes;
@@ -63,9 +64,9 @@ M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_pt
         return current <= limit && bytes <= limit - current;
     };
     if (!fits(used.worker, requested.worker, limits.workerTemp) ||
-        !fits(used.pcm, requested.pcm, limits.residentPcm) ||
+        !fits(used.pcm + ledger->borrowedPcm_, requested.pcm, limits.residentPcm) ||
         !fits(used.timeline, requested.timeline, limits.residentTimeline) ||
-        !fits(used.aggregate, requested.aggregate, limits.aggregate))
+        !fits(used.aggregate + ledger->borrowedPcm_, requested.aggregate, limits.aggregate))
         return {};
     used.worker += requested.worker;
     used.pcm += requested.pcm;
@@ -85,6 +86,41 @@ M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_pt
     return {std::move(worker), std::move(resident)};
 }
 
+std::shared_ptr<M5MemoryReservation>
+M5MemoryReservation::borrowSource(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes,
+                                  const M5RenderBudget &limits) {
+    const M5MetadataAllocator<char> allocator{ledger, limits.aggregate};
+    auto pin = std::allocate_shared<M5MemoryReservation>(allocator, AllocationKey{}, ledger,
+                                                         limits.aggregate);
+    const std::lock_guard lock(ledger->mutex_);
+    const auto pcm = ledger->usage_.pcm + ledger->borrowedPcm_;
+    const auto total = ledger->usage_.aggregate + ledger->borrowedPcm_;
+    if (pcm > limits.residentPcm || bytes > limits.residentPcm - pcm || total > limits.aggregate ||
+        bytes > limits.aggregate - total)
+        return {};
+    ledger->borrowedPcm_ += bytes;
+    pin->sourceBytes_ = bytes;
+    return pin;
+}
+
+void M5MemoryReservation::setSourceOwned(bool owned) noexcept {
+    const std::lock_guard lock(ledger_->mutex_);
+    if (sourceOwned_ == owned)
+        return;
+    auto &used = ledger_->usage_;
+    if (owned) {
+        ledger_->borrowedPcm_ -= sourceBytes_;
+        used.pcm += sourceBytes_;
+        used.aggregate += sourceBytes_;
+        used.peakAggregate = std::max(used.peakAggregate, used.aggregate);
+    } else {
+        ledger_->borrowedPcm_ += sourceBytes_;
+        used.pcm -= sourceBytes_;
+        used.aggregate -= sourceBytes_;
+    }
+    sourceOwned_ = owned;
+}
+
 M5MemoryReservation::~M5MemoryReservation() {
     const std::lock_guard lock(ledger_->mutex_);
     auto &used = ledger_->usage_;
@@ -93,6 +129,12 @@ M5MemoryReservation::~M5MemoryReservation() {
     used.timeline -= charged_.timeline;
     used.metadata -= charged_.metadata;
     used.aggregate -= charged_.aggregate;
+    if (sourceOwned_) {
+        used.pcm -= sourceBytes_;
+        used.aggregate -= sourceBytes_;
+    } else {
+        ledger_->borrowedPcm_ -= sourceBytes_;
+    }
 }
 
 M5RenderCoordinator::M5RenderCoordinator(M5Quota *quota, std::size_t capacity,
@@ -207,6 +249,10 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
             const auto allocator = request.renderFunction
                                        ? M5MetadataAllocator<char>{memoryLedger_, budget_.aggregate}
                                        : M5MetadataAllocator<char>{};
+            if (request.cacheRoot &&
+                !diskLedger_->reconcile(std::filesystem::path(request.cacheRoot->c_str()),
+                                        allocator))
+                return false;
             diskReservation = M5DiskReservation::acquire(diskLedger_, request.diskCacheBytes,
                                                          budget_.diskCache, allocator);
             if (!diskReservation)
@@ -349,6 +395,7 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->keysPcm = requestValue.keysPcm;
     entry->engineEpoch = requestValue.engineEpoch;
     entry->projectProvenance = requestValue.projectProvenance;
+    entry->cacheRoot = requestValue.cacheRoot;
     ++residentCount_;
     setRequested(requestValue);
     return RequestResult::Accepted;
@@ -447,7 +494,8 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                              entry.engineEpoch,
                              entry.projectProvenance,
                              entry.diskReservation,
-                             entry.memoryReservation};
+                             entry.memoryReservation,
+                             entry.cacheRoot};
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
         return entry.submitted;
@@ -571,6 +619,7 @@ bool M5RenderCoordinator::acknowledgeWorkerStopped(Entry &value,
     entry->vocalPcm.reset();
     entry->keysPcm.reset();
     entry->projectProvenance.reset();
+    entry->cacheRoot.reset();
     entry->renderFunction = {};
     // The stop barrier follows destruction of the worker's request and workspace.
     entry->workerReservation.reset();

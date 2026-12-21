@@ -408,6 +408,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] ExportStyle exportStyle() const noexcept;
     [[nodiscard]] std::optional<dsp::M5ExportSnapshot>
     captureM5ExportSnapshot(bool *requested = nullptr);
+    [[nodiscard]] static dsp::m5::M5MetadataAllocator<char> m5ExportAllocator();
 
   private:
     static constexpr std::size_t kMaxCallbackFrames = 4096;
@@ -444,6 +445,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
       private:
         friend class AudioEngine;
+        // Non-RT ownership bookkeeping. Retired slots count until the callback drains.
+        void addProjectOwner() const noexcept;
+        void removeProjectOwner() const noexcept;
+        struct PreparationPin;
+        mutable std::mutex ownersMutex_;
+        mutable std::size_t projectOwners_ = 0;
+        mutable std::size_t preparationOwners_ = 0;
+        mutable std::shared_ptr<dsp::m5::M5MemoryReservation> preparationReservation_;
         struct DecodedPcm {};
         // Only trusted decoding may transfer storage whose writable address never escaped.
         ClipPayload(DecodedPcm, std::vector<float> &&pcm, std::uint32_t rate,

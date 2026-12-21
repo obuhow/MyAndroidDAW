@@ -1,11 +1,14 @@
 #include "dsp/m5/M5CacheStore.h"
 #include "dsp/m5/M5TimelineStore.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <sys/file.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -302,6 +305,81 @@ bool M5Quota::reserve(std::uint64_t bytes) noexcept {
     return true;
 }
 void M5Quota::release(std::uint64_t bytes) noexcept { used_ = bytes >= used_ ? 0 : used_ - bytes; }
+
+M5DiskReservation::Ledger::~Ledger() {
+    for (const auto &root : reconciledRoots_)
+        ::close(root.lockFd);
+}
+
+bool M5DiskReservation::Ledger::reconcile(const std::filesystem::path &root,
+                                          M5MetadataAllocator<char> allocator) {
+    const std::lock_guard rootsLock(rootsMutex_);
+    std::error_code error;
+    const auto absolute = std::filesystem::absolute(root, error);
+    if (error)
+        return false;
+    const auto normalized = std::filesystem::weakly_canonical(absolute, error);
+    if (error)
+        return false;
+    if (std::ranges::find(reconciledRoots_, normalized, &CacheRoot::path) != reconciledRoots_.end())
+        return true;
+
+    std::filesystem::create_directories(normalized, error);
+    if (error)
+        return false;
+    // The same cache cannot be reconciled while another process owns live stores.
+    struct RootLock {
+        int fd;
+        ~RootLock() {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    } lease{::open(normalized.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (lease.fd < 0 || ::flock(lease.fd, LOCK_EX | LOCK_NB) != 0)
+        return false;
+    std::vector<std::shared_ptr<Cleanup>, M5MetadataAllocator<std::shared_ptr<Cleanup>>> stale{
+        M5MetadataAllocator<std::shared_ptr<Cleanup>>{allocator}};
+    std::uint64_t bytes = 0;
+    for (auto it = std::filesystem::directory_iterator(normalized, error);
+         !error && it != std::filesystem::directory_iterator{}; it.increment(error)) {
+        const auto name = it->path().filename().native();
+        // Only preparation directories are owned by this cache ledger.
+        if (name.find(".prep.") == std::string::npos)
+            continue;
+        if (!std::filesystem::is_directory(it->symlink_status(error)))
+            continue;
+        auto entry = std::allocate_shared<Cleanup>(allocator);
+        const auto &path = it->path().native();
+        entry->path = M5CachePath(path.begin(), path.end(), allocator);
+        for (auto file = std::filesystem::recursive_directory_iterator(it->path(), error);
+             !error && file != std::filesystem::recursive_directory_iterator{};
+             file.increment(error)) {
+            if (!std::filesystem::is_regular_file(file->symlink_status(error)))
+                continue;
+            const auto size = file->file_size(error);
+            if (error || !add(entry->bytes, size, entry->bytes))
+                return false;
+        }
+        if (error || !add(bytes, entry->bytes, bytes))
+            return false;
+        stale.push_back(std::move(entry));
+    }
+    if (error)
+        return false;
+
+    reconciledRoots_.push_back({normalized, lease.fd});
+    auto used = used_.load();
+    do {
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - used) {
+            reconciledRoots_.pop_back();
+            return false;
+        }
+    } while (!used_.compare_exchange_weak(used, used + bytes));
+    for (auto &entry : stale)
+        enqueueCleanup(std::move(entry));
+    lease.fd = -1;
+    return true;
+}
 
 std::shared_ptr<const M5DiskReservation>
 M5DiskReservation::acquire(const std::shared_ptr<Ledger> &ledger, std::uint64_t bytes,

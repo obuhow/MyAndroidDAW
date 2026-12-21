@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace dsp::m5 {
 
@@ -97,7 +98,10 @@ class M5DiskReservation final {
     class Ledger {
       public:
         explicit Ledger(std::uint64_t bytes) noexcept : used_(bytes) {}
+        ~Ledger();
         std::uint64_t load() const noexcept { return used_.load(); }
+        // Reconcile a dedicated derived-cache root before its first admission.
+        bool reconcile(const std::filesystem::path &root, M5MetadataAllocator<char> allocator = {});
 
       private:
         friend class M5DiskReservation;
@@ -108,6 +112,12 @@ class M5DiskReservation final {
         std::mutex mutex_;
         std::shared_ptr<Cleanup> pending_;
         Cleanup *last_ = nullptr;
+        std::mutex rootsMutex_;
+        struct CacheRoot {
+            std::filesystem::path path;
+            int lockFd;
+        };
+        std::vector<CacheRoot> reconciledRoots_;
     };
 
     static std::shared_ptr<const M5DiskReservation>

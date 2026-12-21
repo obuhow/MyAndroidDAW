@@ -52,6 +52,7 @@ class M5MemoryReservation final {
         void releaseMetadata(std::uint64_t bytes) noexcept;
         mutable std::mutex mutex_;
         Usage usage_;
+        std::uint64_t borrowedPcm_ = 0;
     };
 
     struct Admission {
@@ -60,6 +61,9 @@ class M5MemoryReservation final {
     };
     static Admission acquire(const std::shared_ptr<Ledger> &ledger, const Ledger::Usage &requested,
                              const M5RenderBudget &limits, bool chargeOwners = false);
+    static std::shared_ptr<M5MemoryReservation>
+    borrowSource(const std::shared_ptr<Ledger> &, std::uint64_t bytes, const M5RenderBudget &);
+    void setSourceOwned(bool owned) noexcept;
     M5MemoryReservation(AllocationKey, std::shared_ptr<Ledger> ledger, std::uint64_t aggregateLimit)
         : ledger_(std::move(ledger)), aggregateLimit_(aggregateLimit) {}
     ~M5MemoryReservation();
@@ -71,6 +75,8 @@ class M5MemoryReservation final {
     std::shared_ptr<Ledger> ledger_;
     std::uint64_t aggregateLimit_;
     Ledger::Usage charged_;
+    std::uint64_t sourceBytes_ = 0;
+    bool sourceOwned_ = false;
 };
 
 // Metadata outside PCM/pages and analysis indexes is charged to the aggregate.

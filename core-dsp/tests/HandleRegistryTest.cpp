@@ -1,4 +1,5 @@
 #include "dsp/HandleRegistry.h"
+#include "dsp/OfflineMixdown.h"
 
 #include <atomic>
 #include <barrier>
@@ -93,5 +94,26 @@ TEST(HandleRegistryTest, LongOperationDoesNotHoldRegistryLock) {
     const auto next = registry.insert(std::make_shared<Tracked>(destroyed));
     EXPECT_TRUE(registry.acquire(next));
     EXPECT_EQ(destroyed.load(), 0);
+}
+TEST(HandleRegistryTest, ExportJobRetainsChargedSnapshotAfterTokenRelease) {
+    using dsp::M5ExportSnapshot;
+    using namespace dsp::m5;
+    const auto ledger = std::make_shared<M5MemoryReservation::Ledger>();
+    const M5MetadataAllocator<char> allocator{ledger, M5RenderBudget::kAggregate};
+    dsp::HandleRegistry<const M5ExportSnapshot, M5MetadataAllocator<char>> registry(allocator);
+
+    const auto token = registry.insert(std::allocate_shared<const M5ExportSnapshot>(allocator));
+    const auto captured = ledger->usage();
+    EXPECT_GT(captured.metadata, sizeof(M5ExportSnapshot));
+    auto jobPin = registry.acquire(token);
+    ASSERT_TRUE(jobPin);
+    registry.erase(token);
+    EXPECT_FALSE(registry.acquire(token));
+    const auto running = ledger->usage();
+    EXPECT_GE(running.metadata, sizeof(M5ExportSnapshot));
+    EXPECT_LT(running.metadata, captured.metadata);
+    EXPECT_EQ(running.worker + running.pcm + running.timeline, 0u);
+    jobPin.reset();
+    EXPECT_EQ(ledger->usage().aggregate, 0u);
 }
 } // namespace

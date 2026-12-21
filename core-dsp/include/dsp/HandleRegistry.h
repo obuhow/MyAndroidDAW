@@ -1,17 +1,19 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 
 namespace dsp {
 
 // Opaque, monotonically allocated tokens. A lookup copies shared ownership while
 // holding the registry lock; engine work and eventual destruction happen unlocked.
-template <typename T> class HandleRegistry final {
+template <typename T, typename Allocator = std::allocator<char>> class HandleRegistry final {
   public:
     using Token = std::uint64_t;
+
+    explicit HandleRegistry(Allocator allocator = {}) : entries_(EntryAllocator(allocator)) {}
 
     Token insert(std::shared_ptr<T> value) {
         if (!value)
@@ -45,8 +47,10 @@ template <typename T> class HandleRegistry final {
     }
 
   private:
+    using Entry = std::pair<const Token, std::shared_ptr<T>>;
+    using EntryAllocator = typename std::allocator_traits<Allocator>::template rebind_alloc<Entry>;
     mutable std::mutex mutex_;
-    std::unordered_map<Token, std::shared_ptr<T>> entries_;
+    std::map<Token, std::shared_ptr<T>, std::less<Token>, EntryAllocator> entries_;
     Token next_ = 1;
 };
 

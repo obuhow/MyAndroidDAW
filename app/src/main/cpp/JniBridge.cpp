@@ -49,7 +49,11 @@ std::shared_ptr<daw::AudioEngine> fromHandle(jlong handle) noexcept try {
 
 dsp::HandleRegistry<const daw::AudioEngine::ClipPayload> preparedClips;
 dsp::HandleRegistry<const daw::AudioEngine::ExportStyle> exportStyles;
-dsp::HandleRegistry<const dsp::M5ExportSnapshot> m5ExportSnapshots;
+auto &m5ExportSnapshots() {
+    static dsp::HandleRegistry<const dsp::M5ExportSnapshot, dsp::m5::M5MetadataAllocator<char>>
+        snapshots(daw::AudioEngine::m5ExportAllocator());
+    return snapshots;
+}
 
 struct ExportJob {
     explicit ExportJob(std::string path, bool m5) : outputPath(std::move(path)), requestedM5(m5) {}
@@ -1593,8 +1597,8 @@ Java_com_daw_audio_AudioEngineBridge_nativeCaptureM5ExportSnapshot(JNIEnv *, job
     auto snapshot = engine->captureM5ExportSnapshot(&requested);
     if (!snapshot)
         return requested ? -1 : 0;
-    const auto token = m5ExportSnapshots.insert(
-        std::make_shared<const dsp::M5ExportSnapshot>(std::move(*snapshot)));
+    const auto token = m5ExportSnapshots().insert(std::allocate_shared<const dsp::M5ExportSnapshot>(
+        daw::AudioEngine::m5ExportAllocator(), std::move(*snapshot)));
     return token != 0 ? static_cast<jlong>(token) : -1;
 } catch (...) {
     return -1;
@@ -1603,7 +1607,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeCaptureM5ExportSnapshot(JNIEnv *, job
 extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeReleaseM5ExportSnapshot(JNIEnv *, jobject,
                                                                    jlong token) try {
-    m5ExportSnapshots.erase(static_cast<std::uint64_t>(token));
+    m5ExportSnapshots().erase(static_cast<std::uint64_t>(token));
 } catch (...) {
 }
 
@@ -1649,7 +1653,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
     const auto m5Snapshot =
         m5SnapshotToken == 0
             ? std::shared_ptr<const dsp::M5ExportSnapshot>{}
-            : m5ExportSnapshots.acquire(static_cast<std::uint64_t>(m5SnapshotToken));
+            : m5ExportSnapshots().acquire(static_cast<std::uint64_t>(m5SnapshotToken));
     if (m5SnapshotToken != 0 && !m5Snapshot)
         return jniError("M5 export snapshot is unavailable", dsp::m5::M5PathStatus::Missing);
 

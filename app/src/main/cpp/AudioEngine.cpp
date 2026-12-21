@@ -382,6 +382,10 @@ AudioEngine::~AudioEngine() {
         m5ProjectClosed_ = true;
         stopRecordingLocked(lock);
         stopPlaybackLocked(lock);
+        for (const auto &lane : trackClips_)
+            for (const auto &slot : lane)
+                if (slot.owner)
+                    slot.owner->removeProjectOwner();
     }
 }
 
@@ -1010,6 +1014,8 @@ void AudioEngine::publishClipSlotLocked(TrackClipSlot &slot,
         length = 0;
     }
 
+    if (payload)
+        payload->addProjectOwner();
     slot.owner = std::move(payload);
     slot.publish({slot.owner.get(), std::max<std::int64_t>(0, startFrame), trim, length});
     bumpM5SourceRevisionLocked();
@@ -1066,6 +1072,19 @@ AudioEngine::decodeClip(const std::string &wavPath) {
         new const ClipPayload(ClipPayload::DecodedPcm{}, std::move(samples), rate,
                               static_cast<std::uint16_t>(channels), totalFrames));
 }
+
+struct AudioEngine::ClipPayload::PreparationPin {
+    explicit PreparationPin(std::shared_ptr<const ClipPayload> source) : pcm(std::move(source)) {}
+    ~PreparationPin() {
+        if (!admitted)
+            return;
+        const std::lock_guard lock(pcm->ownersMutex_);
+        if (--pcm->preparationOwners_ == 0)
+            pcm->preparationReservation_.reset();
+    }
+    std::shared_ptr<const ClipPayload> pcm;
+    bool admitted = false;
+};
 
 namespace {
 enum class PreparationRole : std::size_t { Bass, Vocal, Keys };
@@ -1275,7 +1294,8 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
     M5_PREPARATION_MEMORY(Capture);
     // Count each backing allocation once, including split clips and buffers shared by roles.
     const auto allocator = m5Coordinator_.metadataAllocator();
-    std::vector<const ClipPayload *, M5MetadataAllocator<const ClipPayload *>> pinned(allocator);
+    using PcmPin = std::shared_ptr<const ClipPayload>;
+    std::vector<PcmPin, M5MetadataAllocator<PcmPin>> pinned(allocator);
     auto remainingBytes = std::min(budget.residentPcm, M5RenderBudget::kResidentPcm);
     try {
         auto project = std::allocate_shared<const M5RenderProjectProvenance>(
@@ -1351,14 +1371,29 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                         std::cmp_greater(trim, pcm->totalFrames) ||
                         std::cmp_greater(length, pcm->totalFrames - static_cast<std::size_t>(trim)))
                         return std::nullopt;
-                    if (std::ranges::find(pinned, pcm) == pinned.end()) {
+                    auto pin = std::ranges::find(pinned, pcm, &PcmPin::get);
+                    if (pin == pinned.end()) {
                         if (pcm->byteSize() > remainingBytes)
                             return std::nullopt;
-                        pinned.push_back(pcm);
+                        auto backing = std::allocate_shared<ClipPayload::PreparationPin>(
+                            allocator, slot.owner);
+                        {
+                            const std::lock_guard ownersLock(pcm->ownersMutex_);
+                            if (!pcm->preparationReservation_) {
+                                pcm->preparationReservation_ =
+                                    m5Coordinator_.borrowSourcePcm(pcm->byteSize());
+                                if (!pcm->preparationReservation_)
+                                    return std::nullopt;
+                            }
+                            ++pcm->preparationOwners_;
+                            backing->admitted = true;
+                        }
+                        pinned.emplace_back(std::move(backing), pcm);
+                        pin = std::prev(pinned.end());
                         remainingBytes -= pcm->byteSize();
                     }
                     snapshot.clips[static_cast<std::size_t>(output)].push_back(
-                        {slot.owner, start, trim, end, gain * left, gain * right});
+                        {*pin, start, trim, end, gain * left, gain * right});
                 }
             }
         }
@@ -1983,9 +2018,14 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     auto window = M5PrefetchStatus::Missing;
     bool attached = false;
     try {
+        // One backing header or page is opened at a time. Include file buffering,
+        // path conversions and temporary header/store objects in stopped scratch.
+        constexpr std::uint64_t validationScratchBytes = 64 * 1024;
+        const auto scratch = m5Coordinator_.reserveScratch(validationScratchBytes);
         // Resident pages can satisfy the complete initial read even if the
         // backing cache disappeared or its header changed since preparation.
-        if (pcm->store().backingFileMatches() && (!wet || wet->store().backingFileMatches()) &&
+        if (scratch.worker && pcm->store().backingFileMatches() &&
+            (!wet || wet->store().backingFileMatches()) &&
             (!modulation || modulation->store().backingFileMatches()) &&
             (!harmonic || harmonic->store().backingFileMatches()))
             window = resources->servicePlaybackWindow(config.projectSample, frames);
@@ -2125,26 +2165,32 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     M5RenderCoordinator::Request request;
     M5RenderBudget reserve;
     try {
-        const M5RenderPreparation::Config config{.cacheRoot = intent.cacheRoot.data(),
-                                                 .budget = intent.budget};
+        const M5RenderPreparation::Config config{.cacheRoot = {}, .budget = intent.budget};
         reserve = M5RenderPreparation::reservation(config, *work);
-        auto render = M5RenderPreparation::callback(config);
+        const auto allocator = m5Coordinator_.metadataAllocator();
+        // Charge the immutable path before copying it. Construct the worker's
+        // filesystem objects only after its workspace has been reserved.
+        request.cacheRoot =
+            std::allocate_shared<M5CachePath>(allocator, intent.cacheRoot.data(), allocator);
+        request.renderFunction =
+            +[](const M5RenderWorkRequest &work, const std::atomic_bool &cancel,
+                M5RenderWorker::CompletionSink sink) {
+                const M5RenderPreparation render(
+                    {.cacheRoot = work.cacheRoot->c_str(), .budget = work.budget});
 #ifdef AUDIO_ENGINE_HOST_TEST
-        request.renderFunction = [render = std::move(render)](const auto &work, const auto &cancel,
-                                                              auto sink) {
-            if (test::beforeM5Render)
-                test::beforeM5Render(work, cancel);
-            render(work, cancel, [&](M5StreamCompletion completion) {
-                if (test::beforeM5WorkerCompletion)
-                    test::beforeM5WorkerCompletion(completion);
-                sink(std::move(completion));
-                if (test::afterM5WorkerDelivery)
-                    test::afterM5WorkerDelivery();
-            });
-        };
+                if (test::beforeM5Render)
+                    test::beforeM5Render(work, cancel);
+                render.prepare(work, cancel, [&](M5StreamCompletion completion) {
+                    if (test::beforeM5WorkerCompletion)
+                        test::beforeM5WorkerCompletion(completion);
+                    sink(std::move(completion));
+                    if (test::afterM5WorkerDelivery)
+                        test::afterM5WorkerDelivery();
+                });
 #else
-        request.renderFunction = std::move(render);
+                render.prepare(work, cancel, std::move(sink));
 #endif
+            };
     } catch (const std::bad_alloc &) {
         return Result::ResourceLimited;
     }
@@ -2342,12 +2388,26 @@ bool AudioEngine::waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity 
 }
 #endif
 
+void AudioEngine::ClipPayload::addProjectOwner() const noexcept {
+    const std::lock_guard lock(ownersMutex_);
+    if (projectOwners_++ == 0 && preparationReservation_)
+        preparationReservation_->setSourceOwned(false);
+}
+
+void AudioEngine::ClipPayload::removeProjectOwner() const noexcept {
+    const std::lock_guard lock(ownersMutex_);
+    if (--projectOwners_ == 0 && preparationReservation_)
+        preparationReservation_->setSourceOwned(true);
+}
+
 void AudioEngine::reapRetiredPayloadsLocked() noexcept {
     // The payloads are freed only while no callback reads them. A callback announces
     // itself with audioReaders_, so a non-zero counter means "keep the payload alive".
     if (audioReaders_.load(std::memory_order_seq_cst) != 0) {
         return;
     }
+    for (const auto &payload : retiredPayloads_)
+        payload->removeProjectOwner();
     retiredPayloads_.clear();
 }
 
@@ -2698,6 +2758,10 @@ void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
 AudioEngine::ExportStyle AudioEngine::exportStyle() const noexcept {
     const std::lock_guard lock(controlMutex_);
     return {currentStyleSnapshot_, styleIntensity(), styleBypass()};
+}
+
+dsp::m5::M5MetadataAllocator<char> AudioEngine::m5ExportAllocator() {
+    return {productionM5MemoryLedger(), dsp::m5::M5RenderBudget::kAggregate};
 }
 
 std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *requested) {

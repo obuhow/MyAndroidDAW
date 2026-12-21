@@ -1187,6 +1187,32 @@ class AudioEngineM5Transition : public AudioEngineM5StoppedBoundary {
     unsigned commandPublications = 0;
 };
 
+TEST_F(AudioEngineM5Transition, SplitSourceIsChargedOnceAfterLastSlotRetires) {
+    using namespace dsp::m5;
+    const auto initial = daw::AudioEngine::m5MemoryUsageForTest();
+    auto pcm = source.lock();
+    ASSERT_TRUE(pcm);
+    const auto bytes = pcm->byteSize();
+    ASSERT_TRUE(engine->addPreparedClip(0, 3, pcm, firstSample + 16, 16, 48));
+    pcm.reset();
+    ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
+    ASSERT_EQ(submit(), Result::Accepted);
+    before.entered.acquire();
+    const auto gainedPcm = [&] { return daw::AudioEngine::m5MemoryUsageForTest().pcm; };
+    const auto whileBorrowed = gainedPcm();
+    EXPECT_TRUE(engine->removeTrackClip(0, 1));
+    EXPECT_TRUE(engine->removeTrackClip(0, 3));
+    EXPECT_EQ(gainedPcm(), whileBorrowed);
+    EXPECT_TRUE(engine->removeTrackClip(1, 2));
+    EXPECT_EQ(gainedPcm(), whileBorrowed + bytes);
+    EXPECT_FALSE(source.expired());
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    engine->advanceM5Preparation();
+    EXPECT_TRUE(source.expired());
+    EXPECT_EQ(gainedPcm(), initial.pcm);
+}
+
 TEST_F(AudioEngineM5Transition, GainRestartsWithCompleteM4AndLaterEditsKeepStream) {
     ASSERT_NO_FATAL_FAILURE(startActive(true));
     const auto oldOutput = Streams::output;
@@ -2649,11 +2675,8 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingR
     ASSERT_EQ(engine->submitCurrentM5Preparation(newContext.projectId, newContext.sessionGeneration,
                                                  streams & ~dsp::m5::M5KeysWetStream, std::nullopt,
                                                  blocked, &newContext),
-              Result::Accepted);
-    before.entered.acquire();
-    before.resume.release();
-    ASSERT_TRUE(stopped(captures.back()));
-    EXPECT_EQ(engine->advanceM5Preparation().state, State::Failed);
+              Result::ResourceLimited);
+    EXPECT_EQ(engine->advanceM5Preparation().state, State::ResourceLimited);
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, next.acceptedSettingsRevision);
     EXPECT_EQ(engine->styleIntensity(), 0.5F);
     EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Stale);

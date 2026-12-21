@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <numbers>
 #include <thread>
 
@@ -26,6 +27,40 @@ constexpr std::uint64_t kGeneration = 7;
 constexpr std::uint64_t kKeysRevision = 16;
 constexpr std::uint32_t kStreams =
     M5PcmStream | M5ModulationStream | M5HarmonicStream | M5KeysWetStream;
+
+TEST(M5RenderPreparationTest, RestartReconcilesStaleDirectoriesBeforeDiskAdmission) {
+    dsp::test::UniqueTempDirectory directory("m5-stale-quota");
+    const auto stale = directory.path() / "1.2.prep.3.4.5";
+    ASSERT_TRUE(std::filesystem::create_directory(stale));
+    constexpr std::uint64_t staleBytes = 193;
+    {
+        std::ofstream file(stale / "bass.pcm", std::ios::binary);
+        file.seekp(staleBytes - 1).put('\0');
+        ASSERT_TRUE(file);
+    }
+    auto ledger = std::make_shared<M5DiskReservation::Ledger>(0);
+    ASSERT_TRUE(ledger->reconcile(directory.path()));
+    EXPECT_EQ(ledger->load(), staleBytes);
+    ASSERT_TRUE(ledger->reconcile(directory.path()));
+    EXPECT_EQ(ledger->load(), staleBytes);
+    M5DiskReservation::Ledger concurrent(0);
+    EXPECT_FALSE(concurrent.reconcile(directory.path()));
+
+    using std::filesystem::perms;
+    std::filesystem::permissions(directory.path(), perms::owner_read | perms::owner_exec);
+    std::filesystem::permissions(stale, perms::owner_read | perms::owner_exec);
+    auto exact = M5DiskReservation::acquire(ledger, 7, staleBytes + 7);
+    auto extra = M5DiskReservation::acquire(ledger, 1, staleBytes + 7);
+    std::filesystem::permissions(stale, perms::owner_all);
+    std::filesystem::permissions(directory.path(), perms::owner_all);
+    ASSERT_TRUE(exact);
+    EXPECT_FALSE(extra);
+    EXPECT_EQ(ledger->load(), staleBytes + 7);
+    auto retry = M5DiskReservation::acquire(ledger, 1, staleBytes + 7);
+    ASSERT_TRUE(retry);
+    EXPECT_EQ(ledger->load(), 8u);
+    EXPECT_FALSE(std::filesystem::exists(stale));
+}
 
 M5RenderCoordinator::Request request() {
     M5RenderIdentity id{};

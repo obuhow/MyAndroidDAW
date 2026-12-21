@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace dsp::m5 {
@@ -65,6 +66,7 @@ class M5RenderCoordinator {
         std::shared_ptr<const M5PreparationPcmSource> keysPcm{};
         std::uint64_t engineEpoch = 0;
         std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
+        std::shared_ptr<const M5CachePath> cacheRoot{};
     };
 
     struct PublishedBundle {
@@ -148,6 +150,13 @@ class M5RenderCoordinator {
     [[nodiscard]] M5MetadataAllocator<char> metadataAllocator() const noexcept {
         return {memoryLedger_, budget_.aggregate};
     }
+    [[nodiscard]] M5MemoryReservation::Admission reserveScratch(std::uint64_t bytes) const {
+        return M5MemoryReservation::acquire(memoryLedger_, {.worker = bytes, .aggregate = bytes},
+                                            budget_, true);
+    }
+    [[nodiscard]] std::shared_ptr<M5MemoryReservation> borrowSourcePcm(std::uint64_t bytes) const {
+        return M5MemoryReservation::borrowSource(memoryLedger_, bytes, budget_);
+    }
     [[nodiscard]] std::uint64_t reservedBytes() const noexcept { return workerTempBytes(); }
     [[nodiscard]] std::uint64_t workerTempBytes() const noexcept { return memoryUsage().worker; }
     [[nodiscard]] std::uint64_t residentPcmBytes() const noexcept { return memoryUsage().pcm; }
@@ -182,6 +191,7 @@ class M5RenderCoordinator {
         std::shared_ptr<const M5PreparationPcmSource> keysPcm;
         std::uint64_t engineEpoch = 0;
         std::shared_ptr<const M5RenderProjectProvenance> projectProvenance;
+        std::shared_ptr<const M5CachePath> cacheRoot;
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;

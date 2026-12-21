@@ -67,6 +67,8 @@ class M5RenderCoordinator {
         std::uint64_t engineEpoch = 0;
         std::shared_ptr<const M5RenderProjectProvenance> projectProvenance{};
         std::shared_ptr<const M5CachePath> cacheRoot{};
+        M5PreparedBackings backings{};
+        ResourceBudget preparationLimit{};
     };
 
     struct PublishedBundle {
@@ -192,6 +194,8 @@ class M5RenderCoordinator {
         std::uint64_t engineEpoch = 0;
         std::shared_ptr<const M5RenderProjectProvenance> projectProvenance;
         std::shared_ptr<const M5CachePath> cacheRoot;
+        M5PreparedBackings backings;
+        ResourceBudget preparationLimit{};
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;

@@ -290,6 +290,24 @@ TEST(M5RenderCoordinatorTest, F_CategoryAndAggregateBudgetsRejectWithoutPartialA
     EXPECT_EQ(coordinator.residentTimelineBytes(), 0u);
 }
 
+TEST(M5RenderCoordinatorTest, StoppedValidationScratchRollsBackOnReleaseAndRejection) {
+    constexpr std::uint64_t scratchBytes = 64 * 1024;
+    auto ledger = std::make_shared<M5MemoryReservation::Ledger>();
+    M5RenderBudget budget;
+    budget.workerTemp = scratchBytes;
+    M5RenderCoordinator coordinator(nullptr, 2, 1, budget, {}, ledger);
+    const auto initial = ledger->usage();
+    {
+        const auto scratch = coordinator.reserveScratch(scratchBytes);
+        ASSERT_TRUE(scratch.worker);
+        const auto charged = ledger->usage();
+        EXPECT_EQ(charged.worker - initial.worker, scratchBytes);
+        EXPECT_FALSE(coordinator.reserveScratch(1).worker);
+        EXPECT_EQ(ledger->usage().aggregate, charged.aggregate);
+    }
+    EXPECT_EQ(ledger->usage().aggregate, initial.aggregate);
+}
+
 TEST(M5RenderCoordinatorTest, G_ActivationRetiresOnlyAfterGenerationSpecificAcknowledgement) {
     M5Quota quota(1000);
     M5RenderCoordinator coordinator(&quota, 2);

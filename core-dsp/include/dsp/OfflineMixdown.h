@@ -71,6 +71,7 @@ struct MixdownResult {
     // Filled only for a published M5 WAV. M5 failures never publish M4 PCM.
     m5::M5RenderIdentity bundleIdentity{};
     std::uint64_t bundleGeneration = 0;
+    std::uint64_t effectiveConfigurationIdentity = 0;
     m5::M5PathStatus fallbackReason = m5::M5PathStatus::Disabled;
 };
 

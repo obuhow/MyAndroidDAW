@@ -159,8 +159,8 @@ class StudioSession(context: Context) {
         return synchronized(engineLock) { lifecycle.runReady(operation) }
     }
 
-    internal fun beginM5ResourceUpdate(): Boolean = engineCommand {
-        AudioEngineBridge.nativeBeginM5ResourceUpdate(it).also { began ->
+    internal fun beginM5ResourceUpdate(preserveBackings: Boolean = false): Boolean = engineCommand {
+        AudioEngineBridge.nativeBeginM5ResourceUpdate(it, preserveBackings).also { began ->
             if (began) invalidateM5ObservationLocked()
         }
     } == true
@@ -1054,7 +1054,7 @@ class StudioSession(context: Context) {
                 if (accepted) syncedTrackIds = syncedTrackIds + track.id
             }
             if (resourceUpdateOwned) return@engineCommand apply()
-            if (!beginM5ResourceUpdate()) return@engineCommand false
+            if (!beginM5ResourceUpdate(preserveBackings = true)) return@engineCommand false
             var coherent = false
             try {
                 // Role is validated first. Rejection leaves the whole strip unchanged.
@@ -1546,11 +1546,13 @@ class StudioSession(context: Context) {
                 },
                 publish = publish@ { response ->
                     val parts = response.orEmpty().split("|")
-                    val processing = ExportProcessingStatus.decode(parts.takeLast(5))
+                    val processing = ExportProcessingStatus.decode(parts.takeLast(ExportProcessingStatus.WIRE_FIELDS))
                     if (parts.firstOrNull() != "OK") {
                         return@publish WavExportResult(
                             ok = false,
-                            error = parts.drop(1).dropLast(if (processing == null) 0 else 5)
+                            error = parts.drop(1).dropLast(
+                                if (processing == null) 0 else ExportProcessingStatus.WIRE_FIELDS,
+                            )
                                 .joinToString("|").ifBlank { "Offline mixdown failed" },
                             processing = processing,
                         )

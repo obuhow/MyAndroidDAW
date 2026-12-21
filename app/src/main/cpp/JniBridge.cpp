@@ -78,7 +78,8 @@ std::string exportProcessingFields(const dsp::MixdownResult &result) {
            std::to_string(static_cast<int>(result.effective)) + "|" +
            std::to_string(static_cast<int>(result.fallbackReason)) + "|" +
            std::to_string(result.bundleIdentity.request) + "|" +
-           std::to_string(result.bundleGeneration);
+           std::to_string(result.bundleGeneration) + "|" +
+           std::to_string(result.effectiveConfigurationIdentity);
 }
 
 struct ExportWorker {
@@ -386,10 +387,10 @@ Java_com_daw_audio_AudioEngineBridge_nativeDestroy(JNIEnv *, jobject, jlong hand
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_daw_audio_AudioEngineBridge_nativeBeginM5ResourceUpdate(JNIEnv *, jobject,
-                                                                 jlong handle) try {
+Java_com_daw_audio_AudioEngineBridge_nativeBeginM5ResourceUpdate(JNIEnv *, jobject, jlong handle,
+                                                                 jboolean preserveBackings) try {
     if (const auto engine = fromHandle(handle)) {
-        engine->beginM5ResourceUpdate();
+        engine->beginM5ResourceUpdate(preserveBackings == JNI_TRUE);
         return JNI_TRUE;
     }
     return JNI_FALSE;
@@ -642,7 +643,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
     if (!engine)
         return nullptr;
     const auto status = engine->advanceM5Preparation();
-    // V2 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
+    // V3 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
     const auto mask = [](const auto &config) -> jlong {
         using namespace dsp::m5;
         return config ? M5PcmStream | (config->requireModulation ? M5ModulationStream : 0U) |
@@ -651,7 +652,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
                       : 0;
     };
     const jlong values[] = {
-        2,
+        3,
         static_cast<jlong>(status.state),
         static_cast<jlong>(status.selection),
         status.blockResult ? static_cast<jlong>(*status.blockResult) : -1,
@@ -673,7 +674,8 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
                 status.effective->glue.enabled
             ? static_cast<jlong>(
                   std::bit_cast<std::uint32_t>(static_cast<float>(status.effective->glue.mix)))
-            : -1};
+            : -1,
+        static_cast<jlong>(status.effectiveConfigurationIdentity)};
     auto result = env->NewLongArray(static_cast<jsize>(std::size(values)));
     if (result != nullptr)
         env->SetLongArrayRegion(result, 0, static_cast<jsize>(std::size(values)), values);

@@ -112,9 +112,14 @@ M5RenderBudget storage(const M5RenderPreparation::Config &config, const M5Render
     const auto residentTimeline = layout.modulationBytes + layout.harmonicBytes;
     // Include a conservative header allowance for each backing store.
     const auto disk =
-        (layout.pcm + layout.wet) * (sourceBytes + 192) +
-        (layout.modulation ? timelineDiskBytes<ModulationFrame>(layout.modulationFrames) : 0) +
-        (layout.harmonic ? timelineDiskBytes<HarmonicContextFrame>(layout.harmonicFrames) : 0);
+        ((layout.pcm && !work.backings.bass) + (layout.wet && !work.backings.keysWet)) *
+            (sourceBytes + 192) +
+        (layout.modulation && !work.backings.modulation
+             ? timelineDiskBytes<ModulationFrame>(layout.modulationFrames)
+             : 0) +
+        (layout.harmonic && !work.backings.harmonic
+             ? timelineDiskBytes<HarmonicContextFrame>(layout.harmonicFrames)
+             : 0);
     return {kFixedWorkspace, residentPcm, residentTimeline,
             kFixedWorkspace + residentPcm + residentTimeline, disk};
 }
@@ -334,11 +339,17 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
     if (const auto status = preflight(config, work, layout); status != Status::Ready)
         return status;
     const auto &id = work.identity;
-    const auto directory = makeDirectory(config.cacheRoot, work);
-    if (!directory)
-        return Status::Failed;
-    const auto path = directory->path();
-    const auto allocator = directory->allocator();
+    std::shared_ptr<M5CacheDirectory> directory;
+    std::filesystem::path path;
+    if (storage(config, work, layout).diskCache != 0) {
+        directory = makeDirectory(config.cacheRoot, work);
+        if (!directory)
+            return Status::Failed;
+        path = directory->path();
+    }
+    const auto allocator = work.memoryReservation ? work.memoryReservation->metadataAllocator()
+                                                  : M5MetadataAllocator<char>{};
+    auto backings = work.backings;
     const auto generation =
         config.residentGeneration != 0 ? config.residentGeneration : work.requestGeneration;
     const auto pcmPageFrames = config.pcmPageFrames;
@@ -355,13 +366,13 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         window = std::min<std::uint64_t>(window, kHarmonicWindow + timelineSpan);
     const auto initialFrames = static_cast<std::uint32_t>(window);
     std::optional<M5TimelineStore> modulation, harmonic;
-    if (layout.modulation)
+    if (layout.modulation && !backings.modulation)
         modulation.emplace(M5TimelineStore::create(
             path / "modulation.timeline",
             {id.modulation, work.sampleRate, kModulationWindow, kHop,
              static_cast<std::int64_t>(layout.frames), 1, timelinePageFrames},
             nullptr, allocator));
-    if (layout.harmonic)
+    if (layout.harmonic && !backings.harmonic)
         harmonic.emplace(M5TimelineStore::create(path / "harmonic.timeline",
                                                  {id.harmonic, work.sampleRate, kHarmonicWindow,
                                                   kHop, static_cast<std::int64_t>(layout.frames), 1,
@@ -374,26 +385,31 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
                     harmonic ? &*harmonic : nullptr, stop);
         status != Status::Ready)
         return status;
+    if (modulation)
+        backings.modulation =
+            M5BackingStore<M5TimelineStore>::pin(std::move(*modulation), directory);
+    if (harmonic)
+        backings.harmonic = M5BackingStore<M5TimelineStore>::pin(std::move(*harmonic), directory);
 
-    std::optional<M5PcmStore> pcm;
     const auto keysRevision = config.keysRevision != 0 ? config.keysRevision : id.sourceRevision;
     // These disk-backed providers are used only by the offline renderers.
     std::optional<PagedModulationProvider> pagedModulation;
     std::optional<PagedHarmonicProvider> pagedHarmonic;
-    if (modulation)
-        pagedModulation.emplace(*modulation, id.startSample);
-    if (harmonic)
-        pagedHarmonic.emplace(*harmonic, id.startSample);
-    if (layout.pcm) {
-        pcm.emplace(M5PcmStore::create(path / "bass.pcm",
-                                       {id, 7, 2, pcmPageFrames, id.startSample, id.endSample},
-                                       nullptr, allocator));
-        if (!pcm->valid())
+    if (backings.modulation)
+        pagedModulation.emplace(*backings.modulation, id.startSample);
+    if (backings.harmonic)
+        pagedHarmonic.emplace(*backings.harmonic, id.startSample);
+    if (layout.pcm && !backings.bass) {
+        auto pcm = M5PcmStore::create(path / "bass.pcm",
+                                      {id, 7, 2, pcmPageFrames, id.startSample, id.endSample},
+                                      nullptr, allocator);
+        if (!pcm.valid())
             return Status::Failed;
         if (const auto status =
-                renderDry(config, work, *pcm, pagedModulation ? &*pagedModulation : nullptr, stop);
+                renderDry(config, work, pcm, pagedModulation ? &*pagedModulation : nullptr, stop);
             status != Status::Ready)
             return status;
+        backings.bass = M5BackingStore<M5PcmStore>::pin(std::move(pcm), directory);
     }
     const auto makePcmPool = [pcmPageFrames] {
         M5_PREPARATION_MEMORY(PcmPool);
@@ -404,19 +420,19 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         M5_PREPARATION_MEMORY_BY_ROLE(pcm, PcmPrefetch, TimelinePrefetch);
         return std::make_unique<M5Prefetch>(1);
     };
-    if (layout.wet) {
+    const RenderedWetIdentity wetIdentity{.keysRevision = keysRevision,
+                                          .modulationRevision = id.modulation,
+                                          .harmonicRevision = id.harmonic,
+                                          .settingsRevision = id.settingsRevision,
+                                          .startSample = id.startSample,
+                                          .endSample = id.endSample,
+                                          .sampleRate = work.sampleRate};
+    if (layout.wet && !backings.keysWet) {
         auto wet = M5PcmStore::create(path / "keys-wet.pcm",
                                       {id, 7, 2, pcmPageFrames, id.startSample, id.endSample},
                                       nullptr, allocator);
         if (!wet.beginAccumulation())
             return Status::Failed;
-        const RenderedWetIdentity wetIdentity{.keysRevision = keysRevision,
-                                              .modulationRevision = id.modulation,
-                                              .harmonicRevision = id.harmonic,
-                                              .settingsRevision = id.settingsRevision,
-                                              .startSample = id.startSample,
-                                              .endSample = id.endSample,
-                                              .sampleRate = work.sampleRate};
         struct WetIo {
             const M5PreparationPcmSource &keys;
             M5PcmStore &output;
@@ -445,19 +461,21 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         const auto result = renderWet();
         if (result != RenderedWetStatus::Ready || !wet.finalize())
             return result == RenderedWetStatus::Cancelled ? Status::Cancelled : Status::Failed;
+        backings.keysWet = M5BackingStore<M5PcmStore>::pin(std::move(wet), directory);
+    }
+    if (layout.wet)
         resources[3] = std::make_unique<M5WetResource>(
             metadata(work, Stream::KeysWet, keysRevision, layout.wetBytes), wetIdentity,
-            std::move(wet), makePcmPool(), makePrefetch(true), directory, generation,
-            initialFrames);
-    }
-    if (pcm) {
+            backings.keysWet, makePcmPool(), makePrefetch(true), generation, initialFrames);
+    if (layout.pcm) {
         resources[0] = std::make_unique<M5PcmResource>(
             metadata(work, Stream::Pcm, id.sourcePcm != 0 ? id.sourcePcm : id.sourceRevision,
                      layout.pcmBytes),
-            std::move(*pcm), makePcmPool(), makePrefetch(true), directory, generation,
-            initialFrames);
+            backings.bass, makePcmPool(), makePrefetch(true), generation, initialFrames);
     }
-    const auto ownTimeline = [&](M5TimelineStore &store, Stream stream, std::uint64_t bytes) {
+    const auto ownTimeline = [&](const std::shared_ptr<const M5TimelineStore> &backing,
+                                 Stream stream, std::uint64_t bytes) {
+        const auto &store = *backing;
         const bool isModulation = stream == Stream::Modulation;
         const auto count = store.frameCount();
         const auto revision = store.revision();
@@ -481,14 +499,13 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
                 harmonicProvider = std::make_unique<M5ResidentHarmonicProvider>(reader, revision);
         }
         resources[static_cast<std::size_t>(stream)] = std::make_unique<M5TimelineResource>(
-            metadata(work, stream, revision, bytes), std::move(store), std::move(pool),
-            makePrefetch(false), directory, std::move(modulationProvider),
-            std::move(harmonicProvider), generation, initialFrames);
+            metadata(work, stream, revision, bytes), backing, std::move(pool), makePrefetch(false),
+            std::move(modulationProvider), std::move(harmonicProvider), generation, initialFrames);
     };
     if (layout.modulationBytes)
-        ownTimeline(*modulation, Stream::Modulation, layout.modulationBytes);
+        ownTimeline(backings.modulation, Stream::Modulation, layout.modulationBytes);
     if (layout.harmonicBytes)
-        ownTimeline(*harmonic, Stream::Harmonic, layout.harmonicBytes);
+        ownTimeline(backings.harmonic, Stream::Harmonic, layout.harmonicBytes);
     if (layout.modulation && !layout.modulationBytes &&
         !directory->removePreparationFile(
             "modulation.timeline", timelineDiskBytes<ModulationFrame>(layout.modulationFrames)))

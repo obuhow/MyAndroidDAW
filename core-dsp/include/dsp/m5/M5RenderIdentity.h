@@ -34,4 +34,17 @@ struct M5RenderIdentity {
     bool operator==(const M5RenderIdentity &) const = default;
 };
 
+// Finalized PCM is independent of the request and the generation of its resident pages.
+inline bool matchesM5PcmBacking(const M5RenderIdentity &stored, const M5RenderIdentity &current,
+                                bool keysWet) noexcept {
+    if (stored == current)
+        return true;
+    const auto dependency = keysWet ? current.tail : current.sourcePcm;
+    return dependency != 0 && dependency == (keysWet ? stored.tail : stored.sourcePcm) &&
+           stored.project == current.project && stored.sourceRevision == current.sourceRevision &&
+           stored.sampleRate == current.sampleRate && stored.startSample == current.startSample &&
+           stored.endSample == current.endSample && stored.algorithm == current.algorithm &&
+           stored.cacheFormat == current.cacheFormat;
+}
+
 } // namespace dsp::m5

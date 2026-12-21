@@ -243,7 +243,7 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
     try {
         if (!memoryLedger_)
             memoryLedger_ = std::make_shared<M5MemoryReservation::Ledger>();
-        if (request.diskCacheBytes != 0) {
+        if (request.cacheRoot || request.diskCacheBytes != 0) {
             if (!diskLedger_)
                 diskLedger_ = std::make_shared<M5DiskReservation::Ledger>(0);
             const auto allocator = request.renderFunction
@@ -253,10 +253,12 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
                 !diskLedger_->reconcile(std::filesystem::path(request.cacheRoot->c_str()),
                                         allocator))
                 return false;
-            diskReservation = M5DiskReservation::acquire(diskLedger_, request.diskCacheBytes,
-                                                         budget_.diskCache, allocator);
-            if (!diskReservation)
-                return false;
+            if (request.diskCacheBytes != 0) {
+                diskReservation = M5DiskReservation::acquire(diskLedger_, request.diskCacheBytes,
+                                                             budget_.diskCache, allocator);
+                if (!diskReservation)
+                    return false;
+            }
         }
     } catch (...) {
         return false;
@@ -396,6 +398,8 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->engineEpoch = requestValue.engineEpoch;
     entry->projectProvenance = requestValue.projectProvenance;
     entry->cacheRoot = requestValue.cacheRoot;
+    entry->backings = requestValue.backings;
+    entry->preparationLimit = requestValue.preparationLimit;
     ++residentCount_;
     setRequested(requestValue);
     return RequestResult::Accepted;
@@ -495,7 +499,9 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                              entry.projectProvenance,
                              entry.diskReservation,
                              entry.memoryReservation,
-                             entry.cacheRoot};
+                             entry.cacheRoot,
+                             entry.backings,
+                             entry.preparationLimit};
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
         return entry.submitted;
@@ -620,6 +626,7 @@ bool M5RenderCoordinator::acknowledgeWorkerStopped(Entry &value,
     entry->keysPcm.reset();
     entry->projectProvenance.reset();
     entry->cacheRoot.reset();
+    entry->backings = {};
     entry->renderFunction = {};
     // The stop barrier follows destruction of the worker's request and workspace.
     entry->workerReservation.reset();

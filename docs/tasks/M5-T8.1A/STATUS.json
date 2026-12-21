@@ -1,18 +1,32 @@
 {
   "task": "M5-T8.1a",
-  "status": "CI EVIDENCE CONTRACT CORRECTED / EXACT-SHA CI PASSED / ACCEPTANCE PENDING",
-  "branch": "feat/m5-t8-atomic-combined",
+  "status": "PRODUCTION CANDIDATE / VERIFICATION PENDING / QA-FIX-02 NO-GO",
+  "branch": "feat/m5-t8-production-closure",
   "documentation_branch_base_sha": "0f658a858e58537a32932a4af9256429acae314c",
   "reviewed_documentation_checkpoint_sha": "f620035a819ea645184fe7c02099d5d72858f518",
   "reviewed_documentation_checkpoint_ci": "https://github.com/obuhow/MyAndroidDAW/actions/runs/49740401297",
   "implementation_base_sha": "06c674635792aa7111941b43665a34690c8b10ba",
   "implementation_candidate_sha": null,
-  "local_checkpoint": "The commit containing this status record; obtain exact SHA and tree via git rev-parse HEAD HEAD^{tree}. Remote candidate has not been published.",
+  "local_checkpoint": "The commit containing this status record; obtain exact SHA and tree via git rev-parse HEAD HEAD^{tree}.",
   "design": "docs/tasks/M5-T8.1A/M5-T8.1-DESIGN.md",
   "decision_record": "docs/tasks/M5-T8.1A/M5-T8.1-DECISION-RECORD.md",
   "blockers": [
-    "Independent architect acceptance of the combined candidate not received"
+    "P08 remains open for T8.1e: portable role-scoped M3 EQ/Sends",
+    "QA-FIX-02 acceptance is NO-GO on QA-04; the correction is tracked on feat/m5-t8-qa04-closure",
+    "Integration acceptance requires owner-authorized composition and mandatory plus full extended evidence on one exact SHA"
   ],
+  "production_closure": {
+    "task": "M5-T8.1A-PRODUCTION-CLOSURE-01",
+    "base_sha": "0e5aaf207e3c4b1955b78ddbc1e2951eb472b7fe",
+    "base_tree": "37b5c0e9ed32b21215127c9f8fa81439da6923da",
+    "audit_sha256": "c7917ae215890be85b058536bc996cbfade45edf946b34e19cc6cabe6e4f7d61",
+    "qa_acceptance_sha256": "21324ee2808e3fc1f27b27abc0e2907d31bf3fba433f406bbc0fe18478e0ea23",
+    "R1": "P01–P07: project/configuration transaction, restore ordering, retired solo, clip admission and named-preset creation",
+    "R2": "P10: align the exported range and render post-roll through the attached graph",
+    "R3": "P11–P14: reconcile disk quota and account for validation scratch, source PCM and export ownership",
+    "R4": "P09, P15: reuse compatible finalized stores across preparation generations and expose effective configuration identity",
+    "verification": "Local R1/R2/R4 RED and targeted GREEN witnesses are checkpoint evidence only; final candidate verification is pending. Mandatory CI runs on feature-branch push."
+  },
   "local_targeted_evidence": {
     "R1": "Production short witness covers Live, overlap, export and deferred cleanup; exact Active requested/reserved match and zero residual",
     "O1": "Host editor and native boundary tests preserve project, history, saved state, Ready and export pins on late rejection",
@@ -46,5 +60,5 @@
   },
   "handoff": "docs/handoff/HANDOFF-M5-AUTONOMOUS-06.md",
   "witness": "docs/reports/M5-T8.1A-VERTICAL-FEATURE-WITNESS.md",
-  "next_action": "Submit the exact-SHA evidence of 1d148e9 for independent acceptance review and resume the T8.1a acceptance."
+  "next_action": "Verify the production checkpoint's mandatory CI, then use the owner-authorized QA plus production composition for exact-SHA full verification and independent review."
 }

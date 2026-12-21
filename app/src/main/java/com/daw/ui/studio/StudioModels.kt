@@ -202,16 +202,22 @@ data class ExportProcessingStatus(
     val fallbackReason: M5PathStatus?,
     val requestId: ULong,
     val generation: ULong,
+    val effectiveConfigurationIdentity: ULong? = null,
 ) {
     companion object {
+        internal const val WIRE_FIELDS = 6
+
         internal fun decode(fields: List<String>): ExportProcessingStatus? {
-            if (fields.size != 5) return null
+            if (fields.size != WIRE_FIELDS) return null
             val requested = ExportProcessing.entries.getOrNull(fields[0].toIntOrNull() ?: -1) ?: return null
             val effective = ExportProcessing.entries.getOrNull(fields[1].toIntOrNull() ?: -1) ?: return null
             val reason = M5PathStatus.entries.getOrNull(fields[2].toIntOrNull() ?: -1) ?: return null
+            val identity = fields[5].toULongOrNull() ?: return null
+            if ((identity != 0uL) != (effective == ExportProcessing.M5)) return null
             return ExportProcessingStatus(
                 requested, effective, reason.takeUnless { it == M5PathStatus.Disabled },
                 fields[3].toULongOrNull() ?: return null, fields[4].toULongOrNull() ?: return null,
+                identity.takeIf { it != 0uL },
             )
         }
     }

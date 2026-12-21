@@ -52,7 +52,7 @@ object AudioEngineBridge {
 
     external fun nativeCreate(): Long
     external fun nativeDestroy(handle: Long)
-    external fun nativeBeginM5ResourceUpdate(handle: Long): Boolean
+    external fun nativeBeginM5ResourceUpdate(handle: Long, preserveBackings: Boolean): Boolean
     external fun nativeFinishM5ResourceUpdate(handle: Long, coherent: Boolean, replacedProject: Boolean)
     external fun nativePublishM5ProjectContext(handle: Long, projectId: String, sessionGeneration: Long): Boolean
     external fun nativeM5ConfigurationRevisions(handle: Long): LongArray?

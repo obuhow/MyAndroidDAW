@@ -378,12 +378,12 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         const auto &wet = m5Snapshot->keysWet;
         const auto &modulation = m5Snapshot->modulation;
         const auto &harmonic = m5Snapshot->harmonic;
-        const auto matchesPcm = [&](const auto &store) {
+        const auto matchesPcm = [&](const auto &store, bool keysWet) {
             if (!store || !store->finalized())
                 return false;
             const auto &stored = store->config();
-            return stored.identity == m5Snapshot->identity && stored.channels == 2 &&
-                   stored.startSample == m5Snapshot->startSample &&
+            return m5::matchesM5PcmBacking(stored.identity, m5Snapshot->identity, keysWet) &&
+                   stored.channels == 2 && stored.startSample == m5Snapshot->startSample &&
                    stored.endSample == m5Snapshot->endSample;
         };
         const auto matchesTimeline = [&](const auto &store, bool isModulation,
@@ -395,12 +395,12 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                    stored.sampleRate == m5Snapshot->identity.sampleRate &&
                    stored.sourceLength == m5Snapshot->endSample - m5Snapshot->startSample;
         };
-        if (!matchesPcm(pcm) ||
+        if (!matchesPcm(pcm, false) ||
             (config.requireModulation &&
              !matchesTimeline(modulation, true, m5Snapshot->identity.modulation)) ||
             (config.requireHarmonic &&
              !matchesTimeline(harmonic, false, m5Snapshot->identity.harmonic)) ||
-            (config.keysTailEnabled && (!matchesPcm(wet) || pcm == wet))) {
+            (config.keysTailEnabled && (!matchesPcm(wet, true) || pcm == wet))) {
             result.error = "M5 export resources are unavailable";
             result.fallbackReason = m5::M5PathStatus::Missing;
             return result;
@@ -479,6 +479,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         static_cast<std::size_t>(static_cast<double>(commonSampleRate) * 3.0);
     const float tailThreshold = 0.000251188643f; // -72 dBFS
     bool tailFinished = false;
+    std::size_t quietTailFrames = 0;
 
     std::size_t framesProcessed = 0;
     const auto latency = static_cast<std::size_t>(signalPath.m5LatencySamples());
@@ -617,13 +618,27 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
 
         const auto skip =
             framesProcessed < latency ? std::min(framesThisBlock, latency - framesProcessed) : 0;
-        const auto framesToWrite = framesThisBlock - skip;
+        auto framesToWrite = framesThisBlock - skip;
         const auto *samples = outputBuffer.data() + 2 * skip;
+        if (renderReverbTail && m5Snapshot && framesProcessed >= alignedEnd) {
+            // The first quiet block can precede the first reflection. End
+            // after a quiet interval, at the same frame for any block size.
+            for (std::size_t frame = 0; frame < framesToWrite; ++frame) {
+                const auto amplitude =
+                    std::max(std::abs(samples[2 * frame]), std::abs(samples[2 * frame + 1]));
+                quietTailFrames = amplitude < tailThreshold ? quietTailFrames + 1 : 0;
+                if (quietTailFrames >= commonSampleRate / 4) {
+                    framesToWrite = frame + 1;
+                    tailFinished = true;
+                    break;
+                }
+            }
+        }
         float blockPeak = 0.0f;
         for (std::size_t i = 0; i < 2 * framesToWrite; ++i)
             blockPeak = std::max(blockPeak, std::abs(samples[i]));
         peakLinear = std::max(peakLinear, blockPeak);
-        if (renderReverbTail && framesProcessed + framesThisBlock >= alignedEnd)
+        if (renderReverbTail && !m5Snapshot && framesProcessed + framesThisBlock >= alignedEnd)
             tailFinished = blockPeak < tailThreshold;
 
         if (framesToWrite != 0 && !writer.writeFrames(samples, framesToWrite)) {
@@ -660,6 +675,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         result.fallbackReason = m5::M5PathStatus::Disabled;
         result.bundleIdentity = m5Snapshot->identity;
         result.bundleGeneration = m5Snapshot->generation;
+        result.effectiveConfigurationIdentity = m5Snapshot->configurationIdentity;
     }
     return result;
 }

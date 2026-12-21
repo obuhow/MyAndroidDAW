@@ -157,7 +157,9 @@ bool M5RenderBundle::acceptRetainingRejected(M5StreamCompletion &completion) noe
     }
     if (const auto *pcm = dynamic_cast<const M5PcmResource *>(completion.resource.get())) {
         const auto &config = pcm->store().config();
-        if (!pcm->initialWindowResident() || config.identity != identity_ ||
+        if (!pcm->initialWindowResident() ||
+            !matchesM5PcmBacking(config.identity, identity_,
+                                 completion.stream == M5RenderStream::KeysWet) ||
             config.startSample != start_ || config.endSample != end_ || config.channels != 2 ||
             (completion.stream == M5RenderStream::KeysWet) !=
                 (dynamic_cast<const M5WetResource *>(pcm) != nullptr) ||

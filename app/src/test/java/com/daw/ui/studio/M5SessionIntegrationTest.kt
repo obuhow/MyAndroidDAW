@@ -7,6 +7,17 @@ import org.junit.Test
 
 class M5SessionIntegrationTest {
     @Test
+    fun liveAndExportWireRecordsCarryEffectiveConfigurationIdentity() {
+        val active = longArrayOf(
+            3, 4, 1, 1, 47, 47, 1, 2, 8, 7, 7, 12, 4, 3, 3, 1, 12, 4, -1, 7,
+        )
+        assertEquals(7L, M5PreparationStatus.decode(active)?.effectiveConfigurationIdentity)
+        assertNull(M5PreparationStatus.decode(active.copyOf().also { it[19] = 0 }))
+        val export = ExportProcessingStatus.decode(listOf("2", "2", "0", "12", "4", "7"))
+        assertEquals(7uL, export?.effectiveConfigurationIdentity)
+    }
+
+    @Test
     fun derivedCacheRootStaysInsideApplicationCache() {
         val cacheDir = File("build/test-app-cache").absoluteFile
 

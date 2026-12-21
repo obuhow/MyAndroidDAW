@@ -997,6 +997,12 @@ class AudioEngineM5Lifecycle : public AudioEngineRecording {
         return engine->waitForM5WorkerStoppedForTest(capture.identity, capture.generation);
     }
 
+    void blockAdmittedCacheRoot(const std::filesystem::path &root) {
+        // Admission has reconciled the directory; fail the later worker I/O.
+        ASSERT_TRUE(std::filesystem::remove(root));
+        ASSERT_TRUE(std::ofstream(root).put('x'));
+    }
+
     std::array<float, 128> m4Block() {
         engine->setPlayheadFrames(0);
         std::array<float, 128> pcm{};
@@ -1531,11 +1537,11 @@ TEST_F(AudioEngineM5Transition, FailedRefreshKeepsActiveAndItsLatency) {
     const auto previous = engine->m5PreparationStatus();
     const auto stream = Streams::output;
     const auto badRoot = directory.path() / "file";
-    std::ofstream(badRoot).put('x');
     ASSERT_EQ(submitWithIdentity(previous.active->identity, engine->m5ProjectContext().value(), {},
                                  badRoot),
               Result::Accepted);
     before.entered.acquire();
+    ASSERT_NO_FATAL_FAILURE(blockAdmittedCacheRoot(badRoot));
     before.resume.release();
     ASSERT_TRUE(stopped(captures.back()));
     const auto failed = engine->advanceM5Preparation();
@@ -2395,6 +2401,7 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
         if (snapshot) {
             EXPECT_EQ(result.bundleIdentity, snapshot->identity);
             EXPECT_EQ(result.bundleGeneration, snapshot->generation);
+            EXPECT_EQ(result.effectiveConfigurationIdentity, snapshot->configurationIdentity);
         }
         pcm.resize(2 * result.framesWritten);
         dsp::WavReader reader;
@@ -2498,6 +2505,7 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
         const auto effective = engine->m5PreparationStatus();
         ASSERT_TRUE(effective.active && effective.effective);
         EXPECT_EQ(effective.active->identity, snapshot->identity);
+        EXPECT_EQ(effective.effectiveConfigurationIdentity, ack.configurationIdentity);
         EXPECT_EQ(effective.effective->glue.mix, mix);
         ASSERT_GT(effective.effectiveLatencySamples, 0);
         std::vector<float> offline;
@@ -2576,6 +2584,135 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredReplacementAcknowledgesCommittedCo
     EXPECT_EQ(ack.acceptedSettingsRevision, input.settingsRevision);
     request.sourceRevision = output.sourceRevision;
     EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+
+    const auto audio = std::make_shared<const Payload>(std::vector<float>(128, 0.1F), 48000, 2, 64);
+    for (const float mix : {0.625F, 0.25F}) {
+        const auto before = engine->m5ProjectContext().value();
+        auto restore = authoredRequest(before, mix);
+        restore.keysTailEnabled = mix == 0.625F;
+        const Engine::PreparedLaneClip clip{0, 11, restore.keysTailEnabled ? 10 : 20, 0, 64, audio};
+        Engine::M5TimelineUpdate edit{true, 1, std::span(&clip, 1), {}, 0};
+        const auto result = engine->updateM5Configuration(restore, false, &edit);
+        ASSERT_EQ(result.result, ConfigurationResult::Accepted);
+        EXPECT_EQ(result.sourceRevision, before.sourceRevision + 1);
+        EXPECT_EQ(result.acceptedSettingsRevision, before.settingsRevision + 1);
+        const auto status = engine->m5PreparationStatus();
+        ASSERT_TRUE(status.requested);
+        EXPECT_EQ(status.requested->glue.mix, mix);
+        EXPECT_EQ(status.requested->keysTailEnabled, restore.keysTailEnabled);
+    }
+}
+
+TEST_F(AudioEngineM5ProductionParity, ReplacementClearsRetiredSoloAndAllowsTrackReuse) {
+    engine->setTrackMixParams(1, 1.0F, 0.0F, false, true);
+    auto &track = tracks[0];
+    const auto payload = Engine::decodeClip(track.wavPath);
+    ASSERT_TRUE(payload);
+    const Engine::PreparedLaneClip clip{0, 11, firstSample, 0, frames, payload};
+    const Engine::ProjectTrackMix strip{0, track.params, track.role, track.reverbSend, {}};
+    const Engine::ProjectMasterMix master{120.0, {4, 4}, 1.0F, limiter, {}};
+    const auto before = engine->m5ProjectContext().value();
+    Engine::M5TimelineUpdate open{true,
+                                  1,
+                                  std::span(&clip, 1),
+                                  "one-track",
+                                  before.sessionGeneration + 1,
+                                  std::span(&strip, 1),
+                                  master};
+    auto request = authoredRequest(before, 0.0F);
+    request.enabled = false;
+    ASSERT_EQ(engine->updateM5Configuration(request, false, &open).result,
+              ConfigurationResult::Accepted);
+    ASSERT_TRUE(startAt());
+    const auto live = liveAudio(frames, 128, std::nullopt);
+    engine->stopTransport();
+    const auto output = (directory.path() / "retired-solo.wav").string();
+    const auto result = dsp::exportMixToWav(std::span(&track, 1), output, dsp::WavFormat::Float32,
+                                            1.0F, 257, limiter, {}, {false, firstSample, end});
+    ASSERT_TRUE(result.ok) << result.error;
+    dsp::WavReader wav;
+    ASSERT_TRUE(wav.open(output));
+    std::vector<float> offline(2 * frames);
+    ASSERT_EQ(wav.readFrames(offline.data(), frames), frames);
+    compare("retired_solo", live, offline, firstSample, 128, 257, 0, true);
+
+    engine->setTrackMixParams(1, 1.0F, 0.0F, false, true);
+    ASSERT_TRUE(engine->addPreparedClip(1, 12, payload, firstSample, 0, frames));
+    ASSERT_TRUE(startAt());
+    const auto reused = liveAudio(frames, 128, std::nullopt);
+    EXPECT_NE(reused, live);
+    EXPECT_TRUE(std::ranges::any_of(reused, [](float sample) { return std::abs(sample) > 1e-5F; }));
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStores) {
+    auto context = engine->m5ProjectContext().value();
+    ASSERT_EQ(engine->updateM5Configuration(authoredRequest(context, 0.625F)).result,
+              ConfigurationResult::Accepted);
+    const auto cache = directory.path() / "m5";
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto original = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(original && original->keysWet);
+    std::vector<float> originalAudio;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, originalAudio));
+
+    engine->setMasterReverbParams({.enabled = true, .roomSize = 0.65F});
+    const auto reverbOnly = engine->captureM5ExportSnapshot();
+    EXPECT_TRUE(reverbOnly);
+    if (reverbOnly) {
+        EXPECT_EQ(reverbOnly->generation, original->generation);
+    }
+
+    engine->beginM5ResourceUpdate(true);
+    engine->setTrackReverbSend(2, 0.2F);
+    engine->finishM5ResourceUpdate(true, false);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto send = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(send && send->keysWet);
+    EXPECT_EQ(send->bass, original->bass);
+    EXPECT_EQ(send->modulation, original->modulation);
+    EXPECT_NE(send->harmonic, original->harmonic); // Harmony analyzes the Keys send.
+    EXPECT_NE(send->keysWet, original->keysWet);
+    EXPECT_NE(send->generation, original->generation);
+    std::vector<float> sendAudio;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*send, sendAudio));
+    EXPECT_NE(sendAudio, originalAudio);
+
+    engine->beginM5ResourceUpdate(true);
+    engine->setTrackMixParams(1, 0.45F, 0.0F, false, false);
+    engine->finishM5ResourceUpdate(true, false);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto lead = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(lead && lead->keysWet);
+    EXPECT_NE(lead->identity.modulation, send->identity.modulation);
+    EXPECT_NE(lead->modulation, send->modulation);
+    EXPECT_EQ(lead->harmonic, send->harmonic);
+    EXPECT_NE(lead->bass, send->bass);
+    EXPECT_NE(lead->keysWet, send->keysWet);
+
+    context = engine->m5ProjectContext().value();
+    auto withoutKeys = authoredRequest(context, 0.625F);
+    withoutKeys.keysTailEnabled = false;
+    ASSERT_EQ(engine->updateM5Configuration(withoutKeys).result, ConfigurationResult::Accepted);
+    context = engine->m5ProjectContext().value();
+    ASSERT_EQ(engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
+                                                 streams & ~dsp::m5::M5KeysWetStream, std::nullopt,
+                                                 cache, &context),
+              Result::Accepted);
+    before.entered.acquire();
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    ASSERT_EQ(engine->advanceM5Preparation().state, State::Ready);
+    const auto dry = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(dry);
+    EXPECT_FALSE(dry->keysWet);
+    EXPECT_EQ(dry->bass, lead->bass);
+    EXPECT_EQ(dry->modulation, lead->modulation);
+    EXPECT_EQ(dry->harmonic, lead->harmonic);
+    std::vector<float> dryAudio, oldPinAgain;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*dry, dryAudio));
+    EXPECT_NE(dryAudio, sendAudio);
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, oldPinAgain));
+    EXPECT_EQ(oldPinAgain, originalAudio);
 }
 
 TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingReadyOrExport) {
@@ -3297,8 +3434,6 @@ TEST_F(AudioEngineM5Transition, PlaybackOnlyAllowlistUsesTheSameBoundary) {
          },
          false},
         {"Send", [&](bool changed) { engine->setTrackReverbSend(0, changed ? 0.25F : 0); }, false},
-        {"Reverb", [&](bool changed) { engine->setMasterReverbParams({.enabled = changed}); },
-         false},
         {"Style preset",
          [&](bool changed) {
              constexpr std::array<float, 8> band{1000, 1, -20, 2, 10, 100, -6, 1};
@@ -4616,9 +4751,9 @@ TEST_F(AudioEngineM5Lifecycle, PreparationFailureAndResourceLimitPreserveM4) {
     ASSERT_TRUE(engine->startTransport());
     const auto baseline = m4Block();
     const auto notDirectory = directory.path() / "file";
-    std::ofstream(notDirectory).put('x');
     ASSERT_EQ(submit({}, notDirectory), Result::Accepted);
     before.entered.acquire();
+    ASSERT_NO_FATAL_FAILURE(blockAdmittedCacheRoot(notDirectory));
     before.resume.release();
     ASSERT_TRUE(stopped(captures.back()));
     const auto failed = engine->advanceM5Preparation();
@@ -4642,7 +4777,6 @@ TEST_F(AudioEngineM5Lifecycle, PreparationFailureAndResourceLimitPreserveM4) {
 
 TEST_F(AudioEngineM5Lifecycle, LateReadyCannotReplaceNewReadyOrFailure) {
     const auto notDirectory = directory.path() / "file";
-    std::ofstream(notDirectory).put('x');
     for (const auto expected : {State::Ready, State::Failed}) {
         holdCompletion = true;
         ASSERT_EQ(submit(), Result::Accepted);
@@ -4653,6 +4787,9 @@ TEST_F(AudioEngineM5Lifecycle, LateReadyCannotReplaceNewReadyOrFailure) {
                   Result::Accepted);
         delivery.resume.release();
         before.entered.acquire();
+        if (expected == State::Failed) {
+            ASSERT_NO_FATAL_FAILURE(blockAdmittedCacheRoot(notDirectory));
+        }
         before.resume.release();
         ASSERT_TRUE(stopped(captures.back()));
         // The one worker delivers old then new, both after the replacement was admitted.

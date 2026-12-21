@@ -188,6 +188,24 @@ TEST(OfflineMixdownTest, M5PdcKeepsBothRangeBoundaryImpulses) {
             }
         }
     }
+
+    track.reverbSend = 1.0F;
+    dsp::SmartReverbParams reverb;
+    reverb.enabled = true;
+    for (bool withDetune : {false, true}) {
+        snapshot.config.microDetune.enabled = withDetune;
+        const auto result = dsp::exportMixToWav(
+            std::span(&track, 1), output.pathString(), dsp::WavFormat::Float32, 1.0F, 13, {}, {},
+            {false, begin, end}, reverb, 1.0F, false, 48000, &snapshot);
+        ASSERT_TRUE(result.ok) << result.error;
+        ASSERT_GT(result.framesWritten, count);
+        EXPECT_LE(result.framesWritten, count + 3 * 48000);
+        const auto audio = readWavAllFrames(output.path());
+        EXPECT_FLOAT_EQ(audio[0], 0.5F * std::sqrt(0.5F));
+        EXPECT_FLOAT_EQ(audio[2 * (count - 1)], -0.25F * std::sqrt(0.5F));
+        EXPECT_TRUE(std::any_of(audio.begin() + 2 * count, audio.end(),
+                                [](float sample) { return std::abs(sample) > 0.000251188643F; }));
+    }
 }
 
 TEST(OfflineMixdownTest, M5ExportValidatesHalfOpenWindowAndLeavesExistingDestination) {

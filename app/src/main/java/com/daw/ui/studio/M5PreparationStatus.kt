@@ -51,6 +51,7 @@ data class M5PreparationStatus(
     val activeRequestId: Long,
     val activeGeneration: Long,
     val effectiveGlueMix: Float? = null,
+    val effectiveConfigurationIdentity: Long? = null,
 ) {
     val fallbackReason: M5PathStatus?
         get() = if (requestedStreams != 0 && effectiveStreams == 0) {
@@ -61,9 +62,13 @@ data class M5PreparationStatus(
     companion object {
         /** Fixed-width JNI record; enums are zero-based, 0 IDs mean absent. */
         internal fun decode(values: LongArray?): M5PreparationStatus? {
-            if (values == null || values.isEmpty() ||
-                !(values[0] == 1L && values.size == 18 || values[0] == 2L && values.size == 19)
-            ) return null
+            val width = when (values?.firstOrNull()) {
+                1L -> 18
+                2L -> 19
+                3L -> 20
+                else -> return null
+            }
+            if (values == null || values.size != width) return null
             val state = M5PreparationState.entries.firstOrNull { it.ordinal.toLong() == values[1] } ?: return null
             val selection = M5PathStatus.entries.firstOrNull { it.ordinal.toLong() == values[2] } ?: return null
             val block = M5PathStatus.entries.firstOrNull { it.ordinal.toLong() == values[3] }
@@ -84,11 +89,16 @@ data class M5PreparationStatus(
             if (glueBits != null && glueMix != null && (glueBits !in 0..Int.MAX_VALUE.toLong() ||
                     glueMix !in 0f..1f || block != M5PathStatus.Ready || values[10] == 0L)
             ) return null
+            val effectiveConfiguration = values.getOrNull(19)
+            if (effectiveConfiguration != null &&
+                (effectiveConfiguration < 0 || (effectiveConfiguration == 0L) != (values[10] == 0L))
+            ) return null
             return M5PreparationStatus(
                 state, selection, block, values[4], values[5],
                 values[6].takeIf { it != 0L }?.let { M5PreparationInput(it, values[7], values[8]) },
                 values[9].toInt(), values[10].toInt(), values[11], values[12], values[13].toInt(),
                 values[14].toInt(), values[15] == 1L, values[16], values[17], glueMix,
+                effectiveConfiguration?.takeIf { it != 0L },
             )
         }
     }

@@ -235,7 +235,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t engineEpoch = 0;
     };
     // Non-RT; Studio brackets multi-command updates before touching native resources.
-    void beginM5ResourceUpdate();
+    void beginM5ResourceUpdate(bool preserveBackings = false);
     void finishM5ResourceUpdate(bool coherent, bool replacedProject);
     bool publishM5ProjectContext(std::string projectId, std::uint64_t sessionGeneration);
     void closeM5ProjectContext();
@@ -280,6 +280,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::optional<M5TransitionOutcome> lastTransition{};
         std::optional<dsp::m5::M5RenderIdentity> requestedIdentity{};
         std::optional<dsp::m5::M5SignalPathConfig> effective{};
+        std::uint64_t effectiveConfigurationIdentity = 0;
         std::uint64_t sessionGeneration = 0;
         std::uint64_t sourceRevision = 0;
         std::uint64_t settingsRevision = 0;
@@ -591,9 +592,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         const dsp::m5::M5RenderIdentity &, std::string_view, std::uint64_t sessionGeneration,
         std::uint64_t engineEpoch, std::uint64_t generation, std::uint32_t requiredStreams,
         std::optional<std::size_t> vocalTrack, dsp::m5::M5RenderBudget);
-    void invalidateM5PreparationLocked() noexcept;
+    void rememberM5BackingsLocked() noexcept;
+    void invalidateM5PreparationLocked(bool keepBackings = false) noexcept;
     void bumpM5SourceRevisionLocked() noexcept;
-    void bumpM5SettingsRevisionLocked() noexcept;
+    void bumpM5SettingsRevisionLocked(bool keepBackings = false) noexcept;
     void stopActiveM5Locked(ControlLock &);
     enum class M5RestartPolicy { KeepStopped, PlaybackOnly };
     struct M5TransitionIntent {
@@ -617,6 +619,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Last configuration revision which changed a preparation input.
     std::uint64_t m5PreparationSettingsRevision_ = 0;
     std::size_t m5ResourceUpdates_ = 0;
+    bool m5PreserveBackingsDuringUpdate_ = false;
     bool m5ResourcesCoherent_ = true;
     bool m5ProjectClosed_ = false;
     struct M5CurrentPreparation {
@@ -642,6 +645,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     admitM5PreparationLocked(const M5PreparationIntent &, ControlLock &, bool allowTransportChange);
     std::optional<M5CurrentPreparation> m5CurrentPreparation_;
     std::optional<M5CurrentPreparation> m5ActivePreparation_;
+    dsp::m5::M5PreparedBackings m5ReusableBackings_;
+    std::uint64_t m5ActiveConfigurationIdentity_ = 0;
     std::optional<M5PreparationIntent> m5DeferredPreparation_;
     dsp::m5::M5RenderCoordinator::State m5UnavailableState_ =
         dsp::m5::M5RenderCoordinator::State::Disabled;

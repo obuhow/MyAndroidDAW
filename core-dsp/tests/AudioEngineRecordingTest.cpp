@@ -1155,6 +1155,7 @@ class AudioEngineM5Lifecycle : public AudioEngineRecording {
         dsp::m5::M5RenderIdentity identity;
         std::uint64_t generation;
         std::weak_ptr<const dsp::m5::M5PreparationPcmSource> pcm;
+        std::weak_ptr<const dsp::m5::VoiceProfileProjectionConfig> voicePolicy;
     };
 
     static void pausePublication() { current->publication.pause(); }
@@ -1165,7 +1166,8 @@ class AudioEngineM5Lifecycle : public AudioEngineRecording {
         AudioEngineRecording::SetUp();
         current = this;
         daw::test::afterM5Capture = [](const Work &work) {
-            current->captures.push_back({work.identity, work.requestGeneration, work.sourcePcm});
+            current->captures.push_back(
+                {work.identity, work.requestGeneration, work.sourcePcm, work.voicePolicy});
             const auto pinned = std::count_if(current->captures.begin(), current->captures.end(),
                                               [](const auto &item) { return !item.pcm.expired(); });
             current->maxPinnedGenerations =
@@ -3789,7 +3791,7 @@ TEST_F(AudioEngineM5ProductionParity, VoiceCaptureUsesExactAuthoredContextAndOwn
     EXPECT_FALSE(engine->captureM5ExportSnapshot());
 }
 
-TEST_F(AudioEngineM5ProductionParity, VoiceCaptureRevisionAdvancesWithoutRebindingPreparedPcm) {
+TEST_F(AudioEngineM5ProductionParity, VoicePolicyReplacesBundleAndReusesUnchangedBackings) {
     const auto initial = engine->m5ProjectContext().value();
     auto request = authoredRequest(initial, 0.625F);
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
@@ -3799,12 +3801,15 @@ TEST_F(AudioEngineM5ProductionParity, VoiceCaptureRevisionAdvancesWithoutRebindi
     ASSERT_EQ(ready.state, State::Ready);
     const auto pinned = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(pinned);
+    EXPECT_TRUE(captures.back().voicePolicy.expired());
     const auto oldCapture = engine->captureM5VoiceProfiles(preparedContext);
     ASSERT_TRUE(oldCapture);
 
     request.expectedSettingsRevision = preparedContext.settingsRevision;
     request.voiceProfiles.presentMask = 1;
     request.voiceProfiles.active = 1;
+    request.voiceProfiles.sectionCount = 1;
+    request.voiceProfiles.sections[0] = {firstSample, firstSample + 1000, 1};
     const auto ack = engine->updateM5Configuration(request);
     ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
     const auto authoredContext = engine->m5ProjectContext().value();
@@ -3818,24 +3823,107 @@ TEST_F(AudioEngineM5ProductionParity, VoiceCaptureRevisionAdvancesWithoutRebindi
     EXPECT_FALSE(oldCapture->candidate.hasChest);
     EXPECT_EQ(capture->baseStyle.dynamicEqBandCount, oldCapture->baseStyle.dynamicEqBandCount);
 
+    EXPECT_EQ(engine->m5PreparationStatus().state, State::Stale);
+    EXPECT_FALSE(engine->captureM5ExportSnapshot());
+    ASSERT_EQ(engine->submitCurrentM5Preparation(
+                  authoredContext.projectId, authoredContext.sessionGeneration, streams,
+                  std::nullopt, directory.path() / "m5", &authoredContext),
+              Result::Accepted);
+    before.entered.acquire();
+    const auto policy = captures.back().voicePolicy.lock();
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    ASSERT_EQ(engine->advanceM5Preparation().state, State::Ready);
     const auto after = engine->m5PreparationStatus();
-    EXPECT_EQ(after.state, State::Ready);
-    EXPECT_EQ(after.preparationGeneration, ready.preparationGeneration);
-    EXPECT_EQ(after.requestedIdentity, ready.requestedIdentity);
+    EXPECT_NE(after.preparationGeneration, ready.preparationGeneration);
+    EXPECT_NE(after.requestedIdentity, ready.requestedIdentity);
+    ASSERT_TRUE(policy);
+    EXPECT_TRUE(policy->enabled);
+    ASSERT_TRUE(after.requestedIdentity);
+    EXPECT_EQ(policy->revision, after.requestedIdentity->settingsRevision);
+    EXPECT_EQ(policy->mode, dsp::m5::RegisterEstimator::Mode::ManualChest);
+    ASSERT_EQ(policy->sectionCount, 1u);
+    EXPECT_EQ(policy->sections[0].startSample, firstSample);
+    EXPECT_FALSE(policy->chest.calibrated);
+
     const auto updatedPin = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(updatedPin);
-    EXPECT_EQ(updatedPin->identity, pinned->identity);
-    EXPECT_EQ(updatedPin->generation, pinned->generation);
+    EXPECT_NE(updatedPin->identity, pinned->identity);
+    EXPECT_NE(updatedPin->generation, pinned->generation);
     EXPECT_EQ(updatedPin->bass, pinned->bass);
     EXPECT_EQ(updatedPin->modulation, pinned->modulation);
     EXPECT_EQ(updatedPin->harmonic, pinned->harmonic);
     EXPECT_EQ(updatedPin->keysWet, pinned->keysWet);
     EXPECT_EQ(updatedPin->configurationIdentity, authoredContext.settingsRevision);
     EXPECT_EQ(pinned->configurationIdentity, preparedContext.settingsRevision);
-    EXPECT_NE(updatedPin->identity.settingsRevision, authoredContext.settingsRevision);
-    // This verifies independent ownership/revisions, not profile audio rendering.
     EXPECT_FALSE(updatedPin->config.voiceProfile.enabled);
     EXPECT_FALSE(pinned->config.voiceProfile.enabled);
+}
+
+TEST_F(AudioEngineM5ProductionParity, VoiceWorkerReceivesOnlyCurrentCalibration) {
+    using namespace dsp::m5;
+    constexpr std::int64_t calibrationFrames = 56000;
+    ASSERT_NO_FATAL_FAILURE(loadTone(1, 216, calibrationFrames, calibrationFrames));
+    const auto initial = engine->m5ProjectContext().value();
+    auto request = authoredRequest(initial, 0.625F);
+    request.voiceProfiles.presentMask = 1;
+    request.voiceProfiles.mode = 1;
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto uncalibrated = engine->m5ProjectContext().value();
+    const auto cache = directory.path() / "m5";
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(uncalibrated, cache));
+    const auto oldIdentity = engine->m5PreparationStatus().requestedIdentity.value();
+
+    std::uint64_t fingerprint = 0;
+    const auto measured = engine->calibrateM5VoiceClip(uncalibrated, 1, 12,
+                                                       VoiceProfileIdentity::Chest, &fingerprint);
+    ASSERT_TRUE(measured.ok) << measured.error;
+    request.expectedSettingsRevision = uncalibrated.settingsRevision;
+    request.voiceCalibration.emplace()[0] = Engine::M5VoiceCalibrationInput{
+        .track = 1,
+        .clipId = 12,
+        .length = calibrationFrames,
+        .fingerprint = fingerprint,
+        .eligibleFrames = static_cast<std::int64_t>(measured.diagnostics.eligibleFrames),
+        .eligibleSpanSamples = measured.diagnostics.eligibleSpanSamples,
+        .medians = measured.profile.mu,
+        .scales = measured.profile.sigma,
+    };
+    request.requiredVoiceCalibrationMask = 1;
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    EXPECT_EQ(engine->m5PreparationStatus().state, State::Stale);
+    const auto calibrated = engine->m5ProjectContext().value();
+    ASSERT_EQ(engine->submitCurrentM5Preparation(calibrated.projectId, calibrated.sessionGeneration,
+                                                 streams, std::nullopt, cache, &calibrated),
+              Result::Accepted);
+    before.entered.acquire();
+    const auto policy = captures.back().voicePolicy.lock();
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    ASSERT_EQ(engine->advanceM5Preparation().state, State::Ready);
+    ASSERT_TRUE(policy);
+    EXPECT_EQ(policy->mode, RegisterEstimator::Mode::Auto);
+    EXPECT_TRUE(policy->chest.calibrated);
+    EXPECT_EQ(policy->chest.sourceRevision, calibrated.sourceRevision);
+    EXPECT_EQ(policy->chest.mu, measured.profile.mu);
+    EXPECT_FALSE(policy->falsetto.calibrated);
+    EXPECT_FALSE(engine->captureM5PreparationRequest(oldIdentity, calibrated.projectId,
+                                                     calibrated.sessionGeneration,
+                                                     calibrated.engineEpoch, 1, streams, 1));
+    const auto pin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pin);
+    EXPECT_FALSE(pin->config.voiceProfile.enabled);
+
+    ASSERT_NO_FATAL_FAILURE(loadTone(1, 109, calibrationFrames, calibrationFrames));
+    const auto replaced = engine->m5ProjectContext().value();
+    EXPECT_NE(replaced.sourceRevision, calibrated.sourceRevision);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(replaced, cache));
+    const auto status = engine->m5PreparationStatus();
+    const auto work = engine->captureM5PreparationRequest(
+        status.requestedIdentity.value(), replaced.projectId, replaced.sessionGeneration,
+        replaced.engineEpoch, status.preparationGeneration, streams, 1);
+    ASSERT_TRUE(work && work->voicePolicy);
+    EXPECT_FALSE(work->voicePolicy->chest.calibrated);
 }
 
 TEST_F(AudioEngineM5ProductionParity,

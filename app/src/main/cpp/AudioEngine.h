@@ -654,6 +654,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     mutable std::mutex controlMutex_;
     [[nodiscard]] bool hasM5ProjectContextLocked() const noexcept;
     [[nodiscard]] bool matchesM5VoiceContextLocked(const M5ProjectContext &) const noexcept;
+    [[nodiscard]] bool stageM5VoicePolicyLocked(dsp::m5::VoiceProfileProjectionConfig &,
+                                                std::uint64_t settingsRevision) const noexcept;
     [[nodiscard]] bool matchesM5ContextLocked(const dsp::m5::M5RenderIdentity &, std::string_view,
                                               std::uint64_t sessionGeneration,
                                               std::uint64_t engineEpoch) const noexcept;

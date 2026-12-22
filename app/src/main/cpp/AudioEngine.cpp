@@ -1301,24 +1301,30 @@ AudioEngine::captureM5VoiceProfiles(const M5ProjectContext &expected) const {
     if (!matchesM5VoiceContextLocked(expected))
         return std::nullopt;
     M5VoiceProfileCapture capture{m5ProjectContext_, {}, currentStyleSnapshot_};
-    if (!m5AuthoredVoiceProfiles_.stageProjection(capture.candidate,
-                                                  capture.context.settingsRevision))
+    if (!stageM5VoicePolicyLocked(capture.candidate, capture.context.settingsRevision))
         return std::nullopt;
+    return capture;
+}
+
+bool AudioEngine::stageM5VoicePolicyLocked(dsp::m5::VoiceProfileProjectionConfig &policy,
+                                           std::uint64_t settingsRevision) const noexcept {
+    if (!m5AuthoredVoiceProfiles_.stageProjection(policy, settingsRevision))
+        return false;
     for (std::size_t i = 0; i < m5VoiceCalibration_.size(); ++i) {
         const auto &binding = m5VoiceCalibration_[i];
         if (!binding)
             continue;
-        auto &profile = i == 0 ? capture.candidate.chest : capture.candidate.falsetto;
+        auto &profile = i == 0 ? policy.chest : policy.falsetto;
         const auto &input = binding->input;
         profile.calibrated = true;
-        profile.sourceRevision = capture.context.sourceRevision;
+        profile.sourceRevision = m5ProjectContext_.sourceRevision;
         profile.totalFrameCount = binding->totalFrames;
         profile.eligibleFrameCount = static_cast<std::size_t>(input.eligibleFrames);
         profile.rejectedFrameCount = profile.totalFrameCount - profile.eligibleFrameCount;
         profile.mu = profile.center = profile.featureMedians = profile.medians = input.medians;
         profile.sigma = profile.scale = profile.robustScales = profile.scales = input.scales;
     }
-    return capture;
+    return true;
 }
 
 namespace {
@@ -1701,6 +1707,17 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
             work.keysSendPcm = std::allocate_shared<const PreparationPcm>(
                 allocator, pcm, PreparationRole::KeysSend);
         work.tuneKeys = m5RequestedConfig_.requireTunedKeys;
+        if (m5RequestedConfig_.enabled && (requiredStreams & M5ModulationStream) != 0 &&
+            (m5AuthoredVoiceProfiles_.presentMask != 0 || m5AuthoredVoiceProfiles_.mode != 0 ||
+             m5AuthoredVoiceProfiles_.sectionCount != 0)) {
+            VoiceProfileProjectionConfig policy{};
+            if (!stageM5VoicePolicyLocked(policy, id.settingsRevision))
+                return std::nullopt;
+            // Enable only the worker's decision trace. The renderer config stays gated.
+            policy.enabled = true;
+            work.voicePolicy =
+                std::allocate_shared<const VoiceProfileProjectionConfig>(allocator, policy);
+        }
         if (M5RenderPreparation::validPcmRequest(work))
             return work;
     } catch (const std::bad_alloc &) {
@@ -2063,9 +2080,10 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             const auto &previous = m5VoiceCalibration_[i];
             if (nextBinding)
                 calibrationMask |= 1U << i;
-            changedCalibration |=
-                nextBinding.has_value() != previous.has_value() ||
-                (nextBinding && previous && nextBinding->input != previous->input);
+            changedCalibration |= nextBinding.has_value() != previous.has_value() ||
+                                  (nextBinding && previous &&
+                                   (nextBinding->input != previous->input ||
+                                    nextBinding->pcm.lock() != previous->pcm.lock()));
         }
     }
     if ((calibrationMask & request.requiredVoiceCalibrationMask) !=
@@ -2092,8 +2110,10 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         return acknowledge(Result::Validated);
 
     // Reject and no-op above this boundary. Nothing below can reject the staged value.
+    const bool changedVoicePreparation =
+        next.enabled && (changedVoiceProfiles || changedCalibration);
     const bool reuseBackings = next.enabled && m5RequestedConfig_.enabled && !timeline;
-    if (reuseBackings && changedPreparation) {
+    if (reuseBackings && (changedPreparation || changedVoicePreparation)) {
         rememberM5BackingsLocked();
         if (!next.keysTailEnabled)
             m5ReusableBackings_.keysWet.reset();
@@ -2102,7 +2122,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     if (timeline) {
         stopPlaybackLocked(lock);
         invalidateM5PreparationLocked();
-    } else if (changedM5 || changedStyle || changedStyleControls || changedVoiceProfiles) {
+    } else if (changedM5 || changedStyle || changedStyleControls || changedVoiceProfiles ||
+               changedVoicePreparation) {
         transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);
     }
     if (changedStyle || changedStyleControls || (timeline && timeline->masterMix)) {
@@ -2115,7 +2136,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     m5AuthoredVoiceProfiles_ = voiceProfiles;
     m5RequestedTuner_ = tuner;
     m5RequestedKeysTail_ = keysTail;
-    if (changedSettings && (changedPreparation || timeline))
+    if (changedSettings && (changedPreparation || changedVoicePreparation || timeline))
         bumpM5SettingsRevisionLocked(reuseBackings);
     else if (changedSettings)
         ++m5ProjectContext_.settingsRevision;
@@ -2782,6 +2803,7 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     request.engineEpoch = work->engineEpoch;
     request.projectProvenance = std::move(work->projectProvenance);
     request.backings = std::move(work->backings);
+    request.voicePolicy = std::move(work->voicePolicy);
     if (allowTransportChange && !compatibleM5RefreshLocked(intent))
         stopActiveM5Locked(lock);
     invalidateM5PreparationLocked();

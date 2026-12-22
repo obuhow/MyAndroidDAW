@@ -530,11 +530,27 @@ extended witnesses and device/HIL remain unverified.
   дефиците бюджета в один байт. Хостовый тест также читает секцию после
   снятия активного bundle через удерживаемый ресурс: ledger освобождает
   память только после освобождения последней ссылки.
-- Для привязки по VP-01/03 нужно захватить авторскую политику и допущенную
-  калибровку на текущем PCM в `AudioEngine`, согласовать authored settings
-  revision с повторным использованием PCM и обеспечить причинную историю
-  до первой позиции чтения. Production Auto выключен; реальные Live,
-  stopped seek и pinned Export ещё не потребляют шкалу.
+- Mandatory [51102058138](https://github.com/obuhow/MyAndroidDAW/actions/runs/51102058138)
+  прошёл 5/5 на `5a361d4cb02272910c4e88fbc6c369700e4a102f`.
+
+## Авторская политика в запросе AudioEngine
+
+- При захвате PCM под control mutex `AudioEngine` передаёт worker неизменяемую
+  копию профилей, режима, секций и допущенной калибровки. Политика получает
+  `settingsRevision` своего render identity; калибровка доступна только пока
+  её binding указывает на текущий Vocal PCM с тем же trim/length.
+- Принятое изменение профилей или калибровки отзывает текущий и отложенный
+  запросы. Следующая подготовка получает новый identity; пригодные PCM и
+  feature stores переиспользуются по существующим зависимостям. Изменения
+  одних только downstream style controls не требуют пересоздавать шкалу.
+- `enabled` у копии для worker разрешает построение шкалы. Production Auto
+  выключен. Live и pinned Export пока не подключены к шкале; восстановление
+  решения через реальный stopped seek не проверено.
+- Регрессия до правки: после смены профиля прежний bundle оставался Ready
+  и доступным новым Export-запросам. Строгий Release после правки: 272/272
+  целевых CTest (17,68 с). Проверены новое поколение bundle с повторным
+  использованием четырёх хранилищ, допуск калибровки в worker и отсутствие
+  старого замера после замены PCM.
 
 ## Remaining gates — not deferred by this checkpoint
 
@@ -545,8 +561,8 @@ extended witnesses and device/HIL remain unverified.
    media revision. Section authoring UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
-2. Connect the authored policy to the worker and bind its prepared decisions
-   to Live and pinned Export with the same settings and source revisions.
+2. Bind the prepared decisions to Live and pinned Export with the same
+   settings and source revisions.
    Prove stopped seek against that bundle through the real transport and Export
    entry points.
 3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,

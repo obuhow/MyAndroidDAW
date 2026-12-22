@@ -755,6 +755,30 @@ extended witnesses and device/HIL remain unverified.
   Full Extended, production stopped-seek, authored Live/pinned Export,
   T8.1e/P08, independent review and T9/HIL remain open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `c49a88a`
+
+- Candidate `c49a88a7191a98e332310d07359e5314a8e253ae`, tree
+  `8908f3e271c4b138fcef7b59fc012103092e17ce`; Mandatory run
+  [51168931644](https://github.com/obuhow/MyAndroidDAW/actions/runs/51168931644)
+  completed `failure` on the exact SHA. All five jobs are terminal:
+  `clang-format` and Android debug APK/Kotlin tests passed; Release built then
+  Test failed with exit code 8; TSan built then Test failed after 13m23s; ASan/
+  UBSan failed during Configure with exit code 1. ASan Build and Test, sanitizer
+  evidence, and stopped-boundary repetition were skipped; the upload step found
+  none of `build/tested-sha.txt`, `build/asan-ubsan-ctest.log`, or CTest's last
+  test logs. The only artifacts are `app-debug-apk` (12,015,232 bytes, digest
+  `sha256:a0f7a14ae19605ab1cdccae1dba3c0fa59197f7659723783c2d41c2703cf49e0`)
+  and `kotlin-junit-xml` (20,709 bytes, digest
+  `sha256:ee1d9206e9ae89080b8fa4e0f230ccfb3031e03be5a108d64fbb4afab2050f4a`).
+- Public annotations show only Release exit code 8, ASan/UBSan exit code 1 and
+  the missing evidence paths. TSan has no public failure annotation. The Actions
+  logs endpoint returned 403 and the UI requires sign-in to view logs, leaving
+  failing CTest names and the TSan diagnostic unavailable. This documentation-
+  only candidate contains no source changes, so no source fix is justified.
+  Mandatory remains failed; Auto is disabled and Full Extended, production
+  stopped-seek, authored Live/pinned Export, T8.1e/P08, independent review and
+  T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

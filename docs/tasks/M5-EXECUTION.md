@@ -6,7 +6,7 @@
 |---|---|---|
 | A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
 | B — T8.1b/c | Работа интегрирована до `3fe6388`; приёмка T8.1c Keys Routing подтверждена владельцем. Ниже сохранены исторические записи по отдельным кандидатам. | Принятая база для C. |
-| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. `d9068f529f00840a5d6f84beaa40a11cd8f59145`: AudioEngine передаёт авторскую политику в worker. Mandatory [51109267848](https://github.com/obuhow/MyAndroidDAW/actions/runs/51109267848) поставлен в очередь на точном SHA. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory; привязать общую шкалу к Live и pinned Export, проверить реальный stopped seek. |
+| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. `d9068f529f00840a5d6f84beaa40a11cd8f59145`: AudioEngine передаёт авторскую политику в worker. Mandatory [51109267848](https://github.com/obuhow/MyAndroidDAW/actions/runs/51109267848) прошёл 5/5 на точном SHA. Последующий working-tree stopped-seek witness ещё не checkpointed. P08 и все T8.1d acceptance IDs открыты. | Завершить focused CTest, затем проверить Exact-SHA Mandatory нового checkpoint. Дальше связать шкалу с Live и pinned Export. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
 
@@ -347,3 +347,9 @@
 - AudioEngine захватывает профили, режим, секции и допущенную калибровку под control mutex одновременно со снимком PCM. Принятое изменение политики отзывает прежнюю подготовку, пригодные PCM и feature stores переиспользуются. Замена Vocal PCM отзывает калибровку.
 - Red: после авторского изменения старая подготовка оставалась Ready, новый Export мог её захватить. Green: строгий Release `-Wall -Wextra -Wpedantic -Werror`, **272/272** целевых CTest (17,68 с), clang-format и diff PASS. Worker получает политику нового поколения и допущенный замер.
 - Exact-SHA [Mandatory 51109267848](https://github.com/obuhow/MyAndroidDAW/actions/runs/51109267848) зарегистрирован. Локальные санитайзеры и Android не запускались. Production Auto выключен; Live, stopped seek, pinned Export, T8.1e/P08, Full Extended, T9 и независимая приёмка остаются открытыми.
+
+## C — T8.1d, transport-bound stopped-seek lookup
+
+- Working tree основан на `d9068f529f00840a5d6f84beaa40a11cd8f59145`; ещё не закоммичен. Добавлен lifecycle-safe read-only метод `captureM5VoiceDecisionAtStoppedPlayhead`: требует остановленный transport, текущие identity/generation и подготовленную decision timeline в том же modulation resource; sample берётся из playhead.
+- Regression расширяет worker policy test: проверяет section override внутри секции, холодный stopped seek за секцию с абсолютным Manual Chest решением, отказ от stale identity и exclusive end. Первая версия focused Release: 27/27 CTest (9,09 с). После добавления двух отказных assertions запущен финальный повтор; результат ещё не получен. Формат и diff проверены до финального повторного теста.
+- Этот host seam доказывает lookup после transport seek. Он не подключает timeline к callback graph или pinned Export и не является слышимым Live/Export witness. Production Auto выключен; T8.1d/T8.1e, P08 и T9 остаются открытыми.

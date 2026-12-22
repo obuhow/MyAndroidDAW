@@ -915,6 +915,27 @@ extended witnesses and device/HIL remain unverified.
   authored Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain
   open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `f40a634`
+
+- Candidate `f40a634c4b1bdcad6bba6350daa1ae80a05f8fe7`, tree
+  `ea49230dae6a566fe49867d512cbe2c075856549`; Mandatory run
+  [51191772898](https://github.com/obuhow/MyAndroidDAW/actions/runs/51191772898)
+  completed `failure` on the exact SHA, confirmed by the Actions API
+  `head_sha`. All five jobs are terminal: `clang-format` and Android debug
+  APK/Kotlin tests passed; Release, TSan and ASan/UBSan built, then Test failed
+  with exit code 8. ASan/UBSan evidence was uploaded (105,369 bytes, API digest
+  `sha256:6abe0bcbcd577ef924f800cebb2a35bad98bda5882ee1ab272fbc30d67dfdf4e`).
+  Other artifacts are `app-debug-apk` (12,015,232 bytes, digest
+  `sha256:14c801ffaf64808c651dde5bbcc6fefe1eab9969916c66bc5ed2bb99ceffed7c`)
+  and `kotlin-junit-xml` (20,749 bytes, digest
+  `sha256:7e227d849efa2d2b25dc1e1a15c1f42e720921e6b5ca09c893c8201a8fe3e896`).
+- Failed-job annotations expose only generic exit code 8; the Actions logs
+  endpoint returned 403, leaving failing CTest names unavailable. This
+  docs-only candidate contains no source changes; no source fix is justified
+  without diagnostics. Mandatory remains failed; Auto is disabled and Full
+  Extended, production stopped-seek, authored Live/pinned Export, T8.1e/P08,
+  independent review and T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

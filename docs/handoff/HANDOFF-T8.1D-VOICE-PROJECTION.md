@@ -558,6 +558,28 @@ extended witnesses and device/HIL remain unverified.
   `clang-format` и `git diff --check` прошли. Exact-SHA Mandatory обязателен;
   до его завершения consumer и graph witnesses считаются неприёмочными.
 
+### Shared-consumer exact-SHA CI follow-up
+
+- Candidate `94d537f40694c465714dc586fb38fa18334f424a`, tree
+  `5ce3e684d1c8f13cc3caa7a9e23ff57afac7d108`; Mandatory run
+  [51122038681](https://github.com/obuhow/MyAndroidDAW/actions/runs/51122038681)
+  is terminal `failure` on this exact SHA. Android debug APK and clang-format
+  passed. Release, ASan/UBSan and TSan each built successfully and failed in
+  their CTest step (exit code 8); no native evidence artifact was produced by
+  Release. ASan uploaded `core-dsp-asan-ubsan-evidence` (artifact 17575164053),
+  but unauthenticated GitHub API/browser downloads returned 403/401 and job logs
+  were unavailable, so the failed test names and diagnostics are unknown.
+- Local existing Release build ran the full CTest suite: **860/860 passed**
+  (69.34 s). `AudioEngineM5ProductionParity.*` passed **25/25 in each of three
+  consecutive runs**; the specifically identified
+  `VoicePolicyReplacesBundleAndReusesUnchangedBackings` also passed 20/20
+  repetitions. This does not replace exact-SHA sanitizer CI evidence.
+- No source change is justified by the available failure data. Worktree remains
+  clean at the candidate SHA. Shared-consumer validation is unresolved; obtain
+  native job logs or rerun on an authenticated runner, identify each failing
+  CTest case, then change only a reproduced defect. Do not claim Mandatory pass
+  or acceptance from local Release results.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

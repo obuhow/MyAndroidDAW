@@ -6,7 +6,7 @@
 |---|---|---|
 | A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
 | B — T8.1b/c | Работа интегрирована до `3fe6388`; приёмка T8.1c Keys Routing подтверждена владельцем. Ниже сохранены исторические записи по отдельным кандидатам. | Принятая база для C. |
-| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Кандидат `0a5a25554c65acee44dbf266d056b75f4eeccc77` проверяет сохранённую калибровку по декодированному PCM при открытии. Mandatory [51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) в очереди. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; привязать калибровку к native transaction текущей ревизии, включая обновления PCM после открытия, затем prepared decisions и Live/Export. |
+| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Кандидат `0a5a25554c65acee44dbf266d056b75f4eeccc77` проверяет сохранённую калибровку по декодированному PCM при открытии. Mandatory [51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) **5/5** на точном SHA. P08 и все T8.1d acceptance IDs открыты. | Привязать калибровку к native transaction текущей ревизии, включая обновления PCM после открытия, затем prepared decisions и Live/Export. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
 
@@ -262,7 +262,8 @@
 - Ветка `feat/m5-t81d-voice-register`, SHA `0a5a25554c65acee44dbf266d056b75f4eeccc77`, tree `2eafdd200520bd355f91a12ef17452151fcc9adf`. [Handoff](https://github.com/obuhow/MyAndroidDAW/blob/0a5a25554c65acee44dbf266d056b75f4eeccc77/docs/handoff/HANDOFF-T8.1D-VOICE-PROJECTION.md#проверка-pcm-сохранённого-измерения).
 - Отпечаток выбранного interleaved PCM вычисляется вне RT и control mutex, вместе с измерением. При транзакционной перезагрузке Studio проверяет диапазон в тех же immutable prepared payloads, которые передаются в движок; несовпавшая запись не попадает в опубликованный снимок. Запись из старого проекта без отпечатка требует повторного измерения.
 - [Mandatory 51031074405](https://github.com/obuhow/MyAndroidDAW/actions/runs/51031074405) для предыдущего `0cf5e61`: **4/5**. В [ASan/UBSan job](https://github.com/obuhow/MyAndroidDAW/actions/runs/51031074405/job/157554971235) Build был `cancelled`, Test — `skipped`; аннотация `The operation was canceled.` Подтверждения sanitizer failure или зелёного результата нет. Публичный API логов вернул HTTP 403; точная первопричина отмены не установлена. Код C++ в том коммите не менялся.
-- Открыто: Exact-SHA Mandatory нового кандидата, Full Extended и артефакты; native admission калибровки на текущей ревизии, включая пути обновления уже открытого PCM; Auto, section authoring, prepared decisions/stopped seek, профильные полосы, Mirror, Live/Export, независимая приёмка, T8.1e/P08 и T9/HIL. **OWNER ACTION REQUIRED: NONE** для следующего шага.
+- [Mandatory 51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) на точном SHA `0a5a25554c65acee44dbf266d056b75f4eeccc77`: публичный GitHub Jobs API подтвердил **5/5** `completed/success` — clang-format, strict Release, ASan+UBSan, TSan и Android debug APK.
+- Открыто: Full Extended и проверка артефактов; native admission калибровки на текущей ревизии, включая пути обновления уже открытого PCM; Auto, section authoring, prepared decisions/stopped seek, профильные полосы, Mirror, Live/Export, независимая приёмка, T8.1e/P08 и T9/HIL.
 
 ### Task Metrics Report — проверка калибровки по PCM
 
@@ -309,7 +310,7 @@
 - Defects fixed: сравнение отпечатков полного выбранного диапазона PCM при открытии и транзакционной перезагрузке; восстановление без отпечатка не подтверждает калибровку.
 - Tests before: **1/1 RED** на контрольных случаях совпадающего диапазона и замены вне trim без проверки.
 - Tests after: **76/76** строгих Release CTest (8,14 с), **67/67** целевых JVM-тестов, NDK syntax-check JNI для `arm64-v8a` и `x86_64`, формат и diff PASS. Локальные sanitizer и device/HIL не запускались.
-- CI status: Mandatory [51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) в очереди при регистрации.
+- CI status: Mandatory [51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) **5/5 success** на точном SHA. Full Extended и целостность артефактов не проверены.
 - Final status: **PARTIAL**.
 
 #### Анализ

@@ -3,8 +3,9 @@
 **PARTIAL / NOT ACCEPTED.** Branch: `feat/m5-t81d-voice-register`.
 Base: `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6`.
 Initial candidate: `511b4b740caf2cca7380fa9575bcd53280af6e00`.
-Section-policy successor: the commit introducing the section-policy checkpoint
-below; resolve its full SHA from Git before verification.
+Section-policy candidate: `613a39fd63b9d26a21dc401503638323f761d156`.
+Authored-band transport successor: resolve the commit containing this checkpoint
+from Git before verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
 
@@ -79,12 +80,45 @@ behavior, raw-artifact validation or independent acceptance.
   independent EQ output across section boundaries with block sizes 128/257.
 - Local successor checks: incremental strict Release PASS; targeted CTest
   **64/64**, including **16/16** projection tests, 0.74 s.
-  Successor exact-SHA CI and independent gates remain open.
+  Exact-SHA CI [run 50941812076](https://github.com/obuhow/MyAndroidDAW/actions/runs/50941812076)
+  completed successfully: all 5 jobs report success on
+  `613a39fd63b9d26a21dc401503638323f761d156` (Release, ASan/UBSan,
+  TSan, format, Android debug APK/Kotlin). Archive contents were not validated;
+  extended CI and independent gates remain open.
+
+## Authored-band transport checkpoint
+
+- M5 configuration wire v8 transports Chest/Falsetto portable vocal and Keys
+  bands through Kotlin session configuration and JNI into fixed native storage.
+  Profile identity, not list order, determines the slot. Existing preset/project
+  persistence remains the source of authored data; no schema migration is added.
+- Presence is separate from empty/inherited bands. Legacy `active == null` is
+  encoded as unspecified (0), never Auto. Names, clip IDs, formants and flags
+  remain authored metadata; none is interpreted as calibration statistics.
+- Native admission checks mask/selection, bounded shapes, finite band values,
+  established M4 ranges and exact boolean fields before mutation. Keys profile
+  bands use the existing portable `sidechain_dynamic` validation contract.
+  Unused storage is normalized for semantic NoOp. Profile changes participate
+  in the existing settings revision and six-word transaction acknowledgement.
+- Validate-only, rejection, stale requests and clear/no-op behavior have new
+  host tests; Kotlin tests cover identity ordering, empty groups, unspecified
+  selection, admission limits, disabled-M5 transport and preset round-trip.
+- This is storage/transport, **not audible integration**: profile bands are not
+  copied to `M5SignalPathConfig`, Live or pinned Export. Explicit Manual/Auto,
+  calibration, sections, production resource admission and status remain open.
+- Local format and diff checks PASS; static JNI declaration type/order comparison
+  PASS (67 arguments). This does not establish runtime JNI correctness.
+  New native/Kotlin tests are NOT RUN locally:
+  RESOURCE-GUARD-02 blocked compilation (two pre-existing compiler processes
+  around 2.6 GiB RSS each, about 2.9 GiB available RAM and almost full swap).
+  Those processes were not interrupted. Strict Release, sanitizers and Android/
+  Kotlin checks are mandatory exact-successor-SHA CI obligations.
 
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
-   Kotlin state, persistence and native transaction. Existing `active == null`
+   Kotlin state, persistence and native transaction. Portable profile bands now
+   cross the transaction, but do not activate a production consumer. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
 2. Authored section persistence/transport and bounded prepared Auto decision
@@ -112,7 +146,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; authored-band successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -127,10 +161,10 @@ IDs and historical final-acceptance reports are unchanged.
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
 | Defects fixed | Host seam changes address these boundaries; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section successor: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s |
-| CI status | Initial SHA: run 50937420193, 5/5 successful job metadata; ZIP validation absent. Successor: NOT VERIFIED. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Authored-band successor: format/diff PASS; new native/Kotlin tests NOT RUN locally (Resource Guard) |
+| CI status | Initial: run 50937420193, 5/5 successful jobs. Section: run 50941812076, 5/5 successful jobs on exact SHA. ZIP validation absent. Authored-band successor: NOT VERIFIED. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
-| Final status | PARTIAL — internal DSP/observation checkpoint only |
+| Final status | PARTIAL — internal DSP/observation and authored-band storage/transport only |
 
 ### Analysis
 
@@ -139,9 +173,9 @@ IDs and historical final-acceptance reports are unchanged.
 - Repeated work: incremental C++ compilation after expanding observation and
   graph tests. Local sanitizer and long witnesses remain CI obligations under
   RESOURCE-GUARD-02.
-- Rejected hypothesis: existing saved voice profiles already reach native M5
-  configuration. They do not; measured analysis currently replaces M4 bands,
-  while session configuration does not transport profile policy/calibration.
+- Rejected hypothesis at initial checkpoint: saved voice profiles already reached
+  native M5 configuration. The transport successor adds portable band storage,
+  but explicit policy/calibration and production consumption are still missing.
 - Workflow improvement: bind the next authored checkpoint to an immutable
   accepted-configuration and prepared-event identity before exposing a meter.
 - Infrastructure: SSH remote lookup works; GitHub CLI authentication is absent.

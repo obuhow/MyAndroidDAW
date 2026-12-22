@@ -3101,6 +3101,74 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStor
     EXPECT_EQ(oldPinAgain, originalAudio);
 }
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceBandsValidateCommitAndClearAtomically) {
+    const auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0.625F);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    request.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
+    auto changed = request;
+    changed.voiceProfiles.presentMask = 3;
+    changed.voiceProfiles.active = 2;
+    constexpr std::array<float, 8> band{1000, 1, -20, 2, 10, 100, -6, 1};
+    std::copy(band.begin(), band.end(), changed.voiceProfiles.vocal[0].begin());
+    changed.voiceProfiles.vocalSizes[0] = band.size();
+    const auto revision = request.expectedSettingsRevision;
+    EXPECT_EQ(engine->updateM5Configuration(changed, true).result, ConfigurationResult::Validated);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision);
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    for (int defect = 0; defect < 10; ++defect) {
+        auto invalid = changed;
+        switch (defect) {
+        case 0:
+            invalid.voiceProfiles.presentMask = 1;
+            break;
+        case 1:
+            invalid.voiceProfiles.active = 3;
+            break;
+        case 2:
+            invalid.voiceProfiles.vocalSizes[0] = 7;
+            break;
+        case 3:
+            invalid.voiceProfiles.keysSizes[1] = 10000;
+            break;
+        case 4:
+            invalid.voiceProfiles.vocal[0][0] = std::numeric_limits<float>::quiet_NaN();
+            break;
+        case 5:
+            invalid.voiceProfiles.vocal[0][7] = 0.5F;
+            break;
+        case 6:
+            invalid.voiceProfiles.presentMask = -1;
+            break;
+        case 7:
+            invalid.voiceProfiles.active = 0;
+            invalid.voiceProfiles.presentMask = 2; // Bands in an absent slot.
+            break;
+        case 8:
+        case 9:
+            std::copy(band.begin(), band.end(), invalid.voiceProfiles.keys[1].begin());
+            invalid.voiceProfiles.keysSizes[1] = band.size();
+            invalid.voiceProfiles.keys[1][defect == 8 ? 0 : 7] =
+                defect == 8 ? std::numeric_limits<float>::infinity() : 0.5F;
+            break;
+        }
+        invalid.intensity = 0.5F;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision);
+        EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    }
+    ASSERT_EQ(engine->updateM5Configuration(changed).result, ConfigurationResult::Accepted);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision + 1);
+    EXPECT_EQ(engine->updateM5Configuration(changed).result, ConfigurationResult::Stale);
+    changed.expectedSettingsRevision = revision + 1;
+    changed.voiceProfiles.vocal[0].back() = 99; // Unused capacity is not authored state.
+    EXPECT_EQ(engine->updateM5Configuration(changed).result, ConfigurationResult::NoOp);
+    request.expectedSettingsRevision = revision + 1;
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    request.expectedSettingsRevision = revision + 2;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingReadyOrExport) {
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0.625F);

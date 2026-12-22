@@ -455,7 +455,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jfloatArray unmask, jfloatArray reverb, jboolean dynamicEnabled, jboolean unmaskEnabled,
     jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
     jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
-    jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix) try {
+    jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix, jint voiceProfileMask,
+    jint voiceProfileActive, jfloatArray chestVocal, jfloatArray chestKeys,
+    jfloatArray falsettoVocal, jfloatArray falsettoKeys) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
@@ -525,6 +527,24 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
         .intensity = intensity,
     };
     std::array<float, dsp::DynamicBiquadEQ::kMaxBands * 8> dynamicValues{};
+    request.voiceProfiles.presentMask = voiceProfileMask;
+    request.voiceProfiles.active = voiceProfileActive;
+    const std::array<jfloatArray, 2> profileVocal{chestVocal, falsettoVocal};
+    const std::array<jfloatArray, 2> profileKeys{chestKeys, falsettoKeys};
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (!profileVocal[i] || !profileKeys[i])
+            return invalid;
+        const auto nv = env->GetArrayLength(profileVocal[i]);
+        const auto nk = env->GetArrayLength(profileKeys[i]);
+        if (!dsp::isStylePresetPayloadShapeValid(nv, nk, 11))
+            return invalid;
+        request.voiceProfiles.vocalSizes[i] = static_cast<std::size_t>(nv);
+        request.voiceProfiles.keysSizes[i] = static_cast<std::size_t>(nk);
+        env->GetFloatArrayRegion(profileVocal[i], 0, nv, request.voiceProfiles.vocal[i].data());
+        env->GetFloatArrayRegion(profileKeys[i], 0, nk, request.voiceProfiles.keys[i].data());
+        if (env->ExceptionCheck())
+            return invalid;
+    }
     std::array<float, dsp::SidechainUnmasker::kMaxBands * 8> unmaskValues{};
     std::array<float, 11> reverbValues{};
     if (dynamic || unmask || reverb) {

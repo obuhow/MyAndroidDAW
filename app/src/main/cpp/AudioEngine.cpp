@@ -1646,6 +1646,28 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         }
     }
 
+    auto voiceProfiles = request.voiceProfiles;
+    if (voiceProfiles.presentMask < 0 || voiceProfiles.presentMask > 3 ||
+        voiceProfiles.active < 0 || voiceProfiles.active > 2 ||
+        (voiceProfiles.active != 0 &&
+         !(voiceProfiles.presentMask & (1 << (voiceProfiles.active - 1)))))
+        return acknowledge(Result::Invalid);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto nv = voiceProfiles.vocalSizes[i], nk = voiceProfiles.keysSizes[i];
+        if (nv > voiceProfiles.vocal[i].size() || nk > voiceProfiles.keys[i].size() ||
+            (!(voiceProfiles.presentMask & (1 << i)) && (nv != 0 || nk != 0)))
+            return acknowledge(Result::Invalid);
+        dsp::StyleSnapshotData validation{};
+        constexpr std::array<float, 11> neutralReverb{50, 10000, 0, -20, 1, 5, 100, 1, 0, 0, 0};
+        if (!dsp::stageStylePreset(validation, std::span(voiceProfiles.vocal[i]).first(nv),
+                                   std::span(voiceProfiles.keys[i]).first(nk), neutralReverb, true,
+                                   true, 2, false))
+            return acknowledge(Result::Invalid);
+        // Ignore unused capacity for stable no-op comparison.
+        std::fill(voiceProfiles.vocal[i].begin() + nv, voiceProfiles.vocal[i].end(), 0.0F);
+        std::fill(voiceProfiles.keys[i].begin() + nk, voiceProfiles.keys[i].end(), 0.0F);
+    }
+    const bool changedVoiceProfiles = voiceProfiles != m5AuthoredVoiceProfiles_;
     auto style = currentStyleSnapshot_;
     if (const auto &preset = request.style;
         preset && !dsp::stageStylePreset(style, preset->dynamic, preset->unmask, preset->reverb,
@@ -1714,7 +1736,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
           next.riffSidechainBandCount != m5RequestedConfig_.riffSidechainBandCount ||
           next.riffStaticBands != m5RequestedConfig_.riffStaticBands ||
           next.riffSidechainBands != m5RequestedConfig_.riffSidechainBands));
-    const bool changedConfiguration = changedStyle || changedStyleControls || changedM5;
+    const bool changedConfiguration =
+        changedStyle || changedStyleControls || changedM5 || changedVoiceProfiles;
     if (!timeline && !changedConfiguration)
         return acknowledge(Result::NoOp);
     const bool changedSettings =
@@ -1818,6 +1841,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         styleSnapshot_.publish(currentStyleSnapshot_);
     }
     m5RequestedConfig_ = next;
+    m5AuthoredVoiceProfiles_ = voiceProfiles;
     m5RequestedTuner_ = tuner;
     m5RequestedKeysTail_ = keysTail;
     if (changedSettings && (changedPreparation || timeline))
@@ -2540,6 +2564,7 @@ void AudioEngine::shutdownM5Preparation() {
             return;
         stopActiveM5Locked(lock);
         m5RequestedConfig_ = {};
+        m5AuthoredVoiceProfiles_ = {};
         m5RequestedTuner_ = {};
         m5RequestedKeysTail_ = {};
         m5Selection_ = dsp::m5::M5PathStatus::Disabled;

@@ -136,6 +136,7 @@ data class M5StyleSettings(
                 } else PresetMicroTuner(enabled = false, followAmount01 = 0f)
             },
             keysRoles = keysRoles,
+            voiceProfiles = voiceProfile,
         )
-    } else M5SessionConfiguration()
+    } else M5SessionConfiguration(voiceProfiles = voiceProfile)
 }

@@ -295,7 +295,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
-    static constexpr std::uint32_t kM5ConfigurationWireVersion = 7;
+    static constexpr std::uint32_t kM5ConfigurationWireVersion = 8;
     static constexpr std::uint32_t kM5PreparationAlgorithmVersion = 1;
     struct M4StyleRequest {
         std::span<const float> dynamic;
@@ -305,6 +305,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         bool unmaskEnabled;
         std::int32_t unmaskMode;
         bool reverbEnabled;
+    };
+    // Authored portable bands only. active=0 is unspecified, never Auto.
+    // Not a renderer configuration or a source of calibration statistics.
+    struct M5VoiceProfileBands {
+        std::int32_t presentMask = 0, active = 0;
+        std::array<std::array<float, dsp::DynamicBiquadEQ::kMaxBands * 8>, 2> vocal{};
+        std::array<std::array<float, dsp::SidechainUnmasker::kMaxBands * 8>, 2> keys{};
+        std::array<std::size_t, 2> vocalSizes{}, keysSizes{};
+        bool operator==(const M5VoiceProfileBands &) const = default;
     };
     struct M5ConfigurationRequest {
         std::string_view projectId;
@@ -332,6 +341,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::optional<M4StyleRequest> style{};
         std::optional<bool> bypass{};
         std::optional<float> intensity{};
+        M5VoiceProfileBands voiceProfiles{};
     };
     enum class M5ConfigurationResult {
         Invalid,
@@ -688,6 +698,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::shared_ptr<StreamCallback> inputCallback_;
     std::shared_ptr<StreamCallback> outputCallback_;
     dsp::m5::M5SignalPathConfig m5RequestedConfig_{};
+    M5VoiceProfileBands m5AuthoredVoiceProfiles_{};
     dsp::m5::MicroTunerConfig m5RequestedTuner_{};
     dsp::m5::KeysTailReturnConfig m5RequestedKeysTail_{};
     dsp::m5::M5Quota m5Quota_{dsp::m5::M5RenderBudget::kDiskCache};

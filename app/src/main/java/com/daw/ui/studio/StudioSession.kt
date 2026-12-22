@@ -258,6 +258,7 @@ class StudioSession(context: Context) {
         val tuner = configuration.tuner
         val tail = configuration.keysTail
         val keysRoles = configuration.keysRoles
+        val profiles = runCatching { configuration.voiceProfiles.toNativeBands() }.getOrNull() ?: return false
         val values = LongArray(6)
         if (!canCommit()) return false
         val result = AudioEngineBridge.nativeSetM5Configuration(
@@ -284,6 +285,8 @@ class StudioSession(context: Context) {
             }, intensity, validateOnly, values,
             timeline?.tracks ?: -1, timeline?.preparedLanes, timeline?.nextProject?.first,
             timeline?.nextProject?.second ?: 0L, timeline?.trackMix, timeline?.masterMix,
+            profiles.presentMask, profiles.active, profiles.chestVocal, profiles.chestKeys,
+            profiles.falsettoVocal, profiles.falsettoKeys,
         )
         val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return false
         val outputGeneration = if (validateOnly) generation else timeline?.nextProject?.second ?: generation

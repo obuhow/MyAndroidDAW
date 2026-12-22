@@ -118,6 +118,12 @@ object AudioEngineBridge {
         nextGeneration: Long,
         trackMix: FloatArray?,
         masterMix: DoubleArray?,
+        voiceProfileMask: Int,
+        voiceProfileActive: Int,
+        chestVocal: FloatArray,
+        chestKeys: FloatArray,
+        falsettoVocal: FloatArray,
+        falsettoKeys: FloatArray,
     ): Int
     external fun nativeSubmitM5Preparation(
         handle: Long,

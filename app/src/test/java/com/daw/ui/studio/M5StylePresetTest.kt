@@ -185,7 +185,8 @@ class M5StylePresetTest {
         val tailOff = tailEdit.copy(keysTailReturn = tailEdit.keysTailReturn.copy(enabled = false))
         assertEquals(on.copy(keysTail = PresetKeysTailReturn()), tailOff.sessionConfiguration())
         assertEquals(7, tailOff.sessionConfiguration().requiredStreams)
-        assertEquals(off, preset.m5.copy(adaptiveAcoustics = AdaptiveAcoustics()).sessionConfiguration())
+        assertEquals(off.copy(voiceProfiles = preset.m5.voiceProfile),
+            preset.m5.copy(adaptiveAcoustics = AdaptiveAcoustics()).sessionConfiguration())
 
         val authored = preset.m5.copy(
             adaptiveAcoustics = preset.m5.adaptiveAcoustics.copy(

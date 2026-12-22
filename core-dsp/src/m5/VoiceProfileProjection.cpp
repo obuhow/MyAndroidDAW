@@ -1,9 +1,11 @@
 #include "dsp/m5/VoiceProfileProjection.h"
+#include "dsp/m5/ModulationTimeline.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <new>
 
 namespace dsp::m5 {
 
@@ -64,10 +66,6 @@ bool VoiceProfileObservationSnapshot::tryRead(VoiceProfileObservation &observati
 
 VoiceProfileProjection::VoiceProfileProjection() noexcept = default;
 
-bool VoiceProfileProjection::usable(const VoiceProfile &profile) noexcept {
-    return profile.present && VoiceProfile::validate(profile);
-}
-
 void VoiceProfileProjection::setBands(
     DynamicBiquadEQ &eq, const VoiceProfile *profile, std::size_t count,
     const std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> &bands,
@@ -81,7 +79,8 @@ void VoiceProfileProjection::setBands(
     }
 }
 
-bool VoiceProfileProjection::prepare(const VoiceProfileProjectionConfig &config) noexcept {
+bool VoiceProfileProjection::DecisionPolicy::prepare(
+    const VoiceProfileProjectionConfig &config) noexcept {
     if (!(config.sampleRate == 44100.0 || config.sampleRate == 48000.0))
         return false;
     if (config.baseBandCount > DynamicBiquadEQ::kMaxBands)
@@ -103,58 +102,45 @@ bool VoiceProfileProjection::prepare(const VoiceProfileProjectionConfig &config)
             return false;
     }
 
-    const bool chestAvailable = config.hasChest && usable(config.chest);
-    const bool falsettoAvailable = config.hasFalsetto && usable(config.falsetto);
-    enabled_ = config.enabled;
-    mode_ = config.mode;
-    sectionCount_ = config.sectionCount;
-    sections_ = config.sections;
-    revision_ = config.revision;
-    hasChest_ = chestAvailable;
-    hasFalsetto_ = falsettoAvailable;
-    chestUsesBase_ = !hasChest_ || config.chest.dynamicBandCount == 0;
-    falsettoUsesBase_ = !hasFalsetto_ || config.falsetto.dynamicBandCount == 0;
-    estimator_ = RegisterEstimator(RegisterEstimator::Config{config.sampleRate});
-    if (hasChest_)
-        estimator_.setChestProfile(config.chest);
-    if (hasFalsetto_)
-        estimator_.setFalsettoProfile(config.falsetto);
+    enabled = config.enabled;
+    previousMode = mode = config.mode;
+    sectionCount = config.sectionCount;
+    sections = config.sections;
+    revision = config.revision;
+    hasChest = config.hasChest && config.chest.present && VoiceProfile::validate(config.chest);
+    hasFalsetto =
+        config.hasFalsetto && config.falsetto.present && VoiceProfile::validate(config.falsetto);
+    chestUsesBase = !hasChest || config.chest.dynamicBandCount == 0;
+    falsettoUsesBase = !hasFalsetto || config.falsetto.dynamicBandCount == 0;
+    estimator = RegisterEstimator(RegisterEstimator::Config{config.sampleRate});
+    if (hasChest)
+        estimator.setChestProfile(config.chest);
+    if (hasFalsetto)
+        estimator.setFalsettoProfile(config.falsetto);
+    return true;
+}
+
+bool VoiceProfileProjection::prepare(const VoiceProfileProjectionConfig &config) noexcept {
+    if (!policy_.prepare(config))
+        return false;
     setBands(baseEq_, nullptr, config.baseBandCount, config.baseBands, config.sampleRate);
-    setBands(chestEq_, hasChest_ ? &config.chest : nullptr, config.baseBandCount, config.baseBands,
-             config.sampleRate);
-    setBands(falsettoEq_, hasFalsetto_ ? &config.falsetto : nullptr, config.baseBandCount,
+    setBands(chestEq_, policy_.hasChest ? &config.chest : nullptr, config.baseBandCount,
+             config.baseBands, config.sampleRate);
+    setBands(falsettoEq_, policy_.hasFalsetto ? &config.falsetto : nullptr, config.baseBandCount,
              config.baseBands, config.sampleRate);
     reset();
     return true;
 }
 
 void VoiceProfileProjection::reset() noexcept {
-    estimator_.reset();
+    policy_.estimator.reset();
+    policy_.previousMode = policy_.mode;
     baseEq_.reset();
     chestEq_.reset();
     falsettoEq_.reset();
     lastObservation_ = {};
-    lastObservation_.revision = revision_;
+    lastObservation_.revision = policy_.revision;
     previousSample_ = -1;
-    previousMode_ = mode_;
-}
-
-RegisterEstimator::Mode VoiceProfileProjection::modeAt(std::int64_t sample) const noexcept {
-    // Upper bound by section start: bounded logarithmic lookup also works for
-    // backwards seeks, without a mutable cursor or callback allocation.
-    std::size_t first = 0, last = sectionCount_;
-    while (first < last) {
-        const auto middle = first + (last - first) / 2;
-        if (sections_[middle].startSample <= sample)
-            first = middle + 1;
-        else
-            last = middle;
-    }
-    if (first == 0 || sample >= sections_[first - 1].endSample)
-        return mode_;
-    return sections_[first - 1].profile == VoiceProfileIdentity::Chest
-               ? RegisterEstimator::Mode::ManualChest
-               : RegisterEstimator::Mode::ManualFalsetto;
 }
 
 std::size_t VoiceProfileProjection::allocatedBufferBytes() const noexcept {
@@ -162,26 +148,35 @@ std::size_t VoiceProfileProjection::allocatedBufferBytes() const noexcept {
            falsettoEq_.allocatedBufferBytes();
 }
 
-VoiceProfileObservation VoiceProfileProjection::process(float *left, float *right,
-                                                        const ModulationFrame &frame,
-                                                        std::int64_t sampleIndex) noexcept {
+VoiceProfileObservation VoiceProfileProjection::DecisionPolicy::observe(
+    const ModulationFrame &frame, std::int64_t sampleIndex, std::int64_t *spanEnd) noexcept {
+    using Mode = RegisterEstimator::Mode;
+    using Label = RegisterEstimator::Result::Label;
     VoiceProfileObservation observation{};
     observation.sampleIndex = sampleIndex;
-    observation.revision = revision_;
-    if (!enabled_) {
-        lastObservation_ = observation;
+    observation.revision = revision;
+    if (!enabled)
         return observation;
+
+    auto effectiveMode = mode;
+    const auto last = sections.begin() + sectionCount;
+    const auto next = std::upper_bound(sections.begin(), last, sampleIndex,
+                                       [](auto sample, const VoiceProfileSection &section) {
+                                           return sample < section.startSample;
+                                       });
+    if (next != sections.begin() && sampleIndex < (next - 1)->endSample) {
+        const auto &section = *(next - 1);
+        effectiveMode = section.profile == VoiceProfileIdentity::Chest ? Mode::ManualChest
+                                                                       : Mode::ManualFalsetto;
+        if (spanEnd)
+            *spanEnd = std::min(*spanEnd, section.endSample);
+    } else if (spanEnd && next != last) {
+        *spanEnd = std::min(*spanEnd, next->startSample);
     }
 
-    // This seam consumes a causal feature for each sample, not sparse points.
-    // Gaps, repeated samples and backwards seeks cannot provide dwell evidence.
-    const auto mode = modeAt(sampleIndex);
-    if (mode != previousMode_ || sampleIndex < 0 ||
-        previousSample_ == std::numeric_limits<std::int64_t>::max() ||
-        sampleIndex != previousSample_ + 1)
-        estimator_.reset();
-    previousSample_ = sampleIndex;
-    previousMode_ = mode;
+    if (effectiveMode != previousMode)
+        estimator.reset();
+    previousMode = effectiveMode;
     const bool validPitch = (frame.validFlags & ModulationFrame::ValidPitch) && frame.voiced &&
                             std::isfinite(frame.freqHz) && frame.freqHz > 0.0F &&
                             std::isfinite(frame.pitchConfidence) && frame.pitchConfidence >= 0.5F;
@@ -193,38 +188,39 @@ VoiceProfileObservation VoiceProfileProjection::process(float *left, float *righ
         std::isfinite(frame.spectralFlatness) && frame.spectralFlatness >= 0.0F &&
         frame.spectralFlatness <= 1.0F && std::isfinite(frame.hnrDb);
     if (sampleIndex >= 0 && validFeatures) {
-        observation.registerResult = estimator_.estimate(frame, mode, sampleIndex);
+        observation.registerResult = estimator.estimate(frame, effectiveMode, sampleIndex);
     } else {
-        estimator_.reset();
+        estimator.reset();
     }
-    DynamicBiquadEQ *eq = &baseEq_;
-    if (mode == RegisterEstimator::Mode::ManualChest && hasChest_) {
+    const auto label = observation.registerResult.label;
+    if (hasChest && (effectiveMode == Mode::ManualChest ||
+                     (effectiveMode == Mode::Auto && label == Label::Chest))) {
         observation.effectiveProfile = VoiceProfileIdentity::Chest;
         observation.profileApplied = true;
-        observation.usingBaseBands = chestUsesBase_;
-        eq = &chestEq_;
-    } else if (mode == RegisterEstimator::Mode::ManualFalsetto && hasFalsetto_) {
+        observation.usingBaseBands = chestUsesBase;
+    } else if (hasFalsetto && (effectiveMode == Mode::ManualFalsetto ||
+                               (effectiveMode == Mode::Auto && label == Label::Falsetto))) {
         observation.effectiveProfile = VoiceProfileIdentity::Falsetto;
         observation.profileApplied = true;
-        observation.usingBaseBands = falsettoUsesBase_;
-        eq = &falsettoEq_;
-    } else if (mode == RegisterEstimator::Mode::Auto &&
-               observation.registerResult.label == RegisterEstimator::Result::Label::Chest &&
-               hasChest_) {
-        observation.effectiveProfile = VoiceProfileIdentity::Chest;
-        observation.profileApplied = true;
-        observation.usingBaseBands = chestUsesBase_;
-        eq = &chestEq_;
-    } else if (mode == RegisterEstimator::Mode::Auto &&
-               observation.registerResult.label == RegisterEstimator::Result::Label::Falsetto &&
-               hasFalsetto_) {
-        observation.effectiveProfile = VoiceProfileIdentity::Falsetto;
-        observation.profileApplied = true;
-        observation.usingBaseBands = falsettoUsesBase_;
-        eq = &falsettoEq_;
+        observation.usingBaseBands = falsettoUsesBase;
     }
+    return observation;
+}
 
-    if (left != nullptr && right != nullptr) {
+VoiceProfileObservation VoiceProfileProjection::process(float *left, float *right,
+                                                        const ModulationFrame &frame,
+                                                        std::int64_t sampleIndex) noexcept {
+    // This unprepared seam only accepts continuous per-sample evidence.
+    if (previousSample_ == std::numeric_limits<std::int64_t>::max() ||
+        sampleIndex != previousSample_ + 1)
+        policy_.estimator.reset();
+    previousSample_ = sampleIndex;
+    const auto observation = policy_.observe(frame, sampleIndex);
+    if (policy_.enabled && left != nullptr && right != nullptr) {
+        auto *eq = &baseEq_;
+        if (observation.profileApplied)
+            eq = observation.effectiveProfile == VoiceProfileIdentity::Chest ? &chestEq_
+                                                                             : &falsettoEq_;
         // Keep each prepared detector/filter causal while unselected. Otherwise
         // returning to a profile revives state from an unrelated earlier region.
         const float dryLeft = *left, dryRight = *right;
@@ -240,6 +236,82 @@ VoiceProfileObservation VoiceProfileProjection::process(float *left, float *righ
     }
     lastObservation_ = observation;
     return observation;
+}
+
+std::optional<VoiceProfileDecisionTimeline> VoiceProfileDecisionTimeline::build(
+    VoiceProfileProjectionConfig config, const ModulationTimeline &timeline,
+    std::uint64_t sourceRevision, std::uint64_t modulationRevision, std::size_t eventBudgetBytes) {
+    if (!timeline.valid() || modulationRevision == 0 || timeline.revision() != modulationRevision ||
+        sourceRevision == 0 || config.sampleRate != timeline.sampleRate())
+        return std::nullopt;
+    // A stale measurement is unavailable to Auto, but does not remove the
+    // independently authored bands from Manual or explicit sections.
+    if (config.chest.sourceRevision != sourceRevision)
+        config.chest.calibrated = false;
+    if (config.falsetto.sourceRevision != sourceRevision)
+        config.falsetto.calibrated = false;
+    VoiceProfileProjection::DecisionPolicy policy{};
+    if (!policy.prepare(config))
+        return std::nullopt;
+
+    VoiceProfileDecisionTimeline result;
+    result.endSample_ = timeline.sourceLength();
+    result.settingsRevision_ = config.revision;
+    const TimelineReader reader(timeline, modulationRevision);
+    const auto visit = [&](auto &&emit) {
+        auto current = policy;
+        for (std::int64_t start = 0; start < result.endSample_;) {
+            auto end = reader.nextBoundary(start);
+            const auto frame = reader.read(start);
+            if (!emit(current.observe(frame, start, &end)))
+                return false;
+            // If dwell expires exactly at end, the next span must confirm the
+            // candidate. Only a deadline strictly inside this span is certain.
+            if (const auto change = current.estimator.pendingChangeSample();
+                change && *change < end)
+                if (!emit(current.observe(frame, *change)))
+                    return false;
+            start = end;
+        }
+        return true;
+    };
+
+    const auto maxEvents = eventBudgetBytes / sizeof(VoiceProfileObservation);
+    if (!visit([&](const VoiceProfileObservation &) {
+            if (result.size_ == maxEvents)
+                return false;
+            ++result.size_;
+            return true;
+        }))
+        return std::nullopt;
+    if (result.size_ != 0) {
+        result.events_.reset(new (std::nothrow) VoiceProfileObservation[result.size_]);
+        if (!result.events_)
+            return std::nullopt;
+        std::size_t index = 0;
+        (void)visit([&](const VoiceProfileObservation &event) {
+            result.events_[index++] = event;
+            return true;
+        });
+    }
+    return result;
+}
+
+VoiceProfileObservation VoiceProfileDecisionTimeline::at(std::int64_t sample) const noexcept {
+    if (!events_ || sample < 0 || sample >= endSample_)
+        return {.sampleIndex = sample, .revision = settingsRevision_};
+    const auto first = events_.get();
+    const auto next = std::upper_bound(first, first + size_, sample,
+                                       [](auto position, const VoiceProfileObservation &event) {
+                                           return position < event.sampleIndex;
+                                       });
+    auto observation = *(next - 1);
+    observation.sampleIndex = sample;
+    return observation;
+}
+
+std::size_t VoiceProfileDecisionTimeline::storageBytes() const noexcept {
+    return events_ ? size_ * sizeof(VoiceProfileObservation) : 0;
 }
 
 } // namespace dsp::m5

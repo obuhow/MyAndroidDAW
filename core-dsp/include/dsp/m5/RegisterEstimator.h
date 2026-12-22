@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace dsp::m5 {
@@ -61,6 +62,9 @@ class RegisterEstimator {
 
     Mode mode() const noexcept { return mode_; }
     void setMode(Mode m) noexcept { mode_ = m; }
+
+    // Candidate must still be active at this sample for the label to change.
+    [[nodiscard]] std::optional<std::int64_t> pendingChangeSample() const noexcept;
 
   private:
     Config cfg_{};

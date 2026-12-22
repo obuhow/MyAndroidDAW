@@ -491,8 +491,28 @@ extended witnesses and device/HIL remain unverified.
   При пересборке дорожки Studio повторяет допуск по фактически загруженному PCM.
   Приём прошедших проверку регистров независим, изменения пресета сохраняют их.
 - Допущенная статистика доступна в native capture вместе с текущей ревизией
-  источника и существующей политикой Manual/Auto/sections. Production Auto
-  выключен; prepared decisions, stopped seek и Live/Export остаются открыты.
+  источника и существующей политикой Manual/Auto/sections.
+
+## Подготовленная шкала решений Auto (core-dsp)
+
+- `VoiceProfileDecisionTimeline` строится вне аудиопотока по причинным кадрам
+  `ModulationTimeline` от начала проекта и авторской политике. Границы кадров
+  и секций делят шкалу на полуоткрытые интервалы; если dwell завершается внутри интервала,
+  решение меняется на точном сэмпле. На границе интервала решение требует
+  действительного подтверждения новым кадром или секцией.
+- Ревизия кадров должна совпадать с ожидаемой; замер другой ревизии
+  источника недоступен для Auto. В Manual и секциях остаются авторские
+  полосы, в том числе в паузах вокала.
+- Строитель принимает бюджет событий в байтах. При превышении лимита шкала
+  целиком отклоняется. Чтение по абсолютному сэмплу не выделяет память и
+  восстанавливает решение после произвольного перехода без повторного dwell.
+- Host-тест моделирует первый запрос после seek на сэмпл 9248 (2048 + 7200),
+  на котором потоковая обработка уже выбрала Chest. Отдельный тест сравнивает
+  решения с непрерывной посэмпловой обработкой на блоках 128 и 257. Production Auto
+  выключен. Следующий шаг — читать причинные кадры через существующий
+  `PagedModulationProvider` на worker, без загрузки всей шкалы кадров в RAM.
+  Подготовленные решения должны учитываться в memory ledger и принадлежать
+  тому же bundle, который используют Live, stopped seek и pinned Export.
 
 ## Remaining gates — not deferred by this checkpoint
 
@@ -503,9 +523,9 @@ extended witnesses and device/HIL remain unverified.
    media revision. Section authoring UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
-2. Production section consumption and bounded prepared Auto decision
-   events, validity/revision spans, event-memory cap and cold-seek reconstruction.
-   Internal section lookup exists; production section policy is not complete.
+2. Integrate the bounded core-dsp decision timeline and section policy into
+   production preparation and its memory ledger. Prove stopped seek against
+   that bundle through the real transport and Export entry points.
 3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,
    aligned transitions, and no duplicate base/profile EQ or send processing.
    The current vocal-bus projection is an internal disabled-by-default seam.

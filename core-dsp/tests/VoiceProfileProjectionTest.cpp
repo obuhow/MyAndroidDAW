@@ -1,14 +1,18 @@
 #include "dsp/m5/VoiceProfileProjection.h"
 #include "dsp/m5/M5SignalPath.h"
+#include "dsp/m5/ModulationTimeline.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <numbers>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace dsp::m5;
@@ -44,6 +48,129 @@ ModulationFrame frame() {
     result.voiced = true;
     result.validFlags = kFlags;
     return result;
+}
+
+VoiceProfileProjectionConfig autoPolicy() {
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.revision = 17;
+    config.hasChest = config.hasFalsetto = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.falsetto = profile(VoiceProfileIdentity::Falsetto, 1200.0F);
+    config.falsetto.mu = {0.0, 2.0, -0.5, 0.0};
+    config.chest.sourceRevision = config.falsetto.sourceRevision = 11;
+    return config;
+}
+
+ModulationTimeline voicedTimeline(std::int64_t length, std::int64_t gap = -1) {
+    ModulationTimeline::Config config{.revision = 23, .sourceLength = length};
+    std::vector<ModulationFrame> frames(
+        static_cast<std::size_t>(1 + (length - config.windowSize) / config.hopSize), frame());
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        auto &entry = frames[i];
+        entry.revision = config.revision;
+        entry.frameIndex = config.windowSize + static_cast<std::int64_t>(i) * config.hopSize;
+        if (entry.frameIndex == gap)
+            entry.validFlags = 0;
+    }
+    return ModulationTimeline::fromFrames(config, std::move(frames));
+}
+
+TEST(VoiceProfileProjectionTest, ColdLookupRestoresAutoAfterExactDwellInsideAHop) {
+    using Label = RegisterEstimator::Result::Label;
+    const auto config = autoPolicy();
+    const auto timeline = voicedTimeline(10800);
+    ASSERT_TRUE(timeline.valid());
+    const TimelineReader reader(timeline);
+    VoiceProfileProjection running;
+    ASSERT_TRUE(running.prepare(config));
+    for (std::int64_t sample = 0; sample < 9247; ++sample)
+        running.process(nullptr, nullptr, reader.read(sample), sample);
+    EXPECT_FALSE(running.process(nullptr, nullptr, reader.read(9247), 9247).profileApplied);
+    EXPECT_TRUE(running.process(nullptr, nullptr, reader.read(9248), 9248).profileApplied);
+
+    const auto prepared = VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 4096);
+    ASSERT_TRUE(prepared);
+    ASSERT_TRUE(prepared->at(9248).profileApplied);
+    EXPECT_EQ(prepared->at(9248).registerResult.label, Label::Chest);
+    EXPECT_EQ(prepared->at(9248).revision, 17U);
+    const auto before = prepared->at(9247);
+    EXPECT_EQ(before.sampleIndex, 9247);
+    EXPECT_EQ(before.registerResult.label, Label::Unknown);
+    EXPECT_TRUE(before.registerResult.valid);
+    EXPECT_LT(before.registerResult.balance, 0.35);
+    EXPECT_FALSE(before.profileApplied);
+    EXPECT_FALSE(prepared->at(2047).registerResult.valid);
+    EXPECT_TRUE(prepared->at(2048).registerResult.valid);
+    EXPECT_FALSE(prepared->at(10800).profileApplied);
+}
+
+TEST(VoiceProfileProjectionTest, PreparedSectionsAndGapsMatchContinuousDecisionsAcrossPartitions) {
+    using Label = RegisterEstimator::Result::Label;
+    auto config = autoPolicy();
+    config.sectionCount = 1;
+    config.sections[0] = {9301, 9696, VoiceProfileIdentity::Falsetto};
+    const auto timeline =
+        voicedTimeline(25000, 16896); // First invalid sample is the dwell deadline.
+    const auto prepared = VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 4096);
+    ASSERT_TRUE(prepared);
+    EXPECT_EQ(prepared->at(9300).effectiveProfile, VoiceProfileIdentity::Chest);
+    EXPECT_TRUE(prepared->at(9300).profileApplied);
+    EXPECT_EQ(prepared->at(9301).effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_EQ(prepared->at(9695).effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_FALSE(prepared->at(9696).profileApplied);
+    EXPECT_EQ(prepared->at(16895).registerResult.label, Label::Unknown);
+    EXPECT_FALSE(prepared->at(16896).registerResult.valid);
+    EXPECT_EQ(prepared->at(24607).registerResult.label, Label::Unknown);
+    EXPECT_EQ(prepared->at(24608).registerResult.label, Label::Chest);
+
+    const TimelineReader reader(timeline);
+    for (const int blockSize : {128, 257}) {
+        VoiceProfileProjection reference;
+        ASSERT_TRUE(reference.prepare(config));
+        for (std::int64_t block = 0; block < timeline.sourceLength(); block += blockSize) {
+            const auto end = std::min(block + blockSize, timeline.sourceLength());
+            for (auto sample = block; sample < end; ++sample) {
+                const auto expected =
+                    reference.process(nullptr, nullptr, reader.read(sample), sample);
+                const auto actual = prepared->at(sample);
+                ASSERT_EQ(actual.profileApplied, expected.profileApplied) << sample;
+                ASSERT_EQ(actual.effectiveProfile, expected.effectiveProfile) << sample;
+                ASSERT_EQ(actual.registerResult.label, expected.registerResult.label) << sample;
+                ASSERT_DOUBLE_EQ(actual.registerResult.balance, expected.registerResult.balance)
+                    << sample;
+            }
+        }
+    }
+}
+
+TEST(VoiceProfileProjectionTest,
+     PreparedTimelineRejectsWrongFeaturesAndOverBudgetAndKeepsManualInSilence) {
+    auto config = autoPolicy();
+    const auto timeline = voicedTimeline(10800);
+    EXPECT_FALSE(VoiceProfileDecisionTimeline::build(config, timeline, 11, 22, 4096));
+    EXPECT_FALSE(VoiceProfileDecisionTimeline::build(config, ModulationTimeline{}, 11, 23, 4096));
+    EXPECT_FALSE(VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 0));
+    const auto prepared = VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 4096);
+    ASSERT_TRUE(prepared);
+    EXPECT_GT(prepared->storageBytes(), 0U);
+    EXPECT_FALSE(VoiceProfileDecisionTimeline::build(config, timeline, 11, 23,
+                                                     prepared->storageBytes() - 1));
+    EXPECT_TRUE(
+        VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, prepared->storageBytes()));
+
+    config.falsetto.sourceRevision = 10;
+    const auto stale = VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 4096);
+    ASSERT_TRUE(stale);
+    EXPECT_FALSE(stale->at(9248).registerResult.valid);
+    EXPECT_TRUE(stale->at(9248).usingBaseBands);
+    EXPECT_FALSE(stale->at(9248).profileApplied);
+    config.mode = RegisterEstimator::Mode::ManualFalsetto;
+    const auto manual = VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 4096);
+    ASSERT_TRUE(manual);
+    EXPECT_EQ(manual->at(2047).effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_TRUE(manual->at(2047).profileApplied);
+    EXPECT_FALSE(manual->at(2047).registerResult.valid);
 }
 
 TEST(VoiceProfileProjectionTest, ManualSelectionIsSampleIndexedAndUsesPreparedProfileBands) {

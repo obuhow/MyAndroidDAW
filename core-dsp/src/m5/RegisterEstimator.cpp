@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace dsp::m5 {
 
@@ -285,6 +286,18 @@ RegisterEstimator::estimate(const VoiceProfile &chest, const VoiceProfile &false
                         sampleIndex);
 }
 
+std::optional<std::int64_t> RegisterEstimator::pendingChangeSample() const noexcept {
+    if (!hasPending_)
+        return std::nullopt;
+    const double dwell = std::ceil(0.15 * cfg_.sampleRate);
+    if (!(dwell >= 0.0 && dwell < 0x1p63))
+        return std::nullopt;
+    const auto samples = static_cast<std::int64_t>(dwell);
+    if (pendingStartSample_ > std::numeric_limits<std::int64_t>::max() - samples)
+        return std::nullopt;
+    return pendingStartSample_ + samples;
+}
+
 void RegisterEstimator::updateHysteresis(Result &r, std::int64_t sampleIndex) noexcept {
     // If inactive/neutral, report Unknown and clear pending.
     bool active = r.valid && r.activity > 0.0;
@@ -304,7 +317,7 @@ void RegisterEstimator::updateHysteresis(Result &r, std::int64_t sampleIndex) no
     // clear pending on low-quality? already active ensures conf>=0.5.
 
     // If in deadband, retain previous label and clear pending? We'll clear pending.
-    if (candidate == Label::Unknown) {
+    if (candidate == Label::Unknown || candidate == currentLabel_) {
         hasPending_ = false;
     } else {
         if (!hasPending_ || pendingLabel_ != candidate) {
@@ -312,10 +325,8 @@ void RegisterEstimator::updateHysteresis(Result &r, std::int64_t sampleIndex) no
             pendingLabel_ = candidate;
             pendingStartSample_ = sampleIndex >= 0 ? sampleIndex : 0;
         }
-        // check duration
-        std::int64_t now = sampleIndex >= 0 ? sampleIndex : 0;
-        double ms150 = 0.15 * cfg_.sampleRate;
-        if ((now - pendingStartSample_) >= static_cast<std::int64_t>(ms150)) {
+        const auto now = sampleIndex >= 0 ? sampleIndex : 0;
+        if (const auto change = pendingChangeSample(); change && now >= *change) {
             currentLabel_ = pendingLabel_;
             hasPending_ = false;
         }

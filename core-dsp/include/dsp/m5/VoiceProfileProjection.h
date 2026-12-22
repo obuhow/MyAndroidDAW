@@ -7,8 +7,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 
 namespace dsp::m5 {
+
+class ModulationTimeline;
+class VoiceProfileDecisionTimeline;
 
 struct VoiceProfileSection {
     std::int64_t startSample = 0;
@@ -20,8 +25,7 @@ struct VoiceProfileSection {
 // fixed-size: profile selection never owns a vector and never changes the EQ
 // topology while audio is running.
 struct VoiceProfileProjectionConfig {
-    // Bounded authored policy, separate from the still-unimplemented prepared
-    // Auto decision trace. Sections must be ordered and nonoverlapping.
+    // Bounded authored policy. Sections must be ordered and nonoverlapping.
     static constexpr std::size_t kMaxSections = 128;
     bool enabled = false;
     // Explicit Manual with no selected ID maps to ManualUnspecified, never Auto.
@@ -85,28 +89,57 @@ class VoiceProfileProjection final {
     [[nodiscard]] std::size_t allocatedBufferBytes() const noexcept;
 
   private:
-    static bool usable(const VoiceProfile &profile) noexcept;
+    friend class VoiceProfileDecisionTimeline;
+
+    struct DecisionPolicy {
+        bool prepare(const VoiceProfileProjectionConfig &config) noexcept;
+        VoiceProfileObservation observe(const ModulationFrame &frame, std::int64_t sample,
+                                        std::int64_t *spanEnd = nullptr) noexcept;
+
+        bool enabled = false;
+        RegisterEstimator::Mode mode = RegisterEstimator::Mode::Auto;
+        std::uint64_t revision = 0;
+        RegisterEstimator estimator{};
+        bool hasChest = false;
+        bool hasFalsetto = false;
+        bool chestUsesBase = true;
+        bool falsettoUsesBase = true;
+        RegisterEstimator::Mode previousMode = RegisterEstimator::Mode::Auto;
+        std::size_t sectionCount = 0;
+        std::array<VoiceProfileSection, VoiceProfileProjectionConfig::kMaxSections> sections{};
+    };
+
     static void setBands(DynamicBiquadEQ &eq, const VoiceProfile *profile, std::size_t count,
                          const std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> &bands,
                          double sampleRate) noexcept;
 
-    bool enabled_ = false;
-    RegisterEstimator::Mode mode_ = RegisterEstimator::Mode::Auto;
-    std::uint64_t revision_ = 0;
-    RegisterEstimator estimator_{};
+    DecisionPolicy policy_{};
     DynamicBiquadEQ baseEq_{};
     DynamicBiquadEQ chestEq_{};
     DynamicBiquadEQ falsettoEq_{};
-    bool hasChest_ = false;
-    bool hasFalsetto_ = false;
-    bool chestUsesBase_ = true;
-    bool falsettoUsesBase_ = true;
     std::int64_t previousSample_ = -1;
-    RegisterEstimator::Mode previousMode_ = RegisterEstimator::Mode::Auto;
-    std::size_t sectionCount_ = 0;
-    std::array<VoiceProfileSection, VoiceProfileProjectionConfig::kMaxSections> sections_{};
-    [[nodiscard]] RegisterEstimator::Mode modeAt(std::int64_t sample) const noexcept;
     VoiceProfileObservation lastObservation_{};
+};
+
+class VoiceProfileDecisionTimeline final {
+  public:
+    // Non-RT. The owner supplies the current project source revision, expected
+    // feature revision and admitted event storage. An incomplete trace is never returned.
+    [[nodiscard]] static std::optional<VoiceProfileDecisionTimeline>
+    build(VoiceProfileProjectionConfig config, const ModulationTimeline &timeline,
+          std::uint64_t sourceRevision, std::uint64_t modulationRevision,
+          std::size_t eventBudgetBytes);
+
+    // Absolute project sample lookup, including a first read after a cold seek.
+    // The prepared trace must stay alive for every reader.
+    [[nodiscard]] VoiceProfileObservation at(std::int64_t sample) const noexcept;
+    [[nodiscard]] std::size_t storageBytes() const noexcept;
+
+  private:
+    std::unique_ptr<VoiceProfileObservation[]> events_;
+    std::size_t size_ = 0;
+    std::int64_t endSample_ = 0;
+    std::uint64_t settingsRevision_ = 0;
 };
 
 } // namespace dsp::m5

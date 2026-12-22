@@ -580,6 +580,32 @@ extended witnesses and device/HIL remain unverified.
   CTest case, then change only a reproduced defect. Do not claim Mandatory pass
   or acceptance from local Release results.
 
+### Shared-consumer exact-SHA CI follow-up — candidate `bc7ebe2`
+
+- Candidate `bc7ebe260c1def7e1fc9e6f14e97be7cf83b1972`, tree
+  `72804a7a7a100533ba152ef057a4b4071246cdf0`; Mandatory run
+  [51126181897](https://github.com/obuhow/MyAndroidDAW/actions/runs/51126181897)
+  reached terminal `failure` (15m22s) on the exact SHA. `clang-format` and
+  Android debug APK succeeded. Release, ASan/UBSan and TSan each built
+  successfully, then failed in their Test/CTest step with exit code 8. The
+  stopped-boundary sanitizer repetition steps were skipped after the ASan/UBSan
+  test failure.
+- The run page exposes only generic failed-step annotations, not failing CTest
+  names or diagnostics. Public REST calls are currently rate-limited (HTTP 403,
+  remaining 0); unauthenticated job pages require sign-in to view logs. The
+  ASan/UBSan evidence artifact exists (103 KB, SHA-256
+  `8daab307e0a52b6abf6f661bb9bb39473eadbf254f048ec96e32c72b94a4b6a6`), but
+  its contents are not accessible in this session. The exact failure remains
+  undiagnosed, so no source correction is justified.
+- Existing local Release evidence remains **860/860 PASS**, production-parity
+  **25/25 in three repetitions**, and the previously problematic reuse case
+  **20/20**. These results do not override the three exact-SHA CI failures.
+- Mandatory is not green. Production stopped-seek and authored Live/pinned
+  Export witnesses are not advanced by this failed run. Auto remains disabled;
+  obtain authenticated native diagnostics or reproduce the failing tests before
+  changing code. Full Extended, T8.1e/P08, independent review and T9/HIL remain
+  open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

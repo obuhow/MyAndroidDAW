@@ -37,6 +37,7 @@ add_library(core_dsp STATIC
     src/m5/DelayCompensation.cpp
     src/m5/VoiceProfile.cpp
     src/m5/RegisterEstimator.cpp
+    src/m5/VoiceProfileProjection.cpp
     src/m5/TimbralMirrorControl.cpp
     src/m5/TimbralMirror.cpp
     src/m5/HarmonicContextAnalyzer.cpp
@@ -126,6 +127,7 @@ if(CORE_DSP_BUILD_TESTS)
         tests/M5MicroTunerRtSafetyTest.cpp
         tests/VoiceProfileTest.cpp
         tests/RegisterEstimatorTest.cpp
+        tests/VoiceProfileProjectionTest.cpp
         tests/TimbralMirrorControlTest.cpp
         tests/TimbralMirrorTest.cpp
         tests/M5TimbralMirrorRtSafetyTest.cpp

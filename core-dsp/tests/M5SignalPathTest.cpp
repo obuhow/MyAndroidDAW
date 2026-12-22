@@ -474,7 +474,9 @@ TEST(M5SignalPathTest, DisabledTopologyHasNoLatencyAndDoesNotReadSources) {
     ASSERT_TRUE(path.prepare(config));
     EXPECT_EQ(path.status(), M5PathStatus::Disabled);
     EXPECT_EQ(path.latencySamples(), 0);
-    EXPECT_EQ(path.preparedBytes(), sizeof(M5SignalPath));
+    const dsp::m5::VoiceProfileProjection profileProjection;
+    EXPECT_EQ(path.preparedBytes(),
+              sizeof(M5SignalPath) + profileProjection.allocatedBufferBytes());
 }
 
 TEST(M5SignalPathTest, MissingRequiredStreamsNeverProcessesPartialOutput) {

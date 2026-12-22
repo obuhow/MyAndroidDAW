@@ -12,6 +12,7 @@
 #include "dsp/m5/SympatheticResonator.h"
 #include "dsp/m5/TimbralMirror.h"
 #include "dsp/m5/Tremolo.h"
+#include "dsp/m5/VoiceProfileProjection.h"
 
 #include <array>
 #include <cstddef>
@@ -77,6 +78,7 @@ struct M5SignalPathConfig {
     GhostHarmonySelector::Config ghostSelector{};
     GhostHarmony::Config ghost{};
     GlueConfig glue{};
+    VoiceProfileProjectionConfig voiceProfile{};
 };
 
 // Fixed-capacity callback layer. Configure/prepare/reset only at a stopped
@@ -96,6 +98,10 @@ class M5SignalPath {
     std::int64_t latencySamples() const noexcept { return totalLatency_; }
     bool keysTailEnabled() const noexcept { return keysTailEnabled_; }
     std::size_t preparedBytes() const noexcept;
+    [[nodiscard]] bool
+    tryReadVoiceProfileObservation(VoiceProfileObservation &observation) const noexcept {
+        return voiceProfileObservation_.tryRead(observation);
+    }
 
     // Inputs and outputs are planar stereo. Inputs may alias output for in-place
     // processing. A failed preflight leaves all inputs and output unchanged.
@@ -136,6 +142,8 @@ class M5SignalPath {
     Tremolo tremolo_{};
     MicroDetune microDetune_{};
     Glue glue_{};
+    VoiceProfileProjection voiceProfile_{};
+    VoiceProfileObservationSnapshot voiceProfileObservation_{};
     SympatheticResonator resonator_{};
     GhostHarmonySelector selector_{};
     MicroTunerControl ghostCenter_{};

@@ -1,0 +1,342 @@
+#include "dsp/m5/VoiceProfileProjection.h"
+#include "dsp/m5/M5SignalPath.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <numbers>
+#include <thread>
+
+namespace {
+using namespace dsp::m5;
+
+constexpr auto kFlags =
+    ModulationFrame::ValidPitch | ModulationFrame::ValidSpectral | ModulationFrame::ValidHnr;
+
+VoiceProfile profile(VoiceProfileIdentity identity, float frequencyHz) {
+    VoiceProfile result{};
+    result.identity = identity;
+    result.present = true;
+    result.calibrated = true;
+    result.totalFrameCount = 100;
+    result.eligibleFrameCount = 100;
+    result.mu = {0.0, 0.0, -2.0, 1.0};
+    result.sigma = {0.25, 0.35, 0.3, 0.4};
+    result.dynamicBandCount = 1;
+    result.dynamicBands[0].frequencyHz = frequencyHz;
+    result.dynamicBands[0].q = 1.0F;
+    result.dynamicBands[0].thresholdDb = -40.0F;
+    result.dynamicBands[0].ratio = 2.0F;
+    result.dynamicBands[0].depthDb = -6.0F;
+    return result;
+}
+
+ModulationFrame frame() {
+    ModulationFrame result{};
+    result.freqHz = 220.0F;
+    result.spectralCentroidHz = 1000.0F;
+    result.spectralFlatness = 0.01F;
+    result.hnrDb = 10.0F;
+    result.pitchConfidence = 0.9F;
+    result.voiced = true;
+    result.validFlags = kFlags;
+    return result;
+}
+
+TEST(VoiceProfileProjectionTest, ManualSelectionIsSampleIndexedAndUsesPreparedProfileBands) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.mode = RegisterEstimator::Mode::ManualFalsetto;
+    config.revision = 17;
+    config.hasChest = true;
+    config.hasFalsetto = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.falsetto = profile(VoiceProfileIdentity::Falsetto, 1200.0F);
+    ASSERT_TRUE(projection.prepare(config));
+
+    std::array<float, 1> left{1.0F};
+    std::array<float, 1> right{1.0F};
+    const auto observation = projection.process(left.data(), right.data(), frame(), 12345);
+
+    EXPECT_EQ(observation.sampleIndex, 12345);
+    EXPECT_EQ(observation.revision, 17u);
+    EXPECT_EQ(observation.effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_TRUE(observation.profileApplied);
+    EXPECT_FALSE(observation.usingBaseBands);
+    EXPECT_EQ(projection.lastObservation().sampleIndex, 12345);
+}
+
+TEST(VoiceProfileProjectionTest, MissingProfileFallsBackToBaseBandsWithoutChangingDecisionState) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.mode = RegisterEstimator::Mode::ManualFalsetto;
+    config.revision = 9;
+    config.hasChest = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.baseBandCount = 1;
+    config.baseBands[0].frequencyHz = 800.0F;
+    ASSERT_TRUE(projection.prepare(config));
+
+    std::array<float, 1> left{0.0F};
+    std::array<float, 1> right{0.0F};
+    const auto observation = projection.process(left.data(), right.data(), frame(), 77);
+
+    EXPECT_EQ(observation.sampleIndex, 77);
+    EXPECT_EQ(observation.effectiveProfile, VoiceProfileIdentity::Chest);
+    EXPECT_FALSE(observation.profileApplied);
+    EXPECT_TRUE(observation.usingBaseBands);
+}
+
+TEST(VoiceProfileProjectionTest, DisabledProjectionLeavesAudioUntouchedAndStillRecordsIndex) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = false;
+    ASSERT_TRUE(projection.prepare(config));
+
+    std::array<float, 1> left{0.25F};
+    std::array<float, 1> right{-0.5F};
+    const auto observation = projection.process(left.data(), right.data(), frame(), 5);
+
+    EXPECT_FLOAT_EQ(left[0], 0.25F);
+    EXPECT_FLOAT_EQ(right[0], -0.5F);
+    EXPECT_EQ(observation.sampleIndex, 5);
+    EXPECT_EQ(observation.revision, 0u);
+    EXPECT_FALSE(observation.profileApplied);
+}
+
+TEST(VoiceProfileProjectionTest, SelectedAudioMatchesIndependentEqAndDiffersFromBase) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.mode = RegisterEstimator::Mode::ManualChest;
+    config.hasChest = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 1000.0F);
+    ASSERT_TRUE(projection.prepare(config));
+    dsp::DynamicBiquadEQ reference;
+    reference.prepare(48000.0, 1);
+    reference.setBands(config.chest.dynamicBands.data(), config.chest.dynamicBandCount);
+    double difference = 0.0;
+    for (int sample = 0; sample < 8192; ++sample) {
+        const auto dry =
+            static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 1000 * sample / 48000));
+        float left = dry, right = dry;
+        float expectedLeft = dry, expectedRight = dry;
+        float *channels[]{&expectedLeft, &expectedRight};
+        reference.process(channels, 2, 1);
+        const auto observed = projection.process(&left, &right, frame(), sample);
+        EXPECT_TRUE(observed.profileApplied);
+        EXPECT_FLOAT_EQ(left, expectedLeft);
+        EXPECT_FLOAT_EQ(right, expectedRight);
+        difference += std::abs(left - dry);
+    }
+    EXPECT_GT(difference, 100.0);
+}
+
+TEST(VoiceProfileProjectionTest, ReprepareRemovesPreviouslyAvailableCalibration) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.hasChest = config.hasFalsetto = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.falsetto = profile(VoiceProfileIdentity::Falsetto, 1200.0F);
+    config.falsetto.mu = {0.0, 2.0, -0.5, 0.0};
+    ASSERT_TRUE(projection.prepare(config));
+    float left = 0.0F, right = 0.0F;
+    for (int sample = 0; sample < 7200; ++sample)
+        EXPECT_FALSE(projection.process(&left, &right, frame(), sample).profileApplied);
+    EXPECT_TRUE(projection.process(&left, &right, frame(), 7200).profileApplied);
+    config.hasFalsetto = false;
+    ASSERT_TRUE(projection.prepare(config));
+    EXPECT_FALSE(projection.process(&left, &right, frame(), 0).registerResult.valid);
+    EXPECT_FALSE(projection.process(&left, &right, frame(), 7200).profileApplied);
+}
+
+TEST(VoiceProfileProjectionTest, DiscontinuousSamplesCannotEstablishAutoDwell) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.hasChest = config.hasFalsetto = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.falsetto = profile(VoiceProfileIdentity::Falsetto, 1200.0F);
+    config.falsetto.mu = {0.0, 2.0, -0.5, 0.0};
+    ASSERT_TRUE(projection.prepare(config));
+    EXPECT_FALSE(projection.process(nullptr, nullptr, frame(), 0).profileApplied);
+    EXPECT_FALSE(projection.process(nullptr, nullptr, frame(), 7200).profileApplied);
+    for (int sample = 7201; sample < 14400; ++sample)
+        EXPECT_FALSE(projection.process(nullptr, nullptr, frame(), sample).profileApplied);
+    EXPECT_TRUE(projection.process(nullptr, nullptr, frame(), 14400).profileApplied);
+    EXPECT_FALSE(projection.process(nullptr, nullptr, frame(), 14400).profileApplied);
+    EXPECT_FALSE(projection.process(nullptr, nullptr, frame(), 100).profileApplied);
+}
+
+TEST(VoiceProfileProjectionTest, ManualBandsRemainSelectedDuringUnvoicedMaterial) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.mode = RegisterEstimator::Mode::ManualChest;
+    config.hasChest = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.chest.calibrated = false;
+    ASSERT_TRUE(projection.prepare(config));
+    const auto observation = projection.process(nullptr, nullptr, ModulationFrame::neutral(), 0);
+    EXPECT_TRUE(observation.profileApplied);
+    EXPECT_FALSE(observation.registerResult.valid);
+    EXPECT_DOUBLE_EQ(observation.registerResult.activity, 0.0);
+}
+
+TEST(VoiceProfileProjectionTest, MissingProfileBandsInheritBaseAndReportIt) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.mode = RegisterEstimator::Mode::ManualChest;
+    config.hasChest = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.chest.dynamicBandCount = 0;
+    config.baseBandCount = 1;
+    ASSERT_TRUE(projection.prepare(config));
+    const auto observation = projection.process(nullptr, nullptr, frame(), 0);
+    EXPECT_TRUE(observation.profileApplied);
+    EXPECT_TRUE(observation.usingBaseBands);
+}
+
+TEST(VoiceProfileProjectionTest, MalformedFeaturesCannotEstablishAutoDwell) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.hasChest = config.hasFalsetto = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.falsetto = profile(VoiceProfileIdentity::Falsetto, 1200.0F);
+    config.falsetto.mu = {0.0, 2.0, -0.5, 0.0};
+    ASSERT_TRUE(projection.prepare(config));
+    auto invalid = frame();
+    invalid.spectralCentroidHz = std::numeric_limits<float>::quiet_NaN();
+    for (int sample = 0; sample <= 7200; ++sample) {
+        const auto observation = projection.process(nullptr, nullptr, invalid, sample);
+        EXPECT_FALSE(observation.registerResult.valid);
+        EXPECT_FALSE(observation.profileApplied);
+    }
+}
+
+// This is a shared M5 graph witness, not an authored JNI/OfflineMixdown witness.
+TEST(VoiceProfileProjectionTest, SharedGraphMatchesIndependentEqAcrossBlockPartitions) {
+    const auto render = [](std::size_t blockSize) {
+        constexpr std::size_t frames = 8192;
+        std::array<float, 2 * frames> output{};
+        auto path = std::make_unique<M5SignalPath>();
+        M5SignalPathConfig config{};
+        config.enabled = true;
+        config.requireModulation = false;
+        config.requireHarmonic = false;
+        config.requireTunedBass = false;
+        config.voiceProfile.enabled = true;
+        config.voiceProfile.mode = RegisterEstimator::Mode::ManualChest;
+        config.voiceProfile.hasChest = true;
+        config.voiceProfile.chest = profile(VoiceProfileIdentity::Chest, 1000.0F);
+        config.voiceProfile.revision = 42;
+        EXPECT_TRUE(path->prepare(config));
+        EXPECT_GE(path->preparedBytes(), sizeof(M5SignalPath));
+        dsp::DynamicBiquadEQ reference;
+        reference.prepare(48000.0, 1);
+        reference.setBands(config.voiceProfile.chest.dynamicBands.data(), 1);
+        double difference = 0.0;
+        for (std::size_t start = 0; start < frames; start += blockSize) {
+            const auto count = std::min(blockSize, frames - start);
+            std::array<float, 2 * M5SignalPath::kMaxFrames> bass{}, riff{}, vocal{}, key{}, other{},
+                wet{}, master{};
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto sample = start + i;
+                vocal[2 * i] = static_cast<float>(
+                    0.5 * std::sin(2 * std::numbers::pi * 1000 * sample / 48000));
+                vocal[2 * i + 1] = vocal[2 * i];
+            }
+            EXPECT_EQ(path->processInterleaved(bass.data(), riff.data(), vocal.data(), key.data(),
+                                               other.data(), wet.data(), master.data(), count),
+                      M5PathStatus::Ready);
+            for (std::size_t i = 0; i < count; ++i) {
+                float left = vocal[2 * i], right = vocal[2 * i + 1];
+                float *channels[]{&left, &right};
+                reference.process(channels, 2, 1);
+                EXPECT_FLOAT_EQ(master[2 * i], left);
+                EXPECT_FLOAT_EQ(master[2 * i + 1], right);
+                difference += std::abs(master[2 * i] - vocal[2 * i]);
+            }
+            std::copy_n(master.data(), 2 * count, output.data() + 2 * start);
+            VoiceProfileObservation observation{};
+            EXPECT_TRUE(path->tryReadVoiceProfileObservation(observation));
+            EXPECT_EQ(observation.sampleIndex, static_cast<std::int64_t>(start + count - 1));
+            EXPECT_EQ(observation.revision, 42U);
+            EXPECT_TRUE(observation.profileApplied);
+        }
+        EXPECT_GT(difference, 100.0);
+        path->reset();
+        VoiceProfileObservation observation{};
+        EXPECT_TRUE(path->tryReadVoiceProfileObservation(observation));
+        EXPECT_EQ(observation.sampleIndex, -1);
+        EXPECT_FALSE(observation.profileApplied);
+        return output;
+    };
+    EXPECT_EQ(render(128), render(257));
+}
+
+TEST(VoiceProfileProjectionTest, SnapshotHasNoValueBeforeFirstPublication) {
+    VoiceProfileObservationSnapshot snapshot;
+    VoiceProfileObservation destination{};
+    destination.sampleIndex = 42;
+    EXPECT_FALSE(snapshot.tryRead(destination));
+    EXPECT_EQ(destination.sampleIndex, 42);
+}
+
+TEST(VoiceProfileProjectionTest, ConcurrentSnapshotsNeverCombineDifferentPublications) {
+    VoiceProfileObservationSnapshot snapshot;
+    const auto makeObservation = [](std::int64_t sample) {
+        VoiceProfileObservation observation{};
+        observation.sampleIndex = sample;
+        observation.revision = static_cast<std::uint64_t>(sample);
+        observation.registerResult.balance = static_cast<double>(sample);
+        observation.registerResult.activity = static_cast<double>(sample + 1);
+        observation.registerResult.confidence = static_cast<double>(sample + 2);
+        observation.pitchConfidence = static_cast<double>(sample + 3);
+        observation.registerResult.label = RegisterEstimator::Result::Label::Falsetto;
+        observation.registerResult.neutral = false;
+        observation.registerResult.valid = true;
+        observation.effectiveProfile = VoiceProfileIdentity::Falsetto;
+        observation.profileApplied = true;
+        observation.usingBaseBands = false;
+        return observation;
+    };
+    snapshot.publish(makeObservation(0));
+    std::atomic<bool> finished{false};
+    std::thread writer([&] {
+        for (std::int64_t sample = 1; sample <= 20000; ++sample)
+            snapshot.publish(makeObservation(sample));
+        finished.store(true);
+    });
+    bool consistent = true;
+    do {
+        VoiceProfileObservation observation{};
+        if (!snapshot.tryRead(observation))
+            continue;
+        const auto sample = observation.sampleIndex;
+        consistent =
+            consistent && observation.revision == static_cast<std::uint64_t>(sample) &&
+            observation.registerResult.balance == static_cast<double>(sample) &&
+            observation.registerResult.activity == static_cast<double>(sample + 1) &&
+            observation.registerResult.confidence == static_cast<double>(sample + 2) &&
+            observation.pitchConfidence == static_cast<double>(sample + 3) &&
+            observation.registerResult.label == RegisterEstimator::Result::Label::Falsetto &&
+            !observation.registerResult.neutral && observation.registerResult.valid &&
+            observation.effectiveProfile == VoiceProfileIdentity::Falsetto &&
+            observation.profileApplied && !observation.usingBaseBands;
+    } while (!finished.load());
+    writer.join();
+    EXPECT_TRUE(consistent);
+    VoiceProfileObservation final{};
+    ASSERT_TRUE(snapshot.tryRead(final));
+    EXPECT_EQ(final.sampleIndex, 20000);
+}
+} // namespace

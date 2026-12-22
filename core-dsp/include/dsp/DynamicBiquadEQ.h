@@ -97,6 +97,9 @@ class DynamicBiquadEQ final {
     }
 
     std::size_t numBands() const noexcept { return numBands_; }
+    std::size_t allocatedBufferBytes() const noexcept {
+        return tempBuffer_.capacity() * sizeof(float);
+    }
     const std::array<DynamicBandConfig, kMaxBands> &bands() const noexcept { return bands_; }
     std::int32_t sampleRate() const noexcept { return static_cast<std::int32_t>(sampleRate_); }
     double sampleRateDouble() const noexcept { return sampleRate_; }

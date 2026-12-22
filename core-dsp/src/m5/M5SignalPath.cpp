@@ -83,6 +83,7 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
         featuresContext_ = nullptr;
         readFeatures_ = nullptr;
         totalLatency_ = 0;
+        voiceProfileObservation_.publish({});
         return true;
     }
     if (!supportedRate(config.sampleRate))
@@ -141,6 +142,12 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
     mirrorConfig.maxBlockFrames = kMaxFrames;
     mirror_.prepare(mirrorConfig.sampleRate, kMaxFrames);
     mirror_.setConfig(mirrorConfig);
+    auto voiceProfileConfig = config.voiceProfile;
+    voiceProfileConfig.sampleRate = config.sampleRate;
+    if (!voiceProfile_.prepare(voiceProfileConfig)) {
+        status_ = M5PathStatus::Invalid;
+        return false;
+    }
 
     auto breathConfig = config.breath;
     breathConfig.sampleRate = config.sampleRate;
@@ -215,6 +222,8 @@ void M5SignalPath::reset() noexcept {
     bassUnmasker_.reset();
     riffUnmasker_.reset();
     mirror_.reset();
+    voiceProfile_.reset();
+    voiceProfileObservation_.publish(voiceProfile_.lastObservation());
     breath_.reset();
     tremolo_.reset();
     microDetune_.reset();
@@ -238,7 +247,9 @@ void M5SignalPath::reset() noexcept {
     postRoll_ = false;
 }
 
-std::size_t M5SignalPath::preparedBytes() const noexcept { return sizeof(*this); }
+std::size_t M5SignalPath::preparedBytes() const noexcept {
+    return sizeof(*this) + voiceProfile_.allocatedBufferBytes();
+}
 
 bool M5SignalPath::hasValidBlockCoordinates(std::size_t frames) const noexcept {
     return frames > 0 && frames <= kMaxFrames && projectSample_ >= 0 &&
@@ -408,6 +419,9 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                                 : 0.0;
         if (readFeatures_ != nullptr && featuresContext_ != nullptr)
             (void)readFeatures_(featuresContext_, modulation, features);
+        const auto sample = projectSample_ + static_cast<std::int64_t>(i);
+        (void)voiceProfile_.process(vocalLeft_.data() + i, vocalRight_.data() + i, modulation,
+                                    sample);
         if (keysRolesEnabled_ && riffDuckDb_ > 0.0F &&
             (modulation.validFlags & ModulationFrame::ValidEnvelope) &&
             std::isfinite(modulation.vocalEnvelope)) {
@@ -498,6 +512,8 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         masterR[i] = delayedBassR_[i] + scratchA_[kMaxFrames + i] + delayedOtherR_[i] +
                      vocalRight_[i] + delayedWetR_[i];
     }
+    if (frames != 0)
+        voiceProfileObservation_.publish(voiceProfile_.lastObservation());
     projectSample_ += static_cast<std::int64_t>(frames);
     return M5PathStatus::Ready;
 }

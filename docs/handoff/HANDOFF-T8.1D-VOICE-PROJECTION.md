@@ -779,6 +779,30 @@ extended witnesses and device/HIL remain unverified.
   stopped-seek, authored Live/pinned Export, T8.1e/P08, independent review and
   T9/HIL remain open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `c93e45d`
+
+- Candidate `c93e45d70983d045a3a1dfced68da8fc42b39ac5`, tree
+  `3a8385c3c72210895f8ff957b4ce0a374e40c741`; Mandatory run
+  [51172511002](https://github.com/obuhow/MyAndroidDAW/actions/runs/51172511002)
+  completed `failure`. GitHub Actions UI identifies the run as #379 on commit
+  `c93e45d`, matching this local exact HEAD; the unauthenticated Actions API
+  returned 403, so its full `head_sha` could not be independently fetched.
+  `clang-format` and Android debug APK/Kotlin tests passed. Release, TSan and
+  ASan/UBSan built then Test failed with exit code 8; their evidence follow-up
+  steps did not provide passing verification. Artifacts shown by the UI are
+  `app-debug-apk` (digest
+  `sha256:2f24bc8c8e33e1504f453db8c133f00ccc58b6d87bf703281757b41293699534`),
+  `core-dsp-asan-ubsan-evidence` (102 KB, digest
+  `sha256:663e8b6a9abf26ed03b671ff3862b3f9450a516c86f24fabd63d06fb19cdce16`)
+  and `kotlin-junit-xml` (digest
+  `sha256:aabfb77e9a979a313da8ea000d86c39da80cfada5c2c92794cf602e86f982124`).
+- The UI exposes only generic exit code 8 annotations; job logs require sign-in
+  and the Actions API returned 403, so failing CTest names are unavailable.
+  This is a documentation-only checkpoint with no source change, and no source
+  fix is justified from generic failures. Mandatory remains failed; Auto is
+  disabled and Full Extended, production stopped-seek, authored Live/pinned
+  Export, T8.1e/P08, independent review and T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

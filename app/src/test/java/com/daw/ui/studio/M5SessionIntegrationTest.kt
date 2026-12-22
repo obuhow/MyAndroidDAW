@@ -33,7 +33,7 @@ class M5SessionIntegrationTest {
             M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM or M5_KEYS_WET_STREAM,
             M5SessionConfiguration(enabled = true, keysTail = PresetKeysTailReturn(enabled = true)).requiredStreams,
         )
-        assertEquals(10, M5_CONFIGURATION_WIRE_VERSION)
+        assertEquals(11, M5_CONFIGURATION_WIRE_VERSION)
         assertEquals(1, M5_PREPARATION_ALGORITHM_VERSION)
         assertEquals(1, M5_CACHE_COMPATIBILITY_VERSION)
     }
@@ -57,13 +57,16 @@ class M5SessionIntegrationTest {
 
     @Test
     fun configurationAckDistinguishesNoOpFromCommit() {
-        val values = longArrayOf(9, 1, 2, 3, 3, 3)
+        val values = longArrayOf(9, 1, 2, 3, 3, 3, 2)
         assertEquals(false, M5ConfigurationAck.decode(4, values)?.changed)
         assertEquals(M5PreparationInput(1, 2, 3), M5ConfigurationAck.decode(5, values)?.committed)
         values[4] = 4
         values[5] = 4
         assertEquals(M5PreparationInput(1, 2, 4), M5ConfigurationAck.decode(5, values)?.committed)
+        assertEquals(2, M5ConfigurationAck.decode(5, values)?.voiceCalibrationMask)
         assertNull(M5ConfigurationAck.decode(3, values))
+        values[6] = 4
+        assertNull(M5ConfigurationAck.decode(5, values))
     }
 
     @Test

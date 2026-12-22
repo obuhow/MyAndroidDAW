@@ -229,7 +229,7 @@ class StudioSession(context: Context) {
                     val accepted = updateM5Configuration(
                         handle, configuration, if (applyM4) stylePresetPayload(style) else null,
                         intensity ?: styleIntensity, bypass, expected, validateOnly,
-                    )
+                    ) != null
                     if (accepted && !validateOnly && bypass != null) styleBypassControl.observeBypass(bypass)
                     accepted
                 } ?: false
@@ -246,22 +246,25 @@ class StudioSession(context: Context) {
         expected: ConfigurationVersion? = null,
         validateOnly: Boolean = false,
         timeline: TimelineUpdate? = null,
+        voiceCalibration: Map<String, ProjectVoiceCalibration>? = null,
+        requiredRegister: String? = null,
         canCommit: () -> Boolean = { true },
-    ): Boolean {
-        val (projectId, generation) = configurationProject ?: return false
-        val revisions = AudioEngineBridge.nativeM5ConfigurationRevisions(handle) ?: return false
+    ): M5ConfigurationAck? {
+        val (projectId, generation) = configurationProject ?: return null
+        val revisions = AudioEngineBridge.nativeM5ConfigurationRevisions(handle) ?: return null
         if (expected != null && (expected.projectId != projectId || expected.generation != generation ||
-                expected.revisions != revisions.toList())) return false
+                expected.revisions != revisions.toList())) return null
         val glue = configuration.glue
         val breath = configuration.breathGroove
         val ghost = configuration.ghost
         val tuner = configuration.tuner
         val tail = configuration.keysTail
         val keysRoles = configuration.keysRoles
-        val profiles = runCatching { configuration.voiceProfiles.toNativeBands() }.getOrNull() ?: return false
-        val sections = runCatching { configuration.voiceSections.toNativeVoiceSections() }.getOrNull() ?: return false
-        val values = LongArray(6)
-        if (!canCommit()) return false
+        val profiles = runCatching { configuration.voiceProfiles.toNativeBands() }.getOrNull() ?: return null
+        val sections = runCatching { configuration.voiceSections.toNativeVoiceSections() }.getOrNull() ?: return null
+        val calibration = voiceCalibration?.toNativeVoiceCalibration(requiredRegister)
+        val values = LongArray(7)
+        if (!canCommit()) return null
         val result = AudioEngineBridge.nativeSetM5Configuration(
             handle, projectId, generation, revisions[0], revisions[1], revisions[2],
             M5_CONFIGURATION_WIRE_VERSION, M5_PREPARATION_ALGORITHM_VERSION,
@@ -288,20 +291,37 @@ class StudioSession(context: Context) {
             timeline?.nextProject?.second ?: 0L, timeline?.trackMix, timeline?.masterMix,
             profiles.presentMask, profiles.active, profiles.mode, profiles.chestVocal, profiles.chestKeys,
             profiles.falsettoVocal, profiles.falsettoKeys,
-            sections,
+            sections, calibration,
         )
-        val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return false
+        val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return null
         val outputGeneration = if (validateOnly) generation else timeline?.nextProject?.second ?: generation
         check(ack.committed.generation == outputGeneration && ack.expectedSettingsRevision == revisions[2])
         check(if (timeline == null || validateOnly) ack.committed.sourceRevision == revisions[1]
             else ack.changed && ack.committed.sourceRevision >= revisions[1])
-        if (validateOnly) return true
+        if (validateOnly) return ack
         if (ack.changed) invalidateM5ObservationLocked()
         lifecycle.publish {
             acceptedM5Configuration = configuration
             styleIntensity = intensity
         }
-        return true
+        return ack
+    }
+
+    internal suspend fun commitVoiceCalibration(
+        measurements: Map<String, ProjectVoiceCalibration>,
+        requiredRegister: String? = null,
+        expected: ConfigurationVersion? = null,
+        canCommit: () -> Boolean = { true },
+    ): Map<String, ProjectVoiceCalibration>? = withContext(Dispatchers.IO) {
+        commandMutex.withLock {
+            engineCommand { handle ->
+                val ack = updateM5Configuration(
+                    handle, expected = expected, voiceCalibration = measurements, requiredRegister = requiredRegister,
+                    canCommit = canCommit,
+                ) ?: return@engineCommand null
+                measurements.withNativeVoiceAdmission(ack.voiceCalibrationMask)
+            }
+        }
     }
 
     internal inline fun withM5ResourceUpdate(update: () -> Boolean): Boolean {
@@ -608,7 +628,8 @@ class StudioSession(context: Context) {
                     ) return@withContext null
                 }
                 val verified = state.voiceCalibration.forVocalClips(state.tracks, state.clips).filterValues { record ->
-                    // Legacy records remain available for recalibration, but are never verified.
+                    // New records are admitted by native against the exact batch below.
+                    if (record.hasAdmissionEvidence) return@filterValues true
                     val fingerprint = record.pcmFingerprint ?: return@filterValues true
                     val token = tokens[record.wavPath]?.takeIf { it != 0L } ?: return@filterValues false
                     AudioEngineBridge.nativePreparedClipMatchesVoicePcm(
@@ -616,7 +637,7 @@ class StudioSession(context: Context) {
                     )
                 }
                 prepared.toLongArray() to verified
-            } ?: return null else null to state.voiceCalibration
+            } ?: return null else null to state.voiceCalibration.forVocalClips(state.tracks, state.clips)
             return withContext(Dispatchers.IO) {
                 commandMutex.withLock { synchronized(engineLock) {
                     val handle = lifecycle.readyToken()
@@ -627,8 +648,9 @@ class StudioSession(context: Context) {
                     }
                     // Retirement cannot destroy this native owner while engineLock is held.
                     // Once JNI acknowledges, the caller must publish even if it was cancelled.
-                    if (!updateM5Configuration(handle, configuration, payload, state.styleIntensity,
-                            bypass, expected, timeline = timeline, canCommit = canCommit)) return@synchronized null
+                    val ack = updateM5Configuration(handle, configuration, payload, state.styleIntensity,
+                        bypass, expected, timeline = timeline, voiceCalibration = voiceCalibration,
+                        canCommit = canCommit) ?: return@synchronized null
                     if (nextProject != null) configurationProject = nextProject
                     if (bypass != null) styleBypassControl.observeBypass(bypass)
                     if (reload) {
@@ -644,7 +666,7 @@ class StudioSession(context: Context) {
                         masterReverb = state.masterReverb
                         if (reload) autoLatencyAvailable = false
                     }
-                    state.copy(voiceCalibration = voiceCalibration)
+                    state.copy(voiceCalibration = voiceCalibration.withNativeVoiceAdmission(ack.voiceCalibrationMask))
                 } }
             }
         } finally {
@@ -1159,7 +1181,7 @@ class StudioSession(context: Context) {
     /** Scales the applied style preset in the realtime engine (Spec 014). */
     fun updateStyleIntensity(intensity: Float): Boolean {
         val clamped = if (intensity.isFinite()) intensity.coerceIn(0f, 2f) else 1f
-        return engineCommand { updateM5Configuration(it, intensity = clamped) } == true
+        return engineCommand { updateM5Configuration(it, intensity = clamped) } != null
     }
 
     /**
@@ -1168,7 +1190,7 @@ class StudioSession(context: Context) {
      * intensity stays untouched.
      */
     private val styleBypassControl = StyleBypassControl(publish = { lifecycle.publish(it) }) { bypass ->
-        engineCommand { updateM5Configuration(it, bypass = bypass) } == true
+        engineCommand { updateM5Configuration(it, bypass = bypass) } != null
     }
     val styleBypass: Boolean get() = styleBypassControl.bypassed
 

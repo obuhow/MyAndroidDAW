@@ -539,11 +539,11 @@ fun StudioApp() {
     ): Boolean {
         val measured = session.measureM5VoiceRegister(clip, profile, expected)
         return clipCommitMutex.withLock {
-            if (projectOperations.presetRecoveryRequired ||
-                !projectOperations.isCurrent(expected.projectId, expected.generation) ||
-                timelineNeedsSync || session.snapshot.transportActive || session.snapshot.recordingActive ||
-                selectedVocalClip() != clip || session.configurationVersion() != expected
-            ) {
+            fun canCommit() = !projectOperations.presetRecoveryRequired &&
+                projectOperations.isCurrent(expected.projectId, expected.generation) &&
+                !timelineNeedsSync && !session.snapshot.transportActive && !session.snapshot.recordingActive &&
+                selectedVocalClip() == clip
+            if (!canCommit() || session.configurationVersion() != expected) {
                 session.updateStatus("Калибровка отменена: проект, клип или состояние транспорта изменились.")
                 return@withLock false
             }
@@ -553,12 +553,18 @@ fun StudioApp() {
             }
             val measurement = ProjectVoiceCalibration(
                 clip.id, clip.trackId, requireNotNull(clip.wavPath), clip.trimStartFrames,
-                clip.lengthFrames, measured.statistics, measured.pcmFingerprint,
+                clip.lengthFrames, measured.statistics, measured.pcmFingerprint, measured.eligibility,
             )
             withContext(NonCancellable) {
-                if (voiceCalibration[profile] != measurement) {
+                val requested = currentSnapshot().voiceCalibration + (profile to measurement)
+                val admitted = session.commitVoiceCalibration(requested, profile, expected, ::canCommit)
+                if (admitted == null) {
+                    session.updateStatus("Калибровка отменена: движок не подтвердил выбранный участок вокала.")
+                    return@withContext false
+                }
+                if (voiceCalibration != admitted) {
                     pushUndoStep()
-                    voiceCalibration = voiceCalibration + (profile to measurement)
+                    voiceCalibration = admitted
                 }
                 projectOperations.saveStyleEdit(projectName, currentSnapshot(), session::updateStatus)
             }
@@ -932,6 +938,7 @@ fun StudioApp() {
         val record = recordStep || after.role != before.role || after.m5KeysRole != before.m5KeysRole
         if (record) pushUndoStep()
         tracks = tracks.map { track -> if (track.id == trackId) after else track }
+        if (after.role != before.role) voiceCalibration = voiceCalibration.forVocalClips(tracks, clips)
         if (record) persistProject()
     }
 
@@ -1050,6 +1057,7 @@ fun StudioApp() {
             if (accepted) {
                 pushUndoStep()
                 clips = clips.map { if (it.id == clipId) updated else it }
+                voiceCalibration = voiceCalibration.forVocalClips(tracks, clips)
                 persistProject()
             }
         }
@@ -1060,13 +1068,26 @@ fun StudioApp() {
             var accepted = false
             val coherent = session.withM5ResourceUpdate {
                 val before = clips
+                val refreshCalibration = voiceCalibration.values.any {
+                    it.trackId in trackIds && it.hasAdmissionEvidence
+                }
                 if (!trackIds.all { session.syncTrackClips(it, next, resourceUpdateOwned = true) }) {
-                    return@withM5ResourceUpdate trackIds.map {
+                    val restored = trackIds.map {
                         session.syncTrackClips(it, before, resourceUpdateOwned = true)
                     }.all { it }
+                    if (restored && refreshCalibration) {
+                        session.commitVoiceCalibration(voiceCalibration.forVocalClips(tracks, before))?.let {
+                            voiceCalibration = it
+                        }
+                    }
+                    return@withM5ResourceUpdate restored
                 }
+                val admitted = if (refreshCalibration) {
+                    session.commitVoiceCalibration(voiceCalibration.forVocalClips(tracks, next))
+                } else null
                 pushUndoStep()
                 clips = next
+                voiceCalibration = admitted ?: voiceCalibration.forVocalClips(tracks, next)
                 selectedClipId = selection
                 persistProject()
                 accepted = true
@@ -1812,7 +1833,7 @@ fun StudioApp() {
                         applying = applying,
                         selectedVocalName = selectedVocal?.name,
                         measuredRegisters = voiceCalibration.forVocalClips(tracks, clips)
-                            .filterValues { it.pcmFingerprint != null }.keys,
+                            .filterValues { it.hasAdmissionEvidence }.keys,
                         measuringRegister = measuringRegister,
                         onCalibrate = { profile ->
                             val chosen = selectedVocalClip()

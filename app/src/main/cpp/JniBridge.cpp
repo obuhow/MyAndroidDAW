@@ -465,14 +465,16 @@ Java_com_daw_audio_AudioEngineBridge_nativeMeasureM5VoiceRegister(
     if (!measured.ok)
         return nullptr;
 
-    // Fingerprint, then IEEE-754 bits for the Spec 017 medians and scales.
+    // Fingerprint, IEEE-754 bits for medians and scales, then measured eligibility.
     constexpr auto features = std::tuple_size_v<decltype(measured.profile.mu)>;
-    std::array<jlong, 1 + 2 * features> values{};
+    std::array<jlong, 3 + 2 * features> values{};
     values[0] = std::bit_cast<jlong>(fingerprint);
     for (std::size_t index = 0; index < features; ++index) {
         values[1 + index] = std::bit_cast<jlong>(measured.profile.mu[index]);
         values[1 + features + index] = std::bit_cast<jlong>(measured.profile.sigma[index]);
     }
+    values[1 + 2 * features] = static_cast<jlong>(measured.diagnostics.eligibleFrames);
+    values[2 + 2 * features] = measured.diagnostics.eligibleSpanSamples;
     constexpr auto count = static_cast<jsize>(values.size());
     auto result = env->NewLongArray(count);
     if (result != nullptr)
@@ -499,13 +501,14 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
     jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix, jint voiceProfileMask,
     jint voiceProfileActive, jint voiceProfileMode, jfloatArray chestVocal, jfloatArray chestKeys,
-    jfloatArray falsettoVocal, jfloatArray falsettoKeys, jlongArray voiceSections) try {
+    jfloatArray falsettoVocal, jfloatArray falsettoKeys, jlongArray voiceSections,
+    jlongArray voiceCalibration) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
     if (!engine || !projectId || env->GetStringLength(projectId) > 128 || generation <= 0 ||
         epoch <= 0 || sourceRevision <= 0 || settingsRevision <= 0 || !acknowledgement ||
-        env->GetArrayLength(acknowledgement) != 6 || bypass < -1 || bypass > 1)
+        env->GetArrayLength(acknowledgement) != 7 || bypass < -1 || bypass > 1)
         return invalid;
     const auto validBoolean = [](jboolean value) {
         return value == JNI_TRUE || value == JNI_FALSE;
@@ -586,6 +589,33 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     for (std::size_t i = 0; i < request.voiceProfiles.sectionCount; ++i)
         for (std::size_t j = 0; j < 3; ++j)
             request.voiceProfiles.sections[i][j] = sectionValues[3 * i + j];
+    if (voiceCalibration) {
+        // Header: required profile mask. Each record: profile, track, clip, trim,
+        // length, fingerprint, eligible count/span, then four medians and scales.
+        constexpr jsize fields = 16;
+        const auto size = env->GetArrayLength(voiceCalibration);
+        if (size < 1 || (size - 1) % fields != 0 || size > 1 + 2 * fields)
+            return invalid;
+        std::array<jlong, 1 + 2 * fields> words{};
+        env->GetLongArrayRegion(voiceCalibration, 0, size, words.data());
+        if (env->ExceptionCheck() || words[0] < 0 || words[0] > 3)
+            return invalid;
+        request.requiredVoiceCalibrationMask = static_cast<std::uint32_t>(words[0]);
+        auto &inputs = request.voiceCalibration.emplace();
+        for (jsize i = 1; i < size; i += fields) {
+            const auto *v = words.data() + i;
+            if (v[0] < 1 || v[0] > 2 || v[1] < 0 || v[1] >= static_cast<jlong>(dsp::kMaxTracks) ||
+                inputs[v[0] - 1])
+                return invalid;
+            auto &input =
+                inputs[v[0] - 1].emplace(static_cast<std::int32_t>(v[1]), v[2], v[3], v[4],
+                                         std::bit_cast<std::uint64_t>(v[5]), v[6], v[7]);
+            for (std::size_t feature = 0; feature < input.medians.size(); ++feature) {
+                input.medians[feature] = std::bit_cast<double>(v[8 + feature]);
+                input.scales[feature] = std::bit_cast<double>(v[12 + feature]);
+            }
+        }
+    }
     const std::array<jfloatArray, 2> profileVocal{chestVocal, falsettoVocal};
     const std::array<jfloatArray, 2> profileKeys{chestKeys, falsettoKeys};
     for (std::size_t i = 0; i < 2; ++i) {
@@ -717,7 +747,8 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
                          static_cast<jlong>(ack.sourceRevision),
                          static_cast<jlong>(ack.expectedSettingsRevision),
                          static_cast<jlong>(ack.acceptedSettingsRevision),
-                         static_cast<jlong>(ack.configurationIdentity)};
+                         static_cast<jlong>(ack.configurationIdentity),
+                         static_cast<jlong>(ack.voiceCalibrationMask)};
     env->SetLongArrayRegion(acknowledgement, 0, static_cast<jsize>(std::size(values)), values);
     return static_cast<jint>(ack.result);
 } catch (...) {

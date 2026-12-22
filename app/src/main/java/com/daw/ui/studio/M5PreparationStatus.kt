@@ -15,20 +15,23 @@ internal data class M5ConfigurationAck(
     val committed: M5PreparationInput,
     val expectedSettingsRevision: Long,
     val configurationIdentity: Long,
+    val voiceCalibrationMask: Int,
 ) {
     companion object {
         fun decode(result: Int, values: LongArray, validateOnly: Boolean = false): M5ConfigurationAck? {
             val acceptedResult = if (validateOnly) 6 else 5
-            if (values.size != 6 || (result != 4 && result != acceptedResult)) return null
+            if (values.size != 7 || (result != 4 && result != acceptedResult)) return null
             val (project, generation, source, expected, accepted) = values
             val identity = values[5]
             val changed = result == 5
             // A geometry-only commit is Accepted and can leave the settings revision intact.
             if (project == 0L || generation <= 0 || source <= 0 || expected <= 0 || identity != accepted ||
+                values[6] !in 0L..3L ||
                 (accepted != expected && (!changed || accepted - 1 != expected))
             ) return null
             return M5ConfigurationAck(
                 changed, project, M5PreparationInput(generation, source, accepted), expected, identity,
+                values[6].toInt(),
             )
         }
     }

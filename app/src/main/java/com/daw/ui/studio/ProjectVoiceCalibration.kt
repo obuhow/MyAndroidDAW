@@ -13,7 +13,11 @@ data class ProjectVoiceCalibration internal constructor(
     val statistics: M5RegisterStatistics,
     /** Missing in projects saved before PCM verification. Those measurements require recalibration. */
     val pcmFingerprint: Long? = null,
+    /** Older measurements without the eligible frame count/span require recalibration. */
+    val eligibility: M5RegisterEligibility? = null,
 ) {
+    internal val hasAdmissionEvidence: Boolean get() = pcmFingerprint != null && eligibility != null
+
     internal fun matches(clip: ClipUi): Boolean =
         clipId == clip.id && trackId == clip.trackId && wavPath == clip.wavPath &&
             trimStartFrames == clip.trimStartFrames && lengthFrames == clip.lengthFrames
@@ -22,6 +26,33 @@ data class ProjectVoiceCalibration internal constructor(
 private const val CALIBRATION_KEY = "m5VoiceCalibration"
 private const val CALIBRATION_VERSION = 1
 private val registers = listOf("chest", "falsetto")
+
+internal fun Map<String, ProjectVoiceCalibration>.toNativeVoiceCalibration(required: String?): LongArray =
+    buildList {
+        val requiredMask = required?.let { register ->
+            val index = registers.indexOf(register)
+            require(index >= 0)
+            1L shl index
+        } ?: 0L
+        add(requiredMask)
+        for ((index, register) in registers.withIndex()) {
+            val record = this@toNativeVoiceCalibration[register] ?: continue
+            val fingerprint = record.pcmFingerprint ?: continue
+            val eligibility = record.eligibility ?: continue
+            addAll(listOf(
+                (index + 1).toLong(), (record.trackId - 1).toLong(), record.clipId.toLong(),
+                record.trimStartFrames, record.lengthFrames, fingerprint, eligibility.frames, eligibility.spanSamples,
+            ))
+            addAll(record.statistics.medians.map(Double::toBits))
+            addAll(record.statistics.scales.map(Double::toBits))
+        }
+    }.toLongArray()
+
+internal fun Map<String, ProjectVoiceCalibration>.withNativeVoiceAdmission(mask: Int): Map<String, ProjectVoiceCalibration> =
+    filter { (register, record) ->
+        val index = registers.indexOf(register)
+        index >= 0 && (!record.hasAdmissionEvidence || (mask and (1 shl index)) != 0)
+    }
 
 internal fun Map<String, ProjectVoiceCalibration>.forVocalClips(
     tracks: List<TrackUi>,
@@ -69,7 +100,12 @@ private fun JSONObject.readMeasurement(): ProjectVoiceCalibration? {
         } ?: return null
         encoded.toULongOrNull(16)?.toLong() ?: return null
     } else null
-    return ProjectVoiceCalibration(clipId, trackId, path, trim, length, statistics, fingerprint)
+    val eligibility = if (has("eligibleFrames") || has("eligibleSpanSamples")) {
+        val frames = frameCount("eligibleFrames") ?: return null
+        val span = frameCount("eligibleSpanSamples") ?: return null
+        M5RegisterEligibility.decode(frames, span) ?: return null
+    } else null
+    return ProjectVoiceCalibration(clipId, trackId, path, trim, length, statistics, fingerprint, eligibility)
 }
 
 internal fun JSONObject.writeVoiceCalibration(calibration: Map<String, ProjectVoiceCalibration>) {
@@ -85,6 +121,10 @@ internal fun JSONObject.writeVoiceCalibration(calibration: Map<String, ProjectVo
             .put("statistics", JSONArray(measurement.statistics.medians + measurement.statistics.scales))
         measurement.pcmFingerprint?.let {
             record.put("pcmFingerprint", it.toULong().toString(16).padStart(16, '0'))
+        }
+        measurement.eligibility?.let {
+            record.put("eligibleFrames", it.frames)
+            record.put("eligibleSpanSamples", it.spanSamples)
         }
         json.put(register, record)
     }

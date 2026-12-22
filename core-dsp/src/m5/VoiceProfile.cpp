@@ -155,13 +155,14 @@ static VoiceProfileCalibrationResult calibrateFromFrames(const std::vector<Modul
     }
     res.diagnostics.eligibleFrames = xs.size();
     res.diagnostics.rejectedFrames = rejected;
+    res.diagnostics.eligibleSpanSamples = haveEligible ? lastSample - firstSample : 0;
 
     if (xs.size() < 100) {
         res.error = "insufficient eligible frames";
         return res;
     }
     // spanning at least one second
-    if (!haveEligible || (lastSample - firstSample) < static_cast<std::int64_t>(sampleRate)) {
+    if (res.diagnostics.eligibleSpanSamples < static_cast<std::int64_t>(sampleRate)) {
         res.error = "insufficient time span";
         return res;
     }

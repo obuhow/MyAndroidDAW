@@ -19,14 +19,28 @@ data class M5RegisterStatistics private constructor(
     }
 }
 
-internal data class M5VoiceRegisterMeasurement(val pcmFingerprint: Long, val statistics: M5RegisterStatistics) {
+data class M5RegisterEligibility internal constructor(val frames: Long, val spanSamples: Long) {
+    internal companion object {
+        fun decode(frames: Long, spanSamples: Long): M5RegisterEligibility? =
+            if (frames >= 100 && spanSamples >= PROJECT_SAMPLE_RATE) M5RegisterEligibility(frames, spanSamples)
+            else null
+    }
+}
+
+internal data class M5VoiceRegisterMeasurement(
+    val pcmFingerprint: Long,
+    val statistics: M5RegisterStatistics,
+    val eligibility: M5RegisterEligibility,
+) {
     companion object {
         fun decode(values: LongArray): M5VoiceRegisterMeasurement? {
-            if (values.size != 1 + M5RegisterStatistics.PACKED_SIZE) return null
-            val statistics = M5RegisterStatistics.decode(DoubleArray(values.size - 1) {
+            val features = M5RegisterStatistics.PACKED_SIZE
+            if (values.size != 3 + features) return null
+            val statistics = M5RegisterStatistics.decode(DoubleArray(features) {
                 Double.fromBits(values[it + 1])
             }) ?: return null
-            return M5VoiceRegisterMeasurement(values[0], statistics)
+            val eligibility = M5RegisterEligibility.decode(values[1 + features], values[2 + features]) ?: return null
+            return M5VoiceRegisterMeasurement(values[0], statistics, eligibility)
         }
     }
 }

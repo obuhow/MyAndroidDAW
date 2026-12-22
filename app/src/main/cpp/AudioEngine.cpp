@@ -989,8 +989,6 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex, bool advanceSou
     const auto occupied = std::count_if(slots.begin(), slots.end(),
                                         [](const auto &slot) { return slot.owner != nullptr; });
     retiredPayloads_.reserve(retiredPayloads_.size() + static_cast<std::size_t>(occupied));
-    if (advanceSourceRevision && occupied != 0)
-        bumpM5SourceRevisionLocked();
     for (auto &slot : slots) {
         if (slot.owner) {
             // Stop the audio thread from picking the payload up before it is retired.
@@ -999,6 +997,8 @@ void AudioEngine::clearTrackClipsLocked(std::int32_t trackIndex, bool advanceSou
         }
         slot.clipId = 0;
     }
+    if (advanceSourceRevision && occupied != 0)
+        bumpM5SourceRevisionLocked();
     trackPeak_[static_cast<std::size_t>(trackIndex)].store(0.0F, std::memory_order_relaxed);
     reapRetiredPayloadsLocked();
 }
@@ -1254,6 +1254,7 @@ bool AudioEngine::publishM5ProjectContext(std::string projectId, std::uint64_t s
                          m5ProjectContext_.sourceRevision + 1,
                          m5ProjectContext_.settingsRevision + 1,
                          m5EngineEpoch_};
+    m5VoiceCalibration_ = {};
     m5PreparationSettingsRevision_ = m5ProjectContext_.settingsRevision;
     invalidateM5PreparationLocked();
     return true;
@@ -1265,6 +1266,7 @@ void AudioEngine::closeM5ProjectContext() {
     ControlLock lock(controlMutex_);
     stopActiveM5Locked(lock);
     m5ProjectClosed_ = true;
+    m5VoiceCalibration_ = {};
     invalidateM5PreparationLocked();
 }
 
@@ -1302,6 +1304,20 @@ AudioEngine::captureM5VoiceProfiles(const M5ProjectContext &expected) const {
     if (!m5AuthoredVoiceProfiles_.stageProjection(capture.candidate,
                                                   capture.context.settingsRevision))
         return std::nullopt;
+    for (std::size_t i = 0; i < m5VoiceCalibration_.size(); ++i) {
+        const auto &binding = m5VoiceCalibration_[i];
+        if (!binding)
+            continue;
+        auto &profile = i == 0 ? capture.candidate.chest : capture.candidate.falsetto;
+        const auto &input = binding->input;
+        profile.calibrated = true;
+        profile.sourceRevision = capture.context.sourceRevision;
+        profile.totalFrameCount = binding->totalFrames;
+        profile.eligibleFrameCount = static_cast<std::size_t>(input.eligibleFrames);
+        profile.rejectedFrameCount = profile.totalFrameCount - profile.eligibleFrameCount;
+        profile.mu = profile.center = profile.featureMedians = profile.medians = input.medians;
+        profile.sigma = profile.scale = profile.robustScales = profile.scales = input.scales;
+    }
     return capture;
 }
 
@@ -1349,6 +1365,80 @@ bool AudioEngine::ClipPayload::matchesVoicePcm(std::int64_t trim, std::int64_t l
         return false;
     const auto source = voicePcmSlice(trim, length);
     return !source.empty() && voicePcmFingerprint(source, sampleRate, channels) == fingerprint;
+}
+
+AudioEngine::M5VoiceCalibrationBindings
+AudioEngine::stageM5VoiceCalibrationLocked(const M5VoiceCalibrationInputs &inputs,
+                                           const M5TimelineUpdate *timeline, ControlLock &lock) {
+    using namespace dsp::m5;
+    M5VoiceCalibrationBindings staged{};
+    constexpr M5FeatureExtractor::Config analysis{};
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        if (!inputs[i])
+            continue;
+        const auto &input = *inputs[i];
+        if (input.track < 0 || input.track >= static_cast<std::int32_t>(dsp::kMaxTracks) ||
+            input.clipId < 0 || input.trim < 0 || input.length < analysis.windowSize ||
+            std::cmp_greater(input.length, kM5MaxVoiceFrames))
+            continue;
+        const auto frameCount = 1 + (input.length - analysis.windowSize) / analysis.hopSize;
+        if (input.eligibleFrames < 100 || input.eligibleFrames > frameCount ||
+            input.eligibleSpanSamples < analysis.sampleRate ||
+            input.eligibleSpanSamples < (input.eligibleFrames - 1) * analysis.hopSize ||
+            input.eligibleSpanSamples > (frameCount - 1) * analysis.hopSize ||
+            input.eligibleSpanSamples % analysis.hopSize != 0)
+            continue;
+        VoiceProfile measured{};
+        measured.identity = i == 0 ? VoiceProfileIdentity::Chest : VoiceProfileIdentity::Falsetto;
+        measured.calibrated = true;
+        measured.totalFrameCount = static_cast<std::size_t>(frameCount);
+        measured.eligibleFrameCount = static_cast<std::size_t>(input.eligibleFrames);
+        measured.rejectedFrameCount = measured.totalFrameCount - measured.eligibleFrameCount;
+        measured.mu = input.medians;
+        measured.sigma = input.scales;
+        if (!VoiceProfile::validate(measured))
+            continue;
+
+        const auto track = static_cast<std::size_t>(input.track);
+        auto role = m5RetiredTracks_[track] ? dsp::TrackRole::Other
+                                            : static_cast<dsp::TrackRole>(trackRole_[track].load());
+        if (timeline) {
+            if (!(timeline->tracks & (1U << track)))
+                continue;
+            for (const auto &strip : timeline->trackMix)
+                if (strip.track == track)
+                    role = strip.role;
+        }
+        if (role != dsp::TrackRole::Vocal)
+            continue;
+
+        std::shared_ptr<const ClipPayload> pcm;
+        if (timeline && timeline->reload) {
+            for (const auto &clip : timeline->clips)
+                if (clip.track == track && clip.id == input.clipId && clip.trim == input.trim &&
+                    clip.length == input.length) {
+                    pcm = clip.payload;
+                    break;
+                }
+        } else if (const auto *slot = findClipSlotLocked(input.track, input.clipId);
+                   slot && slot->controlDescriptor.trim == input.trim &&
+                   slot->controlDescriptor.length == input.length) {
+            pcm = slot->owner;
+        }
+        if (!pcm)
+            continue;
+        const auto &previous = m5VoiceCalibration_[i];
+        const bool samePcm = previous && previous->input == input && previous->pcm.lock() == pcm;
+        // The stream operation lock serializes source publication; the retained immutable
+        // payload lets the bounded PCM scan run without holding the control mutex.
+        lock.unlock();
+        const bool matches =
+            samePcm || pcm->matchesVoicePcm(input.trim, input.length, input.fingerprint);
+        lock.lock();
+        if (matches)
+            staged[i] = M5VoiceCalibrationBinding{input, measured.totalFrameCount, pcm};
+    }
+    return staged;
 }
 
 dsp::m5::VoiceProfileCalibrationResult
@@ -1652,6 +1742,18 @@ void AudioEngine::invalidateM5PreparationLocked(bool keepBackings) noexcept {
 
 void AudioEngine::bumpM5SourceRevisionLocked() noexcept {
     ++m5ProjectContext_.sourceRevision;
+    for (auto &binding : m5VoiceCalibration_) {
+        if (!binding)
+            continue;
+        const auto &input = binding->input;
+        const auto track = static_cast<std::size_t>(input.track);
+        const auto *slot = findClipSlotLocked(input.track, input.clipId);
+        if (!slot || m5RetiredTracks_[track] ||
+            trackRole_[track].load() != static_cast<std::uint8_t>(dsp::TrackRole::Vocal) ||
+            slot->owner != binding->pcm.lock() || slot->controlDescriptor.trim != input.trim ||
+            slot->controlDescriptor.length != input.length)
+            binding.reset();
+    }
     invalidateM5PreparationLocked();
 }
 
@@ -1675,6 +1777,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     using Result = M5ConfigurationResult;
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
+    std::uint32_t calibrationMask = 0;
     const auto acknowledge = [&](Result result) {
         return M5ConfigurationAck{result,
                                   m5ProjectContext_.projectKey,
@@ -1682,7 +1785,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
                                   m5ProjectContext_.sourceRevision,
                                   request.expectedSettingsRevision,
                                   m5ProjectContext_.settingsRevision,
-                                  m5ProjectContext_.settingsRevision};
+                                  m5ProjectContext_.settingsRevision,
+                                  calibrationMask};
     };
     if (request.wireVersion != kM5ConfigurationWireVersion ||
         request.algorithmVersion != kM5PreparationAlgorithmVersion ||
@@ -1883,17 +1987,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
           next.riffSidechainBandCount != m5RequestedConfig_.riffSidechainBandCount ||
           next.riffStaticBands != m5RequestedConfig_.riffStaticBands ||
           next.riffSidechainBands != m5RequestedConfig_.riffSidechainBands));
-    const bool changedConfiguration =
-        changedStyle || changedStyleControls || changedM5 || changedVoiceProfiles;
-    if (!timeline && !changedConfiguration)
-        return acknowledge(Result::NoOp);
-    const bool changedSettings =
-        changedConfiguration ||
-        (timeline && (replacing || timeline->masterMix || !timeline->trackMix.empty()));
-    if (changedSettings && m5ProjectContext_.settingsRevision ==
-                               static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-        return acknowledge(Result::Invalid);
-    if (changedM5 && !timeline &&
+    if ((changedM5 || request.requiredVoiceCalibrationMask != 0) && !timeline &&
         (stagingResources || isTransportActive() || isPlaybackActive() ||
          workerMode_ == WorkerMode::Recording))
         return acknowledge(Result::Busy);
@@ -1955,13 +2049,43 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
                 return acknowledge(Result::Invalid);
             lane[count++] = clip.id;
         }
-        if (!validateOnly && timeline->reload) {
-            try {
-                retiredPayloads_.reserve(retiredPayloads_.size() +
-                                         dsp::kMaxTracks * kMaxClipsPerTrack);
-            } catch (const std::bad_alloc &) {
-                return acknowledge(Result::Invalid);
-            }
+    }
+    std::optional<M5VoiceCalibrationBindings> stagedCalibration;
+    if (request.voiceCalibration)
+        stagedCalibration =
+            stageM5VoiceCalibrationLocked(*request.voiceCalibration, timeline, lock);
+    else if (timeline && timeline->reload)
+        stagedCalibration.emplace();
+    bool changedCalibration = false;
+    if (stagedCalibration) {
+        for (std::size_t i = 0; i < stagedCalibration->size(); ++i) {
+            const auto &nextBinding = (*stagedCalibration)[i];
+            const auto &previous = m5VoiceCalibration_[i];
+            if (nextBinding)
+                calibrationMask |= 1U << i;
+            changedCalibration |=
+                nextBinding.has_value() != previous.has_value() ||
+                (nextBinding && previous && nextBinding->input != previous->input);
+        }
+    }
+    if ((calibrationMask & request.requiredVoiceCalibrationMask) !=
+        request.requiredVoiceCalibrationMask)
+        return acknowledge(Result::Invalid);
+    const bool changedConfiguration = changedStyle || changedStyleControls || changedM5 ||
+                                      changedVoiceProfiles || changedCalibration;
+    if (!timeline && !changedConfiguration)
+        return acknowledge(Result::NoOp);
+    const bool changedSettings =
+        changedConfiguration ||
+        (timeline && (replacing || timeline->masterMix || !timeline->trackMix.empty()));
+    if (changedSettings && m5ProjectContext_.settingsRevision ==
+                               static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        return acknowledge(Result::Invalid);
+    if (timeline && timeline->reload && !validateOnly) {
+        try {
+            retiredPayloads_.reserve(retiredPayloads_.size() + dsp::kMaxTracks * kMaxClipsPerTrack);
+        } catch (const std::bad_alloc &) {
+            return acknowledge(Result::Invalid);
         }
     }
     if (validateOnly)
@@ -1978,7 +2102,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     if (timeline) {
         stopPlaybackLocked(lock);
         invalidateM5PreparationLocked();
-    } else {
+    } else if (changedM5 || changedStyle || changedStyleControls || changedVoiceProfiles) {
         transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);
     }
     if (changedStyle || changedStyleControls || (timeline && timeline->masterMix)) {
@@ -2026,8 +2150,6 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         }
     }
     if (timeline) {
-        if (timeline->reload || !timeline->trackMix.empty())
-            bumpM5SourceRevisionLocked();
         for (const auto &[index, mix, role, send, eq, m5KeysRole] : timeline->trackMix) {
             trackGain_[index].store(mix.gain, std::memory_order_relaxed);
             trackPan_[index].store(mix.pan, std::memory_order_relaxed);
@@ -2040,6 +2162,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             publishTrackEq(index, eq);
             m5RetiredTracks_[index] = false;
         }
+        if (timeline->reload || !timeline->trackMix.empty())
+            bumpM5SourceRevisionLocked();
         if (const auto &mix = timeline->masterMix) {
             metronome_.setBpm(mix->bpm);
             tempoGrid_.setBpm(mix->bpm);
@@ -2049,6 +2173,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             setMasterLimiterParams(mix->limiter);
         }
     }
+    if (stagedCalibration)
+        m5VoiceCalibration_ = std::move(*stagedCalibration);
     finishM5TransitionLocked(lock, transition);
     return acknowledge(Result::Accepted);
 }
@@ -2705,6 +2831,7 @@ void AudioEngine::shutdownM5Preparation() {
         stopActiveM5Locked(lock);
         m5RequestedConfig_ = {};
         m5AuthoredVoiceProfiles_ = {};
+        m5VoiceCalibration_ = {};
         m5RequestedTuner_ = {};
         m5RequestedKeysTail_ = {};
         m5Selection_ = dsp::m5::M5PathStatus::Disabled;
@@ -2999,9 +3126,9 @@ bool AudioEngine::updateTrackClip(std::int32_t trackIndex, std::int64_t clipId,
     const auto &old = slot->controlDescriptor;
     if (start != old.start || trim != old.trim || length != old.length) {
         stopActiveM5Locked(lock);
+        slot->publish({slot->owner.get(), start, trim, length});
         bumpM5SourceRevisionLocked();
     }
-    slot->publish({slot->owner.get(), start, trim, length});
     return true;
 }
 
@@ -3149,9 +3276,9 @@ void AudioEngine::setTrackRole(std::int32_t trackIndex, dsp::TrackRole role) noe
     auto &current = trackRole_[static_cast<std::size_t>(trackIndex)];
     if (current.load() != value) {
         stopActiveM5Locked(lock);
+        current.store(value, std::memory_order_relaxed);
         bumpM5SourceRevisionLocked();
     }
-    current.store(value, std::memory_order_relaxed);
 }
 
 void AudioEngine::setTrackM5KeysRole(std::int32_t trackIndex, dsp::M5KeysRole role) noexcept {

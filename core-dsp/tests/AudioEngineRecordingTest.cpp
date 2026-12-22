@@ -205,6 +205,96 @@ TEST_F(AudioEngineRecording, M5VoiceCalibrationMeasuresOnlyTheSelectedTrimmedVoc
     EXPECT_EQ(edited.profile.mu, chest.profile.mu);
     EXPECT_EQ(edited.profile.sigma, chest.profile.sigma);
     EXPECT_EQ(edited.profile.sourceRevision, editedContext->sourceRevision);
+
+    using Engine = daw::AudioEngine;
+    using Result = Engine::M5ConfigurationResult;
+    const auto makeRequest = [](const Engine::M5ProjectContext &owner) {
+        return Engine::M5ConfigurationRequest{
+            .projectId = owner.projectId,
+            .sessionGeneration = owner.sessionGeneration,
+            .engineEpoch = owner.engineEpoch,
+            .sourceRevision = owner.sourceRevision,
+            .expectedSettingsRevision = owner.settingsRevision,
+            .wireVersion = Engine::kM5ConfigurationWireVersion,
+            .algorithmVersion = Engine::kM5PreparationAlgorithmVersion,
+            .cacheVersion = dsp::m5::M5PcmStore::kFormatVersion,
+            .enabled = false,
+            .keysTailEnabled = false,
+            .glue = {},
+        };
+    };
+    auto request = makeRequest(*editedContext);
+    const Engine::M5VoiceCalibrationInput input{
+        .track = 0,
+        .clipId = 10,
+        .length = framesPerRegion,
+        .fingerprint = pcmFingerprint,
+        .eligibleFrames = static_cast<std::int64_t>(chest.diagnostics.eligibleFrames),
+        .eligibleSpanSamples = chest.diagnostics.eligibleSpanSamples,
+        .medians = chest.profile.mu,
+        .scales = chest.profile.sigma,
+    };
+    request.voiceCalibration.emplace()[0] = input;
+    request.requiredVoiceCalibrationMask = 1;
+    request.voiceProfiles.mode = 1; // Authored Auto intent only.
+    const auto preview = engine->updateM5Configuration(request, true);
+    ASSERT_EQ(preview.result, Result::Validated);
+    EXPECT_EQ(preview.voiceCalibrationMask, 1U);
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(*editedContext)->candidate.chest.calibrated);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, Result::Accepted);
+
+    auto owner = engine->m5ProjectContext().value();
+    auto capture = engine->captureM5VoiceProfiles(owner);
+    ASSERT_TRUE(capture);
+    EXPECT_FALSE(capture->candidate.enabled);
+    EXPECT_TRUE(capture->candidate.chest.calibrated);
+    EXPECT_FALSE(capture->candidate.falsetto.calibrated);
+    EXPECT_EQ(capture->candidate.chest.mu, chest.profile.mu);
+    EXPECT_EQ(capture->candidate.chest.sourceRevision, owner.sourceRevision);
+
+    // Invalid required evidence cannot publish a partial update or discard an admitted record.
+    request = makeRequest(owner);
+    request.voiceCalibration.emplace()[0] = input;
+    request.voiceCalibration->front()->eligibleSpanSamples = 48000;
+    request.requiredVoiceCalibrationMask = 1;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, Result::Invalid);
+    EXPECT_TRUE(engine->captureM5VoiceProfiles(owner)->candidate.chest.calibrated);
+
+    ASSERT_TRUE(engine->updateTrackClip(0, 10, 1500, 0, framesPerRegion));
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(owner));
+    owner = engine->m5ProjectContext().value();
+    capture = engine->captureM5VoiceProfiles(owner);
+    ASSERT_TRUE(capture);
+    EXPECT_TRUE(capture->candidate.chest.calibrated);
+    EXPECT_EQ(capture->candidate.chest.sourceRevision, owner.sourceRevision);
+
+    auto replaced = std::make_shared<const Engine::ClipPayload>(pcm, rate, 2, pcm.size() / 2);
+    ASSERT_TRUE(engine->addPreparedClip(0, 10, replaced, 1500, 0, framesPerRegion));
+    owner = engine->m5ProjectContext().value();
+    capture = engine->captureM5VoiceProfiles(owner);
+    ASSERT_TRUE(capture);
+    EXPECT_FALSE(capture->candidate.chest.calibrated);
+    request = makeRequest(owner);
+    request.voiceCalibration.emplace()[0] = input;
+    EXPECT_EQ(engine->updateM5Configuration(request).voiceCalibrationMask, 0U);
+
+    // Admission for a project replacement compares the incoming payload and role,
+    // before either has been installed in the engine.
+    engine->setTrackRole(0, dsp::TrackRole::Keys);
+    owner = engine->m5ProjectContext().value();
+    request = makeRequest(owner);
+    request.voiceCalibration.emplace()[0] = input;
+    const std::array clips{Engine::PreparedLaneClip{0, 10, 1500, 0, framesPerRegion, payload}};
+    const std::array strips{Engine::ProjectTrackMix{0, {}, dsp::TrackRole::Vocal, 0, {}}};
+    Engine::M5TimelineUpdate timeline{true, 1, clips, "reopened-voice", 2, strips};
+    const auto reopened = engine->updateM5Configuration(request, false, &timeline);
+    ASSERT_EQ(reopened.result, Result::Accepted);
+    ASSERT_EQ(reopened.voiceCalibrationMask, 1U);
+    owner = engine->m5ProjectContext().value();
+    EXPECT_TRUE(engine->captureM5VoiceProfiles(owner)->candidate.chest.calibrated);
+    ASSERT_TRUE(engine->updateTrackClip(0, 10, 1500, 512, framesPerRegion));
+    owner = engine->m5ProjectContext().value();
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(owner)->candidate.chest.calibrated);
 }
 
 TEST_F(AudioEngineRecording, M5VoiceCalibrationDiscardsAClipRemovedDuringAnalysis) {

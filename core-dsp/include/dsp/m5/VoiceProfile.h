@@ -27,6 +27,7 @@ struct VoiceProfileCalibrationDiagnostics {
     std::size_t totalFrames = 0;
     std::size_t eligibleFrames = 0;
     std::size_t rejectedFrames = 0;
+    std::int64_t eligibleSpanSamples = 0;
     std::array<double, 4> medians{};
     std::array<double, 4> robustScales{};
 };

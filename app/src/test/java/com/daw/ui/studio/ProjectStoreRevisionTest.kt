@@ -1058,15 +1058,30 @@ class ProjectStoreRevisionTest {
         val calibration = JSONObject(
             """{"version":1,"chest":{"clipId":7,"trackId":1,"wavPath":"/project/vowels.wav",
                 "trimStartFrames":0,"lengthFrames":57600,
-                "statistics":[0.125,0.25,-3.0,1.5,0.1,0.1,0.1,0.1]}}""",
+                "statistics":[0.125,0.25,-3.0,1.5,0.25,0.25,0.25,0.30]}}""",
         )
         json.put("m5VoiceCalibration", calibration)
         manifest.writeText(json.toString())
         assertNull(store.load("calibration")!!.snapshot.voiceCalibration.getValue("chest").pcmFingerprint)
         calibration.getJSONObject("chest").put("pcmFingerprint", "fedcba9876543210")
         manifest.writeText(json.toString())
+        assertFalse(store.load("calibration")!!.snapshot.voiceCalibration.getValue("chest").hasAdmissionEvidence)
+        calibration.getJSONObject("chest").put("eligibleFrames", 102).put("eligibleSpanSamples", 51_712)
+        manifest.writeText(json.toString())
 
         val reopened = store.load("calibration")!!.snapshot
+        val record = reopened.voiceCalibration.getValue("chest")
+        assertTrue(record.hasAdmissionEvidence)
+        assertEquals(M5RegisterEligibility(102, 51_712), record.eligibility)
+        val wire = reopened.voiceCalibration.toNativeVoiceCalibration("chest")
+        assertEquals(1L, wire[0])
+        assertEquals(1L, wire[1])
+        assertEquals(0L, wire[2])
+        assertEquals(record.pcmFingerprint, wire[6])
+        assertEquals(102L, wire[7])
+        assertEquals(51_712L, wire[8])
+        assertTrue(reopened.voiceCalibration.withNativeVoiceAdmission(0).isEmpty())
+        assertEquals(reopened.voiceCalibration, reopened.voiceCalibration.withNativeVoiceAdmission(1))
         assertEquals(0xfedcba9876543210UL.toLong(), reopened.voiceCalibration.getValue("chest").pcmFingerprint)
         assertEquals(listOf(0.125, 0.25, -3.0, 1.5), reopened.voiceCalibration.getValue("chest").statistics.medians)
         assertTrue(store.save("calibration", "Calibration", reopened))
@@ -1074,6 +1089,8 @@ class ProjectStoreRevisionTest {
         val saved = savedJson.getJSONObject("m5VoiceCalibration").getJSONObject("chest")
         assertEquals(7, saved.getInt("clipId"))
         assertEquals("fedcba9876543210", saved.getString("pcmFingerprint"))
+        assertEquals(102, saved.getInt("eligibleFrames"))
+        assertEquals(51_712, saved.getInt("eligibleSpanSamples"))
         assertEquals(0.125, saved.getJSONArray("statistics").getDouble(0), 0.0)
         assertFalse(savedJson.getJSONObject("m5").has("m5VoiceCalibration"))
         assertFalse(savedJson.getJSONObject("appliedStyle").toString().contains("m5VoiceCalibration"))

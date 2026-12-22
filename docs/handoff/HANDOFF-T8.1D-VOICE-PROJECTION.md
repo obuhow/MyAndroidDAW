@@ -477,19 +477,30 @@ extended witnesses and device/HIL remain unverified.
   геометрией и принимает изменение только за границами trim. В JVM
   проверяется точное прохождение 64 бит через вход JNI-декодера и JSON.
   Запуск на устройстве не подтверждён.
-- Перед production Auto остаётся подтвердить измерения на актуальной
-  native-ревизии в транзакции применения, включая пути обновления PCM уже
-  открытого проекта. Этот checkpoint не включает Auto и не публикует
-  подготовленные решения Live/Export.
+## Допуск калибровки в native-транзакции
+
+- Studio передаёт отдельно от полос пресета отпечаток, измеренные medians/MAD,
+  число eligible frames и охват между первым и последним eligible frame.
+  Прежние записи без этих двух полей читаются и требуют повторного измерения.
+- Native проверяет статистику, роль Vocal, ID и диапазон клипа и отпечаток PCM.
+  При открытии/Undo/Redo используется тот же prepared payload, который примет
+  транзакция. Для нового измерения Studio требует допуск выбранного регистра,
+  прежде чем публиковать запись в историю и сохранять её.
+- Замена PCM, trim, удаление клипа или снятие роли Vocal отзывают допуск;
+  перенос клипа по времени сохраняет его при неизменном диапазоне PCM.
+  При пересборке дорожки Studio повторяет допуск по фактически загруженному PCM.
+  Приём прошедших проверку регистров независим, изменения пресета сохраняют их.
+- Допущенная статистика доступна в native capture вместе с текущей ревизией
+  источника и существующей политикой Manual/Auto/sections. Production Auto
+  выключен; prepared decisions, stopped seek и Live/Export остаются открыты.
 
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
    Kotlin state, persistence and native transaction. Portable bands and explicit
    mode intent cross the transaction, but do not activate a production consumer.
-    Selected-clip statistics can be measured and saved in Studio; native
-    calibration admission at the current media revision, section authoring UI
-    and activation policy remain missing. `active == null`
+   Selected-clip statistics can be measured, saved and admitted at the current
+   media revision. Section authoring UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
 2. Production section consumption and bounded prepared Auto decision

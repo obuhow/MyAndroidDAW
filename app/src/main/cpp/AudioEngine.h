@@ -321,7 +321,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
-    static constexpr std::uint32_t kM5ConfigurationWireVersion = 10;
+    static constexpr std::uint32_t kM5ConfigurationWireVersion = 11;
     static constexpr std::uint32_t kM5PreparationAlgorithmVersion = 1;
     struct M4StyleRequest {
         std::span<const float> dynamic;
@@ -336,6 +336,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // unspecified, never Auto. This record itself is never exported as a preset.
     // Not a renderer configuration or a source of calibration statistics.
     using M5VoiceProfileBands = daw::M5AuthoredVoiceProfiles;
+    struct M5VoiceCalibrationInput {
+        std::int32_t track = -1;
+        std::int64_t clipId = -1, trim = 0, length = 0;
+        std::uint64_t fingerprint = 0;
+        std::int64_t eligibleFrames = 0, eligibleSpanSamples = 0;
+        std::array<double, 4> medians{}, scales{};
+        bool operator==(const M5VoiceCalibrationInput &) const = default;
+    };
+    using M5VoiceCalibrationInputs = std::array<std::optional<M5VoiceCalibrationInput>, 2>;
     struct M5ConfigurationRequest {
         std::string_view projectId;
         std::uint64_t sessionGeneration;
@@ -363,6 +372,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::optional<bool> bypass{};
         std::optional<float> intensity{};
         M5VoiceProfileBands voiceProfiles{};
+        // Absent for style-only edits; an explicit empty batch clears the measurements.
+        std::optional<M5VoiceCalibrationInputs> voiceCalibration{};
+        std::uint32_t requiredVoiceCalibrationMask = 0;
     };
     enum class M5ConfigurationResult {
         Invalid,
@@ -381,6 +393,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t expectedSettingsRevision;
         std::uint64_t acceptedSettingsRevision;
         std::uint64_t configurationIdentity;
+        std::uint32_t voiceCalibrationMask = 0;
     };
     struct PreparedLaneClip {
         std::size_t track;
@@ -728,6 +741,16 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::shared_ptr<StreamCallback> outputCallback_;
     dsp::m5::M5SignalPathConfig m5RequestedConfig_{};
     M5VoiceProfileBands m5AuthoredVoiceProfiles_{};
+    struct M5VoiceCalibrationBinding {
+        M5VoiceCalibrationInput input;
+        std::size_t totalFrames;
+        std::weak_ptr<const ClipPayload> pcm;
+    };
+    using M5VoiceCalibrationBindings = std::array<std::optional<M5VoiceCalibrationBinding>, 2>;
+    M5VoiceCalibrationBindings m5VoiceCalibration_{};
+    [[nodiscard]] M5VoiceCalibrationBindings
+    stageM5VoiceCalibrationLocked(const M5VoiceCalibrationInputs &, const M5TimelineUpdate *,
+                                  ControlLock &);
     dsp::m5::MicroTunerConfig m5RequestedTuner_{};
     dsp::m5::KeysTailReturnConfig m5RequestedKeysTail_{};
     dsp::m5::M5Quota m5Quota_{dsp::m5::M5RenderBudget::kDiskCache};

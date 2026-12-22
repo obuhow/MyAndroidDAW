@@ -175,6 +175,13 @@ RegisterEstimator::Result RegisterEstimator::estimate(const std::array<double, 4
     r.valid = false;
     r.label = Result::Label::Unknown;
 
+    // Unspecified Manual (and unknown enum values) must never enter the Auto
+    // classifier, even when calibrated profiles and valid features are present.
+    if (mode != Mode::Auto && mode != Mode::ManualChest && mode != Mode::ManualFalsetto) {
+        reset();
+        return r;
+    }
+
     // Determine feature validity again (basic).
     bool featuresValid = validFlagsAll(validFlags) && voiced && finite(pitchConfidence);
     // if x contains nonfinite?

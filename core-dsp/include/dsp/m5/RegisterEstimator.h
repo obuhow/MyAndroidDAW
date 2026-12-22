@@ -11,8 +11,9 @@ namespace dsp::m5 {
 
 class RegisterEstimator {
   public:
-    enum class Mode { Auto, ManualChest, ManualFalsetto };
-    enum class RegisterMode { Auto, ManualChest, ManualFalsetto };
+    // Append only: authored Manual with no selected profile is not Auto.
+    enum class Mode { Auto, ManualChest, ManualFalsetto, ManualUnspecified };
+    enum class RegisterMode { Auto, ManualChest, ManualFalsetto, ManualUnspecified };
 
     struct Config {
         double sampleRate = 48000.0;

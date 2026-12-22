@@ -118,6 +118,23 @@ TEST_F(RegisterEstimatorTest, ManualModesPreserveExactBalanceAndConfidenceActivi
     }
 }
 
+TEST_F(RegisterEstimatorTest, UnspecifiedManualNeverClassifiesAndClearsPriorAutoEvidence) {
+    for (const auto mode : {Mode::ManualUnspecified, static_cast<Mode>(255)}) {
+        estimator.reset();
+        EXPECT_EQ(estimator.estimate(kChest, 0.9, true, kFlags, Mode::Auto, 0).label,
+                  Label::Unknown);
+        EXPECT_EQ(estimator.estimate(kChest, 0.9, true, kFlags, Mode::Auto, 7200).label,
+                  Label::Chest);
+        expectNeutral(estimator.estimate(kChest, 0.9, true, kFlags, mode, 7201));
+        EXPECT_EQ(estimator.estimate(kChest, 0.9, true, kFlags, Mode::Auto, 7202).label,
+                  Label::Unknown);
+        EXPECT_EQ(estimator.estimate(kChest, 0.9, true, kFlags, Mode::Auto, 14401).label,
+                  Label::Unknown);
+        EXPECT_EQ(estimator.estimate(kChest, 0.9, true, kFlags, Mode::Auto, 14402).label,
+                  Label::Chest);
+    }
+}
+
 TEST_F(RegisterEstimatorTest, InvalidFlagsVoicingAndNonFiniteAutoInputsAreRejected) {
     for (auto missing :
          {ModulationFrame::ValidPitch, ModulationFrame::ValidSpectral, ModulationFrame::ValidHnr}) {

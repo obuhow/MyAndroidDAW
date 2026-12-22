@@ -88,7 +88,8 @@ bool VoiceProfileProjection::prepare(const VoiceProfileProjectionConfig &config)
         return false;
     if (config.mode != RegisterEstimator::Mode::Auto &&
         config.mode != RegisterEstimator::Mode::ManualChest &&
-        config.mode != RegisterEstimator::Mode::ManualFalsetto)
+        config.mode != RegisterEstimator::Mode::ManualFalsetto &&
+        config.mode != RegisterEstimator::Mode::ManualUnspecified)
         return false;
 
     if (config.sectionCount > config.sections.size())

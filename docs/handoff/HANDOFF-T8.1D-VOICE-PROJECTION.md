@@ -6,7 +6,8 @@ Initial candidate: `511b4b740caf2cca7380fa9575bcd53280af6e00`.
 Section-policy candidate: `613a39fd63b9d26a21dc401503638323f761d156`.
 Authored-band transport candidate: `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`.
 Explicit-mode candidate: `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`.
-Project-section transport successor: resolve this checkpoint's commit from Git
+Project-section transport candidate: `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`.
+Manual-unspecified policy successor: resolve this checkpoint's commit from Git
 before verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
@@ -187,6 +188,33 @@ this is not device/HIL or independent acceptance evidence.
   internal projection or production renderer, expose a section editor, activate
   Auto, generate calibration, or implement prepared decision events/cold seeks.
 
+For project-section candidate `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`,
+[run 50955573494](https://github.com/obuhow/MyAndroidDAW/actions/runs/50955573494)
+completed successfully on the exact SHA. All five mandatory jobs are green;
+artifact contents, extended witnesses and device/HIL remain unverified.
+
+## Manual-unspecified policy checkpoint
+
+- `RegisterEstimator::Mode::ManualUnspecified` is an explicit fourth internal
+  state. It is distinct from Auto and from either selected Manual profile. The
+  estimator clears classifier state and returns neutral for this mode, even when
+  valid features and calibrated profile records are present; null selection can
+  therefore never accidentally activate Auto or retain an earlier Auto label.
+- `VoiceProfileProjection` accepts this state and uses base bands when no section
+  applies. Existing ordered sections still take precedence: an available profile
+  is applied only inside its half-open interval, an unavailable profile uses base
+  bands, and the projection returns to base after the interval or on seek. No
+  profile substitution, calibration inference, or new UI behavior is introduced.
+- Added focused core-dsp tests cover classifier-state clearing, calibrated-profile
+  isolation, section boundaries, missing section profiles and invalid-mode
+  prepare rollback. This remains a stopped/prepared internal projection seam;
+  authored JNI storage is still not wired into production preparation or render.
+- Local formatting/diff checks PASS. Targeted Release `core_dsp_tests -j1` build
+  completed successfully from the existing build tree; focused CTest passed
+  **26/26** RegisterEstimator and VoiceProfileProjection cases (0.28 s),
+  including the new unspecified/manual and section cases. This is local evidence
+  for the current worktree, not successor-SHA CI or device/HIL evidence.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
@@ -220,7 +248,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project-section successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -235,10 +263,10 @@ IDs and historical final-acceptance reports are unchanged.
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
 | Defects fixed | Host seam changes address these boundaries; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project-section successor: format/diff and static JNI declaration check PASS; new native/Kotlin tests NOT RUN locally (Resource Guard) |
-| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. ZIP validation absent. Project-section successor: NOT VERIFIED; local new tests NOT RUN (Resource Guard). Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project-section successor: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified successor: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); successor CI pending |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project-section successor: run 50955573494, 5/5 success on exact SHA. ZIP validation absent. Manual-unspecified successor: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
-| Final status | PARTIAL — internal DSP/observation and authored bands/mode/project-section storage/transport only |
+| Final status | PARTIAL — internal DSP/observation, explicit Manual/Auto semantics and authored bands/mode/project-section storage/transport only |
 
 ### Analysis
 

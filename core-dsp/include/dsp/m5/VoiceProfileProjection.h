@@ -24,6 +24,7 @@ struct VoiceProfileProjectionConfig {
     // Auto decision trace. Sections must be ordered and nonoverlapping.
     static constexpr std::size_t kMaxSections = 128;
     bool enabled = false;
+    // Explicit Manual with no selected ID maps to ManualUnspecified, never Auto.
     RegisterEstimator::Mode mode = RegisterEstimator::Mode::Auto;
     double sampleRate = 48000.0;
     std::uint64_t revision = 0;

@@ -305,6 +305,64 @@ TEST(VoiceProfileProjectionTest, SnapshotHasNoValueBeforeFirstPublication) {
     EXPECT_EQ(destination.sampleIndex, 42);
 }
 
+TEST(VoiceProfileProjectionTest,
+     UnspecifiedManualUsesBaseDespiteCalibratedProfilesAndValidFeatures) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.mode = RegisterEstimator::Mode::ManualUnspecified;
+    config.revision = 73;
+    config.hasChest = config.hasFalsetto = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.falsetto = profile(VoiceProfileIdentity::Falsetto, 1200.0F);
+    config.falsetto.mu = {0.0, 2.0, -0.5, 0.0};
+    config.baseBandCount = 1;
+    config.baseBands[0] = config.chest.dynamicBands[0];
+    config.baseBands[0].frequencyHz = 800.0F;
+    ASSERT_TRUE(projection.prepare(config));
+    dsp::DynamicBiquadEQ base;
+    base.prepare(config.sampleRate, 1);
+    base.setBands(config.baseBands.data(), config.baseBandCount);
+    for (int sample = 0; sample <= 7300; ++sample) {
+        float left = .25F, right = -.5F, expectedLeft = left, expectedRight = right;
+        float *channels[]{&expectedLeft, &expectedRight};
+        base.process(channels, 2, 1);
+        const auto observation = projection.process(&left, &right, frame(), sample);
+        EXPECT_FLOAT_EQ(left, expectedLeft);
+        EXPECT_FLOAT_EQ(right, expectedRight);
+        EXPECT_EQ(observation.revision, 73u);
+        EXPECT_FALSE(observation.profileApplied);
+        EXPECT_TRUE(observation.usingBaseBands);
+        EXPECT_FALSE(observation.registerResult.valid);
+        EXPECT_EQ(observation.registerResult.label, RegisterEstimator::Result::Label::Unknown);
+    }
+}
+
+TEST(VoiceProfileProjectionTest, SectionsOverrideUnspecifiedManualAndRestoreBaseAtEndsAndSeeks) {
+    VoiceProfileProjection projection;
+    VoiceProfileProjectionConfig config{};
+    config.enabled = true;
+    config.mode = RegisterEstimator::Mode::ManualUnspecified;
+    config.hasChest = true;
+    config.chest = profile(VoiceProfileIdentity::Chest, 400.0F);
+    config.sectionCount = 2;
+    config.sections[0] = {10, 20, VoiceProfileIdentity::Chest};
+    config.sections[1] = {20, 30, VoiceProfileIdentity::Falsetto}; // Missing, no substitution.
+    ASSERT_TRUE(projection.prepare(config));
+    for (const auto sample : {0, 10, 19, 20, 29, 30, 15, 9, 25}) {
+        const auto observation =
+            projection.process(nullptr, nullptr, ModulationFrame::neutral(), sample);
+        EXPECT_EQ(observation.profileApplied, sample >= 10 && sample < 20);
+        EXPECT_EQ(observation.usingBaseBands, sample < 10 || sample >= 20);
+        EXPECT_FALSE(observation.registerResult.valid);
+    }
+    auto invalid = config;
+    invalid.mode = static_cast<RegisterEstimator::Mode>(255);
+    EXPECT_FALSE(projection.prepare(invalid));
+    EXPECT_TRUE(projection.process(nullptr, nullptr, frame(), 10).profileApplied);
+    EXPECT_FALSE(projection.process(nullptr, nullptr, frame(), 30).profileApplied);
+}
+
 TEST(VoiceProfileProjectionTest, SectionsOverrideManualAtHalfOpenBoundariesAndOnSeek) {
     VoiceProfileProjection projection;
     VoiceProfileProjectionConfig config{};

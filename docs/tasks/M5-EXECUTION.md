@@ -6,7 +6,7 @@
 |---|---|---|
 | A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
 | B — T8.1b/c | Работа интегрирована до `3fe6388`; приёмка T8.1c Keys Routing подтверждена владельцем. Ниже сохранены исторические записи по отдельным кандидатам. | Принятая база для C. |
-| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Панель M5 измеряет регистр выбранного Vocal-клипа и сохраняет результат в проекте: `0cf5e61a1e981f06db8208a6c6654570e0d47265`, Mandatory [51031074405](https://github.com/obuhow/MyAndroidDAW/actions/runs/51031074405) в очереди. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; связать проверенное измерение с текущим PCM и native transaction, затем prepared decisions и Live/Export. |
+| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Кандидат `0a5a25554c65acee44dbf266d056b75f4eeccc77` проверяет сохранённую калибровку по декодированному PCM при открытии. Mandatory [51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) в очереди. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; привязать калибровку к native transaction текущей ревизии, включая обновления PCM после открытия, затем prepared decisions и Live/Export. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
 
@@ -256,3 +256,65 @@
 - Какие действия пришлось повторять? Targeted JVM suite на этапах RED/GREEN и после законченной проводки панели.
 - Какие гипотезы не подтвердились? UNKNOWN.
 - Что можно улучшить в спецификации или workflow? Закрепить свидетель идентичности открытого PCM для допуска Auto и отдельный Android runtime-тест цепочки «выбор → измерение → сохранение».
+
+## C — T8.1d, проверка сохранённого измерения по PCM
+
+- Ветка `feat/m5-t81d-voice-register`, SHA `0a5a25554c65acee44dbf266d056b75f4eeccc77`, tree `2eafdd200520bd355f91a12ef17452151fcc9adf`. [Handoff](https://github.com/obuhow/MyAndroidDAW/blob/0a5a25554c65acee44dbf266d056b75f4eeccc77/docs/handoff/HANDOFF-T8.1D-VOICE-PROJECTION.md#проверка-pcm-сохранённого-измерения).
+- Отпечаток выбранного interleaved PCM вычисляется вне RT и control mutex, вместе с измерением. При транзакционной перезагрузке Studio проверяет диапазон в тех же immutable prepared payloads, которые передаются в движок; несовпавшая запись не попадает в опубликованный снимок. Запись из старого проекта без отпечатка требует повторного измерения.
+- [Mandatory 51031074405](https://github.com/obuhow/MyAndroidDAW/actions/runs/51031074405) для предыдущего `0cf5e61`: **4/5**. В [ASan/UBSan job](https://github.com/obuhow/MyAndroidDAW/actions/runs/51031074405/job/157554971235) Build был `cancelled`, Test — `skipped`; аннотация `The operation was canceled.` Подтверждения sanitizer failure или зелёного результата нет. Публичный API логов вернул HTTP 403; точная первопричина отмены не установлена. Код C++ в том коммите не менялся.
+- Открыто: Exact-SHA Mandatory нового кандидата, Full Extended и артефакты; native admission калибровки на текущей ревизии, включая пути обновления уже открытого PCM; Auto, section authoring, prepared decisions/stopped seek, профильные полосы, Mirror, Live/Export, независимая приёмка, T8.1e/P08 и T9/HIL. **OWNER ACTION REQUIRED: NONE** для следующего шага.
+
+### Task Metrics Report — проверка калибровки по PCM
+
+#### Идентификация
+
+- Project: MyAndroidDAW.
+- Milestone: M5 — Adaptive Acoustics.
+- Task ID: M5-T8.1d, проверка проектной калибровки по загруженному PCM.
+- Complexity: M (чекпоинт; исходная делегация XL).
+- Model: GPT-6.2 Sol.
+- Provider: OpenAI.
+- Base SHA: `0cf5e61a1e981f06db8208a6c6654570e0d47265`.
+- Final SHA: `0a5a25554c65acee44dbf266d056b75f4eeccc77`.
+
+#### Время
+
+- Task created: UNKNOWN.
+- Execution started: UNKNOWN.
+- Execution finished: UNKNOWN; коммит исходников 2026-12-22 18:06:14 +07:00.
+- Acceptance finished: UNKNOWN; приёмка открыта.
+- Estimated duration: UNKNOWN.
+- Actual elapsed time: UNKNOWN.
+- CI waiting time: UNKNOWN; завершения нового прогона не ожидали.
+- Blocked time: UNKNOWN.
+- Rework time: UNKNOWN.
+- Human intervention time: UNKNOWN.
+
+#### Ресурсы
+
+- Input tokens: UNKNOWN.
+- Output tokens: UNKNOWN.
+- Cached tokens: UNKNOWN.
+- Compactions: UNKNOWN.
+- Model switches: UNKNOWN.
+- Provider errors: UNKNOWN.
+- Actual cost: UNKNOWN.
+- Ошибки инфраструктуры и инструментов: прерванный Build ASan/UBSan на предыдущем SHA, недоступные полные логи через анонимный GitHub API. На локальной сборке исправлена оставшаяся ссылка на `offset` после выделения общего вычисления отпечатка.
+
+#### Качество
+
+- Acceptance attempts: 0 для нового кандидата.
+- First pass acceptance: UNKNOWN.
+- Defects found: проектный дескриптор не различал прежний и заменённый PCM по тому же пути; независимый аудит не проводился.
+- Defects fixed: сравнение отпечатков полного выбранного диапазона PCM при открытии и транзакционной перезагрузке; восстановление без отпечатка не подтверждает калибровку.
+- Tests before: **1/1 RED** на контрольных случаях совпадающего диапазона и замены вне trim без проверки.
+- Tests after: **76/76** строгих Release CTest (8,14 с), **67/67** целевых JVM-тестов, NDK syntax-check JNI для `arm64-v8a` и `x86_64`, формат и diff PASS. Локальные sanitizer и device/HIL не запускались.
+- CI status: Mandatory [51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) в очереди при регистрации.
+- Final status: **PARTIAL**.
+
+#### Анализ
+
+- Что заняло больше всего времени? UNKNOWN; основная инженерная работа — проверять ровно те prepared payloads, которые потребляет commit дорожек.
+- Какие действия пришлось повторять? Strict Release после RED и поправки сборки, затем targeted CTest и JVM.
+- Какие гипотезы не подтвердились? Регрессию ASan/UBSan в исходниках по предыдущему прогону подтвердить нельзя: тесты не стартовали.
+- Что можно улучшить в спецификации или workflow? Зафиксировать native admission для каждого источника PCM на текущей ревизии и Android runtime-свидетель замены WAV по тому же пути.

@@ -6,7 +6,7 @@
 |---|---|---|
 | A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
 | B — T8.1b/c | Работа интегрирована до `3fe6388`; приёмка T8.1c Keys Routing подтверждена владельцем. Ниже сохранены исторические записи по отдельным кандидатам. | Принятая база для C. |
-| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Кандидат `0a5a25554c65acee44dbf266d056b75f4eeccc77` проверяет сохранённую калибровку по декодированному PCM при открытии. Mandatory [51041602137](https://github.com/obuhow/MyAndroidDAW/actions/runs/51041602137) **5/5** на точном SHA. P08 и все T8.1d acceptance IDs открыты. | Привязать калибровку к native transaction текущей ревизии, включая обновления PCM после открытия, затем prepared decisions и Live/Export. |
+| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Кандидат `c55fe47fdba38a2d8c757faa90098eb3fa85f0e8` допускает калибровку на текущем PCM в native-транзакции. Mandatory [51084462073](https://github.com/obuhow/MyAndroidDAW/actions/runs/51084462073) выполняется. P08 и все T8.1d acceptance IDs открыты. | Проверить Mandatory на точном SHA; затем подготовить ограниченный trace решений Auto, восстановление при остановленном seek и Live/Export witnesses. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
 
@@ -319,3 +319,10 @@
 - Какие действия пришлось повторять? Strict Release после RED и поправки сборки, затем targeted CTest и JVM.
 - Какие гипотезы не подтвердились? Регрессию ASan/UBSan в исходниках по предыдущему прогону подтвердить нельзя: тесты не стартовали.
 - Что можно улучшить в спецификации или workflow? Зафиксировать native admission для каждого источника PCM на текущей ревизии и Android runtime-свидетель замены WAV по тому же пути.
+
+## C — T8.1d, допуск калибровки на текущей native-ревизии
+
+- Ветка `feat/m5-t81d-voice-register`, SHA `c55fe47fdba38a2d8c757faa90098eb3fa85f0e8`, tree `06c5190c0104df1de44be4a3a4f60d815a7f9aa4`. [Handoff](https://github.com/obuhow/MyAndroidDAW/blob/c55fe47fdba38a2d8c757faa90098eb3fa85f0e8/docs/handoff/HANDOFF-T8.1D-VOICE-PROJECTION.md).
+- Native допускает каждый регистр по отпечатку фактического диапазона Vocal-клипа и измеренным Spec 017 числу/охвату eligible frames. Новый замер публикуется в Studio после native ACK; Open/Undo/Redo проверяют подготовленный PCM. Замена PCM, trim и смена роли отзывают допуск. Перенос по времени и изменения пресета сохраняют допуск для того же диапазона. Старые записи без числа/охвата требуют повторного измерения.
+- Проверки: строгий Release `-Werror`, **68/68** целевых CTest (4,56 с), **73/73** целевых Kotlin/JVM, NDK syntax-check `JniBridge.cpp` для `arm64-v8a` и `x86_64`, clang-format и diff PASS. Локальный Kotlin incremental compile не нашёл определения из неизменённых файлов; повтор с `-Pkotlin.incremental=false` прошёл. Локальные санитайзеры, runtime устройства и APK этого SHA не проверялись.
+- Exact-SHA [Mandatory 51084462073](https://github.com/obuhow/MyAndroidDAW/actions/runs/51084462073) выполняется. Full Extended, проверка артефактов и независимая приёмка открыты. Production Auto выключен; prepared decisions/stopped seek, section authoring, профильные полосы, Mirror, Live/Export, T8.1e/P08 и T9 (software RC и HIL) остаются открыты.

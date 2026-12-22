@@ -6,7 +6,7 @@
 |---|---|---|
 | A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
 | B — T8.1b/c | Работа интегрирована до `3fe6388`; приёмка T8.1c Keys Routing подтверждена владельцем. Ниже сохранены исторические записи по отдельным кандидатам. | Принятая база для C. |
-| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Нативная калибровка выбранного Vocal-клипа: `c43de02def7327747ce7ad48f6c4a783f51cfa2f`, Mandatory [51007409341](https://github.com/obuhow/MyAndroidDAW/actions/runs/51007409341) поставлен в очередь. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; подключить Studio/JNI и проектное хранение калибровки с проверкой контекста при сохранении. |
+| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Измерение регистра по выбранному Vocal-клипу доступно через Studio/JNI: `1bcbe2981eba6e913bd7284ed34db48b9039a954`, Mandatory [51020977620](https://github.com/obuhow/MyAndroidDAW/actions/runs/51020977620) поставлен в очередь. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; подключить Compose-выбор клипа, проектное хранение и атомарное применение калибровки с повторной проверкой контекста. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
 
@@ -123,7 +123,7 @@
 - Defects fixed: добавлен и проверен выбранный вход PCM с валидацией и ресурсным резервом.
 - Tests before: регрессия RED, 1 из 1 упала ожидаемо.
 - Tests after: strict Release PASS; 57/57 целевых CTest (1,37 с), формат и diff PASS.
-- CI status: Mandatory `51007409341` в очереди при регистрации; local sanitizer/Android и Full Extended не запускались.
+- CI status: Mandatory [51007409341](https://github.com/obuhow/MyAndroidDAW/actions/runs/51007409341) завершён, 5/5 задач на точном SHA; local sanitizer/Android и Full Extended не запускались, артефакты не проверены.
 - Final status: **PARTIAL**.
 
 #### Анализ
@@ -132,3 +132,65 @@
 - Какие действия пришлось повторять? Инкрементальная сборка и focused CTest на этапах RED/GREEN.
 - Какие гипотезы не подтвердились? UNKNOWN.
 - Что можно улучшить в спецификации или workflow? Закрепить формат проектной калибровки отдельно от переносимого пресета, чтобы один явный контракт проверял связь измерения с источником при сохранении и восстановлении.
+
+## C — T8.1d, измерение регистра через Studio/JNI
+
+- Ветка `feat/m5-t81d-voice-register`, SHA `1bcbe2981eba6e913bd7284ed34db48b9039a954`, tree `2d5c81304b57b0804ff8df396e34aad4e307892e`. [Handoff](https://github.com/obuhow/MyAndroidDAW/blob/1bcbe2981eba6e913bd7284ed34db48b9039a954/docs/handoff/HANDOFF-T8.1D-VOICE-PROJECTION.md).
+- Измерение Spec 017 §3 вызывает native-анализ выбранного клипа по ожидаемому контексту проекта. В существующем JNI registry указатель на движок удерживается до конца вызова; Studio не блокирует остальные команды на время IO-анализа. Kotlin получает четыре медианы и четыре масштаба в `Double` без преобразования через JSON или float.
+- Версия повторно сверяется в Studio; публикация в будущей транзакции должна использовать ту же ожидаемую версию и проверку источника. Реализация не меняет принятый стиль и не включает Auto.
+- Далее: Compose, проектное хранение и транзакция, затем prepared events, stopped-seek, применение полос и Live/Export. Никакой T8.1d acceptance ID не закрыт. **OWNER ACTION REQUIRED: NONE.**
+
+### Task Metrics Report — Studio/JNI
+
+#### Идентификация
+
+- Project: MyAndroidDAW.
+- Milestone: M5 — Adaptive Acoustics.
+- Task ID: M5-T8.1d, измерение регистра через Studio/JNI.
+- Complexity: M (чекпоинт; исходная делегация XL).
+- Model: GPT-6.2 Sol.
+- Provider: OpenAI.
+- Base SHA: `c43de02def7327747ce7ad48f6c4a783f51cfa2f`.
+- Final SHA: `1bcbe2981eba6e913bd7284ed34db48b9039a954`.
+
+#### Время
+
+- Task created: UNKNOWN.
+- Execution started: UNKNOWN.
+- Execution finished: UNKNOWN.
+- Acceptance finished: UNKNOWN; приёмка открыта.
+- Estimated duration: UNKNOWN.
+- Actual elapsed time: UNKNOWN.
+- CI waiting time: UNKNOWN; завершения CI не ожидали.
+- Blocked time: UNKNOWN.
+- Rework time: UNKNOWN.
+- Human intervention time: UNKNOWN.
+
+#### Ресурсы
+
+- Input tokens: UNKNOWN.
+- Output tokens: UNKNOWN.
+- Cached tokens: UNKNOWN.
+- Compactions: UNKNOWN.
+- Model switches: UNKNOWN.
+- Provider errors: UNKNOWN.
+- Actual cost: UNKNOWN.
+- Ошибки инфраструктуры и инструментов: первый syntax-check использовал JRE без `jni.h`; повторён с JDK 21.
+
+#### Качество
+
+- Acceptance attempts: 0 для этого чекпоинта.
+- First pass acceptance: UNKNOWN.
+- Defects found: отсутствовал интерфейс передачи измерения в Studio; не результат независимого аудита.
+- Defects fixed: добавлен интерфейс и проверка валидности и версии результата.
+- Tests before: Kotlin-тестов нового пакета данных не было.
+- Tests after: 2/2 Kotlin JUnit декодера, 2/2 существующих CTest выбранного клипа; JNI strict C++20 syntax-check, JVM signature check, формат и diff прошли.
+- CI status: Mandatory [51020977620](https://github.com/obuhow/MyAndroidDAW/actions/runs/51020977620) в очереди при регистрации; Android и Full Extended локально не запускались.
+- Final status: **PARTIAL**.
+
+#### Анализ
+
+- Что заняло больше всего времени? UNKNOWN; ключевой вопрос — владение движком и привязка к версии при анализе вне `engineLock`.
+- Какие действия пришлось повторять? JNI syntax-check с корректным JDK и Kotlin compilation после замены `data class` с закрытым конструктором на обычный класс.
+- Какие гипотезы не подтвердились? UNKNOWN.
+- Что можно улучшить в спецификации или workflow? Добавить runtime-свидетель для цепочки выбора клипа и атомарной публикации, когда появится проектная транзакция.

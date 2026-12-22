@@ -145,9 +145,16 @@ RegisterEstimator::Result RegisterEstimator::estimate(double f0, double centroid
     if (flatness < 0.0 || flatness > 1.0)
         featuresValid = false;
     if (pitchConfidence < 0.5)
-        featuresValid = false; // for estimation confidence threshold? keep features maybe
-    // Actually pitchConfidence validity for features: require >=? calibration uses 0.7; here auto
-    // neutral if pitchConf <0.5. Keep featuresValid based on flags/finite.
+        featuresValid = false;
+
+    // Do not classify the zero-initialized transform as a real observation.
+    // Preserve the neutral path's hysteresis reset without discarding revision
+    // tracking owned by the frame overload. Manual policy is unchanged.
+    if (mode == Mode::Auto && !featuresValid) {
+        Result neutral;
+        updateHysteresis(neutral, sampleIndex);
+        return neutral;
+    }
 
     if (featuresValid) {
         x[0] = std::log2(f0 / 220.0);
@@ -155,10 +162,6 @@ RegisterEstimator::Result RegisterEstimator::estimate(double f0, double centroid
         x[2] = std::log10(std::max(flatness, 1e-8));
         x[3] = hnr / 10.0;
     }
-
-    // revision handling
-    // If sampleIndex not provided, no hysteresis time? Use 0.
-    // We'll handle revision outside? Frame not passed. Assume compatible.
 
     return estimate(x, pitchConfidence, voiced, validFlags, mode, sampleIndex);
 }

@@ -154,6 +154,50 @@ TEST_F(RegisterEstimatorTest, InvalidFlagsVoicingAndNonFiniteAutoInputsAreReject
     }
 }
 
+TEST_F(RegisterEstimatorTest, MalformedRawAutoFeaturesCannotBecomeAValidZeroVector) {
+    const auto zero = profile(VoiceProfileIdentity::Chest, {0, 0, 0, 0});
+    RegisterEstimator subject{zero, falsetto};
+    const std::array<double, 4> good{220, 1000, 1, 0};
+    ASSERT_TRUE(subject.estimate(220, 1000, 1, 0, .9, true, kFlags).valid);
+    for (std::size_t field = 0; field < good.size(); ++field) {
+        for (const double bad :
+             {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+              -std::numeric_limits<double>::infinity()}) {
+            SCOPED_TRACE(field);
+            auto raw = good;
+            raw[field] = bad;
+            expectNeutral(subject.estimate(raw[0], raw[1], raw[2], raw[3], .9, true, kFlags));
+        }
+    }
+    for (const auto raw :
+         {std::array{0.0, 1000.0, 1.0, 0.0}, std::array{-1.0, 1000.0, 1.0, 0.0},
+          std::array{220.0, 0.0, 1.0, 0.0}, std::array{220.0, -1.0, 1.0, 0.0},
+          std::array{220.0, 1000.0, -0.01, 0.0}, std::array{220.0, 1000.0, 1.01, 0.0}}) {
+        expectNeutral(subject.estimate(raw[0], raw[1], raw[2], raw[3], .9, true, kFlags));
+    }
+}
+
+TEST_F(RegisterEstimatorTest, MalformedFrameClearsAutoDwellWithoutChangingRevision) {
+    const auto zero = profile(VoiceProfileIdentity::Chest, {0, 0, 0, 0});
+    RegisterEstimator subject{zero, falsetto};
+    ModulationFrame f;
+    f.freqHz = 220;
+    f.spectralCentroidHz = 1000;
+    f.spectralFlatness = 1;
+    f.hnrDb = 0;
+    f.pitchConfidence = .9f;
+    f.validFlags = kFlags;
+    f.voiced = true;
+    f.revision = 7;
+    EXPECT_EQ(subject.estimate(f, Mode::Auto, 0).label, Label::Unknown);
+    f.spectralCentroidHz = 0;
+    expectNeutral(subject.estimate(f, Mode::Auto, 7199));
+    f.spectralCentroidHz = 1000;
+    EXPECT_EQ(subject.estimate(f, Mode::Auto, 7200).label, Label::Unknown);
+    EXPECT_EQ(subject.estimate(f, Mode::Auto, 14399).label, Label::Unknown);
+    EXPECT_EQ(subject.estimate(f, Mode::Auto, 14400).label, Label::Chest);
+}
+
 TEST_F(RegisterEstimatorTest, HysteresisSwitchesAtExactProjectSampleForBothRegisters) {
     for (auto [sampleRate, window] : {std::pair{48000.0, 7200}, {44100.0, 6615}}) {
         estimator.reset();

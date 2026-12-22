@@ -11,8 +11,9 @@ Manual-unspecified policy candidate: `5b5625757542f8fc726e123539f676988ddf5f28`.
 Authored conversion candidate: `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`.
 Context-owned capture candidate: `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`.
 Coherent M4/voice capture candidate: `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`.
-Calibration admission hardening successor: resolve this checkpoint's commit from
-Git before verification.
+Calibration admission hardening candidate: `38dfc9678f83acdbe104e6cf605006b53cc0bd66`.
+Estimator Auto validity successor: resolve this checkpoint's commit from Git
+before verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
 
@@ -360,6 +361,32 @@ extended witnesses and device/HIL remain unverified.
   clip UI/capture, calibration persistence/portability policy or Auto activation.
   No worker, renderer, Live/Export, JNI or Compose consumer is newly connected.
 
+For calibration admission candidate `38dfc9678f83acdbe104e6cf605006b53cc0bd66`,
+[run 50986831466](https://github.com/obuhow/MyAndroidDAW/actions/runs/50986831466)
+and its jobs API confirm all five mandatory jobs successful on that exact SHA:
+Release, ASan/UBSan, TSan, format and Android debug APK. Archive contents,
+extended witnesses and device/HIL remain unverified.
+
+## Estimator Auto validity checkpoint
+
+- Fixed `RegisterEstimator` raw-feature admission for Auto. Previously invalid
+  F0/centroid/flatness/HNR left a zero-initialized feature vector and forwarded
+  the original flags; that vector could match calibrated means and produce a
+  valid classification. The raw and frame entry points now return neutral and
+  clear pending/stable labels before classifying malformed Auto features.
+- Revision tracking remains owned by the frame overload; the invalid observation
+  does not reset the revision identity. Manual policy, score formulas, thresholds
+  and dwell duration are unchanged. No production Auto activation, prepared
+  event trace, cold-seek reconstruction or new consumer is introduced.
+- Two regression tests failed before the fix (2/2 red, 0 ms): nonfinite/out-of-
+  range raw values matched a zero-mean calibration; invalid centroid preserved
+  dwell and switched at the old deadline. Fixtures cover raw and frame overloads
+  and verify the restarted exact dwell deadline with unchanged revision.
+- Final strict Release `core_dsp_tests -j1` build passed with
+  `-Wall -Wextra -Wpedantic -Werror`; focused CTest passed **54/54** (1.08 s).
+  Format and `git diff --check` passed. Exact-successor mandatory CI is required.
+  Local sanitizers/Android/device/HIL are not claimed.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
@@ -406,11 +433,13 @@ IDs and historical final-acceptance reports are unchanged.
 | Tool errors | Earlier wrong test executable path; corrected. GitHub CLI has no authenticated host; public API used. Conversion first compile exposed 6-slot M4 vs 8-slot VoiceProfile sidechain arrays; corrected to bounded prefix copy with capacity static_asserts. First capture suite exposed a test-only assumption that incoherent resource completion restores context; corrected to the existing lifecycle contract. Coherent capture first suite: invalid disabled unmask wire mode in fixture; corrected input 0 to 2, keeping effective-mode-0 assertion. |
 | Acceptance attempts / First pass acceptance | 0 / UNKNOWN |
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history; unchecked calibration sample rate/order/revisions and lost calibration provenance |
-| Defects fixed | Host seam changes address these boundaries, including explicit calibration admission before narrowing/duration arithmetic and retained source revision; production integration remains open |
+| Defects fixed | Host seam changes address these boundaries, including explicit calibration admission before narrowing/duration arithmetic and retained source revision. Estimator successor also rejects invalid raw Auto features before classifying a synthetic zero vector and clears dwell through the neutral path; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
 | Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); exact-SHA CI 5/5 success. Coherent M4/voice capture: format/diff PASS; strict Release build PASS; final focused CTest 39/39 PASS (1.07 s); exact-SHA CI 5/5 success. Calibration admission: format/diff PASS; strict Release build PASS; final focused CTest 52/52 PASS (1.06 s); exact-successor CI pending |
 | CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. Context-owned capture: run 50975431131, 5/5 success on exact SHA. Coherent M4/voice capture: run 50979013299, 5/5 success on exact SHA. ZIP validation absent. Calibration admission: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
+| Current checkpoint / exact SHA | Estimator Auto validity; resolve successor commit from Git at verification. Previous calibration candidate `38dfc9678f83acdbe104e6cf605006b53cc0bd66` has 5/5 mandatory jobs green in run 50986831466. |
+| Current regression / checks | Before fix: 2/2 new regression cases red (0 ms). Final strict Release PASS; focused CTest 54/54 PASS (1.08 s); format/diff PASS; exact-successor CI pending. |
 | Final status | PARTIAL — internal DSP/observation, calibration admission hardening, explicit Manual/Auto semantics, authored bands/mode/project-section transport/conversion and coherent non-RT M4/voice capture; production consumer and acceptance gates remain open |
 
 ### Analysis

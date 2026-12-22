@@ -869,6 +869,30 @@ extended witnesses and device/HIL remain unverified.
   failed; Auto is disabled and Full Extended, production stopped-seek, authored
   Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `a64aab8`
+
+- Candidate `a64aab8e093001957c34f18f2f2fa414cb9498cd`, tree
+  `b75b6ef60781909d0013cdee6eae04bf4c0c7601`; Mandatory run
+  [51185622316](https://github.com/obuhow/MyAndroidDAW/actions/runs/51185622316)
+  is terminal `failure` in the Actions UI. The run page identifies pushed
+  commit `a64aab8` on `feat/m5-t81d-voice-register`, matching local HEAD. The
+  unauthenticated Actions API returned 403 rate limit for run, jobs and
+  artifacts endpoints, so a full `head_sha` confirmation was unavailable.
+  All five UI jobs are terminal: `clang-format` and Android debug APK/Kotlin
+  tests passed; Release, TSan and ASan/UBSan built, then Test failed with exit
+  code 8. Artifacts shown by UI: APK (11.5 MB, digest
+  `sha256:495934a11865dc5f99b08d9e133125875a4e221f76e11047d7376ec7a22c8b4f`),
+  ASan/UBSan evidence (103 KB, digest
+  `sha256:e2e686aaa6368bfeab197c4b72e782b949b45dc85d769a2983f6f4e61cd1a4c3`),
+  and Kotlin XML (20.2 KB, digest
+  `sha256:5ab424fb0501df2d3b0c90731c7ce59f0522ffc2814b4ab8c776e031d19f1240`).
+- UI annotations expose generic exit code 8 but no failing CTest names; job
+  logs require sign-in, and artifact metadata could not be independently
+  retrieved through the rate-limited API. No source changes were in this
+  candidate, so no source fix is justified. Mandatory remains failed; Auto is
+  disabled and Full Extended, production stopped-seek, authored Live/pinned
+  Export, T8.1e/P08, independent review and T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

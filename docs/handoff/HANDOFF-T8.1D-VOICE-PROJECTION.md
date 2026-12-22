@@ -936,6 +936,30 @@ extended witnesses and device/HIL remain unverified.
   Extended, production stopped-seek, authored Live/pinned Export, T8.1e/P08,
   independent review and T9/HIL remain open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `6c144a9`
+
+- Candidate `6c144a930468a69ada5a8fc93f400e217d22e7d5`, tree
+  `b7aa4740b6ed185039f84561cfec8c072e256da5`; Mandatory run
+  [51194967780](https://github.com/obuhow/MyAndroidDAW/actions/runs/51194967780).
+  The Actions API confirmed this full `head_sha` while the run was queued and
+  in progress; terminal API requests then hit the unauthenticated rate limit
+  (403). The Actions UI shows terminal `failure` for the pushed `6c144a9` on
+  `feat/m5-t81d-voice-register`. All five jobs are terminal: `clang-format`
+  and Android debug APK/Kotlin tests passed; Release and TSan failed during
+  Test with exit code 8; ASan/UBSan was canceled (“The operation was
+  canceled”). Only APK (11.5 MB, digest
+  `sha256:189ca71abde6f76a4564ffad1078ad81fe75e2cea5d803b6a4c10deda0f01603`)
+  and Kotlin XML (20.2 KB, digest
+  `sha256:61eb2da56086ee01b70592026b84c4be5de2948161108d61b5faa724620f3008`)
+  artifacts are shown; no sanitizer evidence artifact is available.
+- Release/TSan annotations provide only exit code 8; ASan/UBSan annotation
+  reports cancellation. Logs and terminal Actions API responses were
+  unavailable, leaving failing CTest names and the cancellation cause
+  unknown. This docs-only candidate contains no source changes; no source fix
+  is justified without diagnostics. Mandatory remains failed; Auto is disabled
+  and Full Extended, production stopped-seek, authored Live/pinned Export,
+  T8.1e/P08, independent review and T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

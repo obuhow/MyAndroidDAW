@@ -803,6 +803,29 @@ extended witnesses and device/HIL remain unverified.
   disabled and Full Extended, production stopped-seek, authored Live/pinned
   Export, T8.1e/P08, independent review and T9/HIL remain open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `833acb1`
+
+- Candidate `833acb18625d519b5e7f774bc2517bd556080c58`, tree
+  `c8653de2c2d0bf80d4c9217abbb4a92e251cfe84`; Mandatory run
+  [51175328905](https://github.com/obuhow/MyAndroidDAW/actions/runs/51175328905)
+  completed `failure` on the exact SHA, confirmed by the Actions API `head_sha`.
+  All five jobs are terminal: `clang-format` and Android debug APK/Kotlin tests
+  passed; Release, TSan and ASan/UBSan built, then Test failed with exit code 8.
+  The ASan/UBSan evidence artifact was uploaded (104,969 bytes, API digest
+  `sha256:df405d6d5c0bbfb538a8cd367def2bf778002b2756091796358a3be9a20bc0df`);
+  stopped-boundary repetition was skipped. Other artifacts are `app-debug-apk`
+  (12,015,236 bytes, digest
+  `sha256:3b57f12ae8ff693b7a66d4d6a610c2650e28b76e43a7afc1bd50f1b2e513bc6d`)
+  and `kotlin-junit-xml` (20,728 bytes, digest
+  `sha256:b9274d1685924610185b52149558e3af568abf7b5402ee4eb7090f46faa6fef2`).
+- Public annotations expose only generic exit code 8 for Release, TSan and
+  ASan/UBSan. The Actions logs endpoint returned 403 and artifact download
+  returned 401, so failing CTest names and diagnostics remain unavailable. This
+  docs-only candidate contains no source changes; no source fix is justified
+  from generic failures. Mandatory remains failed; Auto is disabled and Full
+  Extended, production stopped-seek, authored Live/pinned Export, T8.1e/P08,
+  independent review and T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

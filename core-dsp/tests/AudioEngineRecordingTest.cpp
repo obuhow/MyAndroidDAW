@@ -3806,10 +3806,10 @@ TEST_F(AudioEngineM5ProductionParity, VoicePolicyReplacesBundleAndReusesUnchange
     ASSERT_TRUE(oldCapture);
 
     request.expectedSettingsRevision = preparedContext.settingsRevision;
-    request.voiceProfiles.presentMask = 1;
+    request.voiceProfiles.presentMask = 3;
     request.voiceProfiles.active = 1;
     request.voiceProfiles.sectionCount = 1;
-    request.voiceProfiles.sections[0] = {firstSample, firstSample + 1000, 1};
+    request.voiceProfiles.sections[0] = {firstSample + 512, firstSample + 1024, 2};
     const auto ack = engine->updateM5Configuration(request);
     ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
     const auto authoredContext = engine->m5ProjectContext().value();
@@ -3825,6 +3825,8 @@ TEST_F(AudioEngineM5ProductionParity, VoicePolicyReplacesBundleAndReusesUnchange
 
     EXPECT_EQ(engine->m5PreparationStatus().state, State::Stale);
     EXPECT_FALSE(engine->captureM5ExportSnapshot());
+    ASSERT_TRUE(ready.requestedIdentity);
+    EXPECT_FALSE(engine->captureM5VoiceDecisionAtStoppedPlayhead(*ready.requestedIdentity));
     ASSERT_EQ(engine->submitCurrentM5Preparation(
                   authoredContext.projectId, authoredContext.sessionGeneration, streams,
                   std::nullopt, directory.path() / "m5", &authoredContext),
@@ -3843,8 +3845,25 @@ TEST_F(AudioEngineM5ProductionParity, VoicePolicyReplacesBundleAndReusesUnchange
     EXPECT_EQ(policy->revision, after.requestedIdentity->settingsRevision);
     EXPECT_EQ(policy->mode, dsp::m5::RegisterEstimator::Mode::ManualChest);
     ASSERT_EQ(policy->sectionCount, 1u);
-    EXPECT_EQ(policy->sections[0].startSample, firstSample);
+    EXPECT_EQ(policy->sections[0].startSample, firstSample + 512);
     EXPECT_FALSE(policy->chest.calibrated);
+
+    engine->setPlayheadFrames(firstSample + 720);
+    const auto sectionDecision =
+        engine->captureM5VoiceDecisionAtStoppedPlayhead(*after.requestedIdentity);
+    ASSERT_TRUE(sectionDecision);
+    EXPECT_EQ(sectionDecision->sampleIndex, firstSample + 720);
+    EXPECT_EQ(sectionDecision->effectiveProfile, dsp::m5::VoiceProfileIdentity::Falsetto);
+    EXPECT_TRUE(sectionDecision->profileApplied);
+    engine->setPlayheadFrames(firstSample + 2048);
+    const auto coldSeekDecision =
+        engine->captureM5VoiceDecisionAtStoppedPlayhead(*after.requestedIdentity);
+    ASSERT_TRUE(coldSeekDecision);
+    EXPECT_EQ(coldSeekDecision->sampleIndex, firstSample + 2048);
+    EXPECT_EQ(coldSeekDecision->effectiveProfile, dsp::m5::VoiceProfileIdentity::Chest);
+    EXPECT_TRUE(coldSeekDecision->profileApplied);
+    engine->setPlayheadFrames(after.requestedIdentity->endSample);
+    EXPECT_FALSE(engine->captureM5VoiceDecisionAtStoppedPlayhead(*after.requestedIdentity));
 
     const auto updatedPin = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(updatedPin);

@@ -552,6 +552,19 @@ extended witnesses and device/HIL remain unverified.
   использованием четырёх хранилищ, допуск калибровки в worker и отсутствие
   старого замера после замены PCM.
 
+## Stopped seek к подготовленному решению
+
+- `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native
+  evidence seam. Под control mutex он допускает только остановленный transport,
+  текущий identity, точное resident generation и шкалу в modulation resource.
+  Позиция берётся из реального transport playhead; за пределами диапазона и
+  для отозванного identity возвращается отказ.
+- Regression доказывает section override на сэмпле внутри секции, затем cold
+  stopped seek за её пределы и абсолютное решение Manual Chest без повторного
+  replay/dwell; stale identity и exclusive end отвергаются. Focused strict
+  Release: 27/27 CTest (9,09 с). Это подтверждает lookup шкалы через transport
+  seek, но не потребление решения аудиографом и не слышимый Auto в Live/Export.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored

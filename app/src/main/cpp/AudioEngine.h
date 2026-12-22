@@ -450,6 +450,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void shutdownM5Preparation();
     M5PreparationStatus advanceM5Preparation();
     [[nodiscard]] M5PreparationStatus m5PreparationStatus() const;
+    [[nodiscard]] std::optional<dsp::m5::VoiceProfileObservation>
+    captureM5VoiceDecisionAtStoppedPlayhead(const dsp::m5::M5RenderIdentity &identity) const;
 #ifdef AUDIO_ENGINE_HOST_TEST
     bool waitForM5WorkerStoppedForTest(const dsp::m5::M5RenderIdentity &, std::uint64_t generation);
     static bool reconcileM5CacheRootForTest(const std::filesystem::path &root);

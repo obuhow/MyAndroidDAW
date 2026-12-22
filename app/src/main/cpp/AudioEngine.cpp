@@ -2924,6 +2924,32 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatus() const {
     return m5PreparationStatusLocked();
 }
 
+std::optional<dsp::m5::VoiceProfileObservation>
+AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead(
+    const dsp::m5::M5RenderIdentity &identity) const {
+    using namespace dsp::m5;
+    const std::lock_guard lock(controlMutex_);
+    if (isTransportActive() || !currentM5PreparationIsFreshLocked() ||
+        m5CurrentPreparation_->identity != identity)
+        return std::nullopt;
+    const auto sample = playheadFrames_.load(std::memory_order_relaxed);
+    if (sample < identity.startSample || sample >= identity.endSample)
+        return std::nullopt;
+    const auto *resources = m5Coordinator_.readyResources();
+    if (!resources)
+        resources = m5Coordinator_.activeResources();
+    if (!resources || !resources->matches(identity))
+        return std::nullopt;
+    const auto *modulation = resources->timelineResource(M5RenderStream::Modulation);
+    if (!modulation || modulation->residentGeneration() != m5CurrentPreparation_->generation ||
+        !modulation->voiceDecisions())
+        return std::nullopt;
+    const auto *decisions = modulation->voiceDecisions();
+    if (!decisions->matches(identity))
+        return std::nullopt;
+    return decisions->at(sample);
+}
+
 AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const noexcept {
     using namespace dsp::m5;
     M5PreparationStatus result{.state = m5UnavailableState_,

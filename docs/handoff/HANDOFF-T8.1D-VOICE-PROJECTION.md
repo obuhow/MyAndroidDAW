@@ -399,9 +399,10 @@ extended witnesses and device/HIL remain unverified.
 
 ## Калибровка регистра по выбранному клипу — native checkpoint
 
-- Кандидат — коммит `feat(m5): measure register from selected vocal clip`.
-  Точный SHA, дерево и Mandatory CI фиксируются в `docs/tasks/M5-EXECUTION.md`
-  на ветке `docs/m5-execution-record`. База интеграции `3fe6388` сверена с remote.
+- Кандидат `c43de02def7327747ce7ad48f6c4a783f51cfa2f`: Mandatory
+  [51007409341](https://github.com/obuhow/MyAndroidDAW/actions/runs/51007409341)
+  прошёл 5/5 задач на точном SHA. Артефакты не проверены. База интеграции
+  `3fe6388` сверена с remote.
 - Non-RT `AudioEngine::calibrateM5VoiceClip` связывает выбранный Vocal-клип по
   индексу дорожки и ID с точным контекстом проекта. Анализирует лишь текущий
   trim/length до фейдера; stereo сводится в mono. Spec 017 §3 и DESIGN §2E:
@@ -415,19 +416,37 @@ extended witnesses and device/HIL remain unverified.
   57/57 PASS (1,37 с). Свидетель различает 220/440 Гц на двух trims одного PCM;
   отдельный тест удаляет клип, пока анализ держит PCM, и подтверждает отказ и
   освобождение резерва. `clang-format` и `git diff --check` прошли.
-- Следующий шаг: связать native измерение с выбором клипа в Studio, проектным
-  хранением калибровки и атомарной передачей для проверки доступности Auto.
-  Этот результат содержит статистику регистрации; VoiceAnalyzer/профильные
-  полосы, UI/JNI для калибровки и применение в Live/Export остаются открыты.
+- Результат содержит статистику регистра. VoiceAnalyzer/профильные полосы
+  и применение в Live/Export остаются открыты.
+
+## Измерение регистра — Studio/JNI checkpoint
+
+- `StudioSession.measureM5VoiceRegister` принимает выбранный клип, регистр и
+  зафиксированную при выборе версию конфигурации. JNI связывает запрос с
+  проектом, поколением сессии, эпохой движка и ревизиями источника и настроек.
+  Native анализирует ранее загруженный PCM, а не новый WAV по пути из UI.
+- Анализ выполняется на `Dispatchers.IO` вне `engineLock`. JNI registry
+  удерживает движок на время вызова; смена источника отклоняется в native,
+  закрытие или смена версии отсеиваются и в Studio. Kotlin проверяет размер
+  и допустимость восьми `Double` в последовательности Spec 017.
+- Локально: strict C++20 syntax-check для `JniBridge.cpp` с host JNI/Oboe
+  headers; сигнатура JVM сверена; 2/2 теста Kotlin-декодера и 2/2 целевых
+  CTest выбранного клипа прошли. Android-сборка и запуск на устройстве этим
+  не проверены. Точный SHA и новый Mandatory run — в `docs/tasks/M5-EXECUTION.md`
+  на ветке `docs/m5-execution-record`.
+- Измерение не меняет принятую конфигурацию. Следующий шаг: подключить выбор
+  клипа в UI и сохранить привязанную к проекту калибровку через общую
+  транзакцию с повторной проверкой версии и источника, затем проверять
+  доступность Auto. Статистика не добавлена к переносимому пресету.
 
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
    Kotlin state, persistence and native transaction. Portable bands and explicit
    mode intent cross the transaction, but do not activate a production consumer.
-   Native selected-clip statistics are measured; Studio selection, project
-   calibration persistence/transaction, section authoring UI and activation
-   policy remain missing. `active == null`
+   Selected-clip statistics can be measured through Studio/JNI; Compose
+   selection, project calibration persistence/transaction, section authoring
+   UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
 2. Production section consumption and bounded prepared Auto decision

@@ -1388,6 +1388,36 @@ class StudioSession(context: Context) {
     }
 
     /**
+     * Measures the committed Vocal clip for the caller's selection version.
+     * Any later publication must use that same version as its transaction precondition.
+     */
+    internal suspend fun measureM5VoiceRegister(
+        clip: ClipUi,
+        profile: String,
+        expected: ConfigurationVersion,
+    ): M5RegisterStatistics? = readyOnIo<M5RegisterStatistics?>(null) {
+        assertNotOnMainThread()
+        val trackIndex = clip.trackId - 1
+        if (trackIndex !in 0 until MAX_TRACKS) return@readyOnIo null
+        val register = when (profile) {
+            "chest" -> 1
+            "falsetto" -> 2
+            else -> return@readyOnIo null
+        }
+        val (epoch, sourceRevision, settingsRevision) = expected.revisions
+        // The JNI registry pins the engine during analysis. Keeping engineLock free
+        // lets clip edits and project replacement proceed and invalidate the measurement.
+        val values = lifecycle.runReady { handle ->
+            AudioEngineBridge.nativeMeasureM5VoiceRegister(
+                handle, expected.projectId, expected.generation, epoch, sourceRevision,
+                settingsRevision, trackIndex, clip.id.toLong(), register,
+            )
+        } ?: return@readyOnIo null
+        if (configurationVersion() != expected) return@readyOnIo null
+        M5RegisterStatistics.decode(values)
+    }
+
+    /**
      * Renders the full mix to a temporary WAV on the IO dispatcher, then publishes it into
      * `Downloads/MyAndroidDAW/` through MediaStore (no storage permission on Android 10+).
      *

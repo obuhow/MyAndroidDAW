@@ -440,6 +440,42 @@ Java_com_daw_audio_AudioEngineBridge_nativeM5ConfigurationRevisions(JNIEnv *env,
     return nullptr;
 }
 
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeMeasureM5VoiceRegister(
+    JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jlong epoch,
+    jlong sourceRevision, jlong settingsRevision, jint trackIndex, jlong clipId, jint profile) try {
+    using dsp::m5::VoiceProfileIdentity;
+    if (projectId == nullptr || env->GetStringLength(projectId) > 128 || generation <= 0 ||
+        epoch <= 0 || sourceRevision <= 0 || settingsRevision <= 0 ||
+        (profile != 1 && profile != 2))
+        return nullptr;
+    const auto engine = fromHandle(handle);
+    const auto context = engine ? engine->m5ProjectContext() : std::nullopt;
+    if (!context || context->projectId != copyString(env, projectId) ||
+        context->sessionGeneration != static_cast<std::uint64_t>(generation) ||
+        context->engineEpoch != static_cast<std::uint64_t>(epoch) ||
+        context->sourceRevision != static_cast<std::uint64_t>(sourceRevision) ||
+        context->settingsRevision != static_cast<std::uint64_t>(settingsRevision))
+        return nullptr;
+
+    const auto measured = engine->calibrateM5VoiceClip(
+        *context, trackIndex, clipId,
+        profile == 1 ? VoiceProfileIdentity::Chest : VoiceProfileIdentity::Falsetto);
+    if (!measured.ok)
+        return nullptr;
+
+    // Spec 017 feature order: log pitch, log centroid, log flatness, HNR.
+    constexpr jsize features = 4;
+    auto result = env->NewDoubleArray(2 * features);
+    if (result != nullptr) {
+        env->SetDoubleArrayRegion(result, 0, features, measured.profile.mu.data());
+        env->SetDoubleArrayRegion(result, features, features, measured.profile.sigma.data());
+    }
+    return result;
+} catch (...) {
+    return nullptr;
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetM5Configuration(
     JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jlong epoch,
     jlong sourceRevision, jlong settingsRevision, jint wireVersion, jint algorithmVersion,

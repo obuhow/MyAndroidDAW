@@ -56,6 +56,18 @@ object AudioEngineBridge {
     external fun nativeFinishM5ResourceUpdate(handle: Long, coherent: Boolean, replacedProject: Boolean)
     external fun nativePublishM5ProjectContext(handle: Long, projectId: String, sessionGeneration: Long): Boolean
     external fun nativeM5ConfigurationRevisions(handle: Long): LongArray?
+    external fun nativeMeasureM5VoiceRegister(
+        handle: Long,
+        projectId: String,
+        generation: Long,
+        epoch: Long,
+        sourceRevision: Long,
+        settingsRevision: Long,
+        trackIndex: Int,
+        clipId: Long,
+        profile: Int,
+    ): DoubleArray?
+
     external fun nativeSetM5Configuration(
         handle: Long,
         projectId: String,

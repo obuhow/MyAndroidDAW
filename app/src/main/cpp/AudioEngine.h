@@ -264,6 +264,13 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::optional<M5VoiceProfileCapture>
     captureM5VoiceProfiles(const M5ProjectContext &expected) const;
 
+    // Non-RT register measurement of the selected project's trimmed, pre-fader
+    // Vocal clip. The result is separate from authored bands and never commits
+    // configuration; callers must revalidate before publication.
+    [[nodiscard]] dsp::m5::VoiceProfileCalibrationResult
+    calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t trackIndex,
+                         std::int64_t clipId, dsp::m5::VoiceProfileIdentity identity);
+
     // Non-RT. Session generation and worker request generation have distinct owners.
     // Capture supports one contributing Vocal track; its slot must be explicitly selected.
     [[nodiscard]] std::optional<dsp::m5::M5RenderWorkRequest> captureM5PreparationRequest(
@@ -561,6 +568,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                                std::int64_t startFrame, std::int64_t trimStartFrames,
                                std::int64_t lengthFrames, bool advanceSourceRevision = true);
     std::shared_ptr<const ClipPayload> loadClipPayloadLocked(ControlLock &, const std::string &);
+    [[nodiscard]] std::shared_ptr<const ClipPayload>
+    pinM5SourcePcmLocked(const std::shared_ptr<const ClipPayload> &pcm) const;
     bool addPreparedClipLocked(ControlLock &, std::int32_t trackIndex, std::int64_t clipId,
                                std::shared_ptr<const ClipPayload> payload, std::int64_t startFrame,
                                std::int64_t trimStartFrames, std::int64_t lengthFrames);
@@ -624,6 +633,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     mutable std::mutex controlMutex_;
     [[nodiscard]] bool hasM5ProjectContextLocked() const noexcept;
+    [[nodiscard]] bool matchesM5VoiceContextLocked(const M5ProjectContext &) const noexcept;
     [[nodiscard]] bool matchesM5ContextLocked(const dsp::m5::M5RenderIdentity &, std::string_view,
                                               std::uint64_t sessionGeneration,
                                               std::uint64_t engineEpoch) const noexcept;

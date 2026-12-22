@@ -42,6 +42,7 @@ extern void (*afterTransportStartOperation)();
 extern void (*beforeM5Render)(const dsp::m5::M5RenderWorkRequest &, const std::atomic_bool &);
 extern void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &);
 extern void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &);
+extern thread_local std::function<void()> beforeM5VoiceAnalysis;
 extern void (*beforeM5PublicationLock)();
 extern void (*beforeM5DeferredCapture)();
 extern void (*afterM5WorkerDelivery)();
@@ -129,6 +130,113 @@ class AudioEngineRecording : public testing::Test {
     std::unique_ptr<daw::AudioEngine> engine;
     dsp::test::UniqueTempDirectory directory{"android_daw_recording"};
 };
+
+TEST_F(AudioEngineRecording, M5VoiceCalibrationMeasuresOnlyTheSelectedTrimmedVocalClip) {
+    using dsp::m5::VoiceProfileIdentity;
+    constexpr std::int64_t framesPerRegion = 57600;
+    constexpr auto rate = 48000U;
+    std::vector<float> pcm(3 * framesPerRegion * 2);
+    for (std::int64_t frame = 0; frame < 2 * framesPerRegion; ++frame) {
+        const auto frequency = frame < framesPerRegion ? 220.0 : 440.0;
+        const auto wave = std::sin(2.0 * std::acos(-1.0) * frequency * frame / rate);
+        pcm[2 * frame] = static_cast<float>(0.4 * wave);
+        pcm[2 * frame + 1] = static_cast<float>(0.2 * wave);
+    }
+    const auto payload =
+        std::make_shared<const daw::AudioEngine::ClipPayload>(pcm, rate, 2, pcm.size() / 2);
+    engine->beginM5ResourceUpdate();
+    ASSERT_TRUE(engine->publishM5ProjectContext("voice-calibration", 1));
+    engine->setTrackRole(0, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(0, 10, payload, 500, 0, framesPerRegion));
+    ASSERT_TRUE(engine->addPreparedClip(0, 20, payload, 500, framesPerRegion, framesPerRegion));
+    ASSERT_TRUE(engine->addPreparedClip(0, 30, payload, 500, 2 * framesPerRegion, framesPerRegion));
+    engine->setTrackRole(1, dsp::TrackRole::Keys);
+    ASSERT_TRUE(engine->addPreparedClip(1, 10, payload, 500, 0, framesPerRegion));
+    engine->finishM5ResourceUpdate(true, true);
+    const auto context = engine->m5ProjectContext();
+    ASSERT_TRUE(context);
+
+    const auto chest = engine->calibrateM5VoiceClip(*context, 0, 10, VoiceProfileIdentity::Chest);
+    const auto falsetto =
+        engine->calibrateM5VoiceClip(*context, 0, 20, VoiceProfileIdentity::Falsetto);
+    ASSERT_TRUE(chest.ok) << chest.error;
+    ASSERT_TRUE(falsetto.ok) << falsetto.error;
+    EXPECT_EQ(chest.profile.identity, VoiceProfileIdentity::Chest);
+    EXPECT_EQ(falsetto.profile.identity, VoiceProfileIdentity::Falsetto);
+    EXPECT_NEAR(chest.profile.mu[0], 0.0, 0.02);
+    EXPECT_NEAR(falsetto.profile.mu[0], 1.0, 0.02);
+    EXPECT_EQ(chest.profile.sourceRevision, context->sourceRevision);
+    EXPECT_EQ(falsetto.profile.sourceRevision, context->sourceRevision);
+    EXPECT_GE(chest.profile.eligibleFrameCount, 100U);
+    EXPECT_GE(falsetto.profile.eligibleFrameCount, 100U);
+
+    const auto quiet = engine->calibrateM5VoiceClip(*context, 0, 30, VoiceProfileIdentity::Chest);
+    EXPECT_FALSE(quiet.ok);
+    EXPECT_EQ(quiet.error, "insufficient eligible frames");
+    EXPECT_FALSE(engine->calibrateM5VoiceClip(*context, 1, 10, VoiceProfileIdentity::Chest).ok);
+    EXPECT_FALSE(engine->calibrateM5VoiceClip(*context, 0, 99, VoiceProfileIdentity::Chest).ok);
+    EXPECT_FALSE(engine->calibrateM5VoiceClip(*context, -1, 10, VoiceProfileIdentity::Chest).ok);
+
+    const auto after = engine->captureM5VoiceProfiles(*context);
+    ASSERT_TRUE(after);
+    EXPECT_FALSE(after->candidate.enabled);
+    EXPECT_FALSE(after->candidate.chest.calibrated);
+    EXPECT_TRUE(engine->updateTrackClip(0, 20, 500, 0, framesPerRegion));
+    EXPECT_FALSE(engine->calibrateM5VoiceClip(*context, 0, 20, VoiceProfileIdentity::Falsetto).ok);
+    const auto editedContext = engine->m5ProjectContext();
+    ASSERT_TRUE(editedContext);
+    const auto edited =
+        engine->calibrateM5VoiceClip(*editedContext, 0, 20, VoiceProfileIdentity::Falsetto);
+    ASSERT_TRUE(edited.ok) << edited.error;
+    EXPECT_EQ(edited.profile.mu, chest.profile.mu);
+    EXPECT_EQ(edited.profile.sigma, chest.profile.sigma);
+    EXPECT_EQ(edited.profile.sourceRevision, editedContext->sourceRevision);
+}
+
+TEST_F(AudioEngineRecording, M5VoiceCalibrationDiscardsAClipRemovedDuringAnalysis) {
+    using dsp::m5::VoiceProfileIdentity;
+    constexpr auto rate = 48000U;
+    std::vector<float> pcm(57600);
+    for (std::size_t frame = 0; frame < pcm.size(); ++frame)
+        pcm[frame] = static_cast<float>(0.4 * std::sin(2.0 * std::acos(-1.0) * 220 * frame / rate));
+    engine->beginM5ResourceUpdate();
+    ASSERT_TRUE(engine->publishM5ProjectContext("voice-calibration", 1));
+    engine->setTrackRole(0, dsp::TrackRole::Vocal);
+    ASSERT_TRUE(engine->addPreparedClip(
+        0, 10, std::make_shared<const daw::AudioEngine::ClipPayload>(pcm, rate, 1, pcm.size()), 0,
+        0, 0));
+    engine->finishM5ResourceUpdate(true, true);
+    const auto context = engine->m5ProjectContext();
+    ASSERT_TRUE(context);
+    const auto before = engine->m5MemoryUsageForTest();
+
+    std::binary_semaphore captured(0), proceed(0);
+    dsp::m5::VoiceProfileCalibrationResult result;
+    std::jthread worker([&] {
+        daw::test::beforeM5VoiceAnalysis = [&] {
+            captured.release();
+            proceed.acquire();
+        };
+        result = engine->calibrateM5VoiceClip(*context, 0, 10, VoiceProfileIdentity::Chest);
+        daw::test::beforeM5VoiceAnalysis = {};
+    });
+    if (captured.try_acquire_for(std::chrono::seconds(5))) {
+        EXPECT_TRUE(engine->removeTrackClip(0, 10));
+        const auto during = engine->m5MemoryUsageForTest();
+        EXPECT_GT(during.worker, before.worker);
+        EXPECT_EQ(during.pcm, before.pcm + pcm.size() * sizeof(float));
+    } else {
+        ADD_FAILURE() << "Calibration did not reach the analysis boundary";
+    }
+    proceed.release();
+    worker.join();
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ(result.error, "stale voice calibration context");
+    const auto after = engine->m5MemoryUsageForTest();
+    EXPECT_EQ(after.worker, before.worker);
+    EXPECT_EQ(after.pcm, before.pcm);
+    EXPECT_EQ(after.aggregate, before.aggregate);
+}
 
 TEST_F(AudioEngineRecording, RunningRecordDoesNotReplayStale1584Frames) {
     ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 0, 0, 3168));

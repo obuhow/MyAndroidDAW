@@ -397,12 +397,37 @@ extended witnesses and device/HIL remain unverified.
   were not downloaded/validated. Local sanitizers/Android/device/HIL are not
   claimed.
 
+## Калибровка регистра по выбранному клипу — native checkpoint
+
+- Кандидат — коммит `feat(m5): measure register from selected vocal clip`.
+  Точный SHA, дерево и Mandatory CI фиксируются в `docs/tasks/M5-EXECUTION.md`
+  на ветке `docs/m5-execution-record`. База интеграции `3fe6388` сверена с remote.
+- Non-RT `AudioEngine::calibrateM5VoiceClip` связывает выбранный Vocal-клип по
+  индексу дорожки и ID с точным контекстом проекта. Анализирует лишь текущий
+  trim/length до фейдера; stereo сводится в mono. Spec 017 §3 и DESIGN §2E:
+  пороги и формулы переиспользованы, ревизия помечает измеренные кадры.
+  Тишина, отсутствие клипа и устаревший контекст возвращают отказ.
+- Захват переиспользует учёт владения PCM подготовки, резервирует рабочую
+  память в общем ledger и отпускает control mutex до анализа. Перед возвратом
+  контекст сверяется снова. Измерение не публикует настройку; будущий
+  транзакционный потребитель должен проверить актуальность перед публикацией.
+- Регрессия до реализации: 1/1 red. Строгий incremental Release и целевой CTest:
+  57/57 PASS (1,37 с). Свидетель различает 220/440 Гц на двух trims одного PCM;
+  отдельный тест удаляет клип, пока анализ держит PCM, и подтверждает отказ и
+  освобождение резерва. `clang-format` и `git diff --check` прошли.
+- Следующий шаг: связать native измерение с выбором клипа в Studio, проектным
+  хранением калибровки и атомарной передачей для проверки доступности Auto.
+  Этот результат содержит статистику регистрации; VoiceAnalyzer/профильные
+  полосы, UI/JNI для калибровки и применение в Live/Export остаются открыты.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
    Kotlin state, persistence and native transaction. Portable bands and explicit
    mode intent cross the transaction, but do not activate a production consumer.
-   Calibration, section authoring UI and activation policy remain missing. `active == null`
+   Native selected-clip statistics are measured; Studio selection, project
+   calibration persistence/transaction, section authoring UI and activation
+   policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
 2. Production section consumption and bounded prepared Auto decision

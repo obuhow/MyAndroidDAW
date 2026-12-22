@@ -12,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
@@ -21,7 +22,9 @@
 
 #include <android/log.h>
 
+#include "dsp/PitchTracker.h"
 #include "dsp/WavFile.h"
+#include "dsp/m5/M5FeatureExtractor.h"
 #include "dsp/m5/M5RenderPreparation.h"
 #include "dsp/m5/M5ResidentReader.h"
 
@@ -42,6 +45,7 @@ void (*afterTransportStartOperation)() = nullptr;
 void (*beforeM5Render)(const dsp::m5::M5RenderWorkRequest &, const std::atomic_bool &) = nullptr;
 void (*beforeM5WorkerCompletion)(const dsp::m5::M5StreamCompletion &) = nullptr;
 void (*afterM5Capture)(const dsp::m5::M5RenderWorkRequest &) = nullptr;
+thread_local std::function<void()> beforeM5VoiceAnalysis;
 void (*beforeM5PublicationLock)() = nullptr;
 void (*beforeM5DeferredCapture)() = nullptr;
 void (*afterM5WorkerDelivery)() = nullptr;
@@ -1093,6 +1097,21 @@ struct AudioEngine::ClipPayload::PreparationPin {
     bool admitted = false;
 };
 
+std::shared_ptr<const AudioEngine::ClipPayload>
+AudioEngine::pinM5SourcePcmLocked(const std::shared_ptr<const ClipPayload> &pcm) const {
+    auto pin =
+        std::allocate_shared<ClipPayload::PreparationPin>(m5Coordinator_.metadataAllocator(), pcm);
+    const std::lock_guard ownersLock(pcm->ownersMutex_);
+    if (!pcm->preparationReservation_) {
+        pcm->preparationReservation_ = m5Coordinator_.borrowSourcePcm(pcm->byteSize());
+        if (!pcm->preparationReservation_)
+            return {};
+    }
+    ++pcm->preparationOwners_;
+    pin->admitted = true;
+    return {std::move(pin), pcm.get()};
+}
+
 namespace {
 enum class PreparationRole : std::size_t { Bass, Vocal, KeysDry, KeysSend };
 
@@ -1263,22 +1282,100 @@ AudioEngine::m5ProjectContext(bool forConfiguration) const {
     return m5ProjectContext_;
 }
 
+bool AudioEngine::matchesM5VoiceContextLocked(const M5ProjectContext &expected) const noexcept {
+    const auto &current = m5ProjectContext_;
+    return hasM5ProjectContextLocked() &&
+           m5UnavailableState_ != dsp::m5::M5RenderCoordinator::State::Shutdown &&
+           expected.projectId == current.projectId && expected.projectKey == current.projectKey &&
+           expected.sessionGeneration == current.sessionGeneration &&
+           expected.sourceRevision == current.sourceRevision &&
+           expected.settingsRevision == current.settingsRevision &&
+           expected.engineEpoch == current.engineEpoch && expected.engineEpoch == m5EngineEpoch_;
+}
+
 std::optional<AudioEngine::M5VoiceProfileCapture>
 AudioEngine::captureM5VoiceProfiles(const M5ProjectContext &expected) const {
     const std::lock_guard lock(controlMutex_);
-    const auto &current = m5ProjectContext_;
-    if (!hasM5ProjectContextLocked() ||
-        m5UnavailableState_ == dsp::m5::M5RenderCoordinator::State::Shutdown ||
-        expected.projectId != current.projectId || expected.projectKey != current.projectKey ||
-        expected.sessionGeneration != current.sessionGeneration ||
-        expected.sourceRevision != current.sourceRevision ||
-        expected.settingsRevision != current.settingsRevision ||
-        expected.engineEpoch != current.engineEpoch || expected.engineEpoch != m5EngineEpoch_)
+    if (!matchesM5VoiceContextLocked(expected))
         return std::nullopt;
-    M5VoiceProfileCapture capture{current, {}, currentStyleSnapshot_};
-    if (!m5AuthoredVoiceProfiles_.stageProjection(capture.candidate, current.settingsRevision))
+    M5VoiceProfileCapture capture{m5ProjectContext_, {}, currentStyleSnapshot_};
+    if (!m5AuthoredVoiceProfiles_.stageProjection(capture.candidate,
+                                                  capture.context.settingsRevision))
         return std::nullopt;
     return capture;
+}
+
+dsp::m5::VoiceProfileCalibrationResult
+AudioEngine::calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t trackIndex,
+                                  std::int64_t clipId, dsp::m5::VoiceProfileIdentity identity) try {
+    using namespace dsp::m5;
+    if (identity != VoiceProfileIdentity::Chest && identity != VoiceProfileIdentity::Falsetto)
+        return {.error = "invalid voice profile"};
+
+    constexpr M5FeatureExtractor::Config analysis{};
+    ControlLock lock(controlMutex_);
+    if (!matchesM5VoiceContextLocked(expected))
+        return {.error = "stale voice calibration context"};
+    const auto *slot = findClipSlotLocked(trackIndex, clipId);
+    if (!slot || m5RetiredTracks_[static_cast<std::size_t>(trackIndex)] ||
+        trackRole_[static_cast<std::size_t>(trackIndex)].load(std::memory_order_relaxed) !=
+            static_cast<std::uint8_t>(dsp::TrackRole::Vocal))
+        return {.error = "missing selected vocal clip"};
+
+    const auto [payload, start, trim, length] = slot->controlDescriptor;
+    if (payload != slot->owner.get() || !std::cmp_equal(payload->sampleRate, analysis.sampleRate) ||
+        (payload->channels != 1 && payload->channels != 2) ||
+        payload->samples.size() % payload->channels != 0 ||
+        payload->samples.size() / payload->channels != payload->totalFrames || trim < 0 ||
+        std::cmp_greater(trim, payload->totalFrames) || length < 0 ||
+        std::cmp_greater(length, payload->totalFrames - static_cast<std::size_t>(trim)))
+        return {.error = "invalid selected vocal PCM"};
+    if (length < analysis.windowSize)
+        return {.error = "insufficient eligible frames"};
+
+    // Charge mono/stereo conversion, both sanitized inputs, pitch/timeline
+    // frames, the calibrator's frame copy and its median/MAD working arrays.
+    // The fixed margin covers window-local pitch/spectral work and containers.
+    constexpr std::uint64_t bytesPerSample = 3 * sizeof(float);
+    constexpr std::uint64_t bytesPerFrame =
+        sizeof(dsp::PitchTracker::Result) + 2 * sizeof(ModulationFrame) + 6 * sizeof(double);
+    constexpr std::uint64_t windowScratch = 1024 * 1024;
+    if (std::cmp_greater(length, M5RenderBudget::kWorkerTemp / bytesPerSample))
+        return {.error = "voice calibration memory budget"};
+    const auto frameCount =
+        1 + static_cast<std::uint64_t>(length - analysis.windowSize) / analysis.hopSize;
+    const auto scratch =
+        m5Coordinator_.reserveScratch(static_cast<std::uint64_t>(length) * bytesPerSample +
+                                      frameCount * bytesPerFrame + windowScratch);
+    const auto pcm = scratch.worker ? pinM5SourcePcmLocked(slot->owner) : nullptr;
+    if (!pcm)
+        return {.error = "voice calibration memory budget"};
+    lock.unlock();
+
+#ifdef AUDIO_ENGINE_HOST_TEST
+    if (test::beforeM5VoiceAnalysis)
+        test::beforeM5VoiceAnalysis();
+#endif
+    const auto count = static_cast<std::size_t>(length);
+    const auto *mono = pcm->samples.data() + static_cast<std::size_t>(trim) * pcm->channels;
+    std::vector<float> downmixed;
+    if (pcm->channels == 2) {
+        downmixed.resize(count);
+        for (std::size_t i = 0; i < count; ++i)
+            downmixed[i] = 0.5F * (mono[2 * i] + mono[2 * i + 1]);
+        mono = downmixed.data();
+    }
+    const M5FeatureExtractor extractor(analysis);
+    const auto measured = extractor.tryExtract(expected.sourceRevision, mono, count);
+    auto result = measured.ok ? VoiceProfileCalibrator::calibrate(measured.timeline, identity)
+                              : VoiceProfileCalibrationResult{.error = measured.error};
+
+    const std::lock_guard validationLock(controlMutex_);
+    if (!matchesM5VoiceContextLocked(expected))
+        return {.error = "stale voice calibration context"};
+    return result;
+} catch (const std::bad_alloc &) {
+    return {.error = "voice calibration memory budget"};
 }
 
 std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationRequest(
@@ -1420,20 +1517,10 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                     if (pin == pinned.end()) {
                         if (pcm->byteSize() > remainingBytes)
                             return std::nullopt;
-                        auto backing = std::allocate_shared<ClipPayload::PreparationPin>(
-                            allocator, slot.owner);
-                        {
-                            const std::lock_guard ownersLock(pcm->ownersMutex_);
-                            if (!pcm->preparationReservation_) {
-                                pcm->preparationReservation_ =
-                                    m5Coordinator_.borrowSourcePcm(pcm->byteSize());
-                                if (!pcm->preparationReservation_)
-                                    return std::nullopt;
-                            }
-                            ++pcm->preparationOwners_;
-                            backing->admitted = true;
-                        }
-                        pinned.emplace_back(std::move(backing), pcm);
+                        auto backing = pinM5SourcePcmLocked(slot.owner);
+                        if (!backing)
+                            return std::nullopt;
+                        pinned.push_back(std::move(backing));
                         pin = std::prev(pinned.end());
                         remainingBytes -= pcm->byteSize();
                     }

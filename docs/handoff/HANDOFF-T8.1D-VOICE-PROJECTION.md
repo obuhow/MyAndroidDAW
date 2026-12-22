@@ -732,6 +732,29 @@ extended witnesses and device/HIL remain unverified.
   and Full Extended, production stopped-seek, authored Live/pinned Export,
   T8.1e/P08, independent review and T9/HIL remain open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `a5239a6`
+
+- Candidate `a5239a674a402c36bce74b75f0b8efc267e6fb73`, tree
+  `2f2cb793e120687c290393fb0d4412f33a19138a`; Mandatory run
+  [51158727553](https://github.com/obuhow/MyAndroidDAW/actions/runs/51158727553)
+  completed `failure` on the exact SHA. All five jobs are terminal: `clang-format`
+  and Android debug APK/Kotlin tests passed; Release and TSan built, then Test
+  failed with exit code 8. ASan/UBSan failed after 45m59s while still in Build;
+  its public annotation says the hosted runner lost communication with the
+  server. Test, sanitizer evidence and stopped-boundary repetition were skipped.
+  The only artifacts are `app-debug-apk` (12,015,237 bytes, digest
+  `sha256:0f83fb7e004e118592a3993b6e422b6415fb03cf6735fb5cecbf95f6fa07acc1`)
+  and `kotlin-junit-xml` (20,803 bytes, digest
+  `sha256:45043cb754c3dc1b74a37cbb7cbdf613c6623d338a83e0fd3afbb59b1518f407`);
+  no ASan/UBSan evidence artifact was produced.
+- Public annotations expose only the generic Release/TSan exit code and the
+  ASan/UBSan hosted-runner communication loss; the Actions logs API remains
+  unavailable without authentication, so failing CTest names and diagnostics
+  are not known. This documentation-only candidate contains no source changes,
+  so no source fix is justified. Mandatory remains failed; Auto is disabled and
+  Full Extended, production stopped-seek, authored Live/pinned Export,
+  T8.1e/P08, independent review and T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

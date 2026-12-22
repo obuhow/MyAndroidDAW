@@ -96,6 +96,104 @@ TEST(VoiceProfileTest, RequiresOneHundredFramesAndOneSecondBetweenEligibleEndpoi
     EXPECT_TRUE(calibrate(exact).ok);
 }
 
+TEST(VoiceProfileTest, RejectsUnsupportedSampleRateBeforeConversion) {
+    const auto input = frames();
+    for (const double rate :
+         {0.0, -1.0, 44100.0, 48000.5, std::numeric_limits<double>::quiet_NaN(),
+          std::numeric_limits<double>::infinity(), std::numeric_limits<double>::max()}) {
+        SCOPED_TRACE(rate);
+        const auto result = VoiceProfile::calibrate(input, rate, VoiceProfileIdentity::Chest);
+        EXPECT_EQ(result.error, "unsupported sample rate");
+        EXPECT_FALSE(result.ok);
+        EXPECT_FALSE(result.profile.present);
+        // No PCM access or narrowing conversion may precede rate admission.
+        const auto pcm = VoiceProfile::calibrate(nullptr, 1, rate, VoiceProfileIdentity::Chest);
+        EXPECT_EQ(pcm.error, "unsupported sample rate");
+        EXPECT_FALSE(pcm.ok);
+    }
+}
+
+TEST(VoiceProfileTest, RejectsMalformedFrameOrderEvenForIneligibleFrames) {
+    for (int defect = 0; defect < 4; ++defect) {
+        SCOPED_TRACE(defect);
+        auto input = frames(101);
+        switch (defect) {
+        case 0:
+            input.front().frameIndex = -1;
+            break;
+        case 1:
+            input[50].frameIndex = input[49].frameIndex;
+            break;
+        case 2:
+            std::swap(input[49].frameIndex, input[50].frameIndex);
+            break;
+        case 3:
+            input.front().frameIndex = std::numeric_limits<std::int64_t>::min();
+            break;
+        }
+        input[50].voiced = false;
+        // The lowest timestamp is ineligible in the overflow case so that the
+        // old implementation can be tested without invoking signed overflow.
+        if (defect == 3)
+            input.front().voiced = false;
+        const auto result = calibrate(input);
+        EXPECT_EQ(result.error, "invalid frame order");
+        EXPECT_FALSE(result.ok);
+        EXPECT_FALSE(result.profile.calibrated);
+    }
+}
+
+TEST(VoiceProfileTest, RejectsMixedRevisionsAndRetainsAcceptedProvenance) {
+    auto input = frames(101);
+    for (auto &frame : input)
+        frame.revision = 42;
+    auto result = calibrate(input);
+    ASSERT_TRUE(result.ok);
+    EXPECT_EQ(result.profile.sourceRevision, 42u);
+    input[50].revision = 43;
+    input[50].voiced = false;
+    result = calibrate(input);
+    EXPECT_EQ(result.error, "frame revision mismatch");
+    EXPECT_FALSE(result.ok);
+    EXPECT_FALSE(result.profile.present);
+}
+
+TEST(VoiceProfileTest, RejectsInvalidTimelineAndCalibratesValidTimelineWithRevision) {
+    const ModulationTimeline invalid;
+    EXPECT_EQ(VoiceProfile::calibrate(invalid, VoiceProfileIdentity::Chest).error,
+              "invalid timeline");
+    auto input = frames();
+    for (auto &frame : input)
+        frame.revision = 42;
+    ModulationTimeline::Config config;
+    config.revision = 42;
+    config.sourceLength = input.back().frameIndex;
+    const ModulationTimeline timeline(config, input);
+    ASSERT_TRUE(timeline.valid()) << timeline.error();
+    const auto result = VoiceProfile::calibrate(timeline, VoiceProfileIdentity::Falsetto);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.profile.sourceRevision, 42u);
+    EXPECT_EQ(result.profile.identity, VoiceProfileIdentity::Falsetto);
+    EXPECT_EQ(result.profile.mu, calibrate(input).profile.mu);
+    EXPECT_EQ(result.profile.sigma, calibrate(input).profile.sigma);
+}
+
+TEST(VoiceProfileTest, AcceptsNonnegativeTimestampsNearLimitWithoutDurationOverflow) {
+    auto input = frames();
+    const auto offset = std::numeric_limits<std::int64_t>::max() - input.back().frameIndex;
+    for (auto &frame : input)
+        frame.frameIndex += offset;
+    const auto result = calibrate(input);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.profile.mu, calibrate(frames()).profile.mu);
+    // An eligible negative endpoint must be rejected before subtracting it
+    // from a positive endpoint near INT64_MAX (UBSan regression).
+    input.front().frameIndex = std::numeric_limits<std::int64_t>::min();
+    const auto overflow = calibrate(input);
+    EXPECT_EQ(overflow.error, "invalid frame order");
+    EXPECT_FALSE(overflow.ok);
+}
+
 TEST(VoiceProfileTest, RejectsInvalidFlagsBoundsAndNonFiniteFeatures) {
     auto invalid = frames(13);
     const auto nan = std::numeric_limits<float>::quiet_NaN();
@@ -120,6 +218,9 @@ TEST(VoiceProfileTest, RejectsInvalidFlagsBoundsAndNonFiniteFeatures) {
 }
 
 TEST(VoiceProfileTest, SilenceDoesNotCalibrateThroughPcmEntryPoint) {
+    const auto missing = VoiceProfile::calibrate(nullptr, 1, 48000, VoiceProfileIdentity::Chest);
+    EXPECT_EQ(missing.error, "missing PCM");
+    EXPECT_FALSE(missing.ok);
     const std::vector<float> silence(54000);
     const auto result =
         VoiceProfile::calibrate(silence.data(), silence.size(), 48000, VoiceProfileIdentity::Chest);

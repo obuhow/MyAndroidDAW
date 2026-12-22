@@ -103,6 +103,10 @@ struct VoiceProfileCalibrationResult {
 
 class VoiceProfileCalibrator {
   public:
+    // Non-RT T1 input: 48 kHz, nonnegative strictly increasing frame indices
+    // and one revision (zero remains valid for unversioned raw-frame callers).
+    // Invalid timelines are rejected; accepted provenance is retained in the
+    // result, but is not authority to activate Auto or publish into a project.
     static VoiceProfileCalibrationResult calibrate(const ModulationTimeline &timeline,
                                                    VoiceProfileIdentity identity,
                                                    const VoiceAnalysis *analysis = nullptr);

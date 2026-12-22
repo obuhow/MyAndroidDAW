@@ -10,8 +10,9 @@ Project-section transport candidate: `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`.
 Manual-unspecified policy candidate: `5b5625757542f8fc726e123539f676988ddf5f28`.
 Authored conversion candidate: `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`.
 Context-owned capture candidate: `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`.
-Coherent M4/voice capture successor: resolve this checkpoint's commit from Git before
-verification.
+Coherent M4/voice capture candidate: `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`.
+Calibration admission hardening successor: resolve this checkpoint's commit from
+Git before verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
 
@@ -326,6 +327,39 @@ extended witnesses and device/HIL remain unverified.
   Exact-successor mandatory CI remains required; prior green does not transfer
   to this SHA. Local sanitizer/Android/device/HIL checks were not run.
 
+For coherent M4/voice capture candidate `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`,
+[run 50979013299](https://github.com/obuhow/MyAndroidDAW/actions/runs/50979013299)
+and its jobs API confirm all five mandatory jobs successful on that exact SHA:
+Release, ASan/UBSan, TSan, format and Android debug APK. Archive contents,
+extended witnesses and device/HIL remain unverified.
+
+## Calibration admission hardening checkpoint
+
+- Hardened the existing non-RT `VoiceProfileCalibrator` entry points. Raw frames
+  require T1's 48 kHz rate, nonnegative strictly increasing timestamps and a
+  single revision, including ineligible frames. This establishes safe duration
+  subtraction before eligibility/statistics processing. Zero revision remains
+  supported for unversioned raw-frame callers; accepted revision is copied into
+  `VoiceProfile::sourceRevision`, not inferred from any clip ID.
+- Invalid timelines are rejected explicitly rather than treated as empty data.
+  PCM admission checks the sample rate before narrowing to the extractor's
+  integer configuration and rejects null PCM with a nonzero count before access.
+- Eligibility thresholds, >=100 eligible frames, >=1 s endpoint span, feature
+  transforms and median/MAD scale floors are unchanged. Tests cover unsupported,
+  fractional and nonfinite sample rates, duplicate/reversed/negative timestamps,
+  ineligible malformed frames, mixed revisions, valid/invalid timelines, retained
+  provenance and timestamps near the signed limit (including an overflow pair).
+- Before the fix, the focused three-test reproduction failed 3/3 in 0 ms:
+  malformed order and mixed revisions were accepted and provenance was lost.
+  Final strict Release `core_dsp_tests -j1` build passed with
+  `-Wall -Wextra -Wpedantic -Werror`; focused CTest passed **52/52** (1.06 s),
+  including the eligible signed-overflow pair added after the first green run.
+  Format and `git diff --check` passed. Local sanitizer/Android/device/HIL checks
+  were not run; exact-successor mandatory CI remains required.
+- This is input correctness for an existing host calibration seam, not selected
+  clip UI/capture, calibration persistence/portability policy or Auto activation.
+  No worker, renderer, Live/Export, JNI or Compose consumer is newly connected.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
@@ -359,7 +393,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`; context-owned capture `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`; coherent M4/voice capture successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`; context-owned capture `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`; coherent M4/voice capture `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`; calibration admission successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -371,13 +405,13 @@ IDs and historical final-acceptance reports are unchanged.
 | Provider errors / Actual cost | UNKNOWN / UNKNOWN |
 | Tool errors | Earlier wrong test executable path; corrected. GitHub CLI has no authenticated host; public API used. Conversion first compile exposed 6-slot M4 vs 8-slot VoiceProfile sidechain arrays; corrected to bounded prefix copy with capacity static_asserts. First capture suite exposed a test-only assumption that incoherent resource completion restores context; corrected to the existing lifecycle contract. Coherent capture first suite: invalid disabled unmask wire mode in fixture; corrected input 0 to 2, keeping effective-mode-0 assertion. |
 | Acceptance attempts / First pass acceptance | 0 / UNKNOWN |
-| Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
-| Defects fixed | Host seam changes address these boundaries; production integration remains open |
+| Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history; unchecked calibration sample rate/order/revisions and lost calibration provenance |
+| Defects fixed | Host seam changes address these boundaries, including explicit calibration admission before narrowing/duration arithmetic and retained source revision; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); exact-SHA CI 5/5 success. Coherent M4/voice capture: format/diff PASS; strict Release build PASS; final focused CTest 39/39 PASS (1.07 s); exact-successor CI pending |
-| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. Context-owned capture: run 50975431131, 5/5 success on exact SHA. ZIP validation absent. Coherent M4/voice capture: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); exact-SHA CI 5/5 success. Coherent M4/voice capture: format/diff PASS; strict Release build PASS; final focused CTest 39/39 PASS (1.07 s); exact-SHA CI 5/5 success. Calibration admission: format/diff PASS; strict Release build PASS; final focused CTest 52/52 PASS (1.06 s); exact-successor CI pending |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. Context-owned capture: run 50975431131, 5/5 success on exact SHA. Coherent M4/voice capture: run 50979013299, 5/5 success on exact SHA. ZIP validation absent. Calibration admission: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
-| Final status | PARTIAL — internal DSP/observation, explicit Manual/Auto semantics, authored bands/mode/project-section transport/conversion and coherent non-RT M4/voice capture; production consumer and acceptance gates remain open |
+| Final status | PARTIAL — internal DSP/observation, calibration admission hardening, explicit Manual/Auto semantics, authored bands/mode/project-section transport/conversion and coherent non-RT M4/voice capture; production consumer and acceptance gates remain open |
 
 ### Analysis
 

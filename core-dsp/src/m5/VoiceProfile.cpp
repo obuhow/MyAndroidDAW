@@ -112,6 +112,24 @@ static VoiceProfileCalibrationResult calibrateFromFrames(const std::vector<Modul
                                                          const VoiceAnalysis *analysis) {
     VoiceProfileCalibrationResult res;
     res.diagnostics.totalFrames = frames.size();
+    // T1 calibration operates at 48 kHz. Admit before integer conversion or
+    // duration arithmetic, including for the public raw-frame entry point.
+    if (sampleRate != 48000.0) {
+        res.error = "unsupported sample rate";
+        return res;
+    }
+    const auto revision = frames.empty() ? 0 : frames.front().revision;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        if (frames[i].frameIndex < 0 ||
+            (i != 0 && frames[i].frameIndex <= frames[i - 1].frameIndex)) {
+            res.error = "invalid frame order";
+            return res;
+        }
+        if (frames[i].revision != revision) {
+            res.error = "frame revision mismatch";
+            return res;
+        }
+    }
 
     std::vector<std::array<double, 4>> xs;
     xs.reserve(frames.size());
@@ -154,6 +172,7 @@ static VoiceProfileCalibrationResult calibrateFromFrames(const std::vector<Modul
     prof.present = true;
     prof.calibrated = true;
     prof.sampleRate = sampleRate;
+    prof.sourceRevision = revision;
     prof.totalFrameCount = frames.size();
     prof.eligibleFrameCount = xs.size();
     prof.rejectedFrameCount = rejected;
@@ -221,9 +240,13 @@ static VoiceProfileCalibrationResult calibrateFromFrames(const std::vector<Modul
 VoiceProfileCalibrationResult VoiceProfileCalibrator::calibrate(const ModulationTimeline &timeline,
                                                                 VoiceProfileIdentity identity,
                                                                 const VoiceAnalysis *analysis) {
+    if (!timeline.valid()) {
+        VoiceProfileCalibrationResult res;
+        res.error = "invalid timeline";
+        return res;
+    }
     std::vector<ModulationFrame> frames(timeline.frames().begin(), timeline.frames().end());
-    double sr = timeline.sampleRate();
-    return calibrateFromFrames(frames, sr > 0 ? sr : 48000.0, identity, analysis);
+    return calibrateFromFrames(frames, timeline.sampleRate(), identity, analysis);
 }
 
 VoiceProfileCalibrationResult
@@ -236,8 +259,18 @@ VoiceProfileCalibrationResult
 VoiceProfileCalibrator::calibrate(const float *pcm, std::size_t count, double sampleRate,
                                   VoiceProfileIdentity identity, const VoiceAnalysis *analysis,
                                   const ModulationTimeline *timeline) {
+    if (sampleRate != 48000.0) {
+        VoiceProfileCalibrationResult res;
+        res.error = "unsupported sample rate";
+        return res;
+    }
     if (timeline) {
         return calibrate(*timeline, identity, analysis);
+    }
+    if (pcm == nullptr && count != 0) {
+        VoiceProfileCalibrationResult res;
+        res.error = "missing PCM";
+        return res;
     }
     // Run feature extractor.
     M5FeatureExtractor::Config cfg;

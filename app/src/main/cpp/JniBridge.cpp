@@ -440,7 +440,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeM5ConfigurationRevisions(JNIEnv *env,
     return nullptr;
 }
 
-extern "C" JNIEXPORT jdoubleArray JNICALL
+extern "C" JNIEXPORT jlongArray JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeMeasureM5VoiceRegister(
     JNIEnv *env, jobject, jlong handle, jstring projectId, jlong generation, jlong epoch,
     jlong sourceRevision, jlong settingsRevision, jint trackIndex, jlong clipId, jint profile) try {
@@ -458,19 +458,25 @@ Java_com_daw_audio_AudioEngineBridge_nativeMeasureM5VoiceRegister(
         context->settingsRevision != static_cast<std::uint64_t>(settingsRevision))
         return nullptr;
 
+    std::uint64_t fingerprint = 0;
     const auto measured = engine->calibrateM5VoiceClip(
         *context, trackIndex, clipId,
-        profile == 1 ? VoiceProfileIdentity::Chest : VoiceProfileIdentity::Falsetto);
+        profile == 1 ? VoiceProfileIdentity::Chest : VoiceProfileIdentity::Falsetto, &fingerprint);
     if (!measured.ok)
         return nullptr;
 
-    // Spec 017 feature order: log pitch, log centroid, log flatness, HNR.
-    constexpr jsize features = 4;
-    auto result = env->NewDoubleArray(2 * features);
-    if (result != nullptr) {
-        env->SetDoubleArrayRegion(result, 0, features, measured.profile.mu.data());
-        env->SetDoubleArrayRegion(result, features, features, measured.profile.sigma.data());
+    // Fingerprint, then IEEE-754 bits for the Spec 017 medians and scales.
+    constexpr auto features = std::tuple_size_v<decltype(measured.profile.mu)>;
+    std::array<jlong, 1 + 2 * features> values{};
+    values[0] = std::bit_cast<jlong>(fingerprint);
+    for (std::size_t index = 0; index < features; ++index) {
+        values[1 + index] = std::bit_cast<jlong>(measured.profile.mu[index]);
+        values[1 + features + index] = std::bit_cast<jlong>(measured.profile.sigma[index]);
     }
+    constexpr auto count = static_cast<jsize>(values.size());
+    auto result = env->NewLongArray(count);
+    if (result != nullptr)
+        env->SetLongArrayRegion(result, 0, count, values.data());
     return result;
 } catch (...) {
     return nullptr;
@@ -2091,6 +2097,20 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeReleasePreparedClip(JNIEnv *, jobject, jlong token) try {
     preparedClips.erase(static_cast<std::uint64_t>(token));
 } catch (...) {
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativePreparedClipMatchesVoicePcm(JNIEnv *, jobject,
+                                                                       jlong token, jlong trim,
+                                                                       jlong length,
+                                                                       jlong fingerprint) try {
+    const auto payload = preparedClips.acquire(static_cast<std::uint64_t>(token));
+    return payload &&
+                   payload->matchesVoicePcm(trim, length, std::bit_cast<std::uint64_t>(fingerprint))
+               ? JNI_TRUE
+               : JNI_FALSE;
+} catch (...) {
+    return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_daw_audio_AudioEngineBridge_nativeAddPreparedClip(

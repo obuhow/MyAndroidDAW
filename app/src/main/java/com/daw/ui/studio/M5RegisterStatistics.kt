@@ -18,3 +18,15 @@ data class M5RegisterStatistics private constructor(
         }
     }
 }
+
+internal data class M5VoiceRegisterMeasurement(val pcmFingerprint: Long, val statistics: M5RegisterStatistics) {
+    companion object {
+        fun decode(values: LongArray): M5VoiceRegisterMeasurement? {
+            if (values.size != 1 + M5RegisterStatistics.PACKED_SIZE) return null
+            val statistics = M5RegisterStatistics.decode(DoubleArray(values.size - 1) {
+                Double.fromBits(values[it + 1])
+            }) ?: return null
+            return M5VoiceRegisterMeasurement(values[0], statistics)
+        }
+    }
+}

@@ -266,10 +266,12 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
 
     // Non-RT register measurement of the selected project's trimmed, pre-fader
     // Vocal clip. The result is separate from authored bands and never commits
-    // configuration; callers must revalidate before publication.
+    // configuration; callers must revalidate before publication. If supplied,
+    // pcmFingerprint is written only on success.
     [[nodiscard]] dsp::m5::VoiceProfileCalibrationResult
     calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t trackIndex,
-                         std::int64_t clipId, dsp::m5::VoiceProfileIdentity identity);
+                         std::int64_t clipId, dsp::m5::VoiceProfileIdentity identity,
+                         std::uint64_t *pcmFingerprint = nullptr);
 
     // Non-RT. Session generation and worker request generation have distinct owners.
     // Capture supports one contributing Vocal track; its slot must be explicitly selected.
@@ -493,9 +495,14 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         [[nodiscard]] std::size_t byteSize() const noexcept {
             return samples.size() * sizeof(float);
         }
+        // Non-RT: compare the selected decoded interval before admitting a saved measurement.
+        [[nodiscard]] bool matchesVoicePcm(std::int64_t trim, std::int64_t length,
+                                           std::uint64_t fingerprint) const noexcept;
 
       private:
         friend class AudioEngine;
+        [[nodiscard]] std::span<const float> voicePcmSlice(std::int64_t trim,
+                                                           std::int64_t length) const noexcept;
         // Non-RT ownership bookkeeping. Retired slots count until the callback drains.
         void addProjectOwner() const noexcept;
         void removeProjectOwner() const noexcept;

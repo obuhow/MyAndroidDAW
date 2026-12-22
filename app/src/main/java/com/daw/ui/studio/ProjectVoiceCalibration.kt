@@ -11,6 +11,8 @@ data class ProjectVoiceCalibration internal constructor(
     val trimStartFrames: Long,
     val lengthFrames: Long,
     val statistics: M5RegisterStatistics,
+    /** Missing in projects saved before PCM verification. Those measurements require recalibration. */
+    val pcmFingerprint: Long? = null,
 ) {
     internal fun matches(clip: ClipUi): Boolean =
         clipId == clip.id && trackId == clip.trackId && wavPath == clip.wavPath &&
@@ -61,20 +63,30 @@ private fun JSONObject.readMeasurement(): ProjectVoiceCalibration? {
         (packed.opt(index) as? Number)?.toDouble() ?: Double.NaN
     }
     val statistics = M5RegisterStatistics.decode(values) ?: return null
-    return ProjectVoiceCalibration(clipId, trackId, path, trim, length, statistics)
+    val fingerprint = if (has("pcmFingerprint")) {
+        val encoded = (opt("pcmFingerprint") as? String)?.takeIf {
+            it.length == 16 && it.all { digit -> digit in '0'..'9' || digit in 'a'..'f' }
+        } ?: return null
+        encoded.toULongOrNull(16)?.toLong() ?: return null
+    } else null
+    return ProjectVoiceCalibration(clipId, trackId, path, trim, length, statistics, fingerprint)
 }
 
 internal fun JSONObject.writeVoiceCalibration(calibration: Map<String, ProjectVoiceCalibration>) {
     if (calibration.isEmpty()) return
     val json = JSONObject().put("version", CALIBRATION_VERSION)
     calibration.forEach { (register, measurement) ->
-        json.put(register, JSONObject()
+        val record = JSONObject()
             .put("clipId", measurement.clipId)
             .put("trackId", measurement.trackId)
             .put("wavPath", measurement.wavPath)
             .put("trimStartFrames", measurement.trimStartFrames)
             .put("lengthFrames", measurement.lengthFrames)
-            .put("statistics", JSONArray(measurement.statistics.medians + measurement.statistics.scales)))
+            .put("statistics", JSONArray(measurement.statistics.medians + measurement.statistics.scales))
+        measurement.pcmFingerprint?.let {
+            record.put("pcmFingerprint", it.toULong().toString(16).padStart(16, '0'))
+        }
+        json.put(register, record)
     }
     put(CALIBRATION_KEY, json)
 }

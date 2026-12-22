@@ -66,7 +66,7 @@ object AudioEngineBridge {
         trackIndex: Int,
         clipId: Long,
         profile: Int,
-    ): DoubleArray?
+    ): LongArray?
 
     external fun nativeSetM5Configuration(
         handle: Long,
@@ -369,6 +369,12 @@ object AudioEngineBridge {
     ): IntArray?
 
     external fun nativePrepareClip(path: String): Long
+    external fun nativePreparedClipMatchesVoicePcm(
+        token: Long,
+        trimStartFrames: Long,
+        lengthFrames: Long,
+        pcmFingerprint: Long,
+    ): Boolean
     external fun nativeReleasePreparedClip(token: Long)
     external fun nativeAddPreparedClip(
         handle: Long, token: Long, trackIndex: Int, clipId: Long, startFrame: Long, lengthFrames: Long,

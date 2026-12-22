@@ -557,12 +557,12 @@ class StudioSession(context: Context) {
         bypass: Boolean?,
         expected: ConfigurationVersion,
         canCommit: () -> Boolean,
-    ): Boolean {
+    ): ProjectSnapshot? {
         val trackIds = state.tracks.mapTo(mutableSetOf()) { it.id }
         if (trackIds.size != state.tracks.size || trackIds.any { it !in 1..MAX_TRACKS } ||
             state.clips.any { it.trackId !in trackIds } ||
             (applyM4 && state.stylePreset?.let { !StylePresetParser.validate(it, stored = true) } == true)
-        ) return false
+        ) return null
         val payload = if (applyM4) stylePresetPayload(state.stylePreset) else null
         val trackMask = trackIds.fold(0) { mask, id -> mask or (1 shl (id - 1)) }
         val rebuildMix = reload || changedTracks.isNotEmpty() || bpm != state.bpm ||
@@ -591,7 +591,7 @@ class StudioSession(context: Context) {
         val tokens = mutableMapOf<String, Long>()
         val stagedMissing = MissingTimelineAudio()
         try {
-            val lanes = if (reload) withContext(Dispatchers.IO) {
+            val (lanes, voiceCalibration) = if (reload) withContext(Dispatchers.IO) {
                 if (!checkTimelineRates(state.clips)) return@withContext null
                 val prepared = mutableListOf<Long>()
                 for ((trackId, clips) in state.clips.groupBy { it.trackId }) {
@@ -607,20 +607,28 @@ class StudioSession(context: Context) {
                         }, unreadable = { updateStatus("Could not load ${File(it).name}") })
                     ) return@withContext null
                 }
-                prepared.toLongArray()
-            } ?: return false else null
+                val verified = state.voiceCalibration.forVocalClips(state.tracks, state.clips).filterValues { record ->
+                    // Legacy records remain available for recalibration, but are never verified.
+                    val fingerprint = record.pcmFingerprint ?: return@filterValues true
+                    val token = tokens[record.wavPath]?.takeIf { it != 0L } ?: return@filterValues false
+                    AudioEngineBridge.nativePreparedClipMatchesVoicePcm(
+                        token, record.trimStartFrames, record.lengthFrames, fingerprint,
+                    )
+                }
+                prepared.toLongArray() to verified
+            } ?: return null else null to state.voiceCalibration
             return withContext(Dispatchers.IO) {
                 commandMutex.withLock { synchronized(engineLock) {
                     val handle = lifecycle.readyToken()
                     val timeline = if (rebuildMix) TimelineUpdate(trackMask, lanes, nextProject, trackMix, masterMix)
                         else null
                     if (handle == 0L || (timeline != null && pendingTake != null)) {
-                        return@synchronized false
+                        return@synchronized null
                     }
                     // Retirement cannot destroy this native owner while engineLock is held.
                     // Once JNI acknowledges, the caller must publish even if it was cancelled.
                     if (!updateM5Configuration(handle, configuration, payload, state.styleIntensity,
-                            bypass, expected, timeline = timeline, canCommit = canCommit)) return@synchronized false
+                            bypass, expected, timeline = timeline, canCommit = canCommit)) return@synchronized null
                     if (nextProject != null) configurationProject = nextProject
                     if (bypass != null) styleBypassControl.observeBypass(bypass)
                     if (reload) {
@@ -636,7 +644,7 @@ class StudioSession(context: Context) {
                         masterReverb = state.masterReverb
                         if (reload) autoLatencyAvailable = false
                     }
-                    true
+                    state.copy(voiceCalibration = voiceCalibration)
                 } }
             }
         } finally {
@@ -1395,7 +1403,7 @@ class StudioSession(context: Context) {
         clip: ClipUi,
         profile: String,
         expected: ConfigurationVersion,
-    ): M5RegisterStatistics? = readyOnIo<M5RegisterStatistics?>(null) {
+    ): M5VoiceRegisterMeasurement? = readyOnIo<M5VoiceRegisterMeasurement?>(null) {
         assertNotOnMainThread()
         val trackIndex = clip.trackId - 1
         if (trackIndex !in 0 until MAX_TRACKS) return@readyOnIo null
@@ -1414,7 +1422,7 @@ class StudioSession(context: Context) {
             )
         } ?: return@readyOnIo null
         if (configurationVersion() != expected) return@readyOnIo null
-        M5RegisterStatistics.decode(values)
+        M5VoiceRegisterMeasurement.decode(values)
     }
 
     /**

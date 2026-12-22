@@ -156,7 +156,9 @@ TEST_F(AudioEngineRecording, M5VoiceCalibrationMeasuresOnlyTheSelectedTrimmedVoc
     const auto context = engine->m5ProjectContext();
     ASSERT_TRUE(context);
 
-    const auto chest = engine->calibrateM5VoiceClip(*context, 0, 10, VoiceProfileIdentity::Chest);
+    std::uint64_t pcmFingerprint = 0;
+    const auto chest =
+        engine->calibrateM5VoiceClip(*context, 0, 10, VoiceProfileIdentity::Chest, &pcmFingerprint);
     const auto falsetto =
         engine->calibrateM5VoiceClip(*context, 0, 20, VoiceProfileIdentity::Falsetto);
     ASSERT_TRUE(chest.ok) << chest.error;
@@ -169,6 +171,18 @@ TEST_F(AudioEngineRecording, M5VoiceCalibrationMeasuresOnlyTheSelectedTrimmedVoc
     EXPECT_EQ(falsetto.profile.sourceRevision, context->sourceRevision);
     EXPECT_GE(chest.profile.eligibleFrameCount, 100U);
     EXPECT_GE(falsetto.profile.eligibleFrameCount, 100U);
+    EXPECT_TRUE(payload->matchesVoicePcm(0, framesPerRegion, pcmFingerprint));
+    EXPECT_FALSE(payload->matchesVoicePcm(framesPerRegion, framesPerRegion, pcmFingerprint));
+    EXPECT_FALSE(payload->matchesVoicePcm(0, payload->totalFrames + 1, pcmFingerprint));
+
+    // Reopening with different PCM elsewhere in the WAV preserves this calibration.
+    pcm[2 * framesPerRegion] = 0.25F;
+    const daw::AudioEngine::ClipPayload changedOutside(pcm, rate, 2, pcm.size() / 2);
+    EXPECT_TRUE(changedOutside.matchesVoicePcm(0, framesPerRegion, pcmFingerprint));
+    // Replacing the same source interval can leave the downmix and geometry unchanged.
+    std::swap(pcm[2], pcm[3]);
+    const daw::AudioEngine::ClipPayload changedInside(pcm, rate, 2, pcm.size() / 2);
+    EXPECT_FALSE(changedInside.matchesVoicePcm(0, framesPerRegion, pcmFingerprint));
 
     const auto quiet = engine->calibrateM5VoiceClip(*context, 0, 30, VoiceProfileIdentity::Chest);
     EXPECT_FALSE(quiet.ok);

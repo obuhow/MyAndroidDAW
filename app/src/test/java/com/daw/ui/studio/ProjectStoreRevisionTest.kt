@@ -109,20 +109,22 @@ class ProjectStoreRevisionTest {
 
         override fun snapshot() = current.snapshot
         override suspend fun prepare(file: ProjectFile) = file.takeUnless { failPreparation }
-        override suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): Boolean {
-            if (rejectsPreview) return false
+        override suspend fun commitReplacement(
+            file: ProjectFile, generation: Long, canCommit: () -> Boolean,
+        ): ProjectSnapshot? {
+            if (rejectsPreview) return null
             val snapshot = file.snapshot
             val name = snapshot.tracks.single().name
             commands += "tracks:$name"
             afterTracks(name)
-            if (!canCommit() || name == failTrackName) return false
+            if (!canCommit() || name == failTrackName) return null
             commands += "parameters:${snapshot.bpm}"
-            if (failParameters || rejectHandoff) return false
+            if (failParameters || rejectHandoff) return null
             native = snapshot
             projectContext = Triple(file.projectId, generation, snapshot)
             coherent = true
             afterParameters()
-            return true
+            return snapshot
         }
 
         override fun publish(file: ProjectFile, replacing: Boolean) { current = file }
@@ -1060,13 +1062,18 @@ class ProjectStoreRevisionTest {
         )
         json.put("m5VoiceCalibration", calibration)
         manifest.writeText(json.toString())
+        assertNull(store.load("calibration")!!.snapshot.voiceCalibration.getValue("chest").pcmFingerprint)
+        calibration.getJSONObject("chest").put("pcmFingerprint", "fedcba9876543210")
+        manifest.writeText(json.toString())
 
         val reopened = store.load("calibration")!!.snapshot
+        assertEquals(0xfedcba9876543210UL.toLong(), reopened.voiceCalibration.getValue("chest").pcmFingerprint)
         assertEquals(listOf(0.125, 0.25, -3.0, 1.5), reopened.voiceCalibration.getValue("chest").statistics.medians)
         assertTrue(store.save("calibration", "Calibration", reopened))
         val savedJson = JSONObject(manifest.readText())
         val saved = savedJson.getJSONObject("m5VoiceCalibration").getJSONObject("chest")
         assertEquals(7, saved.getInt("clipId"))
+        assertEquals("fedcba9876543210", saved.getString("pcmFingerprint"))
         assertEquals(0.125, saved.getJSONArray("statistics").getDouble(0), 0.0)
         assertFalse(savedJson.getJSONObject("m5").has("m5VoiceCalibration"))
         assertFalse(savedJson.getJSONObject("appliedStyle").toString().contains("m5VoiceCalibration"))
@@ -1075,6 +1082,9 @@ class ProjectStoreRevisionTest {
         val invalid = JSONObject(saved.toString())
         invalid.getJSONArray("statistics").put(4, 0)
         savedJson.getJSONObject("m5VoiceCalibration").put("falsetto", invalid)
+        manifest.writeText(savedJson.toString())
+        assertEquals(setOf("chest"), store.load("calibration")!!.snapshot.voiceCalibration.keys)
+        invalid.put("statistics", saved.getJSONArray("statistics")).put("pcmFingerprint", "invalid")
         manifest.writeText(savedJson.toString())
         assertEquals(setOf("chest"), store.load("calibration")!!.snapshot.voiceCalibration.keys)
 

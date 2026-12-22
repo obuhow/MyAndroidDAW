@@ -35,8 +35,8 @@ internal class ProjectOperationCoordinator(
         fun publishProjectContext(projectId: String, generation: Long): Boolean
         fun snapshot(): ProjectSnapshot
         suspend fun prepare(file: ProjectFile): ProjectFile?
-        /** Stage off-engine and call canCommit immediately before native admission. */
-        suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): Boolean
+        /** Stage off-engine, recheck canCommit at admission, then return the admitted snapshot. */
+        suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): ProjectSnapshot?
         fun publish(file: ProjectFile, replacing: Boolean)
         fun status(message: String)
     }
@@ -250,11 +250,12 @@ internal class ProjectOperationCoordinator(
         val canCommit = { !presetRecoveryRequired && caller.isActive && request == requestId.get() }
         if (!canCommit()) return false
         return withContext(NonCancellable) {
-            if (!editor.commitReplacement(candidate, generation + 1, canCommit)) {
+            val committed = editor.commitReplacement(candidate, generation + 1, canCommit)
+            if (committed == null) {
                 if (canCommit()) editor.status("The project could not be applied")
                 return@withContext false
             }
-            publish(candidate, editor, replacing = true)
+            publish(candidate.copy(snapshot = committed), editor, replacing = true)
             accepted()
             true
         }

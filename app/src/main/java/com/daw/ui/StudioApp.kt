@@ -537,7 +537,7 @@ fun StudioApp() {
         profile: String,
         expected: StudioSession.ConfigurationVersion,
     ): Boolean {
-        val statistics = session.measureM5VoiceRegister(clip, profile, expected)
+        val measured = session.measureM5VoiceRegister(clip, profile, expected)
         return clipCommitMutex.withLock {
             if (projectOperations.presetRecoveryRequired ||
                 !projectOperations.isCurrent(expected.projectId, expected.generation) ||
@@ -547,13 +547,13 @@ fun StudioApp() {
                 session.updateStatus("Калибровка отменена: проект, клип или состояние транспорта изменились.")
                 return@withLock false
             }
-            if (statistics == null) {
+            if (measured == null) {
                 session.updateStatus("Не удалось измерить регистр. Проверьте выбранный участок вокала.")
                 return@withLock false
             }
             val measurement = ProjectVoiceCalibration(
                 clip.id, clip.trackId, requireNotNull(clip.wavPath), clip.trimStartFrames,
-                clip.lengthFrames, statistics,
+                clip.lengthFrames, measured.statistics, measured.pcmFingerprint,
             )
             withContext(NonCancellable) {
                 if (voiceCalibration[profile] != measurement) {
@@ -616,11 +616,11 @@ fun StudioApp() {
         changedTracks: List<TrackUi>,
         nextProject: Pair<String, Long>?,
         canCommit: () -> Boolean,
-    ): Boolean {
+    ): ProjectSnapshot? {
         val replacing = nextProject != null
-        val expected = session.configurationVersion() ?: return false
+        val expected = session.configurationVersion() ?: return null
         val requested = requestedConfiguration(state, requestM5 = replacing)
-        if (!canApplyStyleParameters(state, requested)) return false
+        if (!canApplyStyleParameters(state, requested)) return null
         val changesStyle = replacing || !state.stylePreset.hasSameM4Settings(appliedStylePreset)
         return session.commitTimeline(
             state, changedTracks, reload, nextProject, requested,
@@ -770,9 +770,9 @@ fun StudioApp() {
             history = undoRedo,
             snapshot = ::currentSnapshot,
             commit = { target, reload, changedTracks, canCommit ->
-                commitSnapshot(target, reload, changedTracks, null, canCommit).also { accepted ->
-                    if (accepted) publishHistorySnapshot(target)
-                }
+                val committed = commitSnapshot(target, reload, changedTracks, null, canCommit)
+                if (committed != null) publishHistorySnapshot(committed)
+                committed != null
             },
             onRestored = {
                 historyState += 1
@@ -818,7 +818,9 @@ fun StudioApp() {
             }
         }
 
-        override suspend fun commitReplacement(file: ProjectFile, generation: Long, canCommit: () -> Boolean): Boolean {
+        override suspend fun commitReplacement(
+            file: ProjectFile, generation: Long, canCommit: () -> Boolean,
+        ): ProjectSnapshot? {
             val snapshot = file.snapshot
             return commitSnapshot(snapshot, true, snapshot.tracks, file.projectId to generation, canCommit)
         }
@@ -1809,7 +1811,8 @@ fun StudioApp() {
                         transportRunning = snapshot.transportActive || snapshot.recordingActive,
                         applying = applying,
                         selectedVocalName = selectedVocal?.name,
-                        measuredRegisters = voiceCalibration.forVocalClips(tracks, clips).keys,
+                        measuredRegisters = voiceCalibration.forVocalClips(tracks, clips)
+                            .filterValues { it.pcmFingerprint != null }.keys,
                         measuringRegister = measuringRegister,
                         onCalibrate = { profile ->
                             val chosen = selectedVocalClip()

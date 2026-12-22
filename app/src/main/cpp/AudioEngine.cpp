@@ -1305,9 +1305,56 @@ AudioEngine::captureM5VoiceProfiles(const M5ProjectContext &expected) const {
     return capture;
 }
 
+namespace {
+constexpr std::uint64_t kM5FingerprintOffset = 14695981039346656037ULL;
+constexpr std::uint64_t kM5VoiceBytesPerFrame = 3 * sizeof(float);
+constexpr auto kM5MaxVoiceFrames = dsp::m5::M5RenderBudget::kWorkerTemp / kM5VoiceBytesPerFrame;
+
+template <typename UInt>
+std::uint64_t appendM5Fingerprint(std::uint64_t fingerprint, UInt value) noexcept {
+    constexpr std::uint64_t multiplier = 1099511628211ULL;
+    for (unsigned byte = 0; byte < sizeof(value); ++byte) {
+        fingerprint ^= (value >> (byte * 8U)) & 0xFFU;
+        fingerprint *= multiplier;
+    }
+    return fingerprint;
+}
+
+// Non-security identity of the decoded, interleaved Float32 PCM, in a fixed byte order.
+std::uint64_t voicePcmFingerprint(std::span<const float> samples, std::uint32_t rate,
+                                  std::uint16_t channels) noexcept {
+    auto fingerprint = appendM5Fingerprint(kM5FingerprintOffset, rate);
+    fingerprint = appendM5Fingerprint(fingerprint, channels);
+    for (const auto sample : samples)
+        fingerprint = appendM5Fingerprint(fingerprint, std::bit_cast<std::uint32_t>(sample));
+    return fingerprint;
+}
+} // namespace
+
+std::span<const float> AudioEngine::ClipPayload::voicePcmSlice(std::int64_t trim,
+                                                               std::int64_t length) const noexcept {
+    if (!std::cmp_equal(sampleRate, dsp::m5::M5FeatureExtractor::Config{}.sampleRate) ||
+        (channels != 1 && channels != 2) || samples.size() % channels != 0 ||
+        samples.size() / channels != totalFrames || trim < 0 ||
+        std::cmp_greater(trim, totalFrames) || length <= 0 ||
+        std::cmp_greater(length, totalFrames - static_cast<std::size_t>(trim)))
+        return {};
+    return std::span(samples).subspan(static_cast<std::size_t>(trim) * channels,
+                                      static_cast<std::size_t>(length) * channels);
+}
+
+bool AudioEngine::ClipPayload::matchesVoicePcm(std::int64_t trim, std::int64_t length,
+                                               std::uint64_t fingerprint) const noexcept {
+    if (std::cmp_greater(length, kM5MaxVoiceFrames))
+        return false;
+    const auto source = voicePcmSlice(trim, length);
+    return !source.empty() && voicePcmFingerprint(source, sampleRate, channels) == fingerprint;
+}
+
 dsp::m5::VoiceProfileCalibrationResult
 AudioEngine::calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t trackIndex,
-                                  std::int64_t clipId, dsp::m5::VoiceProfileIdentity identity) try {
+                                  std::int64_t clipId, dsp::m5::VoiceProfileIdentity identity,
+                                  std::uint64_t *pcmFingerprint) try {
     using namespace dsp::m5;
     if (identity != VoiceProfileIdentity::Chest && identity != VoiceProfileIdentity::Falsetto)
         return {.error = "invalid voice profile"};
@@ -1323,12 +1370,10 @@ AudioEngine::calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t
         return {.error = "missing selected vocal clip"};
 
     const auto [payload, start, trim, length] = slot->controlDescriptor;
-    if (payload != slot->owner.get() || !std::cmp_equal(payload->sampleRate, analysis.sampleRate) ||
-        (payload->channels != 1 && payload->channels != 2) ||
-        payload->samples.size() % payload->channels != 0 ||
-        payload->samples.size() / payload->channels != payload->totalFrames || trim < 0 ||
-        std::cmp_greater(trim, payload->totalFrames) || length < 0 ||
-        std::cmp_greater(length, payload->totalFrames - static_cast<std::size_t>(trim)))
+    if (!payload || payload != slot->owner.get())
+        return {.error = "invalid selected vocal PCM"};
+    const auto source = payload->voicePcmSlice(trim, length);
+    if (source.empty())
         return {.error = "invalid selected vocal PCM"};
     if (length < analysis.windowSize)
         return {.error = "insufficient eligible frames"};
@@ -1336,16 +1381,15 @@ AudioEngine::calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t
     // Charge mono/stereo conversion, both sanitized inputs, pitch/timeline
     // frames, the calibrator's frame copy and its median/MAD working arrays.
     // The fixed margin covers window-local pitch/spectral work and containers.
-    constexpr std::uint64_t bytesPerSample = 3 * sizeof(float);
     constexpr std::uint64_t bytesPerFrame =
         sizeof(dsp::PitchTracker::Result) + 2 * sizeof(ModulationFrame) + 6 * sizeof(double);
     constexpr std::uint64_t windowScratch = 1024 * 1024;
-    if (std::cmp_greater(length, M5RenderBudget::kWorkerTemp / bytesPerSample))
+    if (std::cmp_greater(length, kM5MaxVoiceFrames))
         return {.error = "voice calibration memory budget"};
     const auto frameCount =
         1 + static_cast<std::uint64_t>(length - analysis.windowSize) / analysis.hopSize;
     const auto scratch =
-        m5Coordinator_.reserveScratch(static_cast<std::uint64_t>(length) * bytesPerSample +
+        m5Coordinator_.reserveScratch(static_cast<std::uint64_t>(length) * kM5VoiceBytesPerFrame +
                                       frameCount * bytesPerFrame + windowScratch);
     const auto pcm = scratch.worker ? pinM5SourcePcmLocked(slot->owner) : nullptr;
     if (!pcm)
@@ -1357,7 +1401,7 @@ AudioEngine::calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t
         test::beforeM5VoiceAnalysis();
 #endif
     const auto count = static_cast<std::size_t>(length);
-    const auto *mono = pcm->samples.data() + static_cast<std::size_t>(trim) * pcm->channels;
+    const auto *mono = source.data();
     std::vector<float> downmixed;
     if (pcm->channels == 2) {
         downmixed.resize(count);
@@ -1369,10 +1413,15 @@ AudioEngine::calibrateM5VoiceClip(const M5ProjectContext &expected, std::int32_t
     const auto measured = extractor.tryExtract(expected.sourceRevision, mono, count);
     auto result = measured.ok ? VoiceProfileCalibrator::calibrate(measured.timeline, identity)
                               : VoiceProfileCalibrationResult{.error = measured.error};
+    const auto fingerprint = result.ok && pcmFingerprint
+                                 ? voicePcmFingerprint(source, pcm->sampleRate, pcm->channels)
+                                 : 0;
 
     const std::lock_guard validationLock(controlMutex_);
     if (!matchesM5VoiceContextLocked(expected))
         return {.error = "stale voice calibration context"};
+    if (result.ok && pcmFingerprint)
+        *pcmFingerprint = fingerprint;
     return result;
 } catch (const std::bad_alloc &) {
     return {.error = "voice calibration memory budget"};
@@ -2064,15 +2113,8 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         if (requiredStreams != expectedStreams)
             return Result::Invalid;
 
-        constexpr std::uint64_t offset = 14695981039346656037ULL;
-        const auto append = [](std::uint64_t hash, std::uint64_t value) noexcept {
-            constexpr std::uint64_t multiplier = 1099511628211ULL;
-            for (unsigned byte = 0; byte < sizeof(value); ++byte) {
-                hash ^= (value >> (byte * 8U)) & 0xFFU;
-                hash *= multiplier;
-            }
-            return hash;
-        };
+        const auto append = appendM5Fingerprint<std::uint64_t>;
+        constexpr auto offset = kM5FingerprintOffset;
         std::uint64_t geometry = offset;
         std::uint64_t roles = offset;
         const auto sourceSeed =

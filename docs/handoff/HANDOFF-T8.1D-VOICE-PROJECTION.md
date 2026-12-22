@@ -2,8 +2,10 @@
 
 **PARTIAL / NOT ACCEPTED.** Branch: `feat/m5-t81d-voice-register`.
 Base: `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6`.
-Candidate: the implementation commit containing this document; resolve its full
-SHA from Git before verification. No main merge or release is authorized.
+Initial candidate: `511b4b740caf2cca7380fa9575bcd53280af6e00`.
+Section-policy successor: the commit introducing the section-policy checkpoint
+below; resolve its full SHA from Git before verification.
+No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
 
 ## Implemented boundary
@@ -39,8 +41,45 @@ Live/Export acceptance.
 
 Local Release (`-Wall -Wextra -Wpedantic -Werror`) build succeeded. Targeted
 CTest passed **60/60**, including **12/12** projection tests (0.74 s total).
-Exact-SHA CI remains unverified. Historical tests from an earlier working tree
-are not evidence for this candidate.
+For the initial candidate only, GitHub API confirms mandatory
+[run 50937420193, attempt 1](https://github.com/obuhow/MyAndroidDAW/actions/runs/50937420193):
+5/5 successful jobs (format, Release, ASan/UBSan, TSan, Android debug APK/Kotlin),
+all on `511b4b740caf2cca7380fa9575bcd53280af6e00`. Numerical-evidence steps
+restricted to the T7.4 branch were skipped; extended verification was not run.
+Artifact metadata was retrieved, but ZIP contents were not downloaded/validated:
+
+| Artifact | ID | API digest (SHA-256) |
+|---|---|---|
+| core-dsp-asan-ubsan-stopped-boundary | 17498380018 | `1f2e0917c993ad5dfc6c07a885a81165cf132ea5eb8981ce6d8c56bed94722a4` |
+| core-dsp-asan-ubsan-evidence | 17497029610 | `41367453c7b541e1fb22603782e3ef109b0b52cbc25d2ebc0b93820f77a635c2` |
+| kotlin-junit-xml | 17496782804 | `249b9f6519db27649495ab7d4156d4894215a769db35a5e4032a9e2292149f78` |
+| app-debug-apk | 17495803708 | `8477e81262f62f89627983dcb3ff948f6b37b0ee0bf4ac569c600bfc215b6fc0` |
+
+These outcomes do not transfer to a successor SHA and do not establish device
+behavior, raw-artifact validation or independent acceptance.
+
+## Section-policy checkpoint
+
+- Internal prepared policy supports up to 128 ordered, nonoverlapping half-open
+  sample intervals. This is an implementation admission cap, not a new product
+  limit or the Auto event-memory cap. Excess count, negative/empty ranges,
+  overlap/out-of-order intervals and invalid identities reject before mutation.
+- Section profile overrides explicit session Manual/Auto. An unavailable section
+  profile uses base bands, never the session's alternative Manual profile.
+- Fixed storage and bounded binary lookup support direct/reverse sample lookup
+  without RT allocation. Storage is included in the owning object's `sizeof`
+  and hence in its existing `preparedBytes()`; production admission still needs
+  a full resource witness. No section storage is dynamically allocated.
+- Mode changes reset classifier history. Returning from a Manual section to Auto
+  starts new continuous evidence; this is not cold-seek reconstruction of an
+  offline Auto trace. EQ output switching remains unaligned/unramped and must
+  not be enabled as a completed production transition implementation.
+- Tests cover boundaries, adjacent intervals, gaps, backwards seek, reprepare,
+  missing selected profile, Auto dwell after a section, validation/admission and
+  independent EQ output across section boundaries with block sizes 128/257.
+- Local successor checks: incremental strict Release PASS; targeted CTest
+  **64/64**, including **16/16** projection tests, 0.74 s.
+  Successor exact-SHA CI and independent gates remain open.
 
 ## Remaining gates — not deferred by this checkpoint
 
@@ -48,8 +87,9 @@ are not evidence for this candidate.
    Kotlin state, persistence and native transaction. Existing `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
-2. Ordered half-open section overrides and bounded prepared decision events,
-   validity/revision spans, event-memory cap and cold-seek reconstruction.
+2. Authored section persistence/transport and bounded prepared Auto decision
+   events, validity/revision spans, event-memory cap and cold-seek reconstruction.
+   Internal section lookup exists; production section policy is not complete.
 3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,
    aligned transitions, and no duplicate base/profile EQ or send processing.
    The current vocal-bus projection is an internal disabled-by-default seam.
@@ -72,7 +112,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Implementation commit containing this handoff; exact SHA required at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -87,8 +127,8 @@ IDs and historical final-acceptance reports are unchanged.
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
 | Defects fixed | Host seam changes address these boundaries; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Strict Release build PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s; full suite and sanitizers remain CI obligations |
-| CI status | NOT VERIFIED on candidate SHA; mandatory push workflow is `.github/workflows/ci.yml`; extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section successor: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s |
+| CI status | Initial SHA: run 50937420193, 5/5 successful job metadata; ZIP validation absent. Successor: NOT VERIFIED. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
 | Final status | PARTIAL — internal DSP/observation checkpoint only |
 
@@ -105,4 +145,6 @@ IDs and historical final-acceptance reports are unchanged.
 - Workflow improvement: bind the next authored checkpoint to an immutable
   accepted-configuration and prepared-event identity before exposing a meter.
 - Infrastructure: SSH remote lookup works; GitHub CLI authentication is absent.
-  This does not imply CI or artifact verification succeeded.
+  Public API provided exact-SHA run/job/artifact metadata; archive contents were
+  not verified. One incorrect ModulationFrame header lookup was corrected by
+  following existing includes; no source was changed by that failed read.

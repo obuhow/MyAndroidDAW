@@ -10,10 +10,19 @@
 
 namespace dsp::m5 {
 
+struct VoiceProfileSection {
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    VoiceProfileIdentity profile = VoiceProfileIdentity::Chest;
+};
+
 // The projection is prepared at a stopped boundary.  Its callback-facing state is
 // fixed-size: profile selection never owns a vector and never changes the EQ
 // topology while audio is running.
 struct VoiceProfileProjectionConfig {
+    // Bounded authored policy, separate from the still-unimplemented prepared
+    // Auto decision trace. Sections must be ordered and nonoverlapping.
+    static constexpr std::size_t kMaxSections = 128;
     bool enabled = false;
     RegisterEstimator::Mode mode = RegisterEstimator::Mode::Auto;
     double sampleRate = 48000.0;
@@ -26,6 +35,8 @@ struct VoiceProfileProjectionConfig {
 
     std::size_t baseBandCount = 0;
     std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> baseBands{};
+    std::size_t sectionCount = 0;
+    std::array<VoiceProfileSection, kMaxSections> sections{};
 };
 
 struct VoiceProfileObservation {
@@ -90,6 +101,10 @@ class VoiceProfileProjection final {
     bool chestUsesBase_ = true;
     bool falsettoUsesBase_ = true;
     std::int64_t previousSample_ = -1;
+    RegisterEstimator::Mode previousMode_ = RegisterEstimator::Mode::Auto;
+    std::size_t sectionCount_ = 0;
+    std::array<VoiceProfileSection, VoiceProfileProjectionConfig::kMaxSections> sections_{};
+    [[nodiscard]] RegisterEstimator::Mode modeAt(std::int64_t sample) const noexcept;
     VoiceProfileObservation lastObservation_{};
 };
 

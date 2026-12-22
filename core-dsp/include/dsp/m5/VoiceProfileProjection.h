@@ -82,6 +82,9 @@ class VoiceProfileProjection final {
 
     VoiceProfileObservation process(float *left, float *right, const ModulationFrame &frame,
                                     std::int64_t sampleIndex) noexcept;
+    VoiceProfileObservation processPrepared(float *left, float *right,
+                                            const VoiceProfileDecisionTimeline &timeline,
+                                            std::int64_t sampleIndex) noexcept;
 
     // Processing-thread only. Cross-thread publication belongs to the native
     // status owner; this accessor is not a concurrent UI snapshot.
@@ -114,6 +117,8 @@ class VoiceProfileProjection final {
     static void setBands(DynamicBiquadEQ &eq, const VoiceProfile *profile, std::size_t count,
                          const std::array<DynamicBandConfig, DynamicBiquadEQ::kMaxBands> &bands,
                          double sampleRate) noexcept;
+    VoiceProfileObservation applyObservation(float *left, float *right,
+                                             VoiceProfileObservation observation) noexcept;
 
     DecisionPolicy policy_{};
     DynamicBiquadEQ baseEq_{};

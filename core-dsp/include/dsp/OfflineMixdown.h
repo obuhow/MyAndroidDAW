@@ -5,6 +5,7 @@
 #include "dsp/m5/M5CacheStore.h"
 #include "dsp/m5/M5SignalPath.h"
 #include "dsp/m5/M5TimelineStore.h"
+#include "dsp/m5/VoiceProfileProjection.h"
 
 #include <atomic>
 #include <cstdint>
@@ -100,6 +101,7 @@ struct M5ExportSnapshot {
     std::shared_ptr<const m5::M5PcmStore> keysWet;
     std::shared_ptr<const m5::M5TimelineStore> modulation;
     std::shared_ptr<const m5::M5TimelineStore> harmonic;
+    std::shared_ptr<const m5::VoiceProfileDecisionTimeline> voiceDecisions;
     m5::M5RenderIdentity identity{};
     std::uint64_t configurationIdentity = 0;
     std::uint64_t generation = 0;

@@ -244,6 +244,16 @@ M5RenderBundle::sharedResource(M5RenderStream stream) const noexcept {
     return index < resources_.size() ? resources_[index] : nullptr;
 }
 
+std::shared_ptr<const VoiceProfileDecisionTimeline>
+M5RenderBundle::sharedVoiceDecisions() const noexcept {
+    const auto owner = sharedResource(M5RenderStream::Modulation);
+    const auto *timeline = dynamic_cast<const M5TimelineResource *>(owner.get());
+    const auto *decisions = timeline != nullptr ? timeline->voiceDecisions() : nullptr;
+    return decisions == nullptr
+               ? std::shared_ptr<const VoiceProfileDecisionTimeline>{}
+               : std::shared_ptr<const VoiceProfileDecisionTimeline>(owner, decisions);
+}
+
 const M5PcmResource *M5RenderBundle::pcmResource() const noexcept {
     return resource(M5RenderStream::Pcm) == nullptr
                ? nullptr

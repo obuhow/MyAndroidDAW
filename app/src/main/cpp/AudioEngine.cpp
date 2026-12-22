@@ -2572,6 +2572,18 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     config.harmonicRevision = identity.harmonic;
     config.modulation = modulation ? modulation->modulationProvider() : nullptr;
     config.harmonic = harmonic ? harmonic->harmonicProvider() : nullptr;
+    const auto voiceDecisions = resources->sharedVoiceDecisions();
+    // Production Auto remains gated. Explicit Manual and its authored section
+    // overrides may consume the prepared trace; pure Auto stays worker-only.
+    if (m5AuthoredVoiceProfiles_.mode == 0 &&
+        (m5AuthoredVoiceProfiles_.active != 0 || m5AuthoredVoiceProfiles_.sectionCount != 0)) {
+        if (!stageM5VoicePolicyLocked(config.voiceProfile, identity.settingsRevision))
+            return;
+        config.voiceProfile.enabled = true;
+        if (!voiceDecisions)
+            return;
+        config.voiceDecisionTimeline = voiceDecisions.get();
+    }
     const auto frames = static_cast<std::uint32_t>(std::min<std::int64_t>(
         pcm->initialWindowFrames(), resources->endSample() - config.projectSample));
     // startTransport holds both operation locks: edits cannot invalidate this
@@ -3462,8 +3474,20 @@ std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *
     config.harmonicRevision = published->identity.harmonic;
     config.modulation = nullptr;
     config.harmonic = nullptr;
-
     dsp::M5ExportSnapshot snapshot;
+    // Keep Export on the same explicit-Manual gate as Live. Authored Auto is
+    // prepared for a future checkpoint but never activated by this renderer.
+    if (m5AuthoredVoiceProfiles_.mode == 0 &&
+        (m5AuthoredVoiceProfiles_.active != 0 || m5AuthoredVoiceProfiles_.sectionCount != 0)) {
+        if (!stageM5VoicePolicyLocked(config.voiceProfile, published->identity.settingsRevision))
+            return std::nullopt;
+        config.voiceProfile.enabled = true;
+        snapshot.voiceDecisions = resources->sharedVoiceDecisions();
+        if (!snapshot.voiceDecisions)
+            return std::nullopt;
+        config.voiceDecisionTimeline = snapshot.voiceDecisions.get();
+    }
+
     snapshot.config = config;
     snapshot.bass = pcm->pinStore();
     snapshot.tunedKeys = config.requireTunedKeys;

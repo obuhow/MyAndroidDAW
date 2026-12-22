@@ -469,6 +469,47 @@ TEST(VoiceProfileProjectionTest, SharedGraphMatchesIndependentEqAcrossBlockParti
     EXPECT_EQ(render(128), render(257));
 }
 
+TEST(VoiceProfileProjectionTest, SharedGraphConsumesPreparedTimelineAfterColdSeek) {
+    auto policy = autoPolicy();
+    policy.mode = RegisterEstimator::Mode::ManualChest;
+    policy.sectionCount = 1;
+    policy.sections[0] = {1000, 3000, VoiceProfileIdentity::Falsetto};
+    const auto evidence = voicedTimeline(6000);
+    const auto decisions = VoiceProfileDecisionTimeline::build(policy, evidence, 11, 23, 4096);
+    ASSERT_TRUE(decisions);
+
+    M5SignalPathConfig config{};
+    config.enabled = true;
+    config.requireModulation = false;
+    config.requireHarmonic = false;
+    config.requireTunedBass = false;
+    config.voiceProfile = policy;
+    config.voiceDecisionTimeline = &*decisions;
+    config.projectSample = 1200;
+    M5SignalPath path;
+    ASSERT_TRUE(path.prepare(config));
+
+    std::array<float, 2 * M5SignalPath::kMaxFrames> bass{}, riff{}, vocal{}, key{}, other{}, wet{},
+        master{};
+    ASSERT_EQ(path.processInterleaved(bass.data(), riff.data(), vocal.data(), key.data(),
+                                      other.data(), wet.data(), master.data(), 1),
+              M5PathStatus::Ready);
+    VoiceProfileObservation observation{};
+    ASSERT_TRUE(path.tryReadVoiceProfileObservation(observation));
+    EXPECT_EQ(observation.sampleIndex, 1200);
+    EXPECT_EQ(observation.effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_TRUE(observation.profileApplied);
+
+    path.setProjectSample(3500);
+    ASSERT_EQ(path.processInterleaved(bass.data(), riff.data(), vocal.data(), key.data(),
+                                      other.data(), wet.data(), master.data(), 1),
+              M5PathStatus::Ready);
+    ASSERT_TRUE(path.tryReadVoiceProfileObservation(observation));
+    EXPECT_EQ(observation.sampleIndex, 3500);
+    EXPECT_EQ(observation.effectiveProfile, VoiceProfileIdentity::Chest);
+    EXPECT_TRUE(observation.profileApplied);
+}
+
 TEST(VoiceProfileProjectionTest, SnapshotHasNoValueBeforeFirstPublication) {
     VoiceProfileObservationSnapshot snapshot;
     VoiceProfileObservation destination{};

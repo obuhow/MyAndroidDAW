@@ -544,13 +544,19 @@ extended witnesses and device/HIL remain unverified.
   feature stores переиспользуются по существующим зависимостям. Изменения
   одних только downstream style controls не требуют пересоздавать шкалу.
 - `enabled` у копии для worker разрешает построение шкалы. Production Auto
-  выключен. Live и pinned Export пока не подключены к шкале; восстановление
-  решения через реальный stopped seek не проверено.
+  выключен. Подготовленная immutable шкала теперь принадлежит modulation
+  resource bundle; Live и pinned Export получают один и тот же borrowed pointer
+  при явной authored Manual policy. Pure Auto остаётся worker-only.
 - Регрессия до правки: после смены профиля прежний bundle оставался Ready
   и доступным новым Export-запросам. Строгий Release после правки: 272/272
   целевых CTest (17,68 с). Проверены новое поколение bundle с повторным
   использованием четырёх хранилищ, допуск калибровки в worker и отсутствие
   старого замера после замены PCM.
+- Новый shared-consumer checkpoint: core-dsp Release target собран с текущим
+  кодом; пересборка полного `core_dsp_tests` дважды завершилась лимитом времени
+  при компиляции тестовых TU, поэтому нового локального CTest результата нет.
+  `clang-format` и `git diff --check` прошли. Exact-SHA Mandatory обязателен;
+  до его завершения consumer и graph witnesses считаются неприёмочными.
 
 ## Stopped seek к подготовленному решению
 
@@ -574,10 +580,11 @@ extended witnesses and device/HIL remain unverified.
    media revision. Section authoring UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
-2. Bind the prepared decisions to Live and pinned Export with the same
-   settings and source revisions.
-   Prove stopped seek against that bundle through the real transport and Export
-   entry points.
+2. Программно доказать audible consumption prepared decisions в Live и pinned
+   Export с теми же settings/source revisions. Текущий graph witness проверяет
+   cold seek и опубликованный observation, а host stopped-seek witness проверяет
+   transport lookup; полноценные authored Live/Export entry-point witnesses
+   ещё открыты.
 3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,
    aligned transitions, and no duplicate base/profile EQ or send processing.
    The current vocal-bus projection is an internal disabled-by-default seam.

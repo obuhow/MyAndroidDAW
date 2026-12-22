@@ -142,6 +142,33 @@ TEST(OfflineMixdownTest, M5RangeStartingAfterSnapshotIsRejectedBeforeResourceLoo
     EXPECT_FALSE(std::filesystem::exists(output.path()));
 }
 
+TEST(OfflineMixdownTest, VoiceProfileExportRequiresMatchingPreparedDecisionTimeline) {
+    TemporaryWavFile input;
+    TemporaryWavFile output;
+    const std::vector<float> samples(400, 0.25f);
+    ASSERT_NO_FATAL_FAILURE(writeMonoWav(input.path(), 48000, samples, dsp::WavFormat::Float32));
+    const dsp::MixdownTrackSpec track{input.pathString(), {}};
+    dsp::M5ExportSnapshot snapshot;
+    snapshot.valid = true;
+    snapshot.generation = 1;
+    snapshot.identity.project = snapshot.identity.sourceRevision = snapshot.identity.request = 1;
+    snapshot.identity.endSample = snapshot.endSample = 100;
+    snapshot.identity.sampleRate = 48000;
+    snapshot.config.enabled = true;
+    snapshot.config.voiceProfile.enabled = true;
+    auto result =
+        dsp::exportMixToWav(std::span(&track, 1), output.pathString(), dsp::WavFormat::Float32,
+                            1.0f, 64, {}, {}, {}, {}, 1.0f, false, 48000, &snapshot);
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ(result.error, "M5 export resources are unavailable");
+
+    snapshot.voiceDecisions = std::make_shared<const dsp::m5::VoiceProfileDecisionTimeline>();
+    result = dsp::exportMixToWav(std::span(&track, 1), output.pathString(), dsp::WavFormat::Float32,
+                                 1.0f, 64, {}, {}, {}, {}, 1.0f, false, 48000, &snapshot);
+    EXPECT_FALSE(result.ok);
+    EXPECT_EQ(result.error, "M5 export resources are unavailable");
+}
+
 TEST(OfflineMixdownTest, M5PdcKeepsBothRangeBoundaryImpulses) {
     TemporaryWavFile input;
     TemporaryWavFile cache;

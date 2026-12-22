@@ -402,6 +402,9 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
              !matchesTimeline(modulation, true, m5Snapshot->identity.modulation)) ||
             (config.requireHarmonic &&
              !matchesTimeline(harmonic, false, m5Snapshot->identity.harmonic)) ||
+            (config.voiceProfile.enabled &&
+             (!m5Snapshot->voiceDecisions ||
+              !m5Snapshot->voiceDecisions->matches(m5Snapshot->identity))) ||
             (config.keysTailEnabled && (!matchesPcm(wet, true) || pcm == wet))) {
             result.error = "M5 export resources are unavailable";
             result.fallbackReason = m5::M5PathStatus::Missing;
@@ -449,6 +452,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             config.keysTail = bind(*wet);
         config.modulation = m5ModulationProvider ? &*m5ModulationProvider : nullptr;
         config.harmonic = m5HarmonicProvider ? &*m5HarmonicProvider : nullptr;
+        config.voiceDecisionTimeline = m5Snapshot->voiceDecisions.get();
         config.modulationRevision = m5Snapshot->identity.modulation;
         config.harmonicRevision = m5Snapshot->identity.harmonic;
         if (!signalPath.configureM5(config) || !signalPath.m5Applied()) {

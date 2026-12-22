@@ -217,6 +217,12 @@ VoiceProfileObservation VoiceProfileProjection::process(float *left, float *righ
         policy_.estimator.reset();
     previousSample_ = sampleIndex;
     const auto observation = policy_.observe(frame, sampleIndex);
+    return applyObservation(left, right, observation);
+}
+
+VoiceProfileObservation
+VoiceProfileProjection::applyObservation(float *left, float *right,
+                                         VoiceProfileObservation observation) noexcept {
     if (policy_.enabled && left != nullptr && right != nullptr) {
         auto *eq = &baseEq_;
         if (observation.profileApplied)
@@ -237,6 +243,13 @@ VoiceProfileObservation VoiceProfileProjection::process(float *left, float *righ
     }
     lastObservation_ = observation;
     return observation;
+}
+
+VoiceProfileObservation
+VoiceProfileProjection::processPrepared(float *left, float *right,
+                                        const VoiceProfileDecisionTimeline &timeline,
+                                        std::int64_t sampleIndex) noexcept {
+    return applyObservation(left, right, timeline.at(sampleIndex));
 }
 
 std::optional<VoiceProfileDecisionTimeline> VoiceProfileDecisionTimeline::build(

@@ -281,6 +281,8 @@ class M5RenderBundle {
     const M5FinalizedResource *resource(M5RenderStream stream) const noexcept;
     [[nodiscard]] std::shared_ptr<const M5FinalizedResource>
     sharedResource(M5RenderStream stream) const noexcept;
+    [[nodiscard]] std::shared_ptr<const VoiceProfileDecisionTimeline>
+    sharedVoiceDecisions() const noexcept;
     const M5PcmResource *pcmResource() const noexcept;
     const M5TimelineResource *timelineResource() const noexcept;
     const M5TimelineResource *timelineResource(M5RenderStream stream) const noexcept;

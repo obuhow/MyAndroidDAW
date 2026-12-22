@@ -3875,7 +3875,8 @@ TEST_F(AudioEngineM5ProductionParity, VoicePolicyReplacesBundleAndReusesUnchange
     EXPECT_EQ(updatedPin->keysWet, pinned->keysWet);
     EXPECT_EQ(updatedPin->configurationIdentity, authoredContext.settingsRevision);
     EXPECT_EQ(pinned->configurationIdentity, preparedContext.settingsRevision);
-    EXPECT_FALSE(updatedPin->config.voiceProfile.enabled);
+    EXPECT_TRUE(updatedPin->config.voiceProfile.enabled);
+    EXPECT_TRUE(updatedPin->voiceDecisions);
     EXPECT_FALSE(pinned->config.voiceProfile.enabled);
 }
 
@@ -3932,6 +3933,7 @@ TEST_F(AudioEngineM5ProductionParity, VoiceWorkerReceivesOnlyCurrentCalibration)
     const auto pin = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(pin);
     EXPECT_FALSE(pin->config.voiceProfile.enabled);
+    EXPECT_FALSE(pin->voiceDecisions);
 
     ASSERT_NO_FATAL_FAILURE(loadTone(1, 109, calibrationFrames, calibrationFrames));
     const auto replaced = engine->m5ProjectContext().value();

@@ -70,6 +70,9 @@ struct M5SignalPathConfig {
     std::size_t riffStaticBandCount = 0;
     std::array<SidechainBandConfig, SidechainUnmasker::kMaxBands> riffSidechainBands{};
     std::size_t riffSidechainBandCount = 0;
+    // Prepared, absolute-sample decisions shared by Live and pinned Export.
+    // The owner must keep this immutable timeline alive until detachment.
+    const VoiceProfileDecisionTimeline *voiceDecisionTimeline = nullptr;
     TimbralMirrorConfig mirror{};
     BreathGrooveConfig breath{};
     TremoloConfig tremolo{};
@@ -130,6 +133,7 @@ class M5SignalPath {
     std::optional<std::int64_t> modulationFrame_, harmonicFrame_;
     const ModulationControlProvider *modulation_ = nullptr;
     const HarmonicControlProvider *harmonic_ = nullptr;
+    const VoiceProfileDecisionTimeline *voiceDecisionTimeline_ = nullptr;
     M5PreparedPcm tunedBass_{}, tunedKeys_{}, keysTail_{};
     bool keysRolesEnabled_ = false;
     float bassProtection01_ = 1.0F;

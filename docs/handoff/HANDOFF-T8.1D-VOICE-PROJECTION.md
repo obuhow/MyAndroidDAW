@@ -12,10 +12,17 @@ Authored conversion candidate: `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`.
 Context-owned capture candidate: `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`.
 Coherent M4/voice capture candidate: `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`.
 Calibration admission hardening candidate: `38dfc9678f83acdbe104e6cf605006b53cc0bd66`.
-Estimator Auto validity successor: resolve this checkpoint's commit from Git
-before verification.
+Estimator Auto validity candidate: `7fb8bcc5200eec7389ca11d488728b546979460a`.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
+
+Continuation artifacts:
+
+- `docs/tasks/M5-T8.1D/ORIGINAL-PROMPT.md` — verbatim archived owner
+  delegation `M5-AUTONOMOUS-COMPLETION`.
+- `docs/tasks/M5-T8.1D/PROMPT-T8.1D-CONTINUATION.md` — resumable prompt for a
+  new session; distinguishes the original delegation from the later owner
+  continuation instruction and does not claim acceptance.
 
 ## Implemented boundary
 
@@ -384,8 +391,11 @@ extended witnesses and device/HIL remain unverified.
   and verify the restarted exact dwell deadline with unchanged revision.
 - Final strict Release `core_dsp_tests -j1` build passed with
   `-Wall -Wextra -Wpedantic -Werror`; focused CTest passed **54/54** (1.08 s).
-  Format and `git diff --check` passed. Exact-successor mandatory CI is required.
-  Local sanitizers/Android/device/HIL are not claimed.
+  Format and `git diff --check` passed. Mandatory exact-SHA
+  [run 50992087843](https://github.com/obuhow/MyAndroidDAW/actions/runs/50992087843)
+  passed 5/5 jobs on `7fb8bcc5200eec7389ca11d488728b546979460a`; ZIP contents
+  were not downloaded/validated. Local sanitizers/Android/device/HIL are not
+  claimed.
 
 ## Remaining gates — not deferred by this checkpoint
 
@@ -420,7 +430,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`; context-owned capture `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`; coherent M4/voice capture `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`; calibration admission successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`; context-owned capture `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`; coherent M4/voice capture `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`; calibration admission `38dfc9678f83acdbe104e6cf605006b53cc0bd66`; estimator Auto validity `7fb8bcc5200eec7389ca11d488728b546979460a` |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -435,11 +445,11 @@ IDs and historical final-acceptance reports are unchanged.
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history; unchecked calibration sample rate/order/revisions and lost calibration provenance |
 | Defects fixed | Host seam changes address these boundaries, including explicit calibration admission before narrowing/duration arithmetic and retained source revision. Estimator successor also rejects invalid raw Auto features before classifying a synthetic zero vector and clears dwell through the neutral path; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); exact-SHA CI 5/5 success. Coherent M4/voice capture: format/diff PASS; strict Release build PASS; final focused CTest 39/39 PASS (1.07 s); exact-SHA CI 5/5 success. Calibration admission: format/diff PASS; strict Release build PASS; final focused CTest 52/52 PASS (1.06 s); exact-successor CI pending |
-| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. Context-owned capture: run 50975431131, 5/5 success on exact SHA. Coherent M4/voice capture: run 50979013299, 5/5 success on exact SHA. ZIP validation absent. Calibration admission: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); exact-SHA CI 5/5 success. Coherent M4/voice capture: format/diff PASS; strict Release build PASS; final focused CTest 39/39 PASS (1.07 s); exact-SHA CI 5/5 success. Calibration admission: format/diff PASS; strict Release build PASS; final focused CTest 52/52 PASS (1.06 s); exact-SHA CI 5/5 success. Estimator Auto validity: before fix 2/2 new regression cases red (0 ms); final strict Release PASS; focused CTest 54/54 PASS (1.08 s); exact-SHA CI 5/5 success |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. Context-owned capture: run 50975431131, 5/5 success on exact SHA. Coherent M4/voice capture: run 50979013299, 5/5 success on exact SHA. ZIP validation absent. Calibration admission: run 50986831466, 5/5 success on exact SHA. Estimator Auto validity: run 50992087843, 5/5 success on exact SHA. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
-| Current checkpoint / exact SHA | Estimator Auto validity; resolve successor commit from Git at verification. Previous calibration candidate `38dfc9678f83acdbe104e6cf605006b53cc0bd66` has 5/5 mandatory jobs green in run 50986831466. |
-| Current regression / checks | Before fix: 2/2 new regression cases red (0 ms). Final strict Release PASS; focused CTest 54/54 PASS (1.08 s); format/diff PASS; exact-successor CI pending. |
+| Current checkpoint / exact SHA | Estimator Auto validity `7fb8bcc5200eec7389ca11d488728b546979460a`; run 50992087843, 5/5 success. Calibration admission `38dfc9678f83acdbe104e6cf605006b53cc0bd66`; run 50986831466, 5/5 success. |
+| Current regression / checks | Before fix: 2/2 new regression cases red (0 ms). Final strict Release PASS; focused CTest 54/54 PASS (1.08 s); format/diff PASS; exact-SHA CI 5/5 success. |
 | Final status | PARTIAL — internal DSP/observation, calibration admission hardening, explicit Manual/Auto semantics, authored bands/mode/project-section transport/conversion and coherent non-RT M4/voice capture; production consumer and acceptance gates remain open |
 
 ### Analysis

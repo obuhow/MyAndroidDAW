@@ -298,6 +298,8 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     const auto &identity = requestValue.identity;
     if (!identity.valid() || requestValue.requiredStreams == 0 ||
         requestValue.endSample < requestValue.startSample || capacity_ == 0 ||
+        (requestValue.voicePolicy && (!requestValue.renderFunction ||
+                                      (requestValue.requiredStreams & M5ModulationStream) == 0)) ||
         nextGeneration_ == std::numeric_limits<std::uint64_t>::max())
         return RequestResult::Invalid;
     if (requested_.valid() && identity.request < requested_.request)
@@ -403,6 +405,7 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->preparationLimit = requestValue.preparationLimit;
     entry->tuner = requestValue.tuner;
     entry->keysTail = requestValue.keysTail;
+    entry->voicePolicy = requestValue.voicePolicy;
     ++residentCount_;
     setRequested(requestValue);
     return RequestResult::Accepted;
@@ -508,7 +511,8 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                              entry.backings,
                              entry.preparationLimit,
                              entry.tuner,
-                             entry.keysTail};
+                             entry.keysTail,
+                             entry.voicePolicy};
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
         return entry.submitted;
@@ -552,6 +556,9 @@ bool M5RenderCoordinator::acceptWorkerCompletion(M5StreamCompletion &completion)
         const auto *timeline = dynamic_cast<const M5TimelineResource *>(completion.resource.get());
         if ((!pcm && !timeline) || (pcm && pcm->residentGeneration() != entry->generation) ||
             (timeline && timeline->residentGeneration() != entry->generation))
+            return false;
+        if (completion.stream == M5RenderStream::Modulation &&
+            (timeline && timeline->voiceDecisions()) != static_cast<bool>(entry->voicePolicy))
             return false;
     }
     auto *resource = completion.resource.get();

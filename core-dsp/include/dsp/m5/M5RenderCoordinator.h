@@ -73,6 +73,7 @@ class M5RenderCoordinator {
         ResourceBudget preparationLimit{};
         MicroTunerConfig tuner{};
         KeysTailReturnConfig keysTail{};
+        std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy{};
     };
 
     struct PublishedBundle {
@@ -204,6 +205,7 @@ class M5RenderCoordinator {
         ResourceBudget preparationLimit{};
         MicroTunerConfig tuner{};
         KeysTailReturnConfig keysTail{};
+        std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy;
     };
 
     Entry *find(const M5RenderIdentity &identity) noexcept;

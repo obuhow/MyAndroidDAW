@@ -1,4 +1,5 @@
 #include "dsp/m5/VoiceProfileProjection.h"
+#include "dsp/m5/M5ControlProvider.h"
 #include "dsp/m5/ModulationTimeline.h"
 
 #include <algorithm>
@@ -241,28 +242,66 @@ VoiceProfileObservation VoiceProfileProjection::process(float *left, float *righ
 std::optional<VoiceProfileDecisionTimeline> VoiceProfileDecisionTimeline::build(
     VoiceProfileProjectionConfig config, const ModulationTimeline &timeline,
     std::uint64_t sourceRevision, std::uint64_t modulationRevision, std::size_t eventBudgetBytes) {
-    if (!timeline.valid() || modulationRevision == 0 || timeline.revision() != modulationRevision ||
-        sourceRevision == 0 || config.sampleRate != timeline.sampleRate())
+    if (!timeline.valid())
+        return std::nullopt;
+    return build(config, InMemoryModulationProvider(timeline),
+                 {.sourceRevision = sourceRevision,
+                  .settingsRevision = config.revision,
+                  .sampleRate = timeline.sampleRate(),
+                  .endSample = timeline.sourceLength(),
+                  .modulation = modulationRevision},
+                 eventBudgetBytes);
+}
+
+std::optional<VoiceProfileDecisionTimeline>
+VoiceProfileDecisionTimeline::build(VoiceProfileProjectionConfig config,
+                                    const ModulationControlProvider &features,
+                                    const M5RenderIdentity &identity, std::size_t eventBudgetBytes,
+                                    const std::atomic_bool *cancel) {
+    const auto window = features.windowSize();
+    const auto hop = features.hopSize();
+    if (identity.sourceRevision == 0 || identity.modulation == 0 ||
+        features.identity() != identity.modulation ||
+        config.revision != identity.settingsRevision || config.sampleRate != identity.sampleRate ||
+        features.sampleRate() != identity.sampleRate || identity.startSample < 0 ||
+        identity.endSample < identity.startSample || window <= 0 || hop <= 0 ||
+        identity.startSample > std::numeric_limits<std::int64_t>::max() - window ||
+        features.sourceRange() != identity.endSample)
+        return std::nullopt;
+    const auto first = identity.startSample + window;
+    const auto frameCount = first <= identity.endSample
+                                ? 1 + static_cast<std::uint64_t>((identity.endSample - first) / hop)
+                                : 0;
+    if (features.firstFrameSample() != first || features.frameCount() != frameCount)
         return std::nullopt;
     // A stale measurement is unavailable to Auto, but does not remove the
     // independently authored bands from Manual or explicit sections.
-    if (config.chest.sourceRevision != sourceRevision)
+    if (config.chest.sourceRevision != identity.sourceRevision)
         config.chest.calibrated = false;
-    if (config.falsetto.sourceRevision != sourceRevision)
+    if (config.falsetto.sourceRevision != identity.sourceRevision)
         config.falsetto.calibrated = false;
     VoiceProfileProjection::DecisionPolicy policy{};
     if (!policy.prepare(config))
         return std::nullopt;
 
     VoiceProfileDecisionTimeline result;
-    result.endSample_ = timeline.sourceLength();
-    result.settingsRevision_ = config.revision;
-    const TimelineReader reader(timeline, modulationRevision);
+    result.identity_ = identity;
+    const auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
     const auto visit = [&](auto &&emit) {
         auto current = policy;
-        for (std::int64_t start = 0; start < result.endSample_;) {
-            auto end = reader.nextBoundary(start);
-            const auto frame = reader.read(start);
+        auto frame = ModulationFrame::neutral();
+        auto nextFrame = first;
+        std::uint64_t frameIndex = 0;
+        for (auto start = identity.startSample; start < identity.endSample;) {
+            if (cancelled())
+                return false;
+            if (start == nextFrame) {
+                if (features.readFrameByIndex(frameIndex++, frame) != M5ControlStatus::Valid ||
+                    frame.revision != identity.modulation || frame.frameIndex != start)
+                    return false;
+                nextFrame += std::min<std::int64_t>(hop, identity.endSample - nextFrame);
+            }
+            auto end = std::min(nextFrame, identity.endSample);
             if (!emit(current.observe(frame, start, &end)))
                 return false;
             // If dwell expires exactly at end, the next span must confirm the
@@ -273,7 +312,7 @@ std::optional<VoiceProfileDecisionTimeline> VoiceProfileDecisionTimeline::build(
                     return false;
             start = end;
         }
-        return true;
+        return !cancelled();
     };
 
     const auto maxEvents = eventBudgetBytes / sizeof(VoiceProfileObservation);
@@ -289,17 +328,21 @@ std::optional<VoiceProfileDecisionTimeline> VoiceProfileDecisionTimeline::build(
         if (!result.events_)
             return std::nullopt;
         std::size_t index = 0;
-        (void)visit([&](const VoiceProfileObservation &event) {
-            result.events_[index++] = event;
-            return true;
-        });
+        if (!visit([&](const VoiceProfileObservation &event) {
+                if (index == result.size_)
+                    return false;
+                result.events_[index++] = event;
+                return true;
+            }) ||
+            index != result.size_)
+            return std::nullopt;
     }
     return result;
 }
 
 VoiceProfileObservation VoiceProfileDecisionTimeline::at(std::int64_t sample) const noexcept {
-    if (!events_ || sample < 0 || sample >= endSample_)
-        return {.sampleIndex = sample, .revision = settingsRevision_};
+    if (!events_ || sample < identity_.startSample || sample >= identity_.endSample)
+        return {.sampleIndex = sample, .revision = identity_.settingsRevision};
     const auto first = events_.get();
     const auto next = std::upper_bound(first, first + size_, sample,
                                        [](auto position, const VoiceProfileObservation &event) {

@@ -63,6 +63,7 @@ struct M5RenderWorkRequest {
     M5RenderBudget preparationLimit{};
     MicroTunerConfig tuner{};
     KeysTailReturnConfig keysTail{};
+    std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy{};
 };
 
 class M5RenderWorker {

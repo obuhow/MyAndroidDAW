@@ -508,11 +508,33 @@ extended witnesses and device/HIL remain unverified.
   восстанавливает решение после произвольного перехода без повторного dwell.
 - Host-тест моделирует первый запрос после seek на сэмпл 9248 (2048 + 7200),
   на котором потоковая обработка уже выбрала Chest. Отдельный тест сравнивает
-  решения с непрерывной посэмпловой обработкой на блоках 128 и 257. Production Auto
-  выключен. Следующий шаг — читать причинные кадры через существующий
-  `PagedModulationProvider` на worker, без загрузки всей шкалы кадров в RAM.
-  Подготовленные решения должны учитываться в memory ledger и принадлежать
-  тому же bundle, который используют Live, stopped seek и pinned Export.
+  решения с непрерывной посэмпловой обработкой на блоках 128 и 257. Mandatory
+  [51093350594](https://github.com/obuhow/MyAndroidDAW/actions/runs/51093350594)
+  прошёл 5/5 на `c88f0027d997abcebaac00c9fbe06561dc9cc4b3`.
+
+## Подготовка шкалы из страничного modulation store
+
+- Для запроса с неизменяемой `voicePolicy` worker читает причинные кадры через
+  `PagedModulationProvider`; в RAM остаются его фиксированный кэш страниц
+  и итоговые события. Недоступный кадр, несовпадение абсолютной позиции или
+  ревизии и отмена отклоняют всю шкалу. Невокальный кадр обрабатывается как
+  валидное наблюдение без признаков регистра.
+- До работы размер событий резервируется в `residentTimeline` и aggregate:
+  максимум одна граница наблюдения и одна смена по dwell на интервал между
+  границами кадров и секций. Worker выделяет массив фактического размера.
+  Шкала принадлежит ресурсу Modulation и сверяется с полным `M5RenderIdentity`
+  при приёме в bundle; готовый modulation stream не публикуется без запрошенной шкалы.
+- Строгий Release (`-Wall -Wextra -Wpedantic -Werror`): 136/136 целевых
+  CTest (6,27 с). Тесты подтверждают Auto dwell на абсолютной позиции при
+  ненулевом начале диапазона, отказ при неверной позиции кадра, отмене и
+  дефиците бюджета в один байт. Хостовый тест также читает секцию после
+  снятия активного bundle через удерживаемый ресурс: ledger освобождает
+  память только после освобождения последней ссылки.
+- Для привязки по VP-01/03 нужно захватить авторскую политику и допущенную
+  калибровку на текущем PCM в `AudioEngine`, согласовать authored settings
+  revision с повторным использованием PCM и обеспечить причинную историю
+  до первой позиции чтения. Production Auto выключен; реальные Live,
+  stopped seek и pinned Export ещё не потребляют шкалу.
 
 ## Remaining gates — not deferred by this checkpoint
 
@@ -523,9 +545,10 @@ extended witnesses and device/HIL remain unverified.
    media revision. Section authoring UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
-2. Integrate the bounded core-dsp decision timeline and section policy into
-   production preparation and its memory ledger. Prove stopped seek against
-   that bundle through the real transport and Export entry points.
+2. Connect the authored policy to the worker and bind its prepared decisions
+   to Live and pinned Export with the same settings and source revisions.
+   Prove stopped seek against that bundle through the real transport and Export
+   entry points.
 3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,
    aligned transitions, and no duplicate base/profile EQ or send processing.
    The current vocal-bus projection is an internal disabled-by-default seam.

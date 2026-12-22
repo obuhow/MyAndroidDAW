@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dsp/DynamicBiquadEQ.h"
+#include "dsp/m5/M5RenderIdentity.h"
 #include "dsp/m5/RegisterEstimator.h"
 
 #include <array>
@@ -13,6 +14,7 @@
 namespace dsp::m5 {
 
 class ModulationTimeline;
+class ModulationControlProvider;
 class VoiceProfileDecisionTimeline;
 
 struct VoiceProfileSection {
@@ -130,16 +132,25 @@ class VoiceProfileDecisionTimeline final {
           std::uint64_t sourceRevision, std::uint64_t modulationRevision,
           std::size_t eventBudgetBytes);
 
+    // Worker-side read of a finalized feature provider. A failed or stale frame read
+    // rejects the trace; a successfully read, unvoiced frame is ordinary evidence.
+    [[nodiscard]] static std::optional<VoiceProfileDecisionTimeline>
+    build(VoiceProfileProjectionConfig config, const ModulationControlProvider &features,
+          const M5RenderIdentity &identity, std::size_t eventBudgetBytes,
+          const std::atomic_bool *cancel = nullptr);
+
     // Absolute project sample lookup, including a first read after a cold seek.
     // The prepared trace must stay alive for every reader.
     [[nodiscard]] VoiceProfileObservation at(std::int64_t sample) const noexcept;
     [[nodiscard]] std::size_t storageBytes() const noexcept;
+    [[nodiscard]] bool matches(const M5RenderIdentity &identity) const noexcept {
+        return identity_ == identity;
+    }
 
   private:
     std::unique_ptr<VoiceProfileObservation[]> events_;
     std::size_t size_ = 0;
-    std::int64_t endSample_ = 0;
-    std::uint64_t settingsRevision_ = 0;
+    M5RenderIdentity identity_{};
 };
 
 } // namespace dsp::m5

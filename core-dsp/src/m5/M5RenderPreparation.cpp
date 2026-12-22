@@ -35,6 +35,7 @@ struct Layout {
     std::uint64_t modulationBytes = 0;
     std::uint64_t harmonicBytes = 0;
     std::uint64_t wetBytes = 0;
+    std::uint64_t voiceDecisionBytes = 0;
 };
 
 std::uint64_t poolBytes(std::size_t slots, std::uint32_t pageFrames,
@@ -85,6 +86,12 @@ bool validateRequest(const M5RenderWorkRequest &work, std::uint64_t residentGene
         return !pcm || (pcm->covers(id.startSample, id.endSample, id.sampleRate) &&
                         pcm->matchesRequest(work, residentGeneration));
     };
+    if (const auto &policy = work.voicePolicy;
+        policy &&
+        ((streams & M5ModulationStream) == 0 || !policy->enabled || id.settingsRevision == 0 ||
+         policy->revision != id.settingsRevision || policy->sampleRate != id.sampleRate ||
+         policy->sectionCount > policy->sections.size()))
+        return false;
     return describeStreams(work, layout) && (!work.tuneKeys || work.keysPcm) &&
            validSource(work.sourcePcm) && validSource(work.vocalPcm) && validSource(work.keysPcm) &&
            validSource(work.keysSendPcm);
@@ -93,7 +100,7 @@ bool validateRequest(const M5RenderWorkRequest &work, std::uint64_t residentGene
 M5RenderBudget storage(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
                        Layout &layout) noexcept {
     // Memory is bounded by the fixed renderer workspaces and page capacities.
-    // Only the serialized store payloads grow with the covered range.
+    // The optional decision trace also grows with the covered range.
     const auto pcmPoolBytes =
         poolBytes(M5RenderPreparation::kPcmSlots, config.pcmPageFrames, kStereoBytes);
     if (layout.pcm)
@@ -108,6 +115,13 @@ M5RenderBudget storage(const M5RenderPreparation::Config &config, const M5Render
         layout.harmonicBytes = poolBytes(M5RenderPreparation::kTimelineSlots,
                                          config.timelinePageFrames, sizeof(HarmonicContextFrame)) +
                                sizeof(M5ResidentHarmonicProvider);
+    if (work.voicePolicy) {
+        // One initial span plus each causal frame and each section edge.
+        // Every span can include at most one additional dwell transition.
+        const auto spans = 1 + layout.modulationFrames + 2 * work.voicePolicy->sectionCount;
+        layout.voiceDecisionBytes = 2 * spans * sizeof(VoiceProfileObservation);
+        layout.modulationBytes += layout.voiceDecisionBytes;
+    }
     const auto sourceBytes = layout.frames * kStereoBytes;
     const auto residentPcm = layout.pcmBytes + layout.wetBytes;
     const auto residentTimeline = layout.modulationBytes + layout.harmonicBytes;
@@ -410,6 +424,14 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         pagedModulation.emplace(*backings.modulation, id.startSample);
     if (backings.harmonic)
         pagedHarmonic.emplace(*backings.harmonic, id.startSample);
+    std::optional<VoiceProfileDecisionTimeline> voiceDecisions;
+    if (work.voicePolicy) {
+        M5_PREPARATION_MEMORY(TimelinePool);
+        voiceDecisions = VoiceProfileDecisionTimeline::build(
+            *work.voicePolicy, *pagedModulation, id, layout.voiceDecisionBytes, stop.flag);
+        if (!voiceDecisions)
+            return stop.requested() ? Status::Cancelled : Status::Failed;
+    }
     if (layout.pcm && !backings.bass) {
         // The filename is a legacy cache detail. In role-enabled configurations
         // this one dry backing contains tuned Riff PCM, not Bass PCM.
@@ -518,7 +540,8 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         }
         resources[static_cast<std::size_t>(stream)] = std::make_unique<M5TimelineResource>(
             metadata(work, stream, revision, bytes), backing, std::move(pool), makePrefetch(false),
-            std::move(modulationProvider), std::move(harmonicProvider), generation, initialFrames);
+            std::move(modulationProvider), std::move(harmonicProvider), generation, initialFrames,
+            isModulation ? std::move(voiceDecisions) : std::nullopt);
     };
     if (layout.modulationBytes)
         ownTimeline(backings.modulation, Stream::Modulation, layout.modulationBytes);

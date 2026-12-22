@@ -178,6 +178,9 @@ bool M5RenderBundle::acceptRetainingRejected(M5StreamCompletion &completion) noe
             config.revision != metadata.dependencyIdentity ||
             config.sampleRate != identity_.sampleRate || config.sourceLength != end_ - start_)
             return false;
+        if (const auto *decisions = timeline->voiceDecisions();
+            decisions && (stream != M5RenderStream::Modulation || !decisions->matches(identity_)))
+            return false;
     }
     const auto *resource = completion.resource.get();
     try {

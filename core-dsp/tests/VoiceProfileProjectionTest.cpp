@@ -1,4 +1,5 @@
 #include "dsp/m5/VoiceProfileProjection.h"
+#include "TemporaryPath.h"
 #include "dsp/m5/M5SignalPath.h"
 #include "dsp/m5/ModulationTimeline.h"
 
@@ -103,6 +104,50 @@ TEST(VoiceProfileProjectionTest, ColdLookupRestoresAutoAfterExactDwellInsideAHop
     EXPECT_FALSE(prepared->at(2047).registerResult.valid);
     EXPECT_TRUE(prepared->at(2048).registerResult.valid);
     EXPECT_FALSE(prepared->at(10800).profileApplied);
+}
+
+TEST(VoiceProfileProjectionTest, PagedAutoUsesAbsoluteSamplesAndRejectsMisalignedEvidence) {
+    constexpr std::int64_t start = 1536, length = 10800, dwellEnd = start + 9248;
+    const auto config = autoPolicy();
+    const M5RenderIdentity identity{.sourceRevision = 11,
+                                    .settingsRevision = config.revision,
+                                    .startSample = start,
+                                    .endSample = start + length,
+                                    .modulation = 23};
+    const auto reference = voicedTimeline(length);
+    ASSERT_TRUE(reference.valid());
+    dsp::test::UniqueTempDirectory cache("m5-voice-decisions");
+    for (const bool wrongTimestamp : {false, true}) {
+        auto store =
+            M5TimelineStore::create(cache.path() / (wrongTimestamp ? "misaligned" : "valid"),
+                                    {23, 48000, 2048, 512, length, 1, 2});
+        for (std::size_t i = 0; i < reference.frameCount(); ++i) {
+            auto evidence = reference.frame(i);
+            evidence.frameIndex += start;
+            if (wrongTimestamp && i == reference.frameCount() - 1)
+                ++evidence.frameIndex;
+            ASSERT_TRUE(store.append(evidence));
+        }
+        ASSERT_TRUE(store.finalize());
+        const PagedModulationProvider features(store, start);
+        const auto decisions =
+            VoiceProfileDecisionTimeline::build(config, features, identity, 4096);
+        if (wrongTimestamp) {
+            EXPECT_FALSE(decisions);
+            continue;
+        }
+        ASSERT_TRUE(decisions);
+        EXPECT_TRUE(decisions->matches(identity));
+        EXPECT_TRUE(decisions->at(dwellEnd).profileApplied);
+        EXPECT_EQ(decisions->at(dwellEnd).registerResult.label,
+                  RegisterEstimator::Result::Label::Chest);
+        EXPECT_FALSE(decisions->at(dwellEnd - 1).profileApplied);
+        EXPECT_FALSE(decisions->at(start - 1).profileApplied);
+        EXPECT_FALSE(decisions->at(start + length).profileApplied);
+        const std::atomic_bool cancelled{true};
+        EXPECT_FALSE(
+            VoiceProfileDecisionTimeline::build(config, features, identity, 4096, &cancelled));
+    }
 }
 
 TEST(VoiceProfileProjectionTest, PreparedSectionsAndGapsMatchContinuousDecisionsAcrossPartitions) {

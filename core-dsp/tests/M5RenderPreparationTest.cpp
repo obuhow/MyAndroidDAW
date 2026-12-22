@@ -667,6 +667,80 @@ TEST(M5RenderPreparationTest, WorkerResourceLimitEmitsOneTerminalAndReleasesRese
     EXPECT_TRUE(std::filesystem::is_empty(cache.path()));
 }
 
+TEST(M5RenderPreparationTest, VoiceDecisionsUseReservedBundleMemoryAndPublishAtomically) {
+    dsp::test::UniqueTempDirectory cache("m5-prepared-voice-decisions");
+    const M5RenderPreparation::Config config{.cacheRoot = cache.path(), .timelinePageFrames = 2};
+    auto requestValue = request();
+    requestValue.requiredStreams = M5ModulationStream;
+    requestValue.sourcePcm = stereoTones({65.406});
+    auto policy = std::make_shared<VoiceProfileProjectionConfig>();
+    policy->enabled = true;
+    policy->revision = requestValue.identity.settingsRevision;
+    policy->mode = RegisterEstimator::Mode::ManualUnspecified;
+    policy->hasFalsetto = true;
+    policy->falsetto.present = true;
+    policy->falsetto.identity = VoiceProfileIdentity::Falsetto;
+    policy->sectionCount = 1;
+    policy->sections[0] = {kEnd - 203, kEnd - 101, VoiceProfileIdentity::Falsetto};
+    M5RenderWorkRequest work{.identity = requestValue.identity,
+                             .requestGeneration = kGeneration,
+                             .requiredStreams = requestValue.requiredStreams,
+                             .startSample = kStart,
+                             .endSample = kEnd,
+                             .sampleRate = kRate,
+                             .sourcePcm = requestValue.sourcePcm};
+    const auto withoutDecisions = M5RenderPreparation::reservation(config, work);
+    work.voicePolicy = policy;
+    const auto limits = M5RenderPreparation::reservation(config, work);
+    EXPECT_GT(limits.residentTimeline, withoutDecisions.residentTimeline);
+    EXPECT_EQ(limits.diskCache, withoutDecisions.diskCache);
+    EXPECT_EQ(limits.aggregate - withoutDecisions.aggregate,
+              limits.residentTimeline - withoutDecisions.residentTimeline);
+    work.budget = limits;
+    --work.budget.residentTimeline;
+    CompletionProbe probe;
+    M5RenderPreparation(config).prepare(work, std::atomic_bool{false},
+                                        [&](auto completion) { probe.record(completion); });
+    ASSERT_EQ(probe.count, 1u);
+    expectCompletion(probe.events.front(), work.identity, Status::ResourceLimited);
+    EXPECT_EQ(probe.events.front().resource, nullptr);
+    EXPECT_TRUE(std::filesystem::is_empty(cache.path()));
+
+    requestValue.voicePolicy = policy;
+    requestValue.workerTempBytes = limits.workerTemp;
+    requestValue.residentTimelineBytes = limits.residentTimeline;
+    requestValue.residentPcmBytes = limits.residentPcm;
+    requestValue.diskCacheBytes = limits.diskCache;
+    requestValue.renderFunction = M5RenderPreparation::callback(config);
+    M5RenderCoordinator coordinator(nullptr, 2, kGeneration);
+    ASSERT_EQ(coordinator.request(requestValue), M5RenderCoordinator::RequestResult::Accepted);
+    ASSERT_TRUE(coordinator.beginRendering(work.identity));
+    ASSERT_EQ(advanceThroughStop(coordinator, 1), 2u);
+    ASSERT_EQ(coordinator.state(), State::Ready);
+    EXPECT_EQ(coordinator.workerTempBytes(), 0u);
+    EXPECT_EQ(coordinator.residentTimelineBytes(), limits.residentTimeline);
+    ASSERT_TRUE(coordinator.activateAtStoppedBoundary(work.identity));
+    const auto *modulation = coordinator.activeResources()->timelineResource(Stream::Modulation);
+    ASSERT_NE(modulation, nullptr);
+    const auto *decisions = modulation->voiceDecisions();
+    ASSERT_NE(decisions, nullptr);
+    EXPECT_LE(decisions->storageBytes(),
+              limits.residentTimeline - withoutDecisions.residentTimeline);
+    EXPECT_TRUE(decisions->at(kEnd - 203).profileApplied);
+    EXPECT_EQ(decisions->at(kEnd - 203).effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_FALSE(decisions->at(kEnd - 204).profileApplied);
+    EXPECT_FALSE(decisions->at(kEnd - 101).profileApplied);
+
+    auto pin = coordinator.activeResources()->sharedResource(Stream::Modulation);
+    ASSERT_EQ(pin.get(), modulation);
+    ASSERT_TRUE(coordinator.deactivateAtStoppedBoundary());
+    EXPECT_EQ(coordinator.residentBundleCount(), 0u);
+    EXPECT_EQ(coordinator.residentTimelineBytes(), limits.residentTimeline);
+    EXPECT_TRUE(decisions->at(kEnd - 203).profileApplied);
+    pin.reset();
+    EXPECT_EQ(coordinator.residentTimelineBytes(), 0u);
+}
+
 TEST(M5RenderPreparationTest, RejectsInvalidCompletionsWithoutAdvancingReadiness) {
     auto work = request();
     work.requiredStreams = M5PcmStream | M5ModulationStream;

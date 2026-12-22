@@ -1,12 +1,12 @@
 # M5 — журнал выполнения и приёмки
 
-Снимок на 2026-12-21. Ветка `feat/m5-adaptive-acoustics` продвинута fast-forward с `0f658a858e58537a32932a4af9256429acae314c` до принятого `d3a75d80eeedfe2ead5d53d2c6358f7ebca7d234`.
+Снимок на 2026-12-22. Принятая вершина `feat/m5-adaptive-acoustics` после T8.1c — `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` (по инструкции владельца, remote сверён). [Интеграционный CI 50920213287](https://github.com/obuhow/MyAndroidDAW/actions/runs/50920213287) завершился `success` на этом SHA.
 
 | Пакет | Статус | Следующая граница |
 |---|---|---|
 | A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
-| B — T8.1b/c | Ghost Harmony: [CI 50808339084](https://github.com/obuhow/MyAndroidDAW/actions/runs/50808339084) **5/5**. MicroTuner: [CI 50815325849](https://github.com/obuhow/MyAndroidDAW/actions/runs/50815325849) **5/5**. Авторский хвост Keys: [CI 50821574635](https://github.com/obuhow/MyAndroidDAW/actions/runs/50821574635) **5/5**. Breath group: [CI 50838309342](https://github.com/obuhow/MyAndroidDAW/actions/runs/50838309342) выполняется на точном SHA. Независимая приёмка открыта. | Сверить CI Breath group на точном SHA. Остаются production routing Keys Bass/Riff и независимые вердикты. |
-| C — T8.1d/e | Реализация впереди; P08 остаётся открытым. | Калибровка выбранного вокального клипа, проектные Manual/Auto/Section и профильные полосы; затем атомарный ролевой перенос EQ/Sends и совмещённые behavioral witnesses. |
+| B — T8.1b/c | Работа интегрирована до `3fe6388`; приёмка T8.1c Keys Routing подтверждена владельцем. Ниже сохранены исторические записи по отдельным кандидатам. | Принятая база для C. |
+| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Нативная калибровка выбранного Vocal-клипа: `c43de02def7327747ce7ad48f6c4a783f51cfa2f`, Mandatory [51007409341](https://github.com/obuhow/MyAndroidDAW/actions/runs/51007409341) поставлен в очередь. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; подключить Studio/JNI и проектное хранение калибровки с проверкой контекста при сохранении. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
 
@@ -68,3 +68,67 @@
 - Авторские `enabled`, `maxDuckDb`, `bellowsPolarity`, `tremoloDepth`, `tremoloDivision`, `stereoPhaseDeg` и `microDetuneMs` проходят через wire v6: Kotlin → JNI → native stopped configuration → Live/pinned Export. Частоты, attack/release и filter bounds остаются DSP defaults, поскольку для них нет отдельного authored UI-контракта. Никаких новых PCM streams, cache identity или factory recipes не добавлено.
 - Изменения группы меняют только stopped graph/configuration identity: подготовленные Bass, modulation, harmonic и Keys-wet backings переиспользуются. Новый production witness подтвердил изменение результата, Live/Export parity, прежний export pin и отсутствие смены PCM generation. Невалидный `maxDuckDb` отклоняется до мутации.
 - Локально: полный native `799/799`, authored Breath production parity **1/1**, Keys tail RT **3/3**, Android `assembleDebug`, targeted JVM M5 tests **2 suites**, JNI `-fsyntax-only -Werror` для `arm64-v8a` и `x86_64`, clang-format и `git diff --check` прошли. Независимая приёмка, exact-SHA CI и интеграционная ветка остаются открытыми.
+
+## C — T8.1d, измерение регистра выбранного клипа
+
+- Ветка `feat/m5-t81d-voice-register`, SHA `c43de02def7327747ce7ad48f6c4a783f51cfa2f`, дерево `626cab1f7925cc701d9c51fd49d0f07b81c36419`. [Handoff в ветке T8.1d](https://github.com/obuhow/MyAndroidDAW/blob/c43de02def7327747ce7ad48f6c4a783f51cfa2f/docs/handoff/HANDOFF-T8.1D-VOICE-PROJECTION.md).
+- Решение по Spec 017 §3 и DESIGN §2E: анализировать текущий trim выбранного Vocal-клипа до фейдера, stereo → mono. Статистика выводится из PCM и получает `sourceRevision` фактически анализируемого проекта. Измерение отделено от полос и применения настройки: проверка исходного контекста не заменяет проверку при публикации.
+- Владение: общий бюджет подготовки включает scratch и удержание исходного PCM. Анализ идёт вне control mutex; смена проекта/ресурсов отсекает результат на повторной проверке контекста. Тест удаления во время анализа подтвердил удержание PCM и возврат worker/PCM/aggregate ledger к исходным значениям. Это целевой тест жизненного цикла, не production resource witness.
+- Проверено на хосте: разные trims одного PCM дают ожидаемые центры 220/440 Гц, тишина и недоступные клипы отклоняются, предыдущая ревизия не принимается, состояние не меняется. Строгий Release и **57/57** целевых CTest. Локальные логи: `/tmp/opencode/m5-t81d-calibration-{red-build,green-build,focused}.log`. CI-артефакты на этом SHA ещё не проверены.
+- Открыто: Studio/JNI, project-only калибровка и доступность Auto, подготовленные решения для Live/Export и stopped seek, VoiceAnalyzer и владение профильными EQ, Mirror/Compose, authored audio witnesses; Package C: пресеты/миграция/import/export, role-scoped EQ/Sends и P08, requested/effective UI. Mandatory и Full Extended на кандидате пакета, независимый GO, пакет D и Android RC остаются впереди.
+- Нерешённые продуктовые вопросы остаются в [Decision Record](M5-T8.1A/M5-T8.1-DECISION-RECORD.md) и в handoff T8.1d. Перенос статистики в пресет не нужен для следующего проектного шага. **OWNER ACTION REQUIRED: NONE** для продолжения этого чекпоинта.
+
+### Task Metrics Report — чекпоинт T8.1d
+
+#### Идентификация
+
+- Project: MyAndroidDAW.
+- Milestone: M5 — Adaptive Acoustics.
+- Task ID: M5-T8.1d, native selected-clip measurement.
+- Complexity: M (чекпоинт; исходная делегация XL).
+- Model: GPT-6.2 Sol.
+- Provider: OpenAI.
+- Base SHA: `d6f44aa89ecd364967e0df88ac4dbb15944a2f91`.
+- Final SHA: `c43de02def7327747ce7ad48f6c4a783f51cfa2f`.
+
+#### Время
+
+- Task created: UNKNOWN.
+- Execution started: UNKNOWN; первое контрольное измерение 2026-12-22 15:00:50 +07:00.
+- Execution finished: UNKNOWN; коммит исходников 2026-12-22 15:09:11 +07:00.
+- Acceptance finished: UNKNOWN; приёмка открыта.
+- Estimated duration: UNKNOWN.
+- Actual elapsed time: UNKNOWN.
+- CI waiting time: UNKNOWN; сессия не ожидала завершения CI.
+- Blocked time: UNKNOWN.
+- Rework time: UNKNOWN.
+- Human intervention time: UNKNOWN.
+
+#### Ресурсы
+
+- Input tokens: UNKNOWN.
+- Output tokens: UNKNOWN.
+- Cached tokens: UNKNOWN.
+- Compactions: UNKNOWN.
+- Model switches: UNKNOWN.
+- Provider errors: UNKNOWN.
+- Actual cost: UNKNOWN.
+- Ошибки инфраструктуры и инструментов: один неверный путь чтения исходника, исправлен; GitHub CLI не авторизован, статус CI получен через публичный API.
+
+#### Качество
+
+- Acceptance attempts: 0 для этого чекпоинта.
+- First pass acceptance: UNKNOWN.
+- Defects found: отсутствовал native путь измерения по выбранному клипу; это пробел реализации, а не результат независимого аудита.
+- Defects fixed: добавлен и проверен выбранный вход PCM с валидацией и ресурсным резервом.
+- Tests before: регрессия RED, 1 из 1 упала ожидаемо.
+- Tests after: strict Release PASS; 57/57 целевых CTest (1,37 с), формат и diff PASS.
+- CI status: Mandatory `51007409341` в очереди при регистрации; local sanitizer/Android и Full Extended не запускались.
+- Final status: **PARTIAL**.
+
+#### Анализ
+
+- Что заняло больше всего времени? UNKNOWN; основная инженерная работа — привязка анализа к существующему владению PCM и ревизии проекта.
+- Какие действия пришлось повторять? Инкрементальная сборка и focused CTest на этапах RED/GREEN.
+- Какие гипотезы не подтвердились? UNKNOWN.
+- Что можно улучшить в спецификации или workflow? Закрепить формат проектной калибровки отдельно от переносимого пресета, чтобы один явный контракт проверял связь измерения с источником при сохранении и восстановлении.

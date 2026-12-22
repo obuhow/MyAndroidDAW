@@ -316,6 +316,7 @@ class ProjectStore internal constructor(
                 } else null,
                 stylePreset = preset,
                 m5 = m5,
+                voiceSections = json.readVoiceSections(),
             ),
         )
     }
@@ -367,6 +368,7 @@ class ProjectStore internal constructor(
         }
         snapshot.stylePreset?.let { json.put("appliedStyle", StylePresetSerializer.serializeStored(it)) }
         json.put("m5", JSONObject().also { AdaptiveAcousticsJson.writeInto(it, snapshot.m5, stored = true) })
+        json.writeVoiceSections(snapshot.voiceSections)
         json.writeStyleIntensity(snapshot.styleIntensity)
         // Spec 014: the measured vocal analysis travels with the project.
         snapshot.voiceAnalysis?.let { analysis ->

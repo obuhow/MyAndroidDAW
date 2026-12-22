@@ -130,6 +130,24 @@ class StudioHistoryRestoreTest {
     }
 
     @Test
+    fun voiceSectionOnlyUndoRedoPreservesHistoryOnRejectionWithoutReloadingPcm() = runBlocking {
+        val edited = original.copy(voiceSections = listOf(ProjectVoiceSection(10, 20, "falsetto")))
+        val editor = Editor(original, edited)
+        editor.rejectParameters = true
+        editor.restore(undo = true)
+        assertEquals(edited, editor.current)
+        assertTrue(editor.history.canUndo)
+        assertFalse(editor.history.canRedo)
+        assertEquals(emptyList<String>(), editor.commands)
+        editor.rejectParameters = false
+        editor.restore(undo = true)
+        assertEquals(original, editor.current)
+        editor.restore(undo = false)
+        assertEquals(edited, editor.current)
+        assertEquals(listOf("published", "published"), editor.commands)
+    }
+
+    @Test
     fun keysRoleOnlyUndoRedoCommitsNativeStripWithoutReloadingPcm() = runBlocking {
         val riff = original.copy(
             tracks = original.tracks.map {

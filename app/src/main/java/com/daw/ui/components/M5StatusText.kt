@@ -12,7 +12,7 @@ internal fun m5StatusText(
     status: M5PreparationStatus?,
     request: M5SessionConfiguration = settings.sessionConfiguration(),
 ): String {
-    if (request != settings.sessionConfiguration()) return "Настройки M5 сохранены · сохранённый запрос не активирован"
+    if (request.copy(voiceSections = emptyList()) != settings.sessionConfiguration()) return "Настройки M5 сохранены · сохранённый запрос не активирован"
     if (!request.enabled) return "M5 выключен"
     if (status == null || status.requestedStreams != request.requiredStreams) return "M5 запрошен · ожидание статуса движка"
     return when (status.state) {

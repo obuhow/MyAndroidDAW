@@ -457,7 +457,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
     jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix, jint voiceProfileMask,
     jint voiceProfileActive, jint voiceProfileMode, jfloatArray chestVocal, jfloatArray chestKeys,
-    jfloatArray falsettoVocal, jfloatArray falsettoKeys) try {
+    jfloatArray falsettoVocal, jfloatArray falsettoKeys, jlongArray voiceSections) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
@@ -530,6 +530,20 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     request.voiceProfiles.presentMask = voiceProfileMask;
     request.voiceProfiles.active = voiceProfileActive;
     request.voiceProfiles.mode = voiceProfileMode;
+    if (!voiceSections)
+        return invalid;
+    const auto sectionWords = env->GetArrayLength(voiceSections);
+    constexpr auto maxSections = dsp::m5::VoiceProfileProjectionConfig::kMaxSections;
+    if (sectionWords % 3 != 0 || sectionWords / 3 > static_cast<jsize>(maxSections))
+        return invalid;
+    std::array<jlong, maxSections * 3> sectionValues{};
+    env->GetLongArrayRegion(voiceSections, 0, sectionWords, sectionValues.data());
+    if (env->ExceptionCheck())
+        return invalid;
+    request.voiceProfiles.sectionCount = static_cast<std::size_t>(sectionWords / 3);
+    for (std::size_t i = 0; i < request.voiceProfiles.sectionCount; ++i)
+        for (std::size_t j = 0; j < 3; ++j)
+            request.voiceProfiles.sections[i][j] = sectionValues[3 * i + j];
     const std::array<jfloatArray, 2> profileVocal{chestVocal, falsettoVocal};
     const std::array<jfloatArray, 2> profileKeys{chestKeys, falsettoKeys};
     for (std::size_t i = 0; i < 2; ++i) {

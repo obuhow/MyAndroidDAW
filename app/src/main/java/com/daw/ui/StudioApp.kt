@@ -90,6 +90,7 @@ import com.daw.ui.studio.ProjectSnapshot
 import com.daw.ui.studio.ProjectStore
 import com.daw.ui.studio.ProjectSummary
 import com.daw.ui.studio.ProjectVoiceAnalysis
+import com.daw.ui.studio.ProjectVoiceSection
 import com.daw.ui.studio.EngineState
 import com.daw.ui.studio.StudioSession
 import com.daw.ui.studio.StudioTab
@@ -247,6 +248,7 @@ fun StudioApp() {
     var appliedPresetId by remember { mutableStateOf<String?>(null) }
     var appliedStylePreset by remember { mutableStateOf<StylePreset?>(null) }
     var m5Settings by remember { mutableStateOf(M5StyleSettings()) }
+    var voiceSections by remember { mutableStateOf(emptyList<ProjectVoiceSection>()) }
     val appliedStylePresetName = appliedStylePreset?.presetName
     // Spec 014: the measured vocal analysis (formants + problem zones). It is produced
     // by the native analyser on Dispatchers.IO and stored with the project.
@@ -359,12 +361,13 @@ fun StudioApp() {
         presetId = appliedPresetId,
         stylePreset = appliedStylePreset,
         m5 = m5Settings,
+        voiceSections = voiceSections,
     )
 
     fun requestedConfiguration(state: ProjectSnapshot, requestM5: Boolean) =
-        if (!requestM5 && state.m5.sessionConfiguration() == m5Settings.sessionConfiguration()) {
+        (if (!requestM5 && state.m5.sessionConfiguration() == m5Settings.sessionConfiguration()) {
             session.acceptedM5Configuration
-        } else state.m5.sessionConfiguration()
+        } else state.m5.sessionConfiguration()).copy(voiceSections = state.voiceSections)
 
     fun canApplyStyleParameters(
         state: ProjectSnapshot,
@@ -410,6 +413,7 @@ fun StudioApp() {
         appliedStylePreset = state.stylePreset
         appliedPresetId = state.presetId
         m5Settings = state.m5
+        voiceSections = state.voiceSections
     }
 
     /** Records the state before an action, so the action can be undone. */
@@ -672,7 +676,7 @@ fun StudioApp() {
                 prepareProject = { if (applied) projectStore.preparePresetRemoval(id, name, after) else null },
                 validate = {
                     !applied || session.updateM5Configuration(
-                        M5SessionConfiguration(), style = null, applyM4 = true,
+                        M5SessionConfiguration(voiceSections = after.voiceSections), style = null, applyM4 = true,
                         intensity = before.styleIntensity, bypass = false, expected = version,
                         validateOnly = true,
                     )
@@ -684,7 +688,7 @@ fun StudioApp() {
                 },
                 apply = {
                     !applied || session.updateM5Configuration(
-                        M5SessionConfiguration(), style = null, applyM4 = true,
+                        M5SessionConfiguration(voiceSections = after.voiceSections), style = null, applyM4 = true,
                         intensity = before.styleIntensity, bypass = false, expected = version,
                     )
                 },

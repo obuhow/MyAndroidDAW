@@ -5,7 +5,8 @@ Base: `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6`.
 Initial candidate: `511b4b740caf2cca7380fa9575bcd53280af6e00`.
 Section-policy candidate: `613a39fd63b9d26a21dc401503638323f761d156`.
 Authored-band transport candidate: `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`.
-Explicit-mode successor: resolve the commit containing this checkpoint from Git
+Explicit-mode candidate: `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`.
+Project-section transport successor: resolve this checkpoint's commit from Git
 before verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
@@ -148,15 +149,53 @@ this is not device/HIL or independent acceptance evidence.
   1.5 GiB and swap was full. No process was interrupted; no heavy build started.
   Exact-successor-SHA mandatory CI and independent gates remain open.
 
+For explicit-mode candidate `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`,
+[run 50951069783](https://github.com/obuhow/MyAndroidDAW/actions/runs/50951069783)
+reports 5/5 successful jobs on that exact SHA: Release, ASan/UBSan, TSan,
+format and Android debug APK/Kotlin. Artifact ZIP contents remain uninspected;
+this is not device/HIL or independent acceptance evidence.
+
+## Project-section transport checkpoint
+
+- `ProjectSnapshot.voiceSections` and root `voiceProfileSections` JSON carry
+  ordered, nonoverlapping half-open `[startSample,endSample)` project intervals
+  with explicit Chest/Falsetto identity. Positions are exact nonnegative int64
+  samples at the existing 48 kHz project rate. Legacy omission means no sections.
+  Null/wrong types, empty/reversed intervals, overlap, unknown identities and
+  excess count are rejected without replacing the prior saved project.
+- Sections are independent of `M5StyleSettings` and portable presets. Snapshot
+  publication, history/open and the configuration request carry them; applying
+  or deleting a preset preserves the project intervals. Missing profile data
+  does not make a section ID invalid or authorize profile substitution.
+- JNI wire v10 appends bounded int64 triples into fixed native storage. Native
+  validates before mutation, normalizes unused capacity, and includes section
+  changes in transactional revision/NoOp. Maximum 128 sections is an internal
+  admission bound, not a product limit or Auto-event memory budget.
+- M5 panel/status compares only the settings projection, excluding project-only
+  intervals, to avoid a false unapplied-preset indication. This is not a new
+  effective-profile status or activation claim.
+- Added Kotlin tests cover exact int64 round-trip, legacy omission, malformed
+  JSON, admission boundaries, atomic failed save, preset separation and gated
+  section-only Undo/Redo. Native tests cover preview, malformed requests,
+  stale/revision/NoOp, unused-capacity normalization, replacement clear and cap.
+- Local format/diff and static JNI type/order checks PASS (69 arguments).
+  New native/Kotlin tests NOT RUN locally: available RAM was approximately
+  0.5 GiB and swap full (RESOURCE-GUARD-02). No heavy build started and no
+  unrelated compiler process was interrupted. Mandatory exact-successor-SHA CI
+  remains required; prior green runs do not transfer to this SHA.
+- This checkpoint stores authored sections only. It does not bind them to the
+  internal projection or production renderer, expose a section editor, activate
+  Auto, generate calibration, or implement prepared decision events/cold seeks.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
    Kotlin state, persistence and native transaction. Portable bands and explicit
    mode intent cross the transaction, but do not activate a production consumer.
-   Calibration, project-only sections and activation policy remain missing. `active == null`
+   Calibration, section authoring UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
-2. Authored section persistence/transport and bounded prepared Auto decision
+2. Production section consumption and bounded prepared Auto decision
    events, validity/revision spans, event-memory cap and cold-seek reconstruction.
    Internal section lookup exists; production section policy is not complete.
 3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,
@@ -181,7 +220,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; explicit-mode successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project-section successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -196,10 +235,10 @@ IDs and historical final-acceptance reports are unchanged.
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
 | Defects fixed | Host seam changes address these boundaries; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands: exact-SHA CI 5/5 success. Explicit mode: format/diff and static JNI declaration check PASS; new native/Kotlin tests NOT RUN locally (Resource Guard) |
-| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success on exact SHA. ZIP validation absent. Explicit-mode successor: NOT VERIFIED; local new tests NOT RUN (Resource Guard), format/diff/JNI static checks PASS. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project-section successor: format/diff and static JNI declaration check PASS; new native/Kotlin tests NOT RUN locally (Resource Guard) |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. ZIP validation absent. Project-section successor: NOT VERIFIED; local new tests NOT RUN (Resource Guard). Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
-| Final status | PARTIAL — internal DSP/observation and authored-band storage/transport only |
+| Final status | PARTIAL — internal DSP/observation and authored bands/mode/project-section storage/transport only |
 
 ### Analysis
 
@@ -210,8 +249,8 @@ IDs and historical final-acceptance reports are unchanged.
   RESOURCE-GUARD-02.
 - Rejected hypothesis at initial checkpoint: saved voice profiles already reached
   native M5 configuration. The transport successor adds portable band storage,
-  and the explicit-mode successor adds persisted intent; calibration, sections,
-  policy activation and production consumption are still missing.
+   and successors add explicit mode intent and project-section transport;
+   calibration, policy activation and production consumption are still missing.
 - Workflow improvement: bind the next authored checkpoint to an immutable
   accepted-configuration and prepared-event identity before exposing a meter.
 - Infrastructure: SSH remote lookup works; GitHub CLI authentication is absent.

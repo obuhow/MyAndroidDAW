@@ -113,7 +113,7 @@ internal fun M5Panel(
                 draft = draft.copy(keysTailReturn = tail.copy(enabled = it))
             }
         }
-        val requestChanged = acceptedConfiguration != draft.sessionConfiguration()
+        val requestChanged = acceptedConfiguration.copy(voiceSections = emptyList()) != draft.sessionConfiguration()
         val unsupportedGhost = !draft.supportsGhostActivation(draft.sessionConfiguration())
         val unsupportedTuner = !draft.supportsTunerActivation(draft.sessionConfiguration())
         if (unsupportedGhost) Text("Длительность Ghost Harmony меньше 150 мс. Значение сохранено; запрос M5 недоступен.")

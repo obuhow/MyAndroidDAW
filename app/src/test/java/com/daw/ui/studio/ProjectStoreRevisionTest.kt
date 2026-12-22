@@ -1019,6 +1019,28 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
+    fun projectVoiceSectionsSaveReopenRejectAndDefaultWithoutPresetLeakage() {
+        val projectStore = store()
+        val sections = listOf(ProjectVoiceSection(0, 100, "chest"),
+            ProjectVoiceSection(100, Long.MAX_VALUE, "falsetto"))
+        val state = snapshot("Vocal").copy(voiceSections = sections)
+        assertTrue(projectStore.save("sections", "Sections", state))
+        assertEquals(state, projectStore.load("sections")!!.snapshot)
+        val file = File(folder.root, "sections/project.json")
+        val saved = file.readText()
+        assertFalse(projectStore.save("sections", "Invalid", state.copy(voiceSections = sections.reversed())))
+        assertEquals(saved, file.readText())
+        val json = JSONObject(saved)
+        json.remove("voiceProfileSections")
+        file.writeText(json.toString())
+        assertEquals(emptyList<ProjectVoiceSection>(), projectStore.load("sections")!!.snapshot.voiceSections)
+        json.put("voiceProfileSections", org.json.JSONArray().put(JSONObject()
+            .put("startSample", "0").put("endSample", 100).put("profile", "chest")))
+        file.writeText(json.toString())
+        assertNull(projectStore.load("sections"))
+    }
+
+    @Test
     fun voiceModePersistsAsIntentAndLegacyOmissionNeverMeansAuto() {
         val projectStore = store()
         val profiles = PresetVoiceProfiles(profiles = listOf(VoiceProfile("chest", "Chest")), mode = "auto")

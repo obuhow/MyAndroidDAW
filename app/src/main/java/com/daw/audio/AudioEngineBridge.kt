@@ -125,6 +125,7 @@ object AudioEngineBridge {
         chestKeys: FloatArray,
         falsettoVocal: FloatArray,
         falsettoKeys: FloatArray,
+        voiceSections: LongArray,
     ): Int
     external fun nativeSubmitM5Preparation(
         handle: Long,

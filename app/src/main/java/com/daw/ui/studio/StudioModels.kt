@@ -111,13 +111,14 @@ data class M5SessionConfiguration(
     val tuner: PresetMicroTuner = PresetMicroTuner(enabled = false, followAmount01 = 0f),
     val keysRoles: PresetKeysRoles = PresetKeysRoles(enabled = false),
     val voiceProfiles: PresetVoiceProfiles = PresetVoiceProfiles(),
+    val voiceSections: List<ProjectVoiceSection> = emptyList(),
 ) {
     val requiredStreams: Int
         get() = if (!enabled) 0 else M5_PCM_STREAM or M5_MODULATION_STREAM or M5_HARMONIC_STREAM or
             (if (keysTail.enabled) M5_KEYS_WET_STREAM else 0)
 }
 
-internal const val M5_CONFIGURATION_WIRE_VERSION = 9
+internal const val M5_CONFIGURATION_WIRE_VERSION = 10
 internal const val M5_PREPARATION_ALGORITHM_VERSION = 1
 internal const val M5_CACHE_COMPATIBILITY_VERSION = 1
 internal const val M5_PCM_STREAM = 1
@@ -360,6 +361,8 @@ data class ProjectSnapshot(
     /** Independent of the library: project open and history replay the applied M4 values. */
     val stylePreset: StylePreset? = null,
     val m5: M5StyleSettings = M5StyleSettings(),
+    /** Absolute project intervals, independent of portable preset ownership. */
+    val voiceSections: List<ProjectVoiceSection> = emptyList(),
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */

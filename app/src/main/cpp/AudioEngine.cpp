@@ -1647,6 +1647,17 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     }
 
     auto voiceProfiles = request.voiceProfiles;
+    if (voiceProfiles.sectionCount > voiceProfiles.sections.size())
+        return acknowledge(Result::Invalid);
+    for (std::size_t i = 0; i < voiceProfiles.sectionCount; ++i) {
+        const auto &section = voiceProfiles.sections[i];
+        if (section[0] < 0 || section[1] <= section[0] ||
+            (i != 0 && voiceProfiles.sections[i - 1][1] > section[0]) ||
+            (section[2] != 1 && section[2] != 2))
+            return acknowledge(Result::Invalid);
+    }
+    std::fill(voiceProfiles.sections.begin() + voiceProfiles.sectionCount,
+              voiceProfiles.sections.end(), std::array<std::int64_t, 3>{});
     if (voiceProfiles.presentMask < 0 || voiceProfiles.presentMask > 3 || voiceProfiles.mode < 0 ||
         voiceProfiles.mode > 1 || voiceProfiles.active < 0 || voiceProfiles.active > 2 ||
         (voiceProfiles.active != 0 &&

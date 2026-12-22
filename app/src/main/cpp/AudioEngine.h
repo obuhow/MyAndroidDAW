@@ -37,6 +37,7 @@
 #include "dsp/TempoGrid.h"
 #include "dsp/m5/M5RenderCoordinator.h"
 #include "dsp/m5/VoiceMasterMicroTuner.h"
+#include "dsp/m5/VoiceProfileProjection.h"
 
 namespace daw {
 
@@ -295,7 +296,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
-    static constexpr std::uint32_t kM5ConfigurationWireVersion = 9;
+    static constexpr std::uint32_t kM5ConfigurationWireVersion = 10;
     static constexpr std::uint32_t kM5PreparationAlgorithmVersion = 1;
     struct M4StyleRequest {
         std::span<const float> dynamic;
@@ -306,7 +307,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::int32_t unmaskMode;
         bool reverbEnabled;
     };
-    // Authored portable bands only. active=0 is unspecified, never Auto.
+    // Authored portable bands/mode plus project-only sections. active=0 is
+    // unspecified, never Auto. This record itself is never exported as a preset.
     // Not a renderer configuration or a source of calibration statistics.
     struct M5VoiceProfileBands {
         std::int32_t presentMask = 0, active = 0;
@@ -315,6 +317,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::array<std::array<float, dsp::DynamicBiquadEQ::kMaxBands * 8>, 2> vocal{};
         std::array<std::array<float, dsp::SidechainUnmasker::kMaxBands * 8>, 2> keys{};
         std::array<std::size_t, 2> vocalSizes{}, keysSizes{};
+        // Project-only ordered [start,end), profile 1=Chest / 2=Falsetto.
+        std::size_t sectionCount = 0;
+        std::array<std::array<std::int64_t, 3>, dsp::m5::VoiceProfileProjectionConfig::kMaxSections>
+            sections{};
         bool operator==(const M5VoiceProfileBands &) const = default;
     };
     struct M5ConfigurationRequest {

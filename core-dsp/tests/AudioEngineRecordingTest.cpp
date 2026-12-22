@@ -3209,6 +3209,84 @@ TEST_F(AudioEngineM5ProductionParity,
     EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
 }
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceSectionsAreBoundedAtomicProjectState) {
+    const auto context = engine->m5ProjectContext().value();
+    auto baseline = authoredRequest(context, 0.625F);
+    baseline.enabled = false;
+    const auto initial = engine->updateM5Configuration(baseline);
+    ASSERT_TRUE(initial.result == ConfigurationResult::Accepted ||
+                initial.result == ConfigurationResult::NoOp);
+    baseline.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
+    const auto revision = baseline.expectedSettingsRevision;
+    auto request = baseline;
+    // A missing profile ID is a valid authored choice (eventual base fallback),
+    // not permission to substitute the other profile or create calibration.
+    request.voiceProfiles.sectionCount = 2;
+    request.voiceProfiles.sections[0] = {0, 100, 1};
+    request.voiceProfiles.sections[1] = {100, std::numeric_limits<std::int64_t>::max(), 2};
+    EXPECT_EQ(engine->updateM5Configuration(request, true).result, ConfigurationResult::Validated);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision);
+    EXPECT_EQ(engine->updateM5Configuration(baseline).result, ConfigurationResult::NoOp);
+    for (int defect = 0; defect < 7; ++defect) {
+        auto invalid = request;
+        switch (defect) {
+        case 0:
+            invalid.voiceProfiles.sectionCount = invalid.voiceProfiles.sections.size() + 1;
+            break;
+        case 1:
+            invalid.voiceProfiles.sections[0][0] = -1;
+            break;
+        case 2:
+            invalid.voiceProfiles.sections[0][1] = 0;
+            break;
+        case 3:
+            invalid.voiceProfiles.sections[1][0] = 99;
+            break;
+        case 4:
+            invalid.voiceProfiles.sections[0][2] = 0;
+            break;
+        case 5:
+            invalid.voiceProfiles.sections[1][2] = 3;
+            break;
+        case 6:
+            std::swap(invalid.voiceProfiles.sections[0], invalid.voiceProfiles.sections[1]);
+            break;
+        }
+        invalid.intensity = 0.5F;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        EXPECT_EQ(engine->updateM5Configuration(invalid, true).result,
+                  ConfigurationResult::Invalid);
+        EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision);
+        EXPECT_EQ(engine->updateM5Configuration(baseline).result, ConfigurationResult::NoOp);
+    }
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision + 1);
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Stale);
+    request.expectedSettingsRevision = revision + 1;
+    request.voiceProfiles.sections.back() = {-1, -1, -1}; // Unused storage is normalized.
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_FALSE(engine->captureM5ExportSnapshot());
+    // Project replacement clears sections as part of the same accepted transaction.
+    baseline.expectedSettingsRevision = revision + 1;
+    Engine::M5TimelineUpdate replacement{
+        true, 0, {}, "sections-replaced", context.sessionGeneration + 1};
+    ASSERT_EQ(engine->updateM5Configuration(baseline, false, &replacement).result,
+              ConfigurationResult::Accepted);
+    const auto replaced = engine->m5ProjectContext().value();
+    auto cleared = authoredRequest(replaced, 0.625F);
+    cleared.enabled = false;
+    EXPECT_EQ(engine->updateM5Configuration(cleared).result, ConfigurationResult::NoOp);
+    auto limit = cleared;
+    limit.voiceProfiles.sectionCount = limit.voiceProfiles.sections.size();
+    for (std::size_t i = 0; i < limit.voiceProfiles.sectionCount; ++i) {
+        const auto start = static_cast<std::int64_t>(2 * i);
+        limit.voiceProfiles.sections[i] = {start, start + 1, 1};
+    }
+    EXPECT_EQ(engine->updateM5Configuration(limit, true).result, ConfigurationResult::Validated);
+    EXPECT_EQ(engine->updateM5Configuration(cleared).result, ConfigurationResult::NoOp);
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingReadyOrExport) {
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0.625F);

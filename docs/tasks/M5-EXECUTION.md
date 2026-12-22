@@ -6,7 +6,7 @@
 |---|---|---|
 | A — фундамент T8.1a | Независимый **GO**, fast-forward выполнен. Mandatory **5/5**, Full Extended **6/6**, [интеграционный CI 50794812974](https://github.com/obuhow/MyAndroidDAW/actions/runs/50794812974) **5/5** на принятом SHA. | Принято. |
 | B — T8.1b/c | Работа интегрирована до `3fe6388`; приёмка T8.1c Keys Routing подтверждена владельцем. Ниже сохранены исторические записи по отдельным кандидатам. | Принятая база для C. |
-| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Измерение регистра по выбранному Vocal-клипу доступно через Studio/JNI: `1bcbe2981eba6e913bd7284ed34db48b9039a954`, Mandatory [51020977620](https://github.com/obuhow/MyAndroidDAW/actions/runs/51020977620) поставлен в очередь. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; подключить Compose-выбор клипа, проектное хранение и атомарное применение калибровки с повторной проверкой контекста. |
+| C — T8.1d/e | **PARTIAL / NOT ACCEPTED**. Панель M5 измеряет регистр выбранного Vocal-клипа и сохраняет результат в проекте: `0cf5e61a1e981f06db8208a6c6654570e0d47265`, Mandatory [51031074405](https://github.com/obuhow/MyAndroidDAW/actions/runs/51031074405) в очереди. P08 и все T8.1d acceptance IDs открыты. | Сверить Mandatory на точном SHA; связать проверенное измерение с текущим PCM и native transaction, затем prepared decisions и Live/Export. |
 | D — T9, Android RC | Программная квалификация ожидает объединённого кандидата. | Проверить Android persistence/UI → JNI → Live/Export, совместимость с M4, восстановление проекта, SAF, APK и его ABI на exact RC SHA. |
 | T9 — физические проверки | HIL на Xiaomi Pad 7 и Scarlett Solo 3rd Gen и прослушивание ожидают доступа к устройствам и владельца. | Отдельно зафиксировать результаты USB/аудио, нагрузки и прослушивания перед продуктовой приёмкой. |
 
@@ -194,3 +194,65 @@
 - Какие действия пришлось повторять? JNI syntax-check с корректным JDK и Kotlin compilation после замены `data class` с закрытым конструктором на обычный класс.
 - Какие гипотезы не подтвердились? UNKNOWN.
 - Что можно улучшить в спецификации или workflow? Добавить runtime-свидетель для цепочки выбора клипа и атомарной публикации, когда появится проектная транзакция.
+
+## C — T8.1d, проектная калибровка из панели Studio
+
+- Ветка `feat/m5-t81d-voice-register`, SHA `0cf5e61a1e981f06db8208a6c6654570e0d47265`, tree `6f5251e99ecf6c683ff2cf94a688feb20d68a798`. [Handoff](https://github.com/obuhow/MyAndroidDAW/blob/0cf5e61a1e981f06db8208a6c6654570e0d47265/docs/handoff/HANDOFF-T8.1D-VOICE-PROJECTION.md#калибровка-в-studio-и-хранение-в-проекте).
+- Studio запускает отдельное измерение каждого регистра для выбранного Vocal-клипа. Перед публикацией в проект повторно проверяются выбранный клип, состояние транспорта и точная версия проекта/движка. Результат входит в Undo/Redo и `project.json`, недопустимая или потерявшая связь с исходным диапазоном запись при открытии не используется. Пресет не переносит статистику.
+- Неподтверждённое: замена WAV по тому же пути не обнаруживается сравниванием проектного дескриптора. Для Auto ещё требуется проверка фактического PCM и фиксация результата на актуальной ревизии в native transaction. Auto остаётся недоступен; section authoring, prepared decisions/stopped seek, профильные полосы, Mirror и Live/Export, T8.1e/P08 и T9 открыты.
+- Historical Mandatory: нативное измерение на `c43de02` — [51007409341](https://github.com/obuhow/MyAndroidDAW/actions/runs/51007409341) **5/5**; Studio/JNI на `1bcbe29` — [51020977620](https://github.com/obuhow/MyAndroidDAW/actions/runs/51020977620) **5/5**. Для текущего кандидата это исторические результаты. Артефакты не инспектировались, Full Extended и независимая приёмка остаются открытыми. **OWNER ACTION REQUIRED: NONE** для следующего шага.
+
+### Task Metrics Report — проектная калибровка
+
+#### Идентификация
+
+- Project: MyAndroidDAW.
+- Milestone: M5 — Adaptive Acoustics.
+- Task ID: M5-T8.1d, выбор клипа и хранение измерения в проекте.
+- Complexity: M (чекпоинт; исходная делегация XL).
+- Model: GPT-6.2 Sol.
+- Provider: OpenAI.
+- Base SHA: `1bcbe2981eba6e913bd7284ed34db48b9039a954`.
+- Final SHA: `0cf5e61a1e981f06db8208a6c6654570e0d47265`.
+
+#### Время
+
+- Task created: UNKNOWN.
+- Execution started: UNKNOWN.
+- Execution finished: UNKNOWN; коммит исходников 2026-12-22 17:12:40 +07:00.
+- Acceptance finished: UNKNOWN; приёмка открыта.
+- Estimated duration: UNKNOWN.
+- Actual elapsed time: UNKNOWN.
+- CI waiting time: UNKNOWN; завершения CI в этой сессии не ожидали.
+- Blocked time: UNKNOWN.
+- Rework time: UNKNOWN.
+- Human intervention time: UNKNOWN.
+
+#### Ресурсы
+
+- Input tokens: UNKNOWN.
+- Output tokens: UNKNOWN.
+- Cached tokens: UNKNOWN.
+- Compactions: UNKNOWN.
+- Model switches: UNKNOWN.
+- Provider errors: UNKNOWN.
+- Actual cost: UNKNOWN.
+- Ошибки инфраструктуры и инструментов: самостоятельный `kotlinc` отсутствует в PATH; JVM-проверки выполнены через Gradle offline с локальным SDK.
+
+#### Качество
+
+- Acceptance attempts: 0 для этого чекпоинта.
+- First pass acceptance: UNKNOWN.
+- Defects found: ранее Studio не сохраняла измерение; regression fixture потеряла поле `m5VoiceCalibration` при повторном сохранении.
+- Defects fixed: выбранный клип проходит через измерение и повторную проверку контекста в проектный снимок; сохранение/открытие фильтруют недействительный источник и недопустимые данные.
+- Tests before: JVM-регрессия **1/1 RED**, поле терялось на round trip.
+- Tests after: **67/67** JVM-тестов (ProjectStore, история Studio, decoder), **43/43** целевых CTest из strict Release, формат и diff PASS. Действия Compose на устройстве и новый APK этим не проверены.
+- CI status: Mandatory [51031074405](https://github.com/obuhow/MyAndroidDAW/actions/runs/51031074405) в очереди при регистрации кандидата.
+- Final status: **PARTIAL**.
+
+#### Анализ
+
+- Что заняло больше всего времени? UNKNOWN; основной вопрос — повторная проверка проекта и выделение проектной калибровки из данных пресета.
+- Какие действия пришлось повторять? Targeted JVM suite на этапах RED/GREEN и после законченной проводки панели.
+- Какие гипотезы не подтвердились? UNKNOWN.
+- Что можно улучшить в спецификации или workflow? Закрепить свидетель идентичности открытого PCM для допуска Auto и отдельный Android runtime-тест цепочки «выбор → измерение → сохранение».

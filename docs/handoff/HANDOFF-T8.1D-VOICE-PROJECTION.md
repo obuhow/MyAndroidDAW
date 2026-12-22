@@ -714,6 +714,24 @@ extended witnesses and device/HIL remain unverified.
   Extended, production stopped-seek, authored Live/pinned Export, T8.1e/P08,
   independent review and T9/HIL remain open.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `5760cb2`
+
+- Candidate `5760cb27453e012703723fd9fa6e99633650aafe`, tree
+  `b3533b9aa9737935024a3d92d094c8fab8f6c266`; Mandatory run
+  [51154094938](https://github.com/obuhow/MyAndroidDAW/actions/runs/51154094938)
+  completed `failure` on the exact SHA (15m33s). All five jobs are terminal:
+  `clang-format` and Android debug APK/Kotlin tests passed; Release and TSan
+  built, then Test failed with exit code 8. ASan/UBSan built, then Test failed
+  with exit code 8; its evidence upload passed and stopped-boundary repetition
+  was skipped. The evidence artifact is 105,289 bytes, digest
+  `sha256:1d263760b66c35cccd22c68553646b3e74d6396395e74777218c3e9f4272fe7e`.
+- Public check annotations expose only generic exit-code failures; the Actions
+  logs API returned 403, so failing test names and diagnostics remain
+  unavailable. This documentation-only candidate contains no source changes,
+  so no source fix is justified. Mandatory remains failed; Auto is disabled
+  and Full Extended, production stopped-seek, authored Live/pinned Export,
+  T8.1e/P08, independent review and T9/HIL remain open.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

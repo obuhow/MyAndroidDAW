@@ -41,6 +41,10 @@ internal fun M5Panel(
     status: M5PreparationStatus?,
     transportRunning: Boolean,
     applying: Boolean,
+    selectedVocalName: String?,
+    measuredRegisters: Set<String>,
+    measuringRegister: String?,
+    onCalibrate: (String) -> Unit,
     onApply: (M5StyleSettings) -> Unit,
 ) {
     var draft by remember(settings) { mutableStateOf(settings) }
@@ -49,6 +53,7 @@ internal fun M5Panel(
     val tuner = acoustics.microTuner
     val tail = draft.keysTailReturn
     val roles = draft.keysRoles
+    val voiceRegisters = listOf("chest" to "Грудной", "falsetto" to "Фальцет")
     Column(Modifier.fillMaxWidth().testTag("m5_panel"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
         Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
@@ -70,7 +75,7 @@ internal fun M5Panel(
         }
         Text("Профиль голоса · набор формант и полос для выбранного регистра")
         Row(Modifier.testTag("m5_voice_profile"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("chest" to "Грудной", "falsetto" to "Фальцет").forEach { (id, label) ->
+            voiceRegisters.forEach { (id, label) ->
                 FilterChip(
                     selected = (draft.voiceProfile.active ?: "chest") == id,
                     onClick = {
@@ -83,6 +88,27 @@ internal fun M5Panel(
                 )
             }
         }
+        Text(
+            selectedVocalName?.let { "Клип для калибровки: $it" }
+                ?: "Выберите вокальный клип на таймлайне для калибровки.",
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.testTag("m5_calibration_source"),
+        )
+        voiceRegisters.forEach { (id, label) ->
+            TextButton(
+                onClick = { onCalibrate(id) },
+                enabled = selectedVocalName != null && !transportRunning && !applying,
+                modifier = Modifier.testTag("m5_calibrate_$id"),
+            ) {
+                val action = when {
+                    id == measuringRegister -> "Измерение…"
+                    id in measuredRegisters -> "Измерено · повторить"
+                    else -> "Измерить"
+                }
+                Text("$label: $action")
+            }
+        }
+        Text("Автовыбор пока недоступен.", style = MaterialTheme.typography.bodySmall)
         M5Slider("Бас", "Защищает басовую ноту от приглушения голосом.", roles.bassProtect01, 0f..1f, "m5_bass", ::percent) {
             draft = draft.copy(keysRoles = roles.copy(bassProtect01 = it))
         }

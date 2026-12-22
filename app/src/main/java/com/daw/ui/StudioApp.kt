@@ -90,6 +90,7 @@ import com.daw.ui.studio.ProjectSnapshot
 import com.daw.ui.studio.ProjectStore
 import com.daw.ui.studio.ProjectSummary
 import com.daw.ui.studio.ProjectVoiceAnalysis
+import com.daw.ui.studio.ProjectVoiceCalibration
 import com.daw.ui.studio.ProjectVoiceSection
 import com.daw.ui.studio.EngineState
 import com.daw.ui.studio.StudioSession
@@ -104,6 +105,7 @@ import com.daw.ui.studio.StylePreset
 import com.daw.ui.studio.StylePresetStore
 import com.daw.ui.studio.hasSameM4Settings
 import com.daw.ui.studio.commitStyleDialogEdit
+import com.daw.ui.studio.forVocalClips
 import com.daw.ui.studio.playTimeline
 import com.daw.ui.studio.syncTimelineForPlayback
 import com.daw.ui.studio.styleForSave
@@ -249,6 +251,7 @@ fun StudioApp() {
     var appliedStylePreset by remember { mutableStateOf<StylePreset?>(null) }
     var m5Settings by remember { mutableStateOf(M5StyleSettings()) }
     var voiceSections by remember { mutableStateOf(emptyList<ProjectVoiceSection>()) }
+    var voiceCalibration by remember { mutableStateOf(emptyMap<String, ProjectVoiceCalibration>()) }
     val appliedStylePresetName = appliedStylePreset?.presetName
     // Spec 014: the measured vocal analysis (formants + problem zones). It is produced
     // by the native analyser on Dispatchers.IO and stored with the project.
@@ -362,6 +365,7 @@ fun StudioApp() {
         stylePreset = appliedStylePreset,
         m5 = m5Settings,
         voiceSections = voiceSections,
+        voiceCalibration = voiceCalibration.forVocalClips(tracks, clips),
     )
 
     fun requestedConfiguration(state: ProjectSnapshot, requestM5: Boolean) =
@@ -414,6 +418,7 @@ fun StudioApp() {
         appliedPresetId = state.presetId
         m5Settings = state.m5
         voiceSections = state.voiceSections
+        voiceCalibration = state.voiceCalibration
     }
 
     /** Records the state before an action, so the action can be undone. */
@@ -519,6 +524,44 @@ fun StudioApp() {
                 if (result == null) voiceAnalysisError = "Голос не проанализирован: нет формант"
                 else voiceAnalysis = result
             }, ::persistProject)
+        }
+    }
+
+    fun selectedVocalClip(): ClipUi? = clips.firstOrNull { clip ->
+        clip.id == selectedClipId && !clip.wavPath.isNullOrBlank() &&
+            tracks.any { it.id == clip.trackId && it.role == com.daw.ui.studio.TrackRole.VOCAL }
+    }
+
+    suspend fun calibrateVoiceRegister(
+        clip: ClipUi,
+        profile: String,
+        expected: StudioSession.ConfigurationVersion,
+    ): Boolean {
+        val statistics = session.measureM5VoiceRegister(clip, profile, expected)
+        return clipCommitMutex.withLock {
+            if (projectOperations.presetRecoveryRequired ||
+                !projectOperations.isCurrent(expected.projectId, expected.generation) ||
+                timelineNeedsSync || session.snapshot.transportActive || session.snapshot.recordingActive ||
+                selectedVocalClip() != clip || session.configurationVersion() != expected
+            ) {
+                session.updateStatus("Калибровка отменена: проект, клип или состояние транспорта изменились.")
+                return@withLock false
+            }
+            if (statistics == null) {
+                session.updateStatus("Не удалось измерить регистр. Проверьте выбранный участок вокала.")
+                return@withLock false
+            }
+            val measurement = ProjectVoiceCalibration(
+                clip.id, clip.trackId, requireNotNull(clip.wavPath), clip.trimStartFrames,
+                clip.lengthFrames, statistics,
+            )
+            withContext(NonCancellable) {
+                if (voiceCalibration[profile] != measurement) {
+                    pushUndoStep()
+                    voiceCalibration = voiceCalibration + (profile to measurement)
+                }
+                projectOperations.saveStyleEdit(projectName, currentSnapshot(), session::updateStatus)
+            }
         }
     }
 
@@ -1614,13 +1657,11 @@ fun StudioApp() {
     if (styleDialogOpen) {
         var error by remember { mutableStateOf<String?>(null) }
         var applying by remember { mutableStateOf(false) }
+        var measuringRegister by remember { mutableStateOf<String?>(null) }
         val styleDialogScope = rememberCoroutineScope()
         val m5Status by session.m5Status.collectAsState()
         val factoryPresets = presetEntries.filter { it.factory }
-        val selectedVocal = clips.firstOrNull { clip ->
-            clip.id == selectedClipId && !clip.wavPath.isNullOrBlank() &&
-                tracks.any { it.id == clip.trackId && it.role == com.daw.ui.studio.TrackRole.VOCAL }
-        }
+        val selectedVocal = selectedVocalClip()
         LaunchedEffect(presetStore) {
             try {
                 refreshStylePresets()
@@ -1767,6 +1808,27 @@ fun StudioApp() {
                         status = m5Status,
                         transportRunning = snapshot.transportActive || snapshot.recordingActive,
                         applying = applying,
+                        selectedVocalName = selectedVocal?.name,
+                        measuredRegisters = voiceCalibration.forVocalClips(tracks, clips).keys,
+                        measuringRegister = measuringRegister,
+                        onCalibrate = { profile ->
+                            val chosen = selectedVocalClip()
+                            val expected = session.configurationVersion()
+                            if (chosen == null || expected == null || startupPending || timelineNeedsSync) {
+                                error = "Калибровка недоступна: выбранный клип ещё не загружен в движок."
+                            } else if (session.snapshot.transportActive || session.snapshot.recordingActive) {
+                                error = "Остановите транспорт для калибровки."
+                            } else {
+                                applyStyle {
+                                    measuringRegister = profile
+                                    try {
+                                        calibrateVoiceRegister(chosen, profile, expected)
+                                    } finally {
+                                        measuringRegister = null
+                                    }
+                                }
+                            }
+                        },
                         onApply = { settings ->
                             applyStyle {
                                 commitStyleEdit(requestM5 = true) { before ->

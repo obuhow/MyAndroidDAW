@@ -221,10 +221,11 @@ internal class ProjectOperationCoordinator(
     }
 
     /** Finish an admitted style edit before a same-project Open can reload its manifest. */
-    suspend fun saveStyleEdit(name: String, snapshot: ProjectSnapshot, status: (String) -> Unit) {
+    suspend fun saveStyleEdit(name: String, snapshot: ProjectSnapshot, status: (String) -> Unit): Boolean {
         val request = reserveSave(name, snapshot)
         val saved = withContext(Dispatchers.IO) { writeSave(request) }
         finishSave(request, saved, status)
+        return saved
     }
 
     fun finishSave(request: SaveRequest, saved: Boolean, status: (String) -> Unit) {

@@ -363,6 +363,8 @@ data class ProjectSnapshot(
     val m5: M5StyleSettings = M5StyleSettings(),
     /** Absolute project intervals, independent of portable preset ownership. */
     val voiceSections: List<ProjectVoiceSection> = emptyList(),
+    /** Register measurements for project media; never written into a style preset. */
+    val voiceCalibration: Map<String, ProjectVoiceCalibration> = emptyMap(),
 )
 
 /** Bar.Beat.Tick position of the transport (bar and beat are 1-based, tick is 0..959). */

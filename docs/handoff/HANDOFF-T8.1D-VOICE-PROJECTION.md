@@ -439,14 +439,35 @@ extended witnesses and device/HIL remain unverified.
   транзакцию с повторной проверкой версии и источника, затем проверять
   доступность Auto. Статистика не добавлена к переносимому пресету.
 
+## Калибровка в Studio и хранение в проекте
+
+- Панель M5 показывает выбранный Vocal-клип и отдельно измеряет грудной
+  регистр и фальцет. Анализ идёт вне блокировки редактора. Перед записью
+  Studio под общей блокировкой проекта сверяет выбранный клип, состояние
+  транспорта и полную версию, переданную JNI. При отказе прежнее измерение
+  сохраняется.
+- Измерения входят в снимок проекта и Undo/Redo. `project.json` хранит
+  версионированный `m5VoiceCalibration`: по одной записи на регистр, с
+  дорожкой, клипом, путём и исходным диапазоном PCM. При сохранении и
+  открытии запись без соответствующего Vocal-клипа или с изменённым
+  trim/length отбрасывается. Старый проект открывается без измерений;
+  недопустимая запись не портит вторую. Статистика отсутствует в пресете.
+- Studio показывает статус измерения, Auto остаётся недоступен. Перед
+  будущим допуском Auto нужна проверка фактического PCM после открытия
+  (путь и trim не обнаруживают внешнюю замену файла по тому же пути), а
+  также привязка измерения к актуальной ревизии в native transaction.
+  Профильные полосы и production Live/Export этим checkpoint не включены.
+- Точная идентичность кандидата и прогон Mandatory —
+  `docs/tasks/M5-EXECUTION.md` на ветке `docs/m5-execution-record`.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
    Kotlin state, persistence and native transaction. Portable bands and explicit
    mode intent cross the transaction, but do not activate a production consumer.
-   Selected-clip statistics can be measured through Studio/JNI; Compose
-   selection, project calibration persistence/transaction, section authoring
-   UI and activation policy remain missing. `active == null`
+    Selected-clip statistics can be measured and saved in Studio; native
+    calibration admission at the current media revision, section authoring UI
+    and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
 2. Production section consumption and bounded prepared Auto decision

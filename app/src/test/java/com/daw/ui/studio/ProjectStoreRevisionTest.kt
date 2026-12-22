@@ -1041,6 +1041,50 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
+    fun selectedVocalRegisterCalibrationSurvivesReopenButNotASourceTrim() {
+        val store = store()
+        val clip = ClipUi(7, 1, "Vowels", 0L, 57600L, wavPath = "/project/vowels.wav", totalFrames = 60000L)
+        val state = snapshot("Vocal").copy(
+            tracks = listOf(TrackUi(1, "Vocal", role = TrackRole.VOCAL)),
+            clips = listOf(clip),
+            stylePreset = authoredM5Preset(),
+        )
+        assertTrue(store.save("calibration", "Calibration", state))
+        assertTrue(store.load("calibration")!!.snapshot.voiceCalibration.isEmpty())
+        val manifest = File(folder.root, "calibration/project.json")
+        val json = JSONObject(manifest.readText())
+        val calibration = JSONObject(
+            """{"version":1,"chest":{"clipId":7,"trackId":1,"wavPath":"/project/vowels.wav",
+                "trimStartFrames":0,"lengthFrames":57600,
+                "statistics":[0.125,0.25,-3.0,1.5,0.1,0.1,0.1,0.1]}}""",
+        )
+        json.put("m5VoiceCalibration", calibration)
+        manifest.writeText(json.toString())
+
+        val reopened = store.load("calibration")!!.snapshot
+        assertEquals(listOf(0.125, 0.25, -3.0, 1.5), reopened.voiceCalibration.getValue("chest").statistics.medians)
+        assertTrue(store.save("calibration", "Calibration", reopened))
+        val savedJson = JSONObject(manifest.readText())
+        val saved = savedJson.getJSONObject("m5VoiceCalibration").getJSONObject("chest")
+        assertEquals(7, saved.getInt("clipId"))
+        assertEquals(0.125, saved.getJSONArray("statistics").getDouble(0), 0.0)
+        assertFalse(savedJson.getJSONObject("m5").has("m5VoiceCalibration"))
+        assertFalse(savedJson.getJSONObject("appliedStyle").toString().contains("m5VoiceCalibration"))
+        assertEquals("manual", reopened.m5.voiceProfile.mode)
+
+        val invalid = JSONObject(saved.toString())
+        invalid.getJSONArray("statistics").put(4, 0)
+        savedJson.getJSONObject("m5VoiceCalibration").put("falsetto", invalid)
+        manifest.writeText(savedJson.toString())
+        assertEquals(setOf("chest"), store.load("calibration")!!.snapshot.voiceCalibration.keys)
+
+        val trimmed = reopened.copy(clips = listOf(clip.copy(trimStartFrames = 120L)))
+        assertTrue(store.save("calibration", "Calibration", trimmed))
+        assertFalse(JSONObject(manifest.readText()).has("m5VoiceCalibration"))
+        assertTrue(store.load("calibration")!!.snapshot.voiceCalibration.isEmpty())
+    }
+
+    @Test
     fun voiceModePersistsAsIntentAndLegacyOmissionNeverMeansAuto() {
         val projectStore = store()
         val profiles = PresetVoiceProfiles(profiles = listOf(VoiceProfile("chest", "Chest")), mode = "auto")

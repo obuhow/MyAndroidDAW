@@ -68,18 +68,29 @@ jobs:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/feat/m5-spec021-signal-path-integration' && !contains(github.event.head_commit.message, '[full-ci]') && !contains(github.event.head_commit.message, '[verify-no-storage]')) }}
     name: core-dsp ASan + UBSan
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+      - name: Check bounded build recovery
+        run: bash scripts/qa/test_build_with_recovery.sh
       - name: Configure Debug with ASan/UBSan
         run: >-
           cmake -S core-dsp -B build -DCMAKE_BUILD_TYPE=Debug
           -DCORE_DSP_BUILD_TESTS=ON
           -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1 -Wall -Wextra -Wpedantic -Werror"
-      - name: Build
-        run: cmake --build build --parallel
+      - name: Build with bounded resource recovery
+        run: bash scripts/qa/build_with_recovery.sh build
+      - name: Upload build recovery logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-dsp-asan-ubsan-build-logs
+          path: build/build-attempt-*.log
+          if-no-files-found: warn
+          retention-days: 14
       - name: Test
         run: |
           git rev-parse HEAD > build/tested-sha.txt

@@ -254,6 +254,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     struct M5VoiceProfileCapture {
         M5ProjectContext context;
         dsp::m5::VoiceProfileProjectionConfig candidate;
+        // Committed M4 inputs from the same control snapshot, including original
+        // bands, enable flags, intensity/bypass and reverb. No profile blending
+        // or intensity scaling is applied here; candidate remains disabled.
+        dsp::StyleSnapshotData baseStyle;
     };
     // Requires an exact coherent context, including the full authored settings
     // revision (not the independently reusable PCM preparation revision).

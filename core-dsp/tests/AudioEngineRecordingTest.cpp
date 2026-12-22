@@ -3473,10 +3473,19 @@ TEST_F(AudioEngineM5ProductionParity, VoiceCaptureUsesExactAuthoredContextAndOwn
     request.voiceProfiles.sectionCount = 1;
     request.voiceProfiles.sections[0] = {10, 20, 2};
     constexpr std::array<float, 8> band{1100, 2, -24, 3, 12, 150, -8, 1};
+    constexpr std::array<float, 8> baseBand{2200, 3, -30, 4, 15, 180, -9, 0};
+    constexpr std::array<float, 11> reverb{500, 6000, 25, -20, 3, 5, 150, 1.8F, .3F, -12, 0};
+    request.style = Engine::M4StyleRequest{baseBand, band, reverb, true, true, 2, true};
+    request.intensity = 1.5F;
+    request.bypass = true;
     std::copy(band.begin(), band.end(), request.voiceProfiles.vocal[0].begin());
     request.voiceProfiles.vocalSizes[0] = band.size();
     ASSERT_EQ(engine->updateM5Configuration(request, true).result, ConfigurationResult::Validated);
-    EXPECT_TRUE(engine->captureM5VoiceProfiles(before));
+    const auto preview = engine->captureM5VoiceProfiles(before);
+    ASSERT_TRUE(preview);
+    EXPECT_EQ(preview->baseStyle.styleIntensity, baseline->baseStyle.styleIntensity);
+    EXPECT_EQ(preview->baseStyle.styleBypass, baseline->baseStyle.styleBypass);
+    EXPECT_EQ(preview->baseStyle.dynamicEqBandCount, baseline->baseStyle.dynamicEqBandCount);
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
     EXPECT_FALSE(engine->captureM5VoiceProfiles(before));
     const auto context = engine->m5ProjectContext().value();
@@ -3494,6 +3503,18 @@ TEST_F(AudioEngineM5ProductionParity, VoiceCaptureUsesExactAuthoredContextAndOwn
     EXPECT_EQ(capture->candidate.chest.dynamicBands[0].frequencyHz, 1100);
     EXPECT_FALSE(capture->candidate.chest.calibrated);
     EXPECT_EQ(capture->candidate.sections[0].profile, VoiceProfileIdentity::Falsetto);
+    EXPECT_EQ(capture->baseStyle.styleIntensity, 1.5F);
+    EXPECT_TRUE(capture->baseStyle.styleBypass);
+    EXPECT_TRUE(capture->baseStyle.dynamicEqEnabled);
+    EXPECT_EQ(capture->baseStyle.dynamicEqBandCount, 1u);
+    EXPECT_EQ(capture->baseStyle.dynamicEqBands[0],
+              (dsp::DynamicBandConfig{2200, 3, -30, 4, 15, 180, -9, false}));
+    EXPECT_EQ(capture->baseStyle.unmaskMode, 2);
+    EXPECT_EQ(capture->baseStyle.unmaskBandCount, 1u);
+    EXPECT_EQ(capture->baseStyle.unmaskBands[0].frequencyHz, 1100);
+    EXPECT_TRUE(capture->baseStyle.smartReverbEnabled);
+    EXPECT_EQ(capture->baseStyle.wetGainDb, -12);
+    EXPECT_EQ(capture->candidate.baseBandCount, 0u); // Raw inputs, no ownership policy applied.
     EXPECT_EQ(baseline->candidate.sectionCount, 0u);
     EXPECT_FALSE(baseline->candidate.hasChest);
     for (int defect = 0; defect < 6; ++defect) {
@@ -3524,21 +3545,85 @@ TEST_F(AudioEngineM5ProductionParity, VoiceCaptureUsesExactAuthoredContextAndOwn
     EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
     EXPECT_TRUE(engine->captureM5VoiceProfiles(context));
     request.voiceProfiles.mode = 2;
+    request.intensity = 0.25F;
+    request.bypass = false;
     EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Invalid);
-    EXPECT_TRUE(engine->captureM5VoiceProfiles(context));
+    const auto afterInvalid = engine->captureM5VoiceProfiles(context);
+    ASSERT_TRUE(afterInvalid);
+    EXPECT_EQ(afterInvalid->baseStyle.styleIntensity, 1.5F);
+    EXPECT_TRUE(afterInvalid->baseStyle.styleBypass);
     request.voiceProfiles = {};
+    request.style = Engine::M4StyleRequest{band, {}, reverb, false, false, 2, false};
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
     EXPECT_FALSE(engine->captureM5VoiceProfiles(context));
     const auto cleared = engine->captureM5VoiceProfiles(engine->m5ProjectContext().value());
     ASSERT_TRUE(cleared);
     EXPECT_FALSE(cleared->candidate.hasChest);
     EXPECT_EQ(cleared->candidate.sectionCount, 0u);
+    EXPECT_EQ(cleared->baseStyle.styleIntensity, 0.25F);
+    EXPECT_FALSE(cleared->baseStyle.styleBypass);
+    EXPECT_FALSE(cleared->baseStyle.dynamicEqEnabled);
+    EXPECT_FALSE(cleared->baseStyle.smartReverbEnabled);
+    EXPECT_EQ(cleared->baseStyle.unmaskMode, 0);
+    EXPECT_EQ(cleared->baseStyle.dynamicEqBands[0].frequencyHz, 1100);
     // Old value remains independent of later edits and caller-owned request buffers.
     request.voiceProfiles.vocal[0][0] = 9999;
     EXPECT_EQ(capture->candidate.chest.dynamicBands[0].frequencyHz, 1100);
     EXPECT_EQ(capture->candidate.sectionCount, 1u);
+    EXPECT_EQ(capture->baseStyle.styleIntensity, 1.5F);
+    EXPECT_TRUE(capture->baseStyle.styleBypass);
+    EXPECT_EQ(capture->baseStyle.dynamicEqBands[0].frequencyHz, 2200);
     EXPECT_FALSE(engine->m5PreparationStatus().active);
     EXPECT_FALSE(engine->captureM5ExportSnapshot());
+}
+
+TEST_F(AudioEngineM5ProductionParity, VoiceCaptureRevisionAdvancesWithoutRebindingPreparedPcm) {
+    const auto initial = engine->m5ProjectContext().value();
+    auto request = authoredRequest(initial, 0.625F);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto preparedContext = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(preparedContext, directory.path() / "m5"));
+    const auto ready = engine->m5PreparationStatus();
+    ASSERT_EQ(ready.state, State::Ready);
+    const auto pinned = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pinned);
+    const auto oldCapture = engine->captureM5VoiceProfiles(preparedContext);
+    ASSERT_TRUE(oldCapture);
+
+    request.expectedSettingsRevision = preparedContext.settingsRevision;
+    request.voiceProfiles.presentMask = 1;
+    request.voiceProfiles.active = 1;
+    const auto ack = engine->updateM5Configuration(request);
+    ASSERT_EQ(ack.result, ConfigurationResult::Accepted);
+    const auto authoredContext = engine->m5ProjectContext().value();
+    EXPECT_EQ(authoredContext.settingsRevision, preparedContext.settingsRevision + 1);
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(preparedContext));
+    const auto capture = engine->captureM5VoiceProfiles(authoredContext);
+    ASSERT_TRUE(capture);
+    EXPECT_EQ(capture->candidate.revision, ack.acceptedSettingsRevision);
+    EXPECT_TRUE(capture->candidate.hasChest);
+    EXPECT_FALSE(capture->candidate.enabled);
+    EXPECT_FALSE(oldCapture->candidate.hasChest);
+    EXPECT_EQ(capture->baseStyle.dynamicEqBandCount, oldCapture->baseStyle.dynamicEqBandCount);
+
+    const auto after = engine->m5PreparationStatus();
+    EXPECT_EQ(after.state, State::Ready);
+    EXPECT_EQ(after.preparationGeneration, ready.preparationGeneration);
+    EXPECT_EQ(after.requestedIdentity, ready.requestedIdentity);
+    const auto updatedPin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(updatedPin);
+    EXPECT_EQ(updatedPin->identity, pinned->identity);
+    EXPECT_EQ(updatedPin->generation, pinned->generation);
+    EXPECT_EQ(updatedPin->bass, pinned->bass);
+    EXPECT_EQ(updatedPin->modulation, pinned->modulation);
+    EXPECT_EQ(updatedPin->harmonic, pinned->harmonic);
+    EXPECT_EQ(updatedPin->keysWet, pinned->keysWet);
+    EXPECT_EQ(updatedPin->configurationIdentity, authoredContext.settingsRevision);
+    EXPECT_EQ(pinned->configurationIdentity, preparedContext.settingsRevision);
+    EXPECT_NE(updatedPin->identity.settingsRevision, authoredContext.settingsRevision);
+    // This verifies independent ownership/revisions, not profile audio rendering.
+    EXPECT_FALSE(updatedPin->config.voiceProfile.enabled);
+    EXPECT_FALSE(pinned->config.voiceProfile.enabled);
 }
 
 TEST_F(AudioEngineM5ProductionParity,

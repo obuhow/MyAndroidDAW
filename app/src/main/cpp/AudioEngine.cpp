@@ -1275,7 +1275,7 @@ AudioEngine::captureM5VoiceProfiles(const M5ProjectContext &expected) const {
         expected.settingsRevision != current.settingsRevision ||
         expected.engineEpoch != current.engineEpoch || expected.engineEpoch != m5EngineEpoch_)
         return std::nullopt;
-    M5VoiceProfileCapture capture{current, {}};
+    M5VoiceProfileCapture capture{current, {}, currentStyleSnapshot_};
     if (!m5AuthoredVoiceProfiles_.stageProjection(capture.candidate, current.settingsRevision))
         return std::nullopt;
     return capture;

@@ -1,4 +1,5 @@
 #pragma once
+#include "M5AuthoredVoiceProfiles.h"
 
 #include <cstring>
 #include <oboe/Oboe.h>
@@ -310,19 +311,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Authored portable bands/mode plus project-only sections. active=0 is
     // unspecified, never Auto. This record itself is never exported as a preset.
     // Not a renderer configuration or a source of calibration statistics.
-    struct M5VoiceProfileBands {
-        std::int32_t presentMask = 0, active = 0;
-        // Authored intent: 0=Manual, 1=Auto. Neither activates the renderer here.
-        std::int32_t mode = 0;
-        std::array<std::array<float, dsp::DynamicBiquadEQ::kMaxBands * 8>, 2> vocal{};
-        std::array<std::array<float, dsp::SidechainUnmasker::kMaxBands * 8>, 2> keys{};
-        std::array<std::size_t, 2> vocalSizes{}, keysSizes{};
-        // Project-only ordered [start,end), profile 1=Chest / 2=Falsetto.
-        std::size_t sectionCount = 0;
-        std::array<std::array<std::int64_t, 3>, dsp::m5::VoiceProfileProjectionConfig::kMaxSections>
-            sections{};
-        bool operator==(const M5VoiceProfileBands &) const = default;
-    };
+    using M5VoiceProfileBands = daw::M5AuthoredVoiceProfiles;
     struct M5ConfigurationRequest {
         std::string_view projectId;
         std::uint64_t sessionGeneration;

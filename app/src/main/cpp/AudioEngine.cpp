@@ -1647,33 +1647,15 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     }
 
     auto voiceProfiles = request.voiceProfiles;
-    if (voiceProfiles.sectionCount > voiceProfiles.sections.size())
+    // Admission shares the future preparation decoder, but this disabled
+    // candidate is deliberately not published to m5RequestedConfig_/renderer.
+    VoiceProfileProjectionConfig voiceCandidate{};
+    if (!voiceProfiles.stageProjection(voiceCandidate, request.expectedSettingsRevision))
         return acknowledge(Result::Invalid);
-    for (std::size_t i = 0; i < voiceProfiles.sectionCount; ++i) {
-        const auto &section = voiceProfiles.sections[i];
-        if (section[0] < 0 || section[1] <= section[0] ||
-            (i != 0 && voiceProfiles.sections[i - 1][1] > section[0]) ||
-            (section[2] != 1 && section[2] != 2))
-            return acknowledge(Result::Invalid);
-    }
     std::fill(voiceProfiles.sections.begin() + voiceProfiles.sectionCount,
               voiceProfiles.sections.end(), std::array<std::int64_t, 3>{});
-    if (voiceProfiles.presentMask < 0 || voiceProfiles.presentMask > 3 || voiceProfiles.mode < 0 ||
-        voiceProfiles.mode > 1 || voiceProfiles.active < 0 || voiceProfiles.active > 2 ||
-        (voiceProfiles.active != 0 &&
-         !(voiceProfiles.presentMask & (1 << (voiceProfiles.active - 1)))))
-        return acknowledge(Result::Invalid);
     for (std::size_t i = 0; i < 2; ++i) {
         const auto nv = voiceProfiles.vocalSizes[i], nk = voiceProfiles.keysSizes[i];
-        if (nv > voiceProfiles.vocal[i].size() || nk > voiceProfiles.keys[i].size() ||
-            (!(voiceProfiles.presentMask & (1 << i)) && (nv != 0 || nk != 0)))
-            return acknowledge(Result::Invalid);
-        dsp::StyleSnapshotData validation{};
-        constexpr std::array<float, 11> neutralReverb{50, 10000, 0, -20, 1, 5, 100, 1, 0, 0, 0};
-        if (!dsp::stageStylePreset(validation, std::span(voiceProfiles.vocal[i]).first(nv),
-                                   std::span(voiceProfiles.keys[i]).first(nk), neutralReverb, true,
-                                   true, 2, false))
-            return acknowledge(Result::Invalid);
         // Ignore unused capacity for stable no-op comparison.
         std::fill(voiceProfiles.vocal[i].begin() + nv, voiceProfiles.vocal[i].end(), 0.0F);
         std::fill(voiceProfiles.keys[i].begin() + nk, voiceProfiles.keys[i].end(), 0.0F);

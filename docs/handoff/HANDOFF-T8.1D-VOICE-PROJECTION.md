@@ -7,8 +7,9 @@ Section-policy candidate: `613a39fd63b9d26a21dc401503638323f761d156`.
 Authored-band transport candidate: `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`.
 Explicit-mode candidate: `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`.
 Project-section transport candidate: `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`.
-Manual-unspecified policy successor: resolve this checkpoint's commit from Git
-before verification.
+Manual-unspecified policy candidate: `5b5625757542f8fc726e123539f676988ddf5f28`.
+Authored conversion successor: resolve this checkpoint's commit from Git before
+verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
 
@@ -215,6 +216,45 @@ artifact contents, extended witnesses and device/HIL remain unverified.
   including the new unspecified/manual and section cases. This is local evidence
   for the current worktree, not successor-SHA CI or device/HIL evidence.
 
+For Manual-unspecified candidate `5b5625757542f8fc726e123539f676988ddf5f28`,
+[run 50965214922](https://github.com/obuhow/MyAndroidDAW/actions/runs/50965214922)
+and its jobs API confirm all five mandatory jobs successful on that exact SHA:
+Release, ASan/UBSan, TSan, format and Android debug APK. Artifact contents,
+extended witnesses and device/HIL remain unverified.
+
+## Authored conversion checkpoint
+
+- Extracted the existing fixed native authored record into
+  `app/src/main/cpp/M5AuthoredVoiceProfiles.h`; the `AudioEngine` type alias
+  preserves the request/storage contract and JNI wire v10 unchanged.
+- A non-RT `stageProjection` decoder admits the same bounded mode/selection,
+  ordered project sections and portable vocal/Keys bands as the transaction.
+  It reuses M4 `stageStylePreset` validation and maps stable identities, not
+  list order. Transaction admission now calls this decoder before mutation;
+  unused storage normalization and revision/NoOp behavior are unchanged.
+- Success replaces the caller-owned candidate with a disabled 48 kHz config,
+  explicit ManualUnspecified/Chest/Falsetto/Auto intent, profile presence and
+  bands, sections and the caller-supplied settings revision. Failure leaves the
+  destination unchanged. Replacement clears prior calibration and stale slots.
+  Empty authored groups stay empty for existing inheritance behavior.
+- Calibration is never synthesized: no clip metadata, frame counts, statistics
+  or calibration source revision is inferred. Auto remains intent only, not an
+  availability claim. The candidate has no M4 base bands and applies no intensity,
+  bypass, alignment or ownership policy. These remain preparation-owner duties.
+- The transaction discards the disabled admission candidate. It is not copied
+  into `m5RequestedConfig_`, a worker capture, Live or Export. The accepted
+  settings revision remains owned by the existing transaction; no new concurrent
+  getter, callback publication, status API or renderer activation is introduced.
+- Focused host tests exercise exact band decoding, identity/section mapping,
+  int64 endpoints, explicit modes, clearing stale calibration/storage, disabled
+  defaults, full band capacity, no missing-profile substitution and failed-admission rollback.
+  Existing transaction tests remain the revision/atomicity regression boundary.
+- Local format/diff checks PASS. Incremental strict Release `core_dsp_tests -j1`
+  build completed successfully; final focused CTest passed **33/33** cases (0.29 s):
+  authored transaction regressions, four conversion tests, and all
+  RegisterEstimator/VoiceProfileProjection cases. This is local worktree
+  evidence only; exact-successor CI, sanitizers and Android remain required.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
@@ -248,7 +288,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -258,13 +298,13 @@ IDs and historical final-acceptance reports are unchanged.
 | Input / Output / Cached tokens | UNKNOWN / UNKNOWN / UNKNOWN |
 | Compactions / Model switches | UNKNOWN / UNKNOWN |
 | Provider errors / Actual cost | UNKNOWN / UNKNOWN |
-| Tool errors | Earlier wrong test executable path; corrected. `gh auth status` reports no authenticated host. |
+| Tool errors | Earlier wrong test executable path; corrected. GitHub CLI has no authenticated host; public API used. Conversion first compile exposed 6-slot M4 vs 8-slot VoiceProfile sidechain arrays; corrected to bounded prefix copy with capacity static_asserts. |
 | Acceptance attempts / First pass acceptance | 0 / UNKNOWN |
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
 | Defects fixed | Host seam changes address these boundaries; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project-section successor: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified successor: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); successor CI pending |
-| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project-section successor: run 50955573494, 5/5 success on exact SHA. ZIP validation absent. Manual-unspecified successor: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s); successor CI pending |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. ZIP validation absent. Authored conversion: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
 | Final status | PARTIAL — internal DSP/observation, explicit Manual/Auto semantics and authored bands/mode/project-section storage/transport only |
 

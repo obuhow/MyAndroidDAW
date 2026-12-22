@@ -3101,6 +3101,180 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStor
     EXPECT_EQ(oldPinAgain, originalAudio);
 }
 
+TEST(M5AuthoredVoiceProjectionTest, DecodesBandsIdentitySectionsAndRevisionWithoutActivation) {
+    daw::M5AuthoredVoiceProfiles authored{};
+    authored.presentMask = 3;
+    authored.active = 2;
+    constexpr std::array<float, 8> vocal{1100, 2, -24, 3, 12, 150, -8, 0};
+    constexpr std::array<float, 8> keys{2200, 3, -30, 4, 15, 180, -9, 1};
+    std::copy(vocal.begin(), vocal.end(), authored.vocal[1].begin());
+    std::copy(keys.begin(), keys.end(), authored.keys[0].begin());
+    authored.vocalSizes[1] = vocal.size();
+    authored.keysSizes[0] = keys.size();
+    authored.sectionCount = 2;
+    authored.sections[0] = {10, 20, 2};
+    authored.sections[1] = {20, std::numeric_limits<std::int64_t>::max(), 1};
+    // Unused capacity is not decoded, including nonfinite garbage.
+    authored.vocal[0].back() = std::numeric_limits<float>::quiet_NaN();
+    authored.sections.back() = {-1, -1, -1};
+    dsp::m5::VoiceProfileProjectionConfig candidate{};
+    candidate.enabled = true;
+    candidate.chest.calibrated = candidate.falsetto.calibrated = true;
+    candidate.baseBandCount = 1;
+    ASSERT_TRUE(authored.stageProjection(candidate, 73));
+    EXPECT_FALSE(candidate.enabled);
+    EXPECT_EQ(candidate.revision, 73u);
+    EXPECT_EQ(candidate.sampleRate, 48000);
+    EXPECT_EQ(candidate.baseBandCount, 0u);
+    EXPECT_EQ(candidate.mode, dsp::m5::RegisterEstimator::Mode::ManualFalsetto);
+    EXPECT_TRUE(candidate.hasChest && candidate.hasFalsetto);
+    EXPECT_EQ(candidate.chest.identity, dsp::m5::VoiceProfileIdentity::Chest);
+    EXPECT_EQ(candidate.falsetto.identity, dsp::m5::VoiceProfileIdentity::Falsetto);
+    EXPECT_FALSE(candidate.chest.calibrated || candidate.falsetto.calibrated);
+    EXPECT_EQ(candidate.chest.eligibleFrameCount, 0u);
+    EXPECT_EQ(candidate.chest.sourceRevision, 0u);
+    EXPECT_EQ(candidate.chest.mu, (std::array<double, 4>{}));
+    EXPECT_EQ(candidate.falsetto.dynamicBandCount, 1u);
+    EXPECT_EQ(candidate.falsetto.dynamicBands[0],
+              (dsp::DynamicBandConfig{1100, 2, -24, 3, 12, 150, -8, false}));
+    EXPECT_EQ(candidate.chest.dynamicBandCount, 0u);
+    EXPECT_EQ(candidate.chest.sidechainBandCount, 1u);
+    const auto &band = candidate.chest.sidechainBands[0];
+    EXPECT_EQ(band.frequencyHz, 2200);
+    EXPECT_EQ(band.q, 3);
+    EXPECT_EQ(band.thresholdDb, -30);
+    EXPECT_EQ(band.ratio, 4);
+    EXPECT_EQ(band.attackMs, 15);
+    EXPECT_EQ(band.releaseMs, 180);
+    EXPECT_EQ(band.maxReductionDb, -9);
+    EXPECT_TRUE(band.isActive);
+    EXPECT_EQ(candidate.sectionCount, 2u);
+    EXPECT_EQ(candidate.sections[0].profile, dsp::m5::VoiceProfileIdentity::Falsetto);
+    EXPECT_EQ(candidate.sections[1].profile, dsp::m5::VoiceProfileIdentity::Chest);
+    EXPECT_EQ(candidate.sections[0].startSample, 10);
+    EXPECT_EQ(candidate.sections[0].endSample, 20);
+    EXPECT_EQ(candidate.sections[1].endSample, std::numeric_limits<std::int64_t>::max());
+    authored = {};
+    ASSERT_TRUE(authored.stageProjection(candidate, 74));
+    EXPECT_FALSE(candidate.hasChest || candidate.hasFalsetto);
+    EXPECT_EQ(candidate.sectionCount, 0u);
+    EXPECT_EQ(candidate.chest.sidechainBandCount, 0u);
+    EXPECT_EQ(candidate.falsetto.dynamicBandCount, 0u);
+    EXPECT_EQ(candidate.mode, dsp::m5::RegisterEstimator::Mode::ManualUnspecified);
+}
+
+TEST(M5AuthoredVoiceProjectionTest, ModesRemainIntentAndMissingSectionProfileIsNotSubstituted) {
+    using namespace dsp::m5;
+    daw::M5AuthoredVoiceProfiles authored{};
+    authored.presentMask = 1;
+    authored.sectionCount = 1;
+    authored.sections[0] = {10, 20, 2};
+    VoiceProfileProjectionConfig candidate{};
+    for (const int mode : {0, 1}) {
+        authored.mode = mode;
+        ASSERT_TRUE(authored.stageProjection(candidate, 17));
+        EXPECT_EQ(candidate.mode, mode == 0 ? RegisterEstimator::Mode::ManualUnspecified
+                                            : RegisterEstimator::Mode::Auto);
+        EXPECT_FALSE(candidate.enabled);
+        // Only the test enables the internal seam, not an AudioEngine consumer.
+        candidate.enabled = true;
+        VoiceProfileProjection projection;
+        ASSERT_TRUE(projection.prepare(candidate));
+        for (const int sample : {0, 10, 19, 20}) {
+            const auto result =
+                projection.process(nullptr, nullptr, ModulationFrame::neutral(), sample);
+            EXPECT_FALSE(result.profileApplied);
+            EXPECT_TRUE(result.usingBaseBands);
+        }
+    }
+    for (const int active : {1, 2}) {
+        authored.presentMask = 3;
+        authored.mode = 0;
+        authored.active = active;
+        ASSERT_TRUE(authored.stageProjection(candidate, 18));
+        EXPECT_EQ(candidate.mode, active == 1 ? RegisterEstimator::Mode::ManualChest
+                                              : RegisterEstimator::Mode::ManualFalsetto);
+    }
+}
+
+TEST(M5AuthoredVoiceProjectionTest, FullBandCapacityCopiesSidechainPrefixAndKeepsTailEmpty) {
+    daw::M5AuthoredVoiceProfiles authored{};
+    authored.presentMask = 3;
+    constexpr std::array<float, 8> band{1000, 1, -20, 2, 10, 100, -6, 1};
+    for (std::size_t profile = 0; profile < 2; ++profile) {
+        for (std::size_t i = 0; i < authored.vocal[profile].size(); i += band.size())
+            std::copy(band.begin(), band.end(), authored.vocal[profile].begin() + i);
+        for (std::size_t i = 0; i < authored.keys[profile].size(); i += band.size())
+            std::copy(band.begin(), band.end(), authored.keys[profile].begin() + i);
+        authored.vocalSizes[profile] = authored.vocal[profile].size();
+        authored.keysSizes[profile] = authored.keys[profile].size();
+    }
+    dsp::m5::VoiceProfileProjectionConfig candidate{};
+    ASSERT_TRUE(authored.stageProjection(candidate, 1));
+    for (const auto *profile : {&candidate.chest, &candidate.falsetto}) {
+        EXPECT_EQ(profile->dynamicBandCount, dsp::DynamicBiquadEQ::kMaxBands);
+        EXPECT_EQ(profile->sidechainBandCount, dsp::SidechainUnmasker::kMaxBands);
+        EXPECT_EQ(profile->dynamicBands.back().frequencyHz, 1000);
+        EXPECT_EQ(profile->sidechainBands[profile->sidechainBandCount - 1].frequencyHz, 1000);
+        for (std::size_t i = profile->sidechainBandCount; i < profile->sidechainBands.size(); ++i)
+            EXPECT_EQ(profile->sidechainBands[i], dsp::SidechainBandConfig{});
+    }
+}
+
+TEST(M5AuthoredVoiceProjectionTest, InvalidAdmissionPreservesDestination) {
+    for (int defect = 0; defect < 10; ++defect) {
+        daw::M5AuthoredVoiceProfiles authored{};
+        switch (defect) {
+        case 0:
+            authored.mode = 2;
+            break;
+        case 1:
+            authored.active = 1;
+            break;
+        case 2:
+            authored.presentMask = -1;
+            break;
+        case 3:
+            authored.sectionCount = authored.sections.size() + 1;
+            break;
+        case 4:
+            authored.sectionCount = 1;
+            authored.sections[0] = {10, 10, 1};
+            break;
+        case 5:
+            authored.sectionCount = 1;
+            authored.sections[0] = {0, 10, 3};
+            break;
+        case 6:
+            authored.vocalSizes[0] = authored.vocal[0].size() + 1;
+            break;
+        case 7:
+            authored.presentMask = 1;
+            authored.vocalSizes[0] = 7;
+            break;
+        case 8:
+            authored.presentMask = 1;
+            authored.keysSizes[0] = 8;
+            break;
+        case 9:
+            authored.vocalSizes[0] = 8;
+            break;
+        }
+        dsp::m5::VoiceProfileProjectionConfig candidate{};
+        candidate.enabled = true;
+        candidate.revision = 99;
+        candidate.chest.calibrated = true;
+        candidate.sectionCount = 1;
+        candidate.sections[0] = {42, 84, dsp::m5::VoiceProfileIdentity::Falsetto};
+        EXPECT_FALSE(authored.stageProjection(candidate, 100)) << defect;
+        EXPECT_TRUE(candidate.enabled);
+        EXPECT_EQ(candidate.revision, 99u);
+        EXPECT_TRUE(candidate.chest.calibrated);
+        EXPECT_EQ(candidate.sectionCount, 1u);
+        EXPECT_EQ(candidate.sections[0].startSample, 42);
+    }
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceBandsValidateCommitAndClearAtomically) {
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0.625F);

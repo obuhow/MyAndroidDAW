@@ -295,7 +295,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
-    static constexpr std::uint32_t kM5ConfigurationWireVersion = 8;
+    static constexpr std::uint32_t kM5ConfigurationWireVersion = 9;
     static constexpr std::uint32_t kM5PreparationAlgorithmVersion = 1;
     struct M4StyleRequest {
         std::span<const float> dynamic;
@@ -310,6 +310,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // Not a renderer configuration or a source of calibration statistics.
     struct M5VoiceProfileBands {
         std::int32_t presentMask = 0, active = 0;
+        // Authored intent: 0=Manual, 1=Auto. Neither activates the renderer here.
+        std::int32_t mode = 0;
         std::array<std::array<float, dsp::DynamicBiquadEQ::kMaxBands * 8>, 2> vocal{};
         std::array<std::array<float, dsp::SidechainUnmasker::kMaxBands * 8>, 2> keys{};
         std::array<std::size_t, 2> vocalSizes{}, keysSizes{};

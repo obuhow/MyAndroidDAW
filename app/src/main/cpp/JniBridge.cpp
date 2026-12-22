@@ -456,7 +456,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jint unmaskMode, jboolean reverbEnabled, jint bypass, jfloat intensity, jboolean validateOnly,
     jlongArray acknowledgement, jint trackMask, jlongArray preparedLanes, jstring nextProject,
     jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix, jint voiceProfileMask,
-    jint voiceProfileActive, jfloatArray chestVocal, jfloatArray chestKeys,
+    jint voiceProfileActive, jint voiceProfileMode, jfloatArray chestVocal, jfloatArray chestKeys,
     jfloatArray falsettoVocal, jfloatArray falsettoKeys) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
@@ -529,6 +529,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     std::array<float, dsp::DynamicBiquadEQ::kMaxBands * 8> dynamicValues{};
     request.voiceProfiles.presentMask = voiceProfileMask;
     request.voiceProfiles.active = voiceProfileActive;
+    request.voiceProfiles.mode = voiceProfileMode;
     const std::array<jfloatArray, 2> profileVocal{chestVocal, falsettoVocal};
     const std::array<jfloatArray, 2> profileKeys{chestKeys, falsettoKeys};
     for (std::size_t i = 0; i < 2; ++i) {

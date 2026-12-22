@@ -4,8 +4,9 @@
 Base: `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6`.
 Initial candidate: `511b4b740caf2cca7380fa9575bcd53280af6e00`.
 Section-policy candidate: `613a39fd63b9d26a21dc401503638323f761d156`.
-Authored-band transport successor: resolve the commit containing this checkpoint
-from Git before verification.
+Authored-band transport candidate: `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`.
+Explicit-mode successor: resolve the commit containing this checkpoint from Git
+before verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
 
@@ -114,11 +115,45 @@ behavior, raw-artifact validation or independent acceptance.
   Those processes were not interrupted. Strict Release, sanitizers and Android/
   Kotlin checks are mandatory exact-successor-SHA CI obligations.
 
+For authored-band candidate `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`,
+[run 50945668383](https://github.com/obuhow/MyAndroidDAW/actions/runs/50945668383)
+reports all 5 jobs successful on that exact SHA: Release, ASan/UBSan, TSan,
+format and Android debug APK/Kotlin. Artifact contents have not been inspected;
+this is not device/HIL or independent acceptance evidence.
+
+## Explicit-mode intent checkpoint
+
+- `PresetVoiceProfiles.mode` explicitly stores `manual` or `auto` through the
+  shared preset/project codec, Kotlin session projection and JNI wire v9.
+  Missing mode defaults to Manual; null `active` never means Auto. Auto intent
+  does not discard a separately authored Manual selection.
+- Codec now permits unspecified selection with stored profiles, matching the
+  existing nullable model and native representation. Unknown mode/selection is
+  rejected. No statistics, calibration schema, clip lookup or inferred features
+  are introduced. No factory asset is rewritten.
+- Native validates the mode before mutation, stores intent atomically with
+  bands and includes mode changes in settings revision/NoOp. The renderer is
+  still unconnected: accepting Auto intent is NOT activating Auto, making it
+  available, or claiming an effective calibrated profile.
+- Added native tests cover preview isolation, invalid enum, revision/stale,
+  idempotence and Manual reset while disabled. Kotlin tests cover portable and
+  project round-trip, unspecified selection, legacy omission and invalid modes.
+- Project-only sections remain a separate next checkpoint: do not put absolute
+  timeline intervals in a portable preset. Existing internal section lookup is
+  unchanged. Explicit policy UI, activation gating/status and calibration are
+  still missing.
+- Local format/diff and JNI declaration type/order checks PASS (68 arguments).
+  New native/Kotlin tests NOT RUN locally under RESOURCE-GUARD-02: two existing
+  compiler processes each used approximately 3 GiB, available RAM was about
+  1.5 GiB and swap was full. No process was interrupted; no heavy build started.
+  Exact-successor-SHA mandatory CI and independent gates remain open.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
-   Kotlin state, persistence and native transaction. Portable profile bands now
-   cross the transaction, but do not activate a production consumer. `active == null`
+   Kotlin state, persistence and native transaction. Portable bands and explicit
+   mode intent cross the transaction, but do not activate a production consumer.
+   Calibration, project-only sections and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
 2. Authored section persistence/transport and bounded prepared Auto decision
@@ -146,7 +181,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; authored-band successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; explicit-mode successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -161,8 +196,8 @@ IDs and historical final-acceptance reports are unchanged.
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
 | Defects fixed | Host seam changes address these boundaries; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Authored-band successor: format/diff PASS; new native/Kotlin tests NOT RUN locally (Resource Guard) |
-| CI status | Initial: run 50937420193, 5/5 successful jobs. Section: run 50941812076, 5/5 successful jobs on exact SHA. ZIP validation absent. Authored-band successor: NOT VERIFIED. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands: exact-SHA CI 5/5 success. Explicit mode: format/diff and static JNI declaration check PASS; new native/Kotlin tests NOT RUN locally (Resource Guard) |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success on exact SHA. ZIP validation absent. Explicit-mode successor: NOT VERIFIED; local new tests NOT RUN (Resource Guard), format/diff/JNI static checks PASS. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
 | Final status | PARTIAL — internal DSP/observation and authored-band storage/transport only |
 
@@ -175,7 +210,8 @@ IDs and historical final-acceptance reports are unchanged.
   RESOURCE-GUARD-02.
 - Rejected hypothesis at initial checkpoint: saved voice profiles already reached
   native M5 configuration. The transport successor adds portable band storage,
-  but explicit policy/calibration and production consumption are still missing.
+  and the explicit-mode successor adds persisted intent; calibration, sections,
+  policy activation and production consumption are still missing.
 - Workflow improvement: bind the next authored checkpoint to an immutable
   accepted-configuration and prepared-event identity before exposing a meter.
 - Infrastructure: SSH remote lookup works; GitHub CLI authentication is absent.

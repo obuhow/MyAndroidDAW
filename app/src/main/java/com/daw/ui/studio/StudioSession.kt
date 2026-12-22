@@ -285,7 +285,7 @@ class StudioSession(context: Context) {
             }, intensity, validateOnly, values,
             timeline?.tracks ?: -1, timeline?.preparedLanes, timeline?.nextProject?.first,
             timeline?.nextProject?.second ?: 0L, timeline?.trackMix, timeline?.masterMix,
-            profiles.presentMask, profiles.active, profiles.chestVocal, profiles.chestKeys,
+            profiles.presentMask, profiles.active, profiles.mode, profiles.chestVocal, profiles.chestKeys,
             profiles.falsettoVocal, profiles.falsettoKeys,
         )
         val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return false

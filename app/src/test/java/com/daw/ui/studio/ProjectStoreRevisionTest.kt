@@ -1019,6 +1019,28 @@ class ProjectStoreRevisionTest {
     }
 
     @Test
+    fun voiceModePersistsAsIntentAndLegacyOmissionNeverMeansAuto() {
+        val projectStore = store()
+        val profiles = PresetVoiceProfiles(profiles = listOf(VoiceProfile("chest", "Chest")), mode = "auto")
+        val state = snapshot("Vocal").copy(m5 = M5StyleSettings(voiceProfile = profiles))
+        assertTrue(projectStore.save("voice", "Voice", state))
+        val reopened = projectStore.load("voice")!!.snapshot
+        assertEquals(state, reopened)
+        assertEquals(1, reopened.m5.sessionConfiguration().voiceProfiles.toNativeBands().mode)
+        assertFalse(reopened.m5.sessionConfiguration().enabled)
+        val file = File(folder.root, "voice/project.json")
+        val json = JSONObject(file.readText())
+        val voice = json.getJSONObject("m5").getJSONObject("voiceProfile")
+        voice.remove("mode")
+        file.writeText(json.toString())
+        assertEquals("manual", projectStore.load("voice")!!.snapshot.m5.voiceProfile.mode)
+        assertNull(projectStore.load("voice")!!.snapshot.m5.voiceProfile.active)
+        voice.put("mode", "invalid")
+        file.writeText(json.toString())
+        assertNull(projectStore.load("voice"))
+    }
+
+    @Test
     fun previouslySavedGhostValuesRemainDormantWithoutChangingTheirExplicitValues() {
         val directory = File(folder.root, "presets")
         val library = styleLibrary(directory)

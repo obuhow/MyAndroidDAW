@@ -1647,8 +1647,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     }
 
     auto voiceProfiles = request.voiceProfiles;
-    if (voiceProfiles.presentMask < 0 || voiceProfiles.presentMask > 3 ||
-        voiceProfiles.active < 0 || voiceProfiles.active > 2 ||
+    if (voiceProfiles.presentMask < 0 || voiceProfiles.presentMask > 3 || voiceProfiles.mode < 0 ||
+        voiceProfiles.mode > 1 || voiceProfiles.active < 0 || voiceProfiles.active > 2 ||
         (voiceProfiles.active != 0 &&
          !(voiceProfiles.presentMask & (1 << (voiceProfiles.active - 1)))))
         return acknowledge(Result::Invalid);

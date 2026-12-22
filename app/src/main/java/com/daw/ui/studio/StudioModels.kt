@@ -117,7 +117,7 @@ data class M5SessionConfiguration(
             (if (keysTail.enabled) M5_KEYS_WET_STREAM else 0)
 }
 
-internal const val M5_CONFIGURATION_WIRE_VERSION = 8
+internal const val M5_CONFIGURATION_WIRE_VERSION = 9
 internal const val M5_PREPARATION_ALGORITHM_VERSION = 1
 internal const val M5_CACHE_COMPATIBILITY_VERSION = 1
 internal const val M5_PCM_STREAM = 1

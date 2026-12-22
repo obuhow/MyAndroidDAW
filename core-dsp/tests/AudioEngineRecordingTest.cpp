@@ -3169,6 +3169,46 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceBandsValidateCommitAndClearAt
     EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
 }
 
+TEST_F(AudioEngineM5ProductionParity,
+       AuthoredVoiceModeIsExplicitAtomicIntentNotRendererActivation) {
+    const auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0.625F);
+    request.enabled = false;
+    // Establish a disabled baseline; Auto may be authored without calibration,
+    // but this storage checkpoint must not turn on a render path.
+    const auto baseline = engine->updateM5Configuration(request);
+    ASSERT_TRUE(baseline.result == ConfigurationResult::Accepted ||
+                baseline.result == ConfigurationResult::NoOp);
+    request.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
+    const auto revision = request.expectedSettingsRevision;
+    auto autoRequest = request;
+    autoRequest.voiceProfiles.mode = 1;
+    EXPECT_EQ(engine->updateM5Configuration(autoRequest, true).result,
+              ConfigurationResult::Validated);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision);
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    for (const int mode : {-1, 2}) {
+        auto invalid = request;
+        invalid.voiceProfiles.mode = mode;
+        invalid.intensity = 0.5F;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, revision);
+        EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    }
+    const auto accepted = engine->updateM5Configuration(autoRequest);
+    ASSERT_EQ(accepted.result, ConfigurationResult::Accepted);
+    EXPECT_EQ(accepted.acceptedSettingsRevision, revision + 1);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_FALSE(engine->captureM5ExportSnapshot());
+    EXPECT_EQ(engine->updateM5Configuration(autoRequest).result, ConfigurationResult::Stale);
+    autoRequest.expectedSettingsRevision = revision + 1;
+    EXPECT_EQ(engine->updateM5Configuration(autoRequest).result, ConfigurationResult::NoOp);
+    request.expectedSettingsRevision = revision + 1;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    request.expectedSettingsRevision = revision + 2;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingReadyOrExport) {
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0.625F);

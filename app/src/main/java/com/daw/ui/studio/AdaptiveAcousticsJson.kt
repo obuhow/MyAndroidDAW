@@ -106,12 +106,13 @@ internal object AdaptiveAcousticsJson {
     private fun Fields.voiceProfiles(value: PresetVoiceProfiles): PresetVoiceProfiles {
         val profiles = elements("profiles", value.profiles, 2, ::profile)
         val active = optionalText("active", value.active)
+        val mode = choice("mode", value.mode, "manual", "auto")
         val ids = profiles.map { it.id }
         require(ids.distinct().size == ids.size) { "style.voiceProfile: duplicate profile IDs" }
-        require(if (ids.isEmpty()) active == null else active in ids) {
+        require(active == null || active in ids) {
             "style.voiceProfile.active: must identify a stored profile"
         }
-        return PresetVoiceProfiles(active, profiles)
+        return PresetVoiceProfiles(active, profiles, mode)
     }
 
     private fun profile(fields: Fields, value: VoiceProfile?) = with(fields) {

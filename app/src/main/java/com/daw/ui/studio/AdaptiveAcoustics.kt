@@ -88,6 +88,8 @@ data class VoiceProfile(
 data class PresetVoiceProfiles(
     val active: String? = null,
     val profiles: List<VoiceProfile> = emptyList(),
+    /** Authored intent only; Auto requires valid project calibration before activation. */
+    val mode: String = "manual",
 )
 
 data class PresetKeysRoles(

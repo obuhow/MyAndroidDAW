@@ -120,6 +120,7 @@ object AudioEngineBridge {
         masterMix: DoubleArray?,
         voiceProfileMask: Int,
         voiceProfileActive: Int,
+        voiceProfileMode: Int,
         chestVocal: FloatArray,
         chestKeys: FloatArray,
         falsettoVocal: FloatArray,

@@ -8,7 +8,8 @@ Authored-band transport candidate: `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`.
 Explicit-mode candidate: `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`.
 Project-section transport candidate: `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`.
 Manual-unspecified policy candidate: `5b5625757542f8fc726e123539f676988ddf5f28`.
-Authored conversion successor: resolve this checkpoint's commit from Git before
+Authored conversion candidate: `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`.
+Context-owned capture successor: resolve this checkpoint's commit from Git before
 verification.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
@@ -255,6 +256,42 @@ extended witnesses and device/HIL remain unverified.
   RegisterEstimator/VoiceProfileProjection cases. This is local worktree
   evidence only; exact-successor CI, sanitizers and Android remain required.
 
+For authored conversion candidate `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`,
+[run 50968775603](https://github.com/obuhow/MyAndroidDAW/actions/runs/50968775603)
+and its jobs API confirm all five mandatory jobs successful on that exact SHA:
+Release, ASan/UBSan, TSan, format and Android debug APK. Archive contents,
+extended witnesses and device/HIL remain unverified.
+
+## Context-owned capture checkpoint
+
+- Added non-RT `AudioEngine::captureM5VoiceProfiles(expectedContext)`. Under the
+  existing control mutex it copies committed authored data into a caller-owned
+  context and disabled projection candidate. No borrowed pointers, shared owner,
+  worker queue, Ready/Active binding or callback publication are introduced.
+- Admission requires coherent resources, an open/non-shutdown lifecycle and exact
+  project ID/key, session generation, source revision, settings revision and
+  engine epoch (both stored context and live engine). Preview/rejected/NoOp
+  transactions do not invalidate a matching context; accepted edits do.
+- This capture uses the full authored settings revision. PCM preparation uses
+  the separately reusable `m5PreparationSettingsRevision_`; attaching authored
+  profiles to an existing PCM bundle by its revision would be incorrect. This
+  checkpoint deliberately leaves those independent identities separate.
+- A returned value is a snapshot, not a freshness token or activation authority.
+  Later edits/replacement/close do not mutate it; any future consumer must
+  revalidate before publication. It contains no calibration, M4 base style,
+  intensity/bypass policy or Auto availability. No production call site uses it.
+- Host tests cover exact-context fields, preview/Invalid/NoOp isolation, accepted
+  edit staleness, independent old/cleared captures, resource updates/incoherence,
+  replacement, shutdown and close independently. Disabled rendering and absent
+  Export remain explicit assertions, not production Live/Export evidence.
+- Strict Release `core_dsp_tests -j1` build passed. Final focused CTest passed
+  **37/37** cases (0.35 s), including the capture lifecycle cases and all
+  RegisterEstimator/VoiceProfileProjection tests. The first 35/36 attempt
+  exposed a test-only assumption that incoherent resource completion restores
+  context; the test was corrected to the existing lifecycle contract. This is
+  local worktree evidence only; exact-successor CI, sanitizers and Android
+  remain required.
+
 ## Remaining gates — not deferred by this checkpoint
 
 1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
@@ -288,7 +325,7 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion successor resolved from Git at verification |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`; context-owned capture successor resolved from Git at verification |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
 | Acceptance finished | UNKNOWN — gates remain open |
@@ -298,15 +335,15 @@ IDs and historical final-acceptance reports are unchanged.
 | Input / Output / Cached tokens | UNKNOWN / UNKNOWN / UNKNOWN |
 | Compactions / Model switches | UNKNOWN / UNKNOWN |
 | Provider errors / Actual cost | UNKNOWN / UNKNOWN |
-| Tool errors | Earlier wrong test executable path; corrected. GitHub CLI has no authenticated host; public API used. Conversion first compile exposed 6-slot M4 vs 8-slot VoiceProfile sidechain arrays; corrected to bounded prefix copy with capacity static_asserts. |
+| Tool errors | Earlier wrong test executable path; corrected. GitHub CLI has no authenticated host; public API used. Conversion first compile exposed 6-slot M4 vs 8-slot VoiceProfile sidechain arrays; corrected to bounded prefix copy with capacity static_asserts. First capture suite exposed a test-only assumption that incoherent resource completion restores context; corrected to the existing lifecycle contract. |
 | Acceptance attempts / First pass acceptance | 0 / UNKNOWN |
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history |
 | Defects fixed | Host seam changes address these boundaries; production integration remains open |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s); successor CI pending |
-| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. ZIP validation absent. Authored conversion: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); successor CI pending |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. ZIP validation absent. Context-owned capture: exact-successor CI pending. Extended workflow requires explicit dispatch for this branch |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
-| Final status | PARTIAL — internal DSP/observation, explicit Manual/Auto semantics and authored bands/mode/project-section storage/transport only |
+| Final status | PARTIAL — internal DSP/observation, explicit Manual/Auto semantics, authored bands/mode/project-section transport/conversion and non-RT context-owned capture; production consumer and acceptance gates remain open |
 
 ### Analysis
 

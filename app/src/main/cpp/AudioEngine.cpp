@@ -1263,6 +1263,24 @@ AudioEngine::m5ProjectContext(bool forConfiguration) const {
     return m5ProjectContext_;
 }
 
+std::optional<AudioEngine::M5VoiceProfileCapture>
+AudioEngine::captureM5VoiceProfiles(const M5ProjectContext &expected) const {
+    const std::lock_guard lock(controlMutex_);
+    const auto &current = m5ProjectContext_;
+    if (!hasM5ProjectContextLocked() ||
+        m5UnavailableState_ == dsp::m5::M5RenderCoordinator::State::Shutdown ||
+        expected.projectId != current.projectId || expected.projectKey != current.projectKey ||
+        expected.sessionGeneration != current.sessionGeneration ||
+        expected.sourceRevision != current.sourceRevision ||
+        expected.settingsRevision != current.settingsRevision ||
+        expected.engineEpoch != current.engineEpoch || expected.engineEpoch != m5EngineEpoch_)
+        return std::nullopt;
+    M5VoiceProfileCapture capture{current, {}};
+    if (!m5AuthoredVoiceProfiles_.stageProjection(capture.candidate, current.settingsRevision))
+        return std::nullopt;
+    return capture;
+}
+
 std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationRequest(
     const dsp::m5::M5RenderIdentity &id, std::string_view projectId,
     std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,

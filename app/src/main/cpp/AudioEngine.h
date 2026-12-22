@@ -249,6 +249,17 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::optional<M5ProjectContext>
     m5ProjectContext(bool forConfiguration = false) const;
 
+    // Non-RT, value-owned authored preparation input, not a Ready/Active config.
+    // Callers must revalidate context before any future publication/activation.
+    struct M5VoiceProfileCapture {
+        M5ProjectContext context;
+        dsp::m5::VoiceProfileProjectionConfig candidate;
+    };
+    // Requires an exact coherent context, including the full authored settings
+    // revision (not the independently reusable PCM preparation revision).
+    [[nodiscard]] std::optional<M5VoiceProfileCapture>
+    captureM5VoiceProfiles(const M5ProjectContext &expected) const;
+
     // Non-RT. Session generation and worker request generation have distinct owners.
     // Capture supports one contributing Vocal track; its slot must be explicitly selected.
     [[nodiscard]] std::optional<dsp::m5::M5RenderWorkRequest> captureM5PreparationRequest(

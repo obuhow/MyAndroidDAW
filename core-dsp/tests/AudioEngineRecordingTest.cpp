@@ -3461,6 +3461,127 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceSectionsAreBoundedAtomicProje
     EXPECT_EQ(engine->updateM5Configuration(cleared).result, ConfigurationResult::NoOp);
 }
 
+TEST_F(AudioEngineM5ProductionParity, VoiceCaptureUsesExactAuthoredContextAndOwnsItsData) {
+    using namespace dsp::m5;
+    const auto before = engine->m5ProjectContext().value();
+    const auto baseline = engine->captureM5VoiceProfiles(before);
+    ASSERT_TRUE(baseline);
+    auto request = authoredRequest(before, 0.625F);
+    request.enabled = false;
+    request.voiceProfiles.presentMask = 1;
+    request.voiceProfiles.active = 1;
+    request.voiceProfiles.sectionCount = 1;
+    request.voiceProfiles.sections[0] = {10, 20, 2};
+    constexpr std::array<float, 8> band{1100, 2, -24, 3, 12, 150, -8, 1};
+    std::copy(band.begin(), band.end(), request.voiceProfiles.vocal[0].begin());
+    request.voiceProfiles.vocalSizes[0] = band.size();
+    ASSERT_EQ(engine->updateM5Configuration(request, true).result, ConfigurationResult::Validated);
+    EXPECT_TRUE(engine->captureM5VoiceProfiles(before));
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(before));
+    const auto context = engine->m5ProjectContext().value();
+    const auto capture = engine->captureM5VoiceProfiles(context);
+    ASSERT_TRUE(capture);
+    EXPECT_EQ(capture->context.projectId, context.projectId);
+    EXPECT_EQ(capture->context.projectKey, context.projectKey);
+    EXPECT_EQ(capture->context.sourceRevision, context.sourceRevision);
+    EXPECT_EQ(capture->context.sessionGeneration, context.sessionGeneration);
+    EXPECT_EQ(capture->context.engineEpoch, context.engineEpoch);
+    EXPECT_EQ(capture->context.settingsRevision, context.settingsRevision);
+    EXPECT_EQ(capture->candidate.revision, context.settingsRevision);
+    EXPECT_FALSE(capture->candidate.enabled);
+    EXPECT_EQ(capture->candidate.mode, RegisterEstimator::Mode::ManualChest);
+    EXPECT_EQ(capture->candidate.chest.dynamicBands[0].frequencyHz, 1100);
+    EXPECT_FALSE(capture->candidate.chest.calibrated);
+    EXPECT_EQ(capture->candidate.sections[0].profile, VoiceProfileIdentity::Falsetto);
+    EXPECT_EQ(baseline->candidate.sectionCount, 0u);
+    EXPECT_FALSE(baseline->candidate.hasChest);
+    for (int defect = 0; defect < 6; ++defect) {
+        auto stale = context;
+        switch (defect) {
+        case 0:
+            stale.projectId += "-wrong";
+            break;
+        case 1:
+            ++stale.projectKey;
+            break;
+        case 2:
+            ++stale.sessionGeneration;
+            break;
+        case 3:
+            ++stale.sourceRevision;
+            break;
+        case 4:
+            ++stale.settingsRevision;
+            break;
+        case 5:
+            ++stale.engineEpoch;
+            break;
+        }
+        EXPECT_FALSE(engine->captureM5VoiceProfiles(stale)) << defect;
+    }
+    request.expectedSettingsRevision = context.settingsRevision;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::NoOp);
+    EXPECT_TRUE(engine->captureM5VoiceProfiles(context));
+    request.voiceProfiles.mode = 2;
+    EXPECT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Invalid);
+    EXPECT_TRUE(engine->captureM5VoiceProfiles(context));
+    request.voiceProfiles = {};
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(context));
+    const auto cleared = engine->captureM5VoiceProfiles(engine->m5ProjectContext().value());
+    ASSERT_TRUE(cleared);
+    EXPECT_FALSE(cleared->candidate.hasChest);
+    EXPECT_EQ(cleared->candidate.sectionCount, 0u);
+    // Old value remains independent of later edits and caller-owned request buffers.
+    request.voiceProfiles.vocal[0][0] = 9999;
+    EXPECT_EQ(capture->candidate.chest.dynamicBands[0].frequencyHz, 1100);
+    EXPECT_EQ(capture->candidate.sectionCount, 1u);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_FALSE(engine->captureM5ExportSnapshot());
+}
+
+TEST_F(AudioEngineM5ProductionParity,
+       VoiceCaptureRejectsResourceUpdatesReplacementCloseAndShutdown) {
+    const auto initial = engine->m5ProjectContext().value();
+    engine->beginM5ResourceUpdate();
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(initial));
+    engine->finishM5ResourceUpdate(true, false);
+    const auto coherent = engine->m5ProjectContext().value();
+    ASSERT_TRUE(engine->captureM5VoiceProfiles(coherent));
+    auto request = authoredRequest(coherent, 0.625F);
+    request.enabled = false;
+    Engine::M5TimelineUpdate replacement{
+        true, 0, {}, "voice-capture-replaced", coherent.sessionGeneration + 1};
+    ASSERT_EQ(engine->updateM5Configuration(request, false, &replacement).result,
+              ConfigurationResult::Accepted);
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(coherent));
+    const auto replaced = engine->m5ProjectContext().value();
+    ASSERT_TRUE(engine->captureM5VoiceProfiles(replaced));
+    engine->shutdownM5Preparation();
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(replaced));
+    engine->closeM5ProjectContext();
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(replaced));
+}
+
+TEST_F(AudioEngineM5ProductionParity,
+       VoiceCaptureRejectsIncoherentResourcesAndCloseBeforeShutdown) {
+    const auto initial = engine->m5ProjectContext().value();
+    engine->beginM5ResourceUpdate();
+    engine->finishM5ResourceUpdate(false, false);
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(initial));
+    EXPECT_FALSE(engine->m5ProjectContext());
+    engine->closeM5ProjectContext();
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(initial));
+}
+
+TEST_F(AudioEngineM5ProductionParity, VoiceCaptureRejectsClosedCoherentProjectBeforeShutdown) {
+    const auto context = engine->m5ProjectContext().value();
+    ASSERT_TRUE(engine->captureM5VoiceProfiles(context));
+    engine->closeM5ProjectContext();
+    EXPECT_FALSE(engine->captureM5VoiceProfiles(context));
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredConfigurationRejectsWithoutLosingReadyOrExport) {
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0.625F);

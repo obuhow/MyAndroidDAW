@@ -79,7 +79,8 @@ std::string exportProcessingFields(const dsp::MixdownResult &result) {
            std::to_string(static_cast<int>(result.fallbackReason)) + "|" +
            std::to_string(result.bundleIdentity.request) + "|" +
            std::to_string(result.bundleGeneration) + "|" +
-           std::to_string(result.effectiveConfigurationIdentity);
+           std::to_string(result.effectiveConfigurationIdentity) + "|" +
+           (result.canSelectM4 ? "1" : "0");
 }
 
 struct ExportWorker {
@@ -1818,9 +1819,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
         return env->NewStringUTF(response.c_str());
     };
 
-    if (selectedM4 && (m5SnapshotToken != 0 ||
-                       (m4FallbackReason != static_cast<jint>(PathStatus::Missing) &&
-                        m4FallbackReason != static_cast<jint>(PathStatus::Unavailable)))) {
+    if (selectedM4 &&
+        (m5SnapshotToken != 0 || m4FallbackReason < static_cast<jint>(PathStatus::Missing) ||
+         m4FallbackReason > static_cast<jint>(PathStatus::Unavailable))) {
         return jniError("Invalid M4 fallback selection");
     }
     if (wavPaths == nullptr || startFrames == nullptr || trimStartFrames == nullptr ||

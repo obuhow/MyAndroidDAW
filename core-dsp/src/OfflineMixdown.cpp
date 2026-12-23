@@ -376,6 +376,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
                 static_cast<std::uint64_t>(m5Snapshot->endSample - exportProjectStart)) {
             result.error = "M5 preparation does not cover the export range";
             result.fallbackReason = m5::M5PathStatus::Missing;
+            result.canSelectM4 = true;
             return result;
         }
         auto config = m5Snapshot->config;
@@ -411,6 +412,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             (config.keysTailEnabled && (!matchesPcm(wet, true) || pcm == wet))) {
             result.error = "M5 export resources are unavailable";
             result.fallbackReason = m5::M5PathStatus::Missing;
+            result.canSelectM4 = true;
             return result;
         }
         const auto bind = [](const m5::M5PcmStore &store) {
@@ -626,6 +628,7 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
         if (m5Snapshot && signalPath.m5Status() != m5::M5PathStatus::Ready) {
             result.error = "M5 export lost a prepared resource";
             result.fallbackReason = signalPath.m5Status();
+            result.canSelectM4 = true;
             return result;
         }
 

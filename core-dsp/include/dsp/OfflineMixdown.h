@@ -76,6 +76,8 @@ struct MixdownResult {
     std::uint64_t bundleGeneration = 0;
     std::uint64_t effectiveConfigurationIdentity = 0;
     m5::M5PathStatus fallbackReason = m5::M5PathStatus::Disabled;
+    // Only an M5 coverage or prepared resource failure can offer explicit M4.
+    bool canSelectM4 = false;
 };
 
 // Spec 013.1: export range. `autoRange` renders the audible clips only (the

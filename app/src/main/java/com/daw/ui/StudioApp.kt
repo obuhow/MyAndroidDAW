@@ -1447,9 +1447,8 @@ fun StudioApp() {
                             }
                         },
                         onSeekToFrame = { frame ->
-                            // Ruler scrubbing: the native seek is lock-free, so the
-                            // playhead follows the finger during playback as well.
-                            session.seekToFrame(frame)
+                            // Seek competes with native stream transitions off the UI thread.
+                            scope.launch { session.seekToFrame(frame) }
                         },
                         onZoomChange = { zoomDpPerBeat = it },
                         onAddTrack = { addTrack() },
@@ -1579,7 +1578,7 @@ fun StudioApp() {
                 // The conversion runs in the engine's own dsp::TempoGrid, so the
                 // manual position lands exactly on the grid of the timeline.
                 val frame = session.barBeatTickToFrame(bar, beat, tick)
-                session.seekToFrame(frame)
+                scope.launch { session.seekToFrame(frame) }
                 // Bring the new position into the viewport (the request id makes a
                 // repeated jump to the same position scroll again).
                 bringIntoViewRequest = BringFrameIntoViewRequest(
@@ -2067,8 +2066,7 @@ fun StudioApp() {
                 }
                 if (generation != projectOperations.generation || !session.isReady) return@launch
                 val processing = result.processing
-                val reason = processing?.fallbackReason
-                val fallback = reason?.takeIf { m4FallbackReason == null && result.canSelectM4 }
+                val fallback = processing?.takeIf { m4FallbackReason == null && it.canSelectM4 }?.fallbackReason
                 if (fallback != null) exportM4Offer = generation to fallback
                 exportResultText = if (result.ok) {
                     val peakDb = if (result.peakLinear > 0.00001f) {

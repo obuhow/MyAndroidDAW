@@ -130,6 +130,8 @@ class StudioSession(context: Context) {
      * engine stay in sync.
      */
     private val commandMutex = Mutex()
+    // Serializes transport/take bookkeeping, independently of send and M5 preparation.
+    private val transportMutex = Mutex()
     private var syncedTrackIds: Set<Int> = emptySet()
     private val m5CacheRoot = m5DerivedCacheRoot(appContext.cacheDir)
     // Native control owns all committed M5 inputs; Kotlin holds only an IO pump's
@@ -477,11 +479,19 @@ class StudioSession(context: Context) {
     /** Polls the engine snapshot (30-60 Hz, outside the audio callback). */
     suspend fun poll() = readyOnIo(Unit) {
         advanceM5Preparation()
-        engineCommand { engineHandle ->
-            if (pendingTake != null && !AudioEngineBridge.nativeIsRecordingActive(engineHandle)) {
-                finishRecordingLocked(engineHandle)
+        if (engineCommand { handle -> pendingTake != null && !AudioEngineBridge.nativeIsRecordingActive(handle) } == true) {
+            transportMutex.withLock {
+                lifecycle.runReady { handle ->
+                    if (pendingTake != null && !AudioEngineBridge.nativeIsRecordingActive(handle)) {
+                        finishRecording(handle, AudioEngineBridge::nativeStopRecording)
+                    }
+                }
             }
-            syncCalibrationRouteLocked(engineHandle)
+        }
+        val latency = engineCommand(::syncCalibrationRouteLocked)?.let {
+            lifecycle.runReady(AudioEngineBridge::nativeGetEstimatedLatencyMs)
+        } ?: return@readyOnIo
+        engineCommand { engineHandle ->
             val position = AudioEngineBridge.nativeGetBarBeatTick(engineHandle)
             val peaks = AudioEngineBridge.nativeGetMasterPeaks(engineHandle)
             val trackPeaks = AudioEngineBridge.nativeGetTrackPeaks(
@@ -489,7 +499,6 @@ class StudioSession(context: Context) {
                 MAX_TRACKS,
             )
             val analysis = AudioEngineBridge.nativeGetAnalysisCounters(engineHandle)
-            val latency = AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle)
             val available = AudioEngineBridge.nativeIsAutoLatencyAvailable(engineHandle)
             val measured = AudioEngineBridge.nativeGetAutoLatencyOffsetFrames(engineHandle)
             if (available && openCalibrationRoute != null) {
@@ -647,7 +656,7 @@ class StudioSession(context: Context) {
                     val handle = lifecycle.readyToken()
                     val timeline = if (rebuildMix) TimelineUpdate(trackMask, lanes, nextProject, trackMix, masterMix)
                         else null
-                    if (handle == 0L || (timeline != null && pendingTake != null)) {
+                    if (handle == 0L || (timeline != null && (recordingStarting || pendingTake != null))) {
                         return@synchronized null
                     }
                     // Retirement cannot destroy this native owner while engineLock is held.
@@ -929,23 +938,26 @@ class StudioSession(context: Context) {
     internal val timelinePlaybackRequests = TimelinePlaybackRequests()
 
     /** Play: seeks if requested and starts the prepared timeline under one engine command. */
-    internal suspend fun startTransport(playbackRevision: Long, selectedClipStart: Long?) = readyOnIo(false) {
-        m5PumpMutex.withLock { startTransportLocked(playbackRevision, selectedClipStart) }
+    internal suspend fun startTransport(playbackRevision: Long, selectedClipStart: Long?) = transportMutex.withLock {
+        readyOnIo(false) { startTransportSerialized(playbackRevision, selectedClipStart) }
     }
 
-    private fun startTransportLocked(playbackRevision: Long, selectedClipStart: Long?) =
-        engineCommand { engineHandle ->
-            if (!timelinePlaybackRequests.isCurrent(playbackRevision)) return@engineCommand false
+    private fun startTransportSerialized(playbackRevision: Long, selectedClipStart: Long?) =
+        lifecycle.runReady { engineHandle ->
+            if (!timelinePlaybackRequests.isCurrent(playbackRevision)) return@runReady false
             if (selectedClipStart != null) {
                 AudioEngineBridge.nativeSetPlayheadFrames(engineHandle, selectedClipStart.coerceAtLeast(0L))
             }
             val hasTakeResult = pendingTake != null || recordingCompletion.value != null
-            if (!AudioEngineBridge.nativeIsTransportActive(engineHandle)) {
-                finishRecordingLocked(engineHandle)
+            if (pendingTake != null && !AudioEngineBridge.nativeIsTransportActive(engineHandle)) {
+                finishRecording(engineHandle, AudioEngineBridge::nativeStopRecording)
             }
+            if (!timelinePlaybackRequests.isCurrent(playbackRevision)) return@runReady false
             val opened = AudioEngineBridge.nativeStartTransport(engineHandle)
             if (!hasTakeResult) {
-                updateStatus(if (opened) missingTimelineAudio.message() ?: "Transport running: tracks + metronome" else {
+                updateStatus(if (opened) {
+                    synchronized(engineLock) { missingTimelineAudio.message() } ?: "Transport running: tracks + metronome"
+                } else {
                     AudioEngineBridge.nativeGetRecordingError(engineHandle)
                         .ifBlank { "Could not open the output stream for playback" }
                 })
@@ -953,33 +965,24 @@ class StudioSession(context: Context) {
             opened
         } ?: false
 
-    suspend fun stopTransport() = readyOnIo(Unit) {
-        m5PumpMutex.withLock {
-            val hasTakeResult = engineCommand { engineHandle ->
-                val hadTake = pendingTake != null || recordingCompletion.value != null
-                finishRecordingLocked(engineHandle)
-                hadTake
-            } ?: return@withLock
-
-            // Stop can wait for Oboe. The registry pins this call without holding
-            // the monitor used by synchronous Studio commands.
-            lifecycle.runReady(AudioEngineBridge::nativeStopTransport) ?: return@withLock
-            synchronized(engineLock) {
-                openCalibrationRoute = null
-                lifecycle.publish {
-                    autoLatencyAvailable = false
-                    if (!hasTakeResult) status = "Transport stopped"
-                }
+    suspend fun stopTransport() = transportMutex.withLock {
+        readyOnIo(Unit) {
+            lifecycle.runReady { handle ->
+                val hasTakeResult = pendingTake != null || recordingCompletion.value != null
+                // Native Stop publishes its intent before waiting for the stream.
+                finishRecording(handle, AudioEngineBridge::nativeStopTransport)
+                if (!hasTakeResult) updateStatus("Transport stopped")
             }
+            Unit
         }
-        Unit
     }
 
-    suspend fun rewindTransport() = readyOnIo(Unit) {
-        engineCommand { engineHandle ->
-            AudioEngineBridge.nativeRewindTransport(engineHandle)
+    suspend fun rewindTransport() = transportMutex.withLock {
+        readyOnIo(Unit) {
+            if (lifecycle.runReady(AudioEngineBridge::nativeRewindTransport) != null) {
+                updateStatus("Rewound to the start")
+            }
         }
-        updateStatus("Rewound to the start")
     }
 
     /**
@@ -989,9 +992,12 @@ class StudioSession(context: Context) {
      * The native side clamps the position to `>= 0`. Running playback consumes the
      * atomic seek command at the next audio block boundary.
      */
-    fun seekToFrame(frame: Long) {
-        engineCommand { engineHandle ->
-            AudioEngineBridge.nativeSetPlayheadFrames(engineHandle, frame.coerceAtLeast(0L))
+    suspend fun seekToFrame(frame: Long) = transportMutex.withLock {
+        readyOnIo(Unit) {
+            lifecycle.runReady { engineHandle ->
+                AudioEngineBridge.nativeSetPlayheadFrames(engineHandle, frame.coerceAtLeast(0L))
+            }
+            Unit
         }
     }
 
@@ -1014,82 +1020,103 @@ class StudioSession(context: Context) {
         trackId: Int,
         source: InputSource,
         identity: ClipOperations.Reservation,
-    ): Boolean = readyOnIo(false) {
-        m5PumpMutex.withLock { startRecordingLocked(trackId, source, identity) }
+    ): Boolean = transportMutex.withLock {
+        readyOnIo(false) { startRecordingSerialized(trackId, source, identity) }
     }
 
-    private fun startRecordingLocked(
+    private data class RecordingInput(val deviceId: Int, val profile: CaptureProfile, val allowDuplicate: Boolean)
+    private var recordingStarting = false // guarded by engineLock
+
+    private fun startRecordingSerialized(
         trackId: Int,
         source: InputSource,
         identity: ClipOperations.Reservation,
     ): Boolean {
         val takePath = uniqueTakePath(trackId)
         val take = RecordingTake(identity, trackId, takePath)
-        return engineCommand { engineHandle ->
-            if (pendingTake != null || recordingCompletion.value != null) return@engineCommand false
-            val opened = AudioEngineBridge.nativeStartRecording(
-                engineHandle,
-                takePath,
-                source.nativeValue,
-                selectedDeviceId,
-                selectedProfile.nativeValue,
-                allowDuplicatedCapture,
-                trackId - 1,
-                AudioEngineBridge.nativeGetPlayheadFrames(engineHandle),
-            )
-            val error = if (opened) "" else AudioEngineBridge.nativeGetRecordingError(engineHandle)
-            val start = if (opened) AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle) else 0L
-            lifecycle.publish {
-                if (opened) {
-                    livePeaks.reset()
-                    liveRecordingPeaks = emptyList()
-                    liveRecordingFrames = 0L
-                    selectedSource = source
-                    pendingTake = take.copy(startFrame = start)
-                    status = "Recording to Track $trackId: ${File(takePath).name}" +
-                        if (allowDuplicatedCapture) " (diagnostic duplicate override)" else ""
-                } else {
-                    recordingCompletion.publish(RecordingCompletion(
-                        take, error.ifBlank { "Could not open the selected input; reconnect and retry" },
+        val input = synchronized(engineLock) {
+            if (pendingTake != null || recordingCompletion.value != null) return false
+            recordingStarting = true
+            RecordingInput(selectedDeviceId, selectedProfile, allowDuplicatedCapture)
+        }
+        try {
+            return lifecycle.runReady { engineHandle ->
+                val opened = AudioEngineBridge.nativeStartRecording(
+                    engineHandle, takePath, source.nativeValue, input.deviceId, input.profile.nativeValue,
+                    input.allowDuplicate, trackId - 1, AudioEngineBridge.nativeGetPlayheadFrames(engineHandle),
+                )
+                val error = if (opened) "" else AudioEngineBridge.nativeGetRecordingError(engineHandle)
+                val start = if (opened) AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle) else 0L
+                synchronized(engineLock) {
+                    lifecycle.publish {
+                        if (opened) {
+                            livePeaks.reset()
+                            liveRecordingPeaks = emptyList()
+                            liveRecordingFrames = 0L
+                            selectedSource = source
+                            pendingTake = take.copy(startFrame = start)
+                            status = "Recording to Track $trackId: ${File(takePath).name}" +
+                                if (input.allowDuplicate) " (diagnostic duplicate override)" else ""
+                        } else {
+                            recordingCompletion.publish(RecordingCompletion(
+                                take, error.ifBlank { "Could not open the selected input; reconnect and retry" },
+                            ))
+                        }
+                    }
+                    if (opened) syncCalibrationRouteLocked(engineHandle)
+                }
+                opened
+            } ?: false
+        } finally {
+            synchronized(engineLock) { recordingStarting = false }
+        }
+    }
+
+    internal suspend fun stopRecording(identity: ClipOperations.Reservation) = transportMutex.withLock {
+        readyOnIo(Unit) {
+            if (pendingTake?.identity === identity) {
+                lifecycle.runReady { finishRecording(it, AudioEngineBridge::nativeStopRecording) }
+            }
+            Unit
+        }
+    }
+
+    /** The caller owns transportMutex; native stop/drain runs outside engineLock. */
+    private fun finishRecording(engineHandle: Long, stop: (Long) -> Unit) {
+        val take = pendingTake
+        if (take != null) {
+            val route = synchronized(engineLock) {
+                syncCalibrationRouteLocked(engineHandle)
+                openCalibrationRoute
+            }
+            AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle)
+            synchronized(engineLock) {
+                if (route != null && route == openCalibrationRoute && AudioEngineBridge.nativeIsAutoLatencyAvailable(engineHandle)) {
+                    calibration.edit(calibration.value.copy(
+                        autoOffsetFrames = AudioEngineBridge.nativeGetAutoLatencyOffsetFrames(engineHandle),
                     ))
                 }
             }
-            if (opened) syncCalibrationRouteLocked(engineHandle)
-            opened
-        } ?: false
-    }
-
-    internal suspend fun stopRecording(identity: ClipOperations.Reservation) = readyOnIo(Unit) {
-        engineCommand { engineHandle ->
-            if (pendingTake?.identity === identity) {
-                finishRecordingLocked(engineHandle)
+        }
+        stop(engineHandle)
+        val completion = take?.let {
+            val frames = AudioEngineBridge.nativeGetRecordedFrames(engineHandle)
+            val error = AudioEngineBridge.nativeGetRecordingError(engineHandle)
+                .ifBlank { if (frames > 0L) "" else "Recording failed: no audio was captured" }
+            RecordingCompletion(
+                it.copy(startFrame = AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle), lengthFrames = frames),
+                error,
+            )
+        }
+        synchronized(engineLock) {
+            openCalibrationRoute = null
+            lifecycle.publish {
+                autoLatencyAvailable = false
+                if (completion != null) {
+                    recordingCompletion.publish(completion)
+                    pendingTake = null
+                }
             }
-        }
-        Unit
-    }
-
-    private fun finishRecordingLocked(engineHandle: Long) {
-        val take = pendingTake ?: return
-        syncCalibrationRouteLocked(engineHandle)
-        AudioEngineBridge.nativeGetEstimatedLatencyMs(engineHandle)
-        if (openCalibrationRoute != null && AudioEngineBridge.nativeIsAutoLatencyAvailable(engineHandle)) {
-            calibration.edit(calibration.value.copy(
-                autoOffsetFrames = AudioEngineBridge.nativeGetAutoLatencyOffsetFrames(engineHandle),
-            ))
-        }
-        AudioEngineBridge.nativeStopRecording(engineHandle)
-        openCalibrationRoute = null
-        val frames = AudioEngineBridge.nativeGetRecordedFrames(engineHandle)
-        val error = AudioEngineBridge.nativeGetRecordingError(engineHandle)
-            .ifBlank { if (frames > 0L) "" else "Recording failed: no audio was captured" }
-        val finished = take.copy(
-            startFrame = AudioEngineBridge.nativeGetRecordingClipStartFrame(engineHandle),
-            lengthFrames = frames,
-        )
-        lifecycle.publish {
-            autoLatencyAvailable = false
-            recordingCompletion.publish(RecordingCompletion(finished, error))
-            pendingTake = null
         }
     }
 
@@ -1359,7 +1386,7 @@ class StudioSession(context: Context) {
 
     fun selectInputDevice(id: Int) {
         engineCommand { engineHandle ->
-            if (pendingTake != null) return@engineCommand
+            if (recordingStarting || pendingTake != null) return@engineCommand
             val changed = selectedDeviceId != id
             lifecycle.publish {
                 selectedDeviceId = id
@@ -1371,7 +1398,7 @@ class StudioSession(context: Context) {
 
     fun selectCaptureProfile(profile: CaptureProfile) {
         engineCommand { engineHandle ->
-            if (pendingTake != null || profile == selectedProfile) return@engineCommand
+            if (recordingStarting || pendingTake != null || profile == selectedProfile) return@engineCommand
             lifecycle.publish { selectedProfile = profile }
             resetCalibrationLocked(engineHandle)
         }
@@ -1531,15 +1558,19 @@ class StudioSession(context: Context) {
             // Preparation runs outside project/engine locks. Stop, retirement and
             // project replacement can proceed while the worker produces a pin.
             val deadline = SystemClock.elapsedRealtime() + 5_000
-            while (captureFailure == M5PathStatus.Missing && publication.isCurrent()) {
-                val state = advanceM5Preparation()?.state
-                if (state == M5PreparationState.Ready || state == M5PreparationState.Active) {
-                    captured = capture()
-                    break
+            while (captureFailure == M5PathStatus.Missing && publication.isCurrent() &&
+                SystemClock.elapsedRealtime() < deadline
+            ) {
+                when (advanceM5Preparation()?.state) {
+                    M5PreparationState.Ready, M5PreparationState.Active -> {
+                        // An editor commit may supersede Ready before capture obtains the pin.
+                        captureFailure = null
+                        captured = capture()
+                        if (captureFailure != M5PathStatus.Missing) break
+                    }
+                    M5PreparationState.Pending, M5PreparationState.Rendering, M5PreparationState.Deferred -> Unit
+                    else -> break
                 }
-                if (state != M5PreparationState.Pending && state != M5PreparationState.Rendering ||
-                    SystemClock.elapsedRealtime() >= deadline
-                ) break
                 delay(50)
             }
             val failure = captureFailure
@@ -1548,8 +1579,10 @@ class StudioSession(context: Context) {
                     ok = false,
                     error = if (failure == M5PathStatus.Missing) "M5 preparation is not ready for export"
                         else "Could not retain the M5 export snapshot",
-                    processing = ExportProcessingStatus(ExportProcessing.M5, ExportProcessing.None, failure, 0u, 0u),
-                    canSelectM4 = true,
+                    processing = ExportProcessingStatus(
+                        ExportProcessing.M5, ExportProcessing.None, failure, 0u, 0u,
+                        canSelectM4 = failure == M5PathStatus.Missing,
+                    ),
                 )
             }
             val (project, settings) = captured ?: return@withContext unavailableExport
@@ -1719,9 +1752,6 @@ class StudioSession(context: Context) {
                             )
                                 .joinToString("|").ifBlank { "Offline mixdown failed" },
                             processing = processing,
-                            canSelectM4 = processing?.requested == ExportProcessing.M5 &&
-                                processing.effective == ExportProcessing.None &&
-                                processing.fallbackReason == M5PathStatus.Missing,
                         )
                     }
                     val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L

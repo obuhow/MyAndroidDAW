@@ -299,9 +299,10 @@ data class ExportProcessingStatus(
     val requestId: ULong,
     val generation: ULong,
     val effectiveConfigurationIdentity: ULong? = null,
+    val canSelectM4: Boolean = false,
 ) {
     companion object {
-        internal const val WIRE_FIELDS = 6
+        internal const val WIRE_FIELDS = 7
 
         internal fun decode(fields: List<String>): ExportProcessingStatus? {
             if (fields.size != WIRE_FIELDS) return null
@@ -310,12 +311,20 @@ data class ExportProcessingStatus(
             val reason = M5PathStatus.entries.getOrNull(fields[2].toIntOrNull() ?: -1) ?: return null
             val identity = fields[5].toULongOrNull() ?: return null
             val selectedM4 = requested == ExportProcessing.M5 && effective == ExportProcessing.M4
+            val canSelectM4 = when (fields[6]) {
+                "0" -> false
+                "1" -> true
+                else -> return null
+            }
+            val hasM5Failure = reason != M5PathStatus.Disabled && reason != M5PathStatus.Ready
             if ((identity != 0uL) != (effective == ExportProcessing.M5 || selectedM4)) return null
-            if (selectedM4 && reason != M5PathStatus.Missing && reason != M5PathStatus.Unavailable) return null
+            if (selectedM4 && !hasM5Failure) return null
+            if (canSelectM4 && (requested != ExportProcessing.M5 || effective != ExportProcessing.None || !hasM5Failure)) return null
             return ExportProcessingStatus(
                 requested, effective, reason.takeUnless { it == M5PathStatus.Disabled },
                 fields[3].toULongOrNull() ?: return null, fields[4].toULongOrNull() ?: return null,
                 identity.takeIf { it != 0uL },
+                canSelectM4,
             )
         }
     }
@@ -329,7 +338,6 @@ data class WavExportResult(
     val peakLinear: Float = 0.0f,
     val error: String = "",
     val processing: ExportProcessingStatus? = null,
-    val canSelectM4: Boolean = false,
 )
 
 /**

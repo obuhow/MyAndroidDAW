@@ -13,15 +13,26 @@ class M5SessionIntegrationTest {
         )
         assertEquals(7L, M5PreparationStatus.decode(active)?.effectiveConfigurationIdentity)
         assertNull(M5PreparationStatus.decode(active.copyOf().also { it[19] = 0 }))
-        val export = ExportProcessingStatus.decode(listOf("2", "2", "0", "12", "4", "7"))
+        val export = ExportProcessingStatus.decode(listOf("2", "2", "0", "12", "4", "7", "0"))
         assertEquals(7uL, export?.effectiveConfigurationIdentity)
-        val fallback = ExportProcessingStatus.decode(listOf("2", "1", "2", "0", "0", "8"))
+        val fallback = ExportProcessingStatus.decode(listOf("2", "1", "4", "0", "0", "8", "0"))
         assertEquals(ExportProcessing.M5, fallback?.requested)
         assertEquals(ExportProcessing.M4, fallback?.effective)
-        assertEquals(M5PathStatus.Missing, fallback?.fallbackReason)
+        assertEquals(M5PathStatus.Invalid, fallback?.fallbackReason)
         assertEquals(8uL, fallback?.effectiveConfigurationIdentity)
         assertEquals(0uL, fallback?.requestId)
-        assertNull(ExportProcessingStatus.decode(listOf("2", "1", "0", "0", "0", "8")))
+        assertNull(ExportProcessingStatus.decode(listOf("2", "1", "0", "0", "0", "8", "0")))
+    }
+
+    @Test
+    fun exportOffersM4OnlyWhenTheFailureCanBeBypassed() {
+        val missingBacking = ExportProcessingStatus.decode(listOf("2", "0", "4", "0", "0", "0", "1"))
+        val invalidSource = ExportProcessingStatus.decode(listOf("2", "0", "4", "0", "0", "0", "0"))
+        val busyWorker = ExportProcessingStatus.decode(listOf("2", "0", "5", "0", "0", "0", "0"))
+        assertEquals(true, missingBacking?.canSelectM4)
+        assertEquals(false, invalidSource?.canSelectM4)
+        assertEquals(false, busyWorker?.canSelectM4)
+        assertNull(ExportProcessingStatus.decode(listOf("2", "2", "0", "12", "4", "7", "1")))
     }
 
     @Test

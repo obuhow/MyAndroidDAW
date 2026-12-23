@@ -1342,6 +1342,7 @@ class AudioEngineM5Lifecycle : public AudioEngineRecording {
 
     static void pausePublication() { current->publication.pause(); }
     static void pauseAfterDelivery() { current->delivery.pause(); }
+    static void signalDelivery() { current->delivery.entered.release(); }
     static void signalShutdownInvalidated() { current->shutdownInvalidated.release(); }
 
     void SetUp() override {
@@ -1915,6 +1916,7 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
                        1.0F, false, 48000, &*snapshot, &cancelled);
     EXPECT_FALSE(cancelledExport.ok);
     EXPECT_EQ(cancelledExport.fallbackReason, M5PathStatus::Unavailable);
+    EXPECT_FALSE(cancelledExport.canSelectM4);
     EXPECT_TRUE(std::filesystem::exists(cachePcm));
     EXPECT_EQ(daw::AudioEngine::m5DiskCacheBytesForTest(), charged);
     ASSERT_TRUE(std::filesystem::remove(cachePcm));
@@ -1931,6 +1933,7 @@ TEST_F(AudioEngineM5Transition, CapturedM5SnapshotExportsFloatPcmWithLiveParity)
     EXPECT_EQ(failed.requested, ExportProcessing::M5);
     EXPECT_EQ(failed.effective, ExportProcessing::None);
     EXPECT_EQ(failed.fallbackReason, M5PathStatus::Invalid);
+    EXPECT_TRUE(failed.canSelectM4);
     WavReader preserved;
     ASSERT_TRUE(preserved.open(output));
     Block unchanged{};
@@ -3917,6 +3920,37 @@ TEST_F(AudioEngineM5ProductionParity, MixerSendRevokesWiderDeferredRangeWithoutS
     const auto ready = engine->advanceM5Preparation();
     ASSERT_TRUE(ready.ready);
     EXPECT_EQ(ready.ready->identity, replacement.requestedIdentity);
+}
+
+TEST_F(AudioEngineM5ProductionParity, StopSupersedesKeysSendDuringDeviceStart) {
+    using namespace std::chrono_literals;
+    using TransitionResult = daw::AudioEngine::M5TransitionResult;
+    engine->setMasterReverbParams({.enabled = true});
+    ASSERT_NO_FATAL_FAILURE(prepareFull());
+    ASSERT_TRUE(startAt());
+    ASSERT_TRUE(engine->m5PreparationStatus().active);
+
+    oboe::AudioStream::beforeOutputStartCompletion = pausePublication;
+    daw::test::afterTransportCommandPublication = signalDelivery;
+    std::thread edit([&] { engine->setTrackReverbSend(2, 0.2F); });
+    const bool reachedStart = publication.entered.try_acquire_for(3s);
+    const auto provisional = reachedStart ? Streams::output : nullptr;
+    std::thread stop([&] { engine->stopTransport(); });
+    if (reachedStart) {
+        EXPECT_TRUE(delivery.entered.try_acquire_for(3s));
+    }
+    publication.resume.release();
+    edit.join();
+    stop.join();
+    oboe::AudioStream::beforeOutputStartCompletion = nullptr;
+    daw::test::afterTransportCommandPublication = nullptr;
+
+    ASSERT_TRUE(provisional);
+    EXPECT_FALSE(engine->isTransportActive());
+    EXPECT_EQ(provisional->closes, 1);
+    const auto status = engine->m5PreparationStatus();
+    ASSERT_TRUE(status.lastTransition);
+    EXPECT_EQ(status.lastTransition->result, TransitionResult::Superseded);
 }
 
 TEST_F(AudioEngineM5ProductionParity, OffRendersAlignedSilentWetWithoutKeys) {

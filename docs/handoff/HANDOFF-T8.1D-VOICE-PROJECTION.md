@@ -1035,6 +1035,21 @@ extended witnesses and device/HIL remain unverified.
   (`sha256:43374eca0bea211f4110ce350de15e1bccd8cece6c152005c3ab286d1fe67931`).
   The final REST status query was temporarily rate-limited after terminal UI
   confirmation; no source behavior changed.
+ - Full Extended exact-SHA, production stopped-seek, common sample-indexed
+  Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain open;
+  Auto stays disabled.
+
+### Documentation checkpoint exact-SHA CI follow-up — candidate `b14aa25`
+
+- Documentation candidate `b14aa2535e0c7202331b3e61452eef93264079c3`, tree
+  `1024e6bdb7a1b14bf59263ea5aec2b464e3bce07`; Mandatory run
+  [51218427741](https://github.com/obuhow/MyAndroidDAW/actions/runs/51218427741)
+  was located on the exact pushed SHA. The terminal Actions UI reports
+  `success`, with all five jobs green: Release, ASan/UBSan, TSan,
+  `clang-format` and Android debug APK/Kotlin tests. ASan/UBSan completed Test,
+  evidence upload and stopped-boundary repetition successfully. The final REST
+  status query was temporarily rate-limited after terminal UI confirmation; no
+  source behavior changed.
 - Full Extended exact-SHA, production stopped-seek, common sample-indexed
   Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain open;
   Auto stays disabled.

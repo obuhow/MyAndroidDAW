@@ -152,7 +152,7 @@ TEST(OfflineMixdownTest, VoiceProfileExportRequiresMatchingPreparedDecisionTimel
     snapshot.valid = true;
     snapshot.generation = 1;
     snapshot.identity.project = snapshot.identity.sourceRevision = snapshot.identity.request = 1;
-    snapshot.identity.endSample = snapshot.endSample = 100;
+    snapshot.identity.endSample = snapshot.endSample = 400;
     snapshot.identity.sampleRate = 48000;
     snapshot.config.enabled = true;
     snapshot.config.voiceProfile.enabled = true;

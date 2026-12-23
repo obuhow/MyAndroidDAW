@@ -983,6 +983,25 @@ extended witnesses and device/HIL remain unverified.
   Extended, production stopped-seek, authored Live/pinned Export, T8.1e/P08,
   independent review and T9/HIL remain open.
 
+### CI failure diagnosis and fixture correction — source candidate pending
+
+- User-provided logs for run [51196866278](https://github.com/obuhow/MyAndroidDAW/actions/runs/51196866278)
+  and `core-dsp-asan-ubsan-evidence` identify the tested SHA as
+  `0af6e8b856a413eea0d7cba37d8768d3344922ca`, matching that run's API-confirmed
+  `head_sha`. Release, TSan and ASan/UBSan each failed only CTest #103,
+  `OfflineMixdownTest.VoiceProfileExportRequiresMatchingPreparedDecisionTimeline`;
+  each had 861/862 tests pass.
+- Both assertions in that fixture were being masked by the earlier valid-window
+  check: its snapshot ended at sample 100, but the fixture WAV and export request
+  span 400 frames. `OfflineMixdown.cpp` correctly returned `Invalid M5 export
+  snapshot` before testing missing/mismatched voice decisions. Corrected only the
+  test snapshot/identity end sample to 400; production behavior is unchanged.
+- Focused local Release build of `core_dsp_tests` completed and the named CTest
+  passed 1/1. `clang-format --dry-run --Werror` and `git diff --check` passed.
+  The correction has not yet been accepted: Mandatory must pass on its exact
+  pushed SHA; Full Extended and all product, independent-review and T9/HIL gates
+  remain open; Auto stays disabled.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

@@ -132,38 +132,24 @@ RegisterEstimator::Result RegisterEstimator::estimate(double f0, double centroid
                                                       Mode mode,
                                                       std::int64_t sampleIndex) noexcept {
     std::array<double, 4> x{};
-    // feature validity
-    bool featuresValid = true;
-    if (!validFlagsAll(validFlags))
-        featuresValid = false;
-    if (!voiced)
-        featuresValid = false;
-    if (!finite(f0) || !finite(centroid) || !finite(flatness) || !finite(hnr) ||
-        !finite(pitchConfidence))
-        featuresValid = false;
-    if (f0 <= 0.0 || centroid <= 0.0)
-        featuresValid = false;
-    if (flatness < 0.0 || flatness > 1.0)
-        featuresValid = false;
-    if (pitchConfidence < 0.5)
-        featuresValid = false;
+    if (mode != Mode::Auto) {
+        if (!finite(f0) || f0 <= 0.0)
+            validFlags &= ~ModulationFrame::ValidPitch;
+        return estimate(x, pitchConfidence, voiced, validFlags, mode, sampleIndex);
+    }
 
-    // Do not classify the zero-initialized transform as a real observation.
-    // Preserve the neutral path's hysteresis reset without discarding revision
-    // tracking owned by the frame overload. Manual policy is unchanged.
-    if (mode == Mode::Auto && !featuresValid) {
+    if (!validFlagsAll(validFlags) || !voiced || !finite(f0) || f0 <= 0.0 || !finite(centroid) ||
+        centroid <= 0.0 || !finite(flatness) || flatness < 0.0 || flatness > 1.0 || !finite(hnr) ||
+        !finite(pitchConfidence) || pitchConfidence < 0.5) {
         Result neutral;
         updateHysteresis(neutral, sampleIndex);
         return neutral;
     }
 
-    if (featuresValid) {
-        x[0] = std::log2(f0 / 220.0);
-        x[1] = std::log2(centroid / 1000.0);
-        x[2] = std::log10(std::max(flatness, 1e-8));
-        x[3] = hnr / 10.0;
-    }
-
+    x[0] = std::log2(f0 / 220.0);
+    x[1] = std::log2(centroid / 1000.0);
+    x[2] = std::log10(std::max(flatness, 1e-8));
+    x[3] = hnr / 10.0;
     return estimate(x, pitchConfidence, voiced, validFlags, mode, sampleIndex);
 }
 
@@ -195,10 +181,8 @@ RegisterEstimator::Result RegisterEstimator::estimate(const std::array<double, 4
 
     // manual modes
     if (mode == Mode::ManualChest || mode == Mode::ManualFalsetto) {
-        // require valid voiced pitch and conf >=0.5
-        bool ok = validFlagsAll(validFlags) && voiced && pitchConfidence >= 0.5 &&
-                  finite(pitchConfidence);
-        // pitch confidence threshold for valid pitch? flags imply >=0.7 maybe but accept.
+        const bool ok = (validFlags & ModulationFrame::ValidPitch) && voiced &&
+                        pitchConfidence >= 0.5 && finite(pitchConfidence);
         if (!ok) {
             // neutral return
             updateHysteresis(r, sampleIndex);

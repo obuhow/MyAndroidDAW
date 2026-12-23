@@ -187,6 +187,7 @@ class SignalPath {
     bool prepared_ = false;
 
     MasterLimiter limiter_{};
+    MasterLimiter m5Limiter_{};
     SmartReverb smartReverb_{};
     StereoReverb stereoReverb_{};
     SidechainUnmasker unmasker_{};
@@ -206,6 +207,8 @@ class SignalPath {
     std::array<TrackState, kMaxTracks> trackStates_{};
     struct PreparedVoiceMix;
     std::shared_ptr<PreparedVoiceMix> preparedVoiceMix_;
+    struct PreparedM5Reverb;
+    std::shared_ptr<PreparedM5Reverb> preparedM5Reverb_;
 
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
     std::vector<float> vocalBus_;
@@ -215,7 +218,6 @@ class SignalPath {
     std::vector<float> otherBus_;
     std::vector<float> m5OtherBus_;
     std::vector<float> sendBuffer_;
-    std::vector<float> keysSendBuffer_;
     std::vector<float> m5WetBuffer_;
     float *tapBuffer_ = nullptr;
     std::size_t tapTrackIndex_ = static_cast<std::size_t>(-1);

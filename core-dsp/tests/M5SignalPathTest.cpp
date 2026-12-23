@@ -782,32 +782,40 @@ TEST(M5SignalPathTest, ResourceRecoveryDoesNotResumeLatchedM5History) {
     EXPECT_LE(continuation.first.maxAbs, 2.0e-6F);
 }
 
-TEST(M5SignalPathTest, LatchedFallbackMatchesContinuousM4WithAudibleWetReturn) {
+TEST(M5SignalPathTest, LatchedFallbackRestoresM4WetHistoryWhenM5OwnsKeysSend) {
     constexpr std::size_t frames = 64;
     constexpr std::size_t warmupBlocks = 24; // Beyond the master reverb's first comb delay.
     std::array<float, 2 * frames> live{}, actual{}, expected{}, dry{};
-    std::array<float, 2 * frames *(warmupBlocks + 3)> prepared{};
+    std::array<float, 2 * frames *(warmupBlocks + 3)> prepared{}, silentWet{};
     live.fill(0.3F);
     prepared.fill(-0.2F);
-    IndexedPcm source{prepared};
+    IndexedPcm source{prepared}, tail{silentWet};
     dsp::SignalPath candidate, m4, dryOnly;
     for (auto *path : {&candidate, &m4, &dryOnly})
         path->prepare(48000);
-    ASSERT_TRUE(candidate.configureM5(activeConfig(source, 48000, false, true)));
+    auto config = activeConfig(source, 48000, false, true);
+    config.keysTailEnabled = true;
+    config.keysTail = config.tunedBass;
+    config.keysTail.context = &tail;
+    ASSERT_TRUE(candidate.configureM5(config));
     ASSERT_EQ(candidate.m5LatencySamples(), 47);
     const dsp::SmartReverbParams reverb{.masterReverb = {.enabled = true, .returnGain = 0.35F}};
-    const dsp::SignalPathTrack track{.data = live.data(),
-                                     .numFrames = frames,
-                                     .trackId = 1,
-                                     .role = dsp::TrackRole::Bass,
-                                     .reverbSend = 0.4F};
+    dsp::SignalPathTrack track{.data = live.data(),
+                               .numFrames = frames,
+                               .trackId = 1,
+                               .role = dsp::TrackRole::Keys,
+                               .reverbSend = 0.4F};
+    const auto tracks = std::span(&track, 1);
     for (std::size_t block = 0; block < warmupBlocks + 3; ++block) {
         const auto start = static_cast<std::int64_t>(block * frames);
         source.status = block == warmupBlocks ? M5PcmStatus::Unavailable : M5PcmStatus::Ready;
+        // At failure only the earlier Keys sends can excite the M4 reverb.
+        if (block == warmupBlocks)
+            track.reverbSend = 0;
         candidate.setM5ProjectSample(start);
-        candidate.process(std::span(&track, 1), actual.data(), frames, 1.0F, {}, reverb);
-        m4.process(std::span(&track, 1), expected.data(), frames, 1.0F, {}, reverb);
-        dryOnly.process(std::span(&track, 1), dry.data(), frames, 1.0F, {}, {});
+        candidate.process(tracks, actual.data(), frames, 1.0F, {}, reverb);
+        m4.process(tracks, expected.data(), frames, 1.0F, {}, reverb);
+        dryOnly.process(tracks, dry.data(), frames, 1.0F, {}, {});
         if (block < warmupBlocks) {
             ASSERT_EQ(candidate.m5Status(), M5PathStatus::Ready);
             continue;

@@ -111,6 +111,23 @@ class M5StylePresetTest {
             assertFalse(entry.has("id"))
             assertFalse(entry.has("name"))
         }
+
+        val transferred = StylePresetParser.parse(
+            StylePresetSerializer.serializeToString(preset),
+        ).getOrThrow()
+        val target = project.copy(tracks = listOf(
+            TrackUi(90, "Bass destination", role = TrackRole.BASS),
+            TrackUi(92, "Lead destination", role = TrackRole.VOCAL, reverbSend = 0.8f),
+            TrackUi(94, "Unaffected", role = TrackRole.KEYS, reverbSend = 0.3f),
+        ))
+        val applied = applyPortableRoleMix(target, transferred.portableRoleMix)
+        assertTrue(applied.isSuccess)
+        val result = applied.snapshot!!.tracks
+        assertEquals(target.tracks.map { it.id }, result.map { it.id })
+        assertEquals(0.7f, result[0].reverbSend)
+        assertEquals(ChannelEqUi(enabled = true, highGainDb = 2f), result[1].eq)
+        assertEquals(0f, result[1].reverbSend)
+        assertEquals(target.tracks[2], result[2])
     }
 
     @Test

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 #include <vector>
 
 namespace dsp {
@@ -37,6 +38,9 @@ class StereoReverb final {
     // Allocates the delay buffers for the given sample rate. Must be called
     // before the first process call and whenever the sample rate changes.
     void prepare(double sampleRate);
+    static std::size_t delayStorageSamples(double sampleRate) noexcept;
+    // The caller keeps the returned-size storage alive until the next prepare.
+    void prepare(double sampleRate, std::span<float> delayStorage) noexcept;
 
     // Clears the filter state (stop / rewind / seek / project switch).
     void reset() noexcept;
@@ -51,20 +55,20 @@ class StereoReverb final {
 
   private:
     struct Comb {
-        std::vector<float> buffer;
+        std::span<float> buffer;
         std::size_t index = 0;
         float filterStore = 0.0f;
     };
 
     struct Allpass {
-        std::vector<float> buffer;
+        std::span<float> buffer;
         std::size_t index = 0;
     };
 
     void processChannel(float input, float &outputL, float &outputR) noexcept;
 
     ReverbParams params_{};
-    double sampleRate_ = 48000.0;
+    std::vector<float> delayStorage_;
 
     Comb combsL_[kCombsPerChannel];
     Comb combsR_[kCombsPerChannel];

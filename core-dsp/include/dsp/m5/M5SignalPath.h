@@ -102,6 +102,7 @@ class M5SignalPath {
     M5PathStatus status() const noexcept { return status_; }
     std::int64_t latencySamples() const noexcept { return totalLatency_; }
     bool keysTailEnabled() const noexcept { return keysTailEnabled_; }
+    bool usesSplitKeysBass() const noexcept { return keysRolesEnabled_ && !requireTunedBass_; }
     std::size_t preparedBytes() const noexcept;
     [[nodiscard]] bool
     tryReadVoiceProfileObservation(VoiceProfileObservation &observation) const noexcept {

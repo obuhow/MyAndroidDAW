@@ -180,17 +180,12 @@ VoiceProfileObservation VoiceProfileProjection::DecisionPolicy::observe(
     if (effectiveMode != previousMode)
         estimator.reset();
     previousMode = effectiveMode;
-    const bool validPitch = (frame.validFlags & ModulationFrame::ValidPitch) && frame.voiced &&
-                            std::isfinite(frame.freqHz) && frame.freqHz > 0.0F &&
-                            std::isfinite(frame.pitchConfidence) && frame.pitchConfidence >= 0.5F;
     observation.pitchConfidence = std::isfinite(frame.pitchConfidence)
                                       ? std::clamp<double>(frame.pitchConfidence, 0.0, 1.0)
                                       : 0.0;
-    const bool validFeatures =
-        validPitch && std::isfinite(frame.spectralCentroidHz) && frame.spectralCentroidHz > 0.0F &&
-        std::isfinite(frame.spectralFlatness) && frame.spectralFlatness >= 0.0F &&
-        frame.spectralFlatness <= 1.0F && std::isfinite(frame.hnrDb);
-    if (sampleIndex >= 0 && validFeatures) {
+    // A gap in voiced pitch clears dwell. It must not consume the first
+    // subsequent valid observation; Manual still selects its authored bands.
+    if (sampleIndex >= 0 && (frame.validFlags & ModulationFrame::ValidPitch)) {
         observation.registerResult = estimator.estimate(frame, effectiveMode, sampleIndex);
     } else {
         estimator.reset();

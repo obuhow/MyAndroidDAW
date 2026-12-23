@@ -37,6 +37,9 @@ class SmartReverb {
     SmartReverb() = default;
 
     void prepare(double sampleRate);
+    static std::size_t delayStorageSamples(double sampleRate) noexcept;
+    // The caller keeps the returned-size storage alive until the next prepare.
+    void prepare(double sampleRate, std::span<float> delayStorage) noexcept;
     void reset() noexcept;
 
     void setParams(const SmartReverbParams &params) noexcept;
@@ -58,8 +61,9 @@ class SmartReverb {
     bool prepared_ = false;
 
     // pre-delay ring buffer
-    std::vector<float> preDelayL_;
-    std::vector<float> preDelayR_;
+    std::vector<float> delayStorage_;
+    std::span<float> preDelayL_;
+    std::span<float> preDelayR_;
     std::size_t preDelaySize_ = 0;
     std::size_t preDelayWrite_ = 0;
     std::size_t preDelaySamples_ = 0;

@@ -121,7 +121,7 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
     if (config.riffUnmaskMode == UnmaskingMode::StaticCarve) {
         auto bands = config.riffStaticBands;
         const auto count = std::min(config.riffStaticBandCount, SidechainUnmasker::kMaxBands);
-        for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t i = 0; i < count && keysRolesEnabled_; ++i) {
             bands[i].gainDb = std::max(bands[i].gainDb, -riffMaxCutDb_);
         }
         riffUnmasker_.setStaticBands(bands.data(), count);
@@ -131,7 +131,8 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
         auto bassBands = bands;
         for (std::size_t i = 0; i < count; ++i) {
             bassBands[i].reductionScale *= 1.0F - bassProtection01_;
-            bands[i].maxReductionDb = std::max(bands[i].maxReductionDb, -riffMaxCutDb_);
+            if (keysRolesEnabled_)
+                bands[i].maxReductionDb = std::max(bands[i].maxReductionDb, -riffMaxCutDb_);
         }
         bassUnmasker_.setSidechainBands(bassBands.data(), count);
         riffUnmasker_.setSidechainBands(bands.data(), count);
@@ -318,7 +319,7 @@ void M5SignalPath::processKeysUnmasking(float *left, float *right, std::size_t f
                                         std::span<const VoiceProfileWeights> voiceMix,
                                         float styleAmount) noexcept {
     auto &profiles = bass ? profileBassUnmaskers_ : profileRiffUnmaskers_;
-    const bool useBase = keysRolesEnabled_ && base.mode() != UnmaskingMode::Off;
+    const bool useBase = base.mode() != UnmaskingMode::Off;
     const bool useProfiles = !voiceMix.empty() && (profiles[0].mode() != UnmaskingMode::Off ||
                                                    profiles[1].mode() != UnmaskingMode::Off);
     if (!useBase && !useProfiles)
@@ -450,7 +451,8 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         }
     }
 
-    processKeysUnmasking(bassL, bassR, frames, bassUnmasker_, true, voiceMix, styleAmount);
+    if (usesSplitKeysBass())
+        processKeysUnmasking(bassL, bassR, frames, bassUnmasker_, true, voiceMix, styleAmount);
     processKeysUnmasking(scratchA_.data(), scratchA_.data() + kMaxFrames, frames, riffUnmasker_,
                          false, voiceMix, styleAmount);
 

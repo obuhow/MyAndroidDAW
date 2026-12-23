@@ -1966,7 +1966,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
         return acknowledge(Result::Invalid);
     style.styleIntensity = request.intensity.value_or(styleIntensity());
     style.styleBypass = request.bypass.value_or(styleBypass());
-    if (next.enabled && next.keysRolesEnabled) {
+    if (next.enabled) {
         next.riffUnmaskMode = static_cast<dsp::UnmaskingMode>(style.unmaskMode);
         next.riffStaticBandCount =
             std::min(style.staticCarveBandCount, dsp::SidechainUnmasker::kMaxBands);
@@ -2029,6 +2029,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
          workerMode_ == WorkerMode::Recording))
         return acknowledge(Result::Busy);
     std::uint64_t nextProjectKey = 0;
+    bool changedTimelineSource = timeline && timeline->reload;
+    bool changedPreparedTrackMix = false;
     if (timeline) {
         if (stagingResources || workerMode_ == WorkerMode::Recording)
             return acknowledge(Result::Busy);
@@ -2054,6 +2056,21 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
                 !std::isfinite(eq.midFreqHz) || !std::isfinite(eq.highGainDb))
                 return acknowledge(Result::Invalid);
             mixMask |= 1U << index;
+            changedTimelineSource |=
+                m5RetiredTracks_[index] || trackMuted_[index].load() != mix.muted ||
+                trackSolo_[index].load() != mix.solo ||
+                trackRole_[index].load() != static_cast<std::uint8_t>(role) ||
+                (role == dsp::TrackRole::Keys &&
+                 trackM5KeysRole_[index].load() != static_cast<std::uint8_t>(m5KeysRole));
+            // Plain channel EQ and sends outside the prepared Keys/Riff bus
+            // are consumed by the mixer without rebuilding analysis.
+            changedPreparedTrackMix |=
+                (role == dsp::TrackRole::Bass || role == dsp::TrackRole::Keys ||
+                 role == dsp::TrackRole::Vocal) &&
+                (trackGain_[index].load() != mix.gain ||
+                 (role != dsp::TrackRole::Vocal && trackPan_[index].load() != mix.pan) ||
+                 (role == dsp::TrackRole::Keys && m5KeysRole == dsp::M5KeysRole::Riff &&
+                  trackReverbSend_[index].load() != send));
         }
         if (const auto &mix = timeline->masterMix) {
             if ((timeline->reload && mixMask != timeline->tracks) ||
@@ -2132,8 +2149,10 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     // Reject and no-op above this boundary. Nothing below can reject the staged value.
     const bool changedVoicePreparation =
         next.enabled && (changedVoiceProfiles || changedCalibration);
-    const bool reuseBackings = next.enabled && m5RequestedConfig_.enabled && !timeline;
-    if (reuseBackings && (changedPreparation || changedVoicePreparation)) {
+    const bool rebuildPreparation =
+        changedPreparation || changedVoicePreparation || (next.enabled && changedPreparedTrackMix);
+    const bool reuseBackings = next.enabled && m5RequestedConfig_.enabled && !changedTimelineSource;
+    if (reuseBackings && rebuildPreparation) {
         rememberM5BackingsLocked();
         if (!next.keysTailEnabled)
             m5ReusableBackings_.keysWet.reset();
@@ -2141,7 +2160,6 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     std::optional<M5TransitionIntent> transition;
     if (timeline) {
         stopPlaybackLocked(lock);
-        invalidateM5PreparationLocked();
     } else if (changedM5 || changedStyle || changedStyleControls || changedVoiceProfiles ||
                changedVoicePreparation) {
         transition = beginM5TransitionLocked(lock, true, M5RestartPolicy::PlaybackOnly);
@@ -2156,7 +2174,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
     m5AuthoredVoiceProfiles_ = voiceProfiles;
     m5RequestedTuner_ = tuner;
     m5RequestedKeysTail_ = keysTail;
-    if (changedSettings && (changedPreparation || changedVoicePreparation || timeline))
+    if (changedSettings && rebuildPreparation)
         bumpM5SettingsRevisionLocked(reuseBackings);
     else if (changedSettings)
         ++m5ProjectContext_.settingsRevision;
@@ -2203,7 +2221,7 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             publishTrackEq(index, eq);
             m5RetiredTracks_[index] = false;
         }
-        if (timeline->reload || !timeline->trackMix.empty())
+        if (changedTimelineSource)
             bumpM5SourceRevisionLocked();
         if (const auto &mix = timeline->masterMix) {
             metronome_.setBpm(mix->bpm);

@@ -48,32 +48,57 @@ bool sameBits(float a, float b) noexcept {
     return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
 }
 
+float delayScale(double sampleRate) noexcept {
+    const auto rate = std::isfinite(sampleRate) && sampleRate > 0.0 ? sampleRate : 48000.0;
+    return static_cast<float>(rate / 44100.0);
+}
+
+std::size_t delayLength(float tuning, float scale) noexcept {
+    return static_cast<std::size_t>(tuning * scale) + 1;
+}
+
 } // namespace
 
 void StereoReverb::prepare(double sampleRate) {
-    sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
-    const float scale = static_cast<float>(sampleRate_ / 44100.0);
+    delayStorage_.resize(delayStorageSamples(sampleRate));
+    prepare(sampleRate, delayStorage_);
+}
 
+std::size_t StereoReverb::delayStorageSamples(double sampleRate) noexcept {
+    const auto scale = delayScale(sampleRate);
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < kCombsPerChannel; ++i)
+        count += delayLength(kCombTuningL[i], scale) + delayLength(kCombTuningR[i], scale);
+    for (std::size_t i = 0; i < kAllpassesPerChannel; ++i)
+        count += delayLength(kAllpassTuningL[i], scale) + delayLength(kAllpassTuningR[i], scale);
+    return count;
+}
+
+void StereoReverb::prepare(double sampleRate, std::span<float> delayStorage) noexcept {
+    prepared_ = delayStorage.size() >= delayStorageSamples(sampleRate);
+    if (!prepared_) {
+        std::fill_n(combsL_, kCombsPerChannel, Comb{});
+        std::fill_n(combsR_, kCombsPerChannel, Comb{});
+        std::fill_n(allpassesL_, kAllpassesPerChannel, Allpass{});
+        std::fill_n(allpassesR_, kAllpassesPerChannel, Allpass{});
+        return;
+    }
+    const auto scale = delayScale(sampleRate);
+    const auto takeDelay = [&](float tuning) {
+        const auto length = delayLength(tuning, scale);
+        auto delay = delayStorage.first(length);
+        delayStorage = delayStorage.subspan(length);
+        return delay;
+    };
     for (std::size_t i = 0; i < kCombsPerChannel; ++i) {
-        const std::size_t sizeL = static_cast<std::size_t>(kCombTuningL[i] * scale) + 1;
-        const std::size_t sizeR = static_cast<std::size_t>(kCombTuningR[i] * scale) + 1;
-        combsL_[i].buffer.assign(sizeL, kMuted);
-        combsR_[i].buffer.assign(sizeR, kMuted);
-        combsL_[i].index = 0;
-        combsR_[i].index = 0;
-        combsL_[i].filterStore = kMuted;
-        combsR_[i].filterStore = kMuted;
+        combsL_[i].buffer = takeDelay(kCombTuningL[i]);
+        combsR_[i].buffer = takeDelay(kCombTuningR[i]);
     }
     for (std::size_t i = 0; i < kAllpassesPerChannel; ++i) {
-        const std::size_t sizeL = static_cast<std::size_t>(kAllpassTuningL[i] * scale) + 1;
-        const std::size_t sizeR = static_cast<std::size_t>(kAllpassTuningR[i] * scale) + 1;
-        allpassesL_[i].buffer.assign(sizeL, kMuted);
-        allpassesR_[i].buffer.assign(sizeR, kMuted);
-        allpassesL_[i].index = 0;
-        allpassesR_[i].index = 0;
+        allpassesL_[i].buffer = takeDelay(kAllpassTuningL[i]);
+        allpassesR_[i].buffer = takeDelay(kAllpassTuningR[i]);
     }
-
-    prepared_ = true;
+    reset();
     coefficientsValid_ = false;
     setParams(params_);
 }

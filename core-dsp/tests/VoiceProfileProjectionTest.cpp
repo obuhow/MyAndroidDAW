@@ -359,6 +359,15 @@ TEST(VoiceProfileProjectionTest, ManualBandsRemainSelectedDuringUnvoicedMaterial
     EXPECT_TRUE(observation.profileApplied);
     EXPECT_FALSE(observation.registerResult.valid);
     EXPECT_DOUBLE_EQ(observation.registerResult.activity, 0.0);
+
+    auto pitchOnly = frame();
+    pitchOnly.validFlags = ModulationFrame::ValidPitch;
+    pitchOnly.spectralCentroidHz = std::numeric_limits<float>::quiet_NaN();
+    const auto voiced = projection.process(nullptr, nullptr, pitchOnly, 1);
+    EXPECT_TRUE(voiced.profileApplied);
+    EXPECT_TRUE(voiced.registerResult.valid);
+    EXPECT_DOUBLE_EQ(voiced.registerResult.balance, 0.0);
+    EXPECT_DOUBLE_EQ(voiced.registerResult.activity, 1.0);
 }
 
 TEST(VoiceProfileProjectionTest, MissingProfileBandsInheritBaseAndReportIt) {

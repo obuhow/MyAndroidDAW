@@ -3285,9 +3285,15 @@ TEST_F(AudioEngineM5ProductionParity, RoleMixBatchChangesDryEqAndWetSendInLiveAn
     ASSERT_EQ(accepted.result, ConfigurationResult::Accepted);
     EXPECT_EQ(accepted.acceptedSettingsRevision, context.settingsRevision + 1);
     const auto edited = engine->m5ProjectContext().value();
-    ASSERT_NO_FATAL_FAILURE(prepareAuthored(edited, cache));
+    EXPECT_EQ(edited.sourceRevision, context.sourceRevision);
     const auto pin = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(pin);
+    EXPECT_EQ(pin->identity, baseline->identity);
+    EXPECT_EQ(pin->generation, baseline->generation);
+    EXPECT_EQ(pin->bass, baseline->bass);
+    EXPECT_EQ(pin->modulation, baseline->modulation);
+    EXPECT_EQ(pin->harmonic, baseline->harmonic);
+    EXPECT_EQ(pin->keysWet, baseline->keysWet);
     EXPECT_EQ(pin->configurationIdentity, accepted.acceptedSettingsRevision);
 
     tracks[guitar].eq = guitarEq;
@@ -3968,6 +3974,9 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
     using namespace dsp::m5;
     const auto initial = engine->m5ProjectContext().value();
     auto baselineRequest = authoredRequest(initial, 0.625F);
+    constexpr std::array<float, 8> baseKeysBand{440, 4, -48, 4, 2, 80, -9, 1};
+    constexpr std::array<float, 11> reverb{50, 10000, 0, -20, 1, 5, 100, 1, 0, 0, 0};
+    baselineRequest.style = Engine::M4StyleRequest{{}, baseKeysBand, reverb, false, true, 2, false};
     ASSERT_EQ(engine->updateM5Configuration(baselineRequest).result, ConfigurationResult::Accepted);
     const auto baselineContext = engine->m5ProjectContext().value();
     ASSERT_NO_FATAL_FAILURE(prepareAuthored(baselineContext, directory.path() / "m5"));
@@ -3979,6 +3988,17 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
     engine->stopTransport();
     std::vector<float> baselineExport;
     ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*baselineSnapshot, baselineExport));
+    auto withoutBaseKeys = *baselineSnapshot;
+    withoutBaseKeys.config.riffUnmaskMode = dsp::UnmaskingMode::Off;
+    std::vector<float> noBaseKeysExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &withoutBaseKeys, noBaseKeysExport));
+    ASSERT_GE(std::min(baselineExport.size(), noBaseKeysExport.size()), 2 * 2048U);
+    double baseKeysDifference = 0.0;
+    for (std::size_t i = 2 * 1024; i < 2 * 2048; ++i) {
+        baseKeysDifference =
+            std::max(baseKeysDifference, std::abs(double(baselineExport[i]) - noBaseKeysExport[i]));
+    }
+    EXPECT_GT(baseKeysDifference, 1e-4);
 
     auto voiceRequest = authoredRequest(baselineContext, 0.625F);
     voiceRequest.voiceProfiles.presentMask = 3;
@@ -4065,7 +4085,7 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
             std::max(sectionDifference, std::abs(double(voiceExport[i]) - alternateExport[i]));
     EXPECT_GT(sectionDifference, 1e-4);
 
-    constexpr std::array<float, 8> keysBand{440, 4, -60, 20, 0.1F, 5, -12, 1};
+    constexpr std::array<float, 8> keysBand{440, 4, -60, 20, 0.5F, 5, -12, 1};
     voiceRequest.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
     std::copy(keysBand.begin(), keysBand.end(), voiceRequest.voiceProfiles.keys[1].begin());
     voiceRequest.voiceProfiles.keysSizes[1] = keysBand.size();
@@ -4089,6 +4109,15 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
         keysDifference =
             std::max(keysDifference, std::abs(double(keysExport[i]) - alternateExport[i]));
     EXPECT_GT(keysDifference, 1e-4);
+
+    // With the live Keys bus silent, the same authored Keys bands must not
+    // change standalone Bass. The prepared tail is identical in both renders.
+    tracks[2].params.muted = true;
+    std::vector<float> isolatedBassWithKeysBands, isolatedBassWithoutKeysBands;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*keysPin, isolatedBassWithKeysBands));
+    ASSERT_NO_FATAL_FAILURE(
+        exportAudio(firstSample, 257, &*alternate, isolatedBassWithoutKeysBands));
+    EXPECT_EQ(isolatedBassWithKeysBands, isolatedBassWithoutKeysBands);
 }
 
 TEST_F(AudioEngineM5ProductionParity,

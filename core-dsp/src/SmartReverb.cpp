@@ -25,6 +25,14 @@ float duckCoefficient(float timeMs, double sampleRate) noexcept {
     const float coeff = 1.0f - std::exp(-1.0f / (timeMs * 0.001f * static_cast<float>(sampleRate)));
     return std::isfinite(coeff) ? std::clamp(coeff, 0.0f, 1.0f) : 0.0f;
 }
+
+double safeSampleRate(double sampleRate) noexcept {
+    return std::isfinite(sampleRate) && sampleRate > 0.0 ? sampleRate : 48000.0;
+}
+
+std::size_t preDelaySamples(double sampleRate) noexcept {
+    return static_cast<std::size_t>(SmartReverb::kMaxPreDelayMs * sampleRate / 1000.0 + 1.0);
+}
 } // namespace
 
 void SmartReverb::clampParams() noexcept {
@@ -39,21 +47,33 @@ void SmartReverb::clampParams() noexcept {
 }
 
 void SmartReverb::prepare(double sampleRate) {
-    if (!std::isfinite(sampleRate) || sampleRate <= 0.0) {
-        sampleRate = 48000.0;
-    }
-    sampleRate_ = sampleRate;
+    delayStorage_.resize(delayStorageSamples(sampleRate));
+    prepare(sampleRate, delayStorage_);
+}
 
-    const std::size_t maxSamples =
-        static_cast<std::size_t>(kMaxPreDelayMs * sampleRate / 1000.0 + 1.0);
-    preDelayL_.assign(maxSamples, 0.0f);
-    preDelayR_.assign(maxSamples, 0.0f);
+std::size_t SmartReverb::delayStorageSamples(double sampleRate) noexcept {
+    const auto rate = safeSampleRate(sampleRate);
+    return 2 * preDelaySamples(rate) + StereoReverb::delayStorageSamples(rate);
+}
+
+void SmartReverb::prepare(double sampleRate, std::span<float> delayStorage) noexcept {
+    prepared_ = false;
+    if (delayStorage.size() < delayStorageSamples(sampleRate)) {
+        preDelayL_ = {};
+        preDelayR_ = {};
+        reverb_.prepare(sampleRate, {});
+        return;
+    }
+    sampleRate_ = safeSampleRate(sampleRate);
+    const auto maxSamples = preDelaySamples(sampleRate_);
+    preDelayL_ = delayStorage.first(maxSamples);
+    preDelayR_ = delayStorage.subspan(maxSamples, maxSamples);
+    std::fill_n(delayStorage.data(), 2 * maxSamples, 0.0F);
     preDelaySize_ = maxSamples;
     preDelayWrite_ = 0;
 
-    reverb_.prepare(sampleRate);
+    reverb_.prepare(sampleRate_, delayStorage.subspan(2 * maxSamples));
 
-    prepared_ = false;
     updateCoefficients(params_);
 
     duckEnvelope_ = 0.0f;

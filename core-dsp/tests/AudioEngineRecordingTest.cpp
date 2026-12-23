@@ -3880,6 +3880,74 @@ TEST_F(AudioEngineM5ProductionParity, VoicePolicyReplacesBundleAndReusesUnchange
     EXPECT_FALSE(pinned->config.voiceProfile.enabled);
 }
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAndPinnedExport) {
+    using namespace dsp::m5;
+    const auto initial = engine->m5ProjectContext().value();
+    auto baselineRequest = authoredRequest(initial, 0.625F);
+    ASSERT_EQ(engine->updateM5Configuration(baselineRequest).result, ConfigurationResult::Accepted);
+    const auto baselineContext = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(baselineContext, directory.path() / "m5"));
+    const auto baselineSnapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(baselineSnapshot);
+    ASSERT_FALSE(baselineSnapshot->voiceDecisions);
+    ASSERT_TRUE(startAt());
+    const auto baselineLive = liveAudio(frames, 128, PathStatus::Ready);
+    engine->stopTransport();
+    std::vector<float> baselineExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*baselineSnapshot, baselineExport));
+
+    auto voiceRequest = authoredRequest(baselineContext, 0.625F);
+    voiceRequest.voiceProfiles.presentMask = 3;
+    voiceRequest.voiceProfiles.active = 1;
+    voiceRequest.voiceProfiles.sectionCount = 1;
+    voiceRequest.voiceProfiles.sections[0] = {firstSample + 2048, firstSample + 6144, 2};
+    constexpr std::array<float, 8> chestBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
+    constexpr std::array<float, 8> falsettoBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
+    std::copy(chestBand.begin(), chestBand.end(), voiceRequest.voiceProfiles.vocal[0].begin());
+    std::copy(falsettoBand.begin(), falsettoBand.end(),
+              voiceRequest.voiceProfiles.vocal[1].begin());
+    voiceRequest.voiceProfiles.vocalSizes[0] = chestBand.size();
+    voiceRequest.voiceProfiles.vocalSizes[1] = falsettoBand.size();
+    voiceRequest.expectedSettingsRevision = baselineContext.settingsRevision;
+    ASSERT_EQ(engine->updateM5Configuration(voiceRequest).result, ConfigurationResult::Accepted);
+    const auto voiceContext = engine->m5ProjectContext().value();
+    ASSERT_EQ(voiceContext.settingsRevision, baselineContext.settingsRevision + 1);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(voiceContext, directory.path() / "m5"));
+    const auto voiceSnapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(voiceSnapshot);
+    ASSERT_TRUE(voiceSnapshot->config.voiceProfile.enabled);
+    ASSERT_TRUE(voiceSnapshot->voiceDecisions);
+    EXPECT_EQ(voiceSnapshot->configurationIdentity, voiceContext.settingsRevision);
+    ASSERT_TRUE(startAt());
+    const auto voiceLive = liveAudio(frames, 128, PathStatus::Ready);
+    const auto voiceLatency = engine->m5PreparationStatus().effectiveLatencySamples;
+    ASSERT_GT(voiceLatency, 0);
+    engine->stopTransport();
+    std::vector<float> voiceExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*voiceSnapshot, voiceExport));
+
+    compare("authored_voice_live_export", voiceLive, voiceExport, firstSample, 128, 257,
+            voiceLatency, false);
+
+    const auto skip = static_cast<std::size_t>(2 * voiceLatency);
+    ASSERT_EQ(baselineLive.size(), voiceLive.size());
+    ASSERT_GT(voiceLive.size(), skip);
+    double maxDifference = 0.0;
+    for (std::size_t i = skip; i < voiceLive.size(); ++i)
+        maxDifference =
+            std::max(maxDifference, std::abs(static_cast<double>(baselineLive[i]) - voiceLive[i]));
+    RecordProperty("authored_voice_baseline_difference", testing::PrintToString(maxDifference));
+    EXPECT_GT(maxDifference, 2e-6);
+
+    ASSERT_EQ(baselineExport.size(), voiceExport.size());
+    maxDifference = 0.0;
+    for (std::size_t i = 0; i < voiceExport.size(); ++i)
+        maxDifference = std::max(maxDifference,
+                                 std::abs(static_cast<double>(baselineExport[i]) - voiceExport[i]));
+    RecordProperty("authored_voice_export_difference", testing::PrintToString(maxDifference));
+    EXPECT_GT(maxDifference, 2e-6);
+}
+
 TEST_F(AudioEngineM5ProductionParity, VoiceWorkerReceivesOnlyCurrentCalibration) {
     using namespace dsp::m5;
     constexpr std::int64_t calibrationFrames = 56000;

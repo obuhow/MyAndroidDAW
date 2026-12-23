@@ -1181,6 +1181,28 @@ extended witnesses and device/HIL remain unverified.
   Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain open;
   Auto stays disabled.
 
+## Authored production Live/pinned Export consumption
+
+- Added `AudioEngineM5ProductionParity.AuthoredVoiceDecisionsAreConsumedByLiveAndPinnedExport`
+  in `core-dsp/tests/AudioEngineRecordingTest.cpp`. The witness uses the normal
+  `AudioEngine` configuration and preparation paths, captures a baseline and an
+  authored Manual/section `M5ExportSnapshot`, then compares Live callback output
+  with pinned `OfflineMixdown` output from the same authored snapshot and source
+  revision. The section is addressed on the common absolute project-sample
+  scale; Live uses 128-frame blocks and Export uses 257-frame blocks.
+- The focused Release CTest selection passed **4/4** in 1.81 s, including the
+  new production witness. The standalone witness passed **1/1** in 0.428 s.
+  Its XML evidence records 47 frames of effective latency, 32,674 aligned
+  samples, zero non-finite values, zero bit differences, zero maximum absolute
+  Live/Export error and zero RMS error. The authored policy changed both Live
+  and Export relative to the baseline with maximum absolute difference
+  `0.2641612664`; the snapshot settings revision matched the active project
+  context.
+- This closes the authored prepared-decision consumption witness for Live and
+  pinned Export. It does not enable or prove production Auto, and it does not
+  close T8.1e/P08, Full Extended, independent review, Mandatory exact-SHA CI or
+  T9/HIL. Auto remains disabled.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native
@@ -1192,7 +1214,9 @@ extended witnesses and device/HIL remain unverified.
   stopped seek за её пределы и абсолютное решение Manual Chest без повторного
   replay/dwell; stale identity и exclusive end отвергаются. Focused strict
   Release: 27/27 CTest (9,09 с). Это подтверждает lookup шкалы через transport
-  seek, но не потребление решения аудиографом и не слышимый Auto в Live/Export.
+  seek. Отдельный production parity witness теперь подтверждает потребление
+  authored Manual/section решения в Live и pinned Export на общей sample-indexed
+  шкале; это не доказывает production Auto.
 
 ## Remaining gates — not deferred by this checkpoint
 
@@ -1203,19 +1227,18 @@ extended witnesses and device/HIL remain unverified.
    media revision. Section authoring UI and activation policy remain missing. `active == null`
    must not implicitly mean Auto. Portable calibration policy remains an owner
    decision; do not invent statistics or derive calibration from clip IDs.
-2. Программно доказать audible consumption prepared decisions в Live и pinned
-   Export с теми же settings/source revisions. Текущий graph witness проверяет
-   cold seek и опубликованный observation, а host stopped-seek witness проверяет
-   transport lookup; полноценные authored Live/Export entry-point witnesses
-   ещё открыты.
+2. Production Auto activation remains intentionally disabled. A future gate must
+   define and verify calibration-backed Auto through the same prepared Live and
+   pinned Export sample-indexed path; this checkpoint proves only authored
+   Manual/section policy consumption.
 3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,
    aligned transitions, and no duplicate base/profile EQ or send processing.
    The current vocal-bus projection is an internal disabled-by-default seam.
 4. Mirror production feature input, project/bundle identity in observations,
    lifecycle-safe native status transport, JNI decode and Compose meter.
-5. Authored production Live and pinned Export witnesses, T8.1e, mandatory and
-   extended CI on the exact candidate SHA, and independent architect / standards
-   / spec gates. No acceptance ID is closed by these unit tests.
+5. T8.1e, mandatory and extended CI on the exact candidate SHA, and independent
+   architect / standards / spec gates remain open. No acceptance ID is closed by
+   these unit tests.
 6. APK, Android JNI/SAF, capture/overdub, process-death, directory-fsync,
    power-loss and owner device HIL remain unverified until matching T9 evidence.
 

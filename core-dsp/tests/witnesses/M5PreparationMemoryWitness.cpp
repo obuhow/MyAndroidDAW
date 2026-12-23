@@ -1541,8 +1541,12 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
             "publish deferred production work");
     engine->stopTransport();
     const auto retiring = Engine::m5MemoryUsageForTest();
-    printProductionLifetime("retiring_and_ready", disk->load());
-    require(retiring.worker == 0 && retiring.aggregate >= 2 * active.aggregate - initialLeaseBytes,
+    const auto retiringDisk = disk->load();
+    printProductionLifetime("retiring_and_ready", retiringDisk);
+    // Stopping transport releases the active DSP delay buffers, but both bundles'
+    // resident pools and disk reservations must survive until explicit reclamation.
+    require(retiring.worker == 0 && retiring.pcm == 2 * active.pcm &&
+                retiring.timeline == 2 * active.timeline && retiringDisk == overlappingDisk,
             "detached resources dropped their charges before reclamation");
     require(engine->advanceM5Preparation().state == State::Ready,
             "the deferred generation must remain Ready after reclamation");

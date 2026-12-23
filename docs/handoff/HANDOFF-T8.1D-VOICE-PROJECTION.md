@@ -983,7 +983,7 @@ extended witnesses and device/HIL remain unverified.
   Extended, production stopped-seek, authored Live/pinned Export, T8.1e/P08,
   independent review and T9/HIL remain open.
 
-### CI failure diagnosis and fixture correction — source candidate pending
+### CI failure diagnosis and fixture correction
 
 - User-provided logs for run [51196866278](https://github.com/obuhow/MyAndroidDAW/actions/runs/51196866278)
   and `core-dsp-asan-ubsan-evidence` identify the tested SHA as
@@ -998,9 +998,15 @@ extended witnesses and device/HIL remain unverified.
   test snapshot/identity end sample to 400; production behavior is unchanged.
 - Focused local Release build of `core_dsp_tests` completed and the named CTest
   passed 1/1. `clang-format --dry-run --Werror` and `git diff --check` passed.
-  The correction has not yet been accepted: Mandatory must pass on its exact
-  pushed SHA; Full Extended and all product, independent-review and T9/HIL gates
-  remain open; Auto stays disabled.
+- Source candidate `6bc2b0a943b2e3ed9d2e2436c82613be9d8e33d8`, tree
+  `f8400aa09f4766cee9dd3e5c9e3f9e107ca8ea31`; Mandatory run
+  [51204214342](https://github.com/obuhow/MyAndroidDAW/actions/runs/51204214342)
+  completed `success` on the exact full `head_sha`, confirmed by Actions API.
+  All five jobs are terminal-success: Release, ASan/UBSan, TSan, `clang-format`
+  and Android debug APK/Kotlin tests. This confirms the repaired CTest failure
+  on this SHA. Full Extended remains unverified on this SHA; production
+  stopped-seek, common sample-indexed Live/pinned Export, T8.1e/P08, independent
+  review and T9/HIL remain open. Auto stays disabled.
 
 ## Stopped seek к подготовленному решению
 

@@ -164,7 +164,7 @@ class M5TimelineResource final : public M5FinalizedResource {
                        std::unique_ptr<ModulationControlProvider> modulation,
                        std::unique_ptr<HarmonicControlProvider> harmonic, std::uint64_t generation,
                        std::uint32_t initialWindowFrames,
-                       std::optional<VoiceProfileDecisionTimeline> voiceDecisions = {})
+                       std::shared_ptr<const VoiceProfileDecisionTimeline> voiceDecisions = {})
         : M5FinalizedResource(metadata), backing_(std::move(store)), pool_(std::move(pool)),
           prefetch_(std::move(prefetch)), modulation_(std::move(modulation)),
           harmonic_(std::move(harmonic)), generation_(generation),
@@ -179,7 +179,10 @@ class M5TimelineResource final : public M5FinalizedResource {
     }
     const HarmonicControlProvider *harmonicProvider() const noexcept { return harmonic_.get(); }
     const VoiceProfileDecisionTimeline *voiceDecisions() const noexcept {
-        return voiceDecisions_ ? &*voiceDecisions_ : nullptr;
+        return voiceDecisions_.get();
+    }
+    std::shared_ptr<const VoiceProfileDecisionTimeline> pinVoiceDecisions() const noexcept {
+        return voiceDecisions_;
     }
     std::uint64_t residentGeneration() const noexcept { return generation_; }
     std::uint32_t initialWindowFrames() const noexcept { return initialWindowFrames_; }
@@ -197,7 +200,7 @@ class M5TimelineResource final : public M5FinalizedResource {
     std::unique_ptr<HarmonicControlProvider> harmonic_;
     std::uint64_t generation_ = 0;
     std::uint32_t initialWindowFrames_;
-    std::optional<VoiceProfileDecisionTimeline> voiceDecisions_;
+    std::shared_ptr<const VoiceProfileDecisionTimeline> voiceDecisions_;
 };
 
 class M5WetResource final : public M5PcmResource {

@@ -424,13 +424,22 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         pagedModulation.emplace(*backings.modulation, id.startSample);
     if (backings.harmonic)
         pagedHarmonic.emplace(*backings.harmonic, id.startSample);
-    std::optional<VoiceProfileDecisionTimeline> voiceDecisions;
+    std::shared_ptr<const VoiceProfileDecisionTimeline> voiceDecisions;
     if (work.voicePolicy) {
         M5_PREPARATION_MEMORY(TimelinePool);
-        voiceDecisions = VoiceProfileDecisionTimeline::build(
-            *work.voicePolicy, *pagedModulation, id, layout.voiceDecisionBytes, stop.flag);
-        if (!voiceDecisions)
+        auto trace = VoiceProfileDecisionTimeline::build(*work.voicePolicy, *pagedModulation, id,
+                                                         layout.voiceDecisionBytes, stop.flag);
+        if (!trace)
             return stop.requested() ? Status::Cancelled : Status::Failed;
+        // The trace is needed by both renderers; its owner carries only its own
+        // charge. The Live modulation wrapper owns the page pool and prefetch.
+        struct PinnedTrace {
+            std::shared_ptr<const M5MemoryReservation> reservation;
+            VoiceProfileDecisionTimeline decisions;
+        };
+        auto pin = std::allocate_shared<PinnedTrace>(
+            allocator, PinnedTrace{work.voiceDecisionReservation, std::move(*trace)});
+        voiceDecisions = {pin, &pin->decisions};
     }
     if (layout.pcm && !backings.bass) {
         // The filename is a legacy cache detail. In role-enabled configurations
@@ -541,7 +550,7 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         resources[static_cast<std::size_t>(stream)] = std::make_unique<M5TimelineResource>(
             metadata(work, stream, revision, bytes), backing, std::move(pool), makePrefetch(false),
             std::move(modulationProvider), std::move(harmonicProvider), generation, initialFrames,
-            isModulation ? std::move(voiceDecisions) : std::nullopt);
+            isModulation ? std::move(voiceDecisions) : nullptr);
     };
     if (layout.modulationBytes)
         ownTimeline(backings.modulation, Stream::Modulation, layout.modulationBytes);
@@ -618,11 +627,17 @@ void M5RenderPreparation::prepare(const M5RenderWorkRequest &work, const std::at
 }
 
 M5RenderBudget M5RenderPreparation::reservation(const Config &config,
-                                                const M5RenderWorkRequest &work) noexcept {
+                                                const M5RenderWorkRequest &work,
+                                                std::uint64_t *voiceDecisionBytes) noexcept {
     Layout layout{};
+    if (voiceDecisionBytes)
+        *voiceDecisionBytes = 0;
     if (!validLayout(config, work, layout))
         return {};
-    return storage(config, work, layout);
+    const auto budget = storage(config, work, layout);
+    if (voiceDecisionBytes)
+        *voiceDecisionBytes = layout.voiceDecisionBytes;
+    return budget;
 }
 
 M5RenderWorker::RenderFunction M5RenderPreparation::callback(Config config) {

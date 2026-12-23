@@ -26,7 +26,7 @@ struct M5RenderBudget {
 
 template <class T> class M5MetadataAllocator;
 
-// One admission produces separate worker and resident lifetime tokens.
+// A single admission charges the worker, Live resources and independently pinned trace.
 class M5MemoryReservation final {
     struct AllocationKey {};
 
@@ -58,9 +58,11 @@ class M5MemoryReservation final {
     struct Admission {
         std::shared_ptr<const M5MemoryReservation> worker;
         std::shared_ptr<const M5MemoryReservation> resident;
+        std::shared_ptr<const M5MemoryReservation> voiceDecisions;
     };
     static Admission acquire(const std::shared_ptr<Ledger> &ledger, const Ledger::Usage &requested,
-                             const M5RenderBudget &limits, bool chargeOwners = false);
+                             const M5RenderBudget &limits, bool chargeOwners = false,
+                             std::uint64_t voiceDecisionBytes = 0);
     static std::shared_ptr<M5MemoryReservation>
     borrowSource(const std::shared_ptr<Ledger> &, std::uint64_t bytes, const M5RenderBudget &);
     void setSourceOwned(bool owned) noexcept;

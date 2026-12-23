@@ -111,12 +111,18 @@ class M5SignalPath {
     M5PathStatus process(float *bassL, float *bassR, float *riffL, float *riffR,
                          const float *vocalL, const float *vocalR, const float *vocalKeyL,
                          const float *vocalKeyR, float *otherL, float *otherR, float *wetL,
-                         float *wetR, float *masterL, float *masterR, std::size_t frames) noexcept;
+                         float *wetR, float *masterL, float *masterR, std::size_t frames,
+                         bool vocalProfileRendered = false) noexcept;
     // Interleaved stereo buffers contain at least 2 * frames floats. Input and
     // output buffers may alias where the corresponding planar contract allows it.
     M5PathStatus processInterleaved(float *bass, float *riff, const float *vocal,
                                     const float *vocalKey, float *other, float *wet, float *master,
-                                    std::size_t frames) noexcept;
+                                    std::size_t frames, bool vocalProfileRendered = false) noexcept;
+    [[nodiscard]] VoiceProfileObservation preparedVoiceAt(std::size_t frame) const noexcept {
+        return voiceDecisionTimeline_ && !postRoll_
+                   ? voiceDecisionTimeline_->at(projectSample_ + static_cast<std::int64_t>(frame))
+                   : VoiceProfileObservation{};
+    }
     void processGlue(float *left, float *right, std::size_t frames) noexcept;
     void processGlueInterleaved(float *stereo, std::size_t frames) noexcept;
     void alignReverbReturn(float *stereo, std::size_t frames) noexcept;

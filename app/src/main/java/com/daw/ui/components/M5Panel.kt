@@ -28,6 +28,8 @@ import com.daw.ui.studio.M5PreparationStatus
 import com.daw.ui.studio.MIN_GHOST_SUSTAIN_MS
 import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
+import com.daw.ui.studio.M5VoiceMode
+import com.daw.ui.studio.M5VoiceRegister
 import com.daw.ui.studio.ProjectVoiceSection
 import com.daw.ui.studio.VoiceProfile
 import com.daw.ui.studio.toNativeVoiceSections
@@ -64,11 +66,6 @@ internal fun M5Panel(
     Column(Modifier.fillMaxWidth().testTag("m5_panel"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
         Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
-        Text(
-            "Движок принимает запрос базового M5, MicroTuner для баса, Ghost Harmony, параметры подготовленного хвоста клавиш и Glue (2×). " +
-                "Остальные настройки сохраняются в проекте и пресете; в этой версии они не меняют звук.",
-            style = MaterialTheme.typography.bodySmall,
-        )
         M5Switch("Запросить M5", acoustics.enabled, "m5_enabled") {
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(enabled = it))
         }
@@ -81,14 +78,74 @@ internal fun M5Panel(
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(followAmount01 = it)))
         }
         Text("Профиль голоса · набор формант и полос для выбранного регистра")
+        val autoAvailable = voiceRegisters.all { (id, _) -> id in measuredRegisters }
+        val requestedMode = if (settings.voiceProfile.mode == "auto") "Авто" else "Ручной"
+        val effectiveMode = when (status?.effectiveVoiceMode) {
+            M5VoiceMode.Manual -> "Ручной"
+            M5VoiceMode.Auto -> "Авто"
+            M5VoiceMode.Section -> "Секция"
+            M5VoiceMode.Base, null -> "Базовый"
+        }
+        Text("Запрошен: $requestedMode · Действует: $effectiveMode", Modifier.testTag("m5_voice_mode"))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = draft.voiceProfile.mode == "manual",
+                onClick = { draft = draft.copy(voiceProfile = draft.voiceProfile.copy(mode = "manual")) },
+                label = { Text("Ручной") },
+            )
+            FilterChip(
+                selected = draft.voiceProfile.mode == "auto",
+                enabled = autoAvailable,
+                onClick = {
+                    val profiles = draft.voiceProfile.profiles
+                    val missing = voiceRegisters.filter { (id, _) -> profiles.none { it.id == id } }
+                    draft = draft.copy(voiceProfile = draft.voiceProfile.copy(
+                        mode = "auto",
+                        profiles = profiles + missing.map { (id, label) -> VoiceProfile(id, label) },
+                    ))
+                },
+                modifier = Modifier.testTag("m5_voice_auto"),
+                label = { Text("Авто") },
+            )
+        }
+        val autoStatus = when {
+            !autoAvailable -> "Авто недоступен: нужны действующие калибровки обоих регистров."
+            settings.voiceProfile.mode != "auto" -> "Калибровки обоих регистров готовы."
+            !acceptedConfiguration.enabled -> "Авто ожидает включения M5."
+            settings.voiceProfile.profiles.size != voiceRegisters.size -> "Авто недоступен: отсутствует профиль регистра."
+            status?.fallbackReason != null -> "Авто недоступен: действует базовый тракт."
+            status?.voiceObservation == null -> "Авто ожидает подготовленного воспроизведения."
+            else -> "Калибровки обоих регистров готовы."
+        }
+        Text(autoStatus, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("m5_voice_auto_status"))
+        val voice = status?.voiceObservation
+        fun registerLabel(register: M5VoiceRegister?) = when (register) {
+            M5VoiceRegister.Chest -> "Грудной"
+            M5VoiceRegister.Falsetto -> "Фальцет"
+            M5VoiceRegister.Unknown, null -> "—"
+        }
+        Text(
+            if (voice == null) "Регистр · —" else
+                "Регистр · ${registerLabel(voice.register)} · Фальцет ${percent(voice.balance)} · " +
+                    "Достоверность высоты ${percent(voice.pitchConfidence)} · " +
+                    "Достоверность регистра ${percent(voice.classifierConfidence)}",
+            modifier = Modifier.testTag("m5_register_meter"),
+        )
+        if (voice != null) {
+            val bands = if (voice.usingBaseBands) "базовые" else "профильные"
+            Text("Профиль · ${registerLabel(voice.effectiveProfile)} · Полосы вокала: $bands",
+                modifier = Modifier.testTag("m5_effective_voice_profile"))
+        }
         Row(Modifier.testTag("m5_voice_profile"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             voiceRegisters.forEach { (id, label) ->
                 FilterChip(
-                    selected = (draft.voiceProfile.active ?: "chest") == id,
+                    selected = draft.voiceProfile.mode == "manual" && draft.voiceProfile.active == id,
                     onClick = {
                         val profiles = draft.voiceProfile.profiles
                         val selected = if (profiles.any { it.id == id }) profiles else profiles + VoiceProfile(id, label)
-                        draft = draft.copy(voiceProfile = draft.voiceProfile.copy(active = id, profiles = selected))
+                        draft = draft.copy(voiceProfile = draft.voiceProfile.copy(
+                            mode = "manual", active = id, profiles = selected,
+                        ))
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                     label = { Text(label) },
@@ -193,7 +250,6 @@ internal fun M5Panel(
         }
         if (advanced) {
             Column(Modifier.testTag("m5_advanced"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Регистр · — (движок не передаёт данные)", Modifier.testTag("m5_register_meter"))
                 M5AdvancedSettings(draft) { draft = it }
                 M5Slider("Предел сдвига хвоста", "Максимальная подстройка высоты возврата.", tail.maxShiftCents, 0f..50f, "m5_keys_tail_max_shift", { "${decimal(it)} ¢" }) {
                     draft = draft.copy(keysTailReturn = tail.copy(maxShiftCents = it))

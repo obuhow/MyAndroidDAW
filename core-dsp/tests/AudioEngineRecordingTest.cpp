@@ -2718,7 +2718,7 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
         }
     }
 
-    std::array<dsp::MixdownTrackSpec, 4> tracks{};
+    std::vector<dsp::MixdownTrackSpec> tracks{4};
     const dsp::MasterLimiterParams limiter{.enabled = true, .ceilingDb = -6.0F};
     dsp::ReverbParams reverb{};
 };
@@ -3898,11 +3898,12 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
 
     auto voiceRequest = authoredRequest(baselineContext, 0.625F);
     voiceRequest.voiceProfiles.presentMask = 3;
-    voiceRequest.voiceProfiles.active = 1;
+    // Auto is unavailable here. The explicit section must still be audible.
+    voiceRequest.voiceProfiles.mode = 1;
     voiceRequest.voiceProfiles.sectionCount = 1;
     voiceRequest.voiceProfiles.sections[0] = {firstSample + 2048, firstSample + 6144, 2};
     constexpr std::array<float, 8> chestBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
-    constexpr std::array<float, 8> falsettoBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
+    constexpr std::array<float, 8> falsettoBand{220, 10, -60, 20, 0.1F, 5, -3, 1};
     std::copy(chestBand.begin(), chestBand.end(), voiceRequest.voiceProfiles.vocal[0].begin());
     std::copy(falsettoBand.begin(), falsettoBand.end(),
               voiceRequest.voiceProfiles.vocal[1].begin());
@@ -3917,6 +3918,11 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
     ASSERT_TRUE(voiceSnapshot);
     ASSERT_TRUE(voiceSnapshot->config.voiceProfile.enabled);
     ASSERT_TRUE(voiceSnapshot->voiceDecisions);
+    EXPECT_FALSE(voiceSnapshot->voiceDecisions->at(firstSample + 2047).profileApplied);
+    EXPECT_EQ(voiceSnapshot->voiceDecisions->at(firstSample + 2048).effectiveProfile,
+              VoiceProfileIdentity::Falsetto);
+    EXPECT_TRUE(voiceSnapshot->voiceDecisions->at(firstSample + 2048).profileApplied);
+    EXPECT_FALSE(voiceSnapshot->voiceDecisions->at(firstSample + 6144).profileApplied);
     EXPECT_EQ(voiceSnapshot->configurationIdentity, voiceContext.settingsRevision);
     ASSERT_TRUE(startAt());
     const auto voiceLive = liveAudio(frames, 128, PathStatus::Ready);
@@ -3946,11 +3952,38 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
                                  std::abs(static_cast<double>(baselineExport[i]) - voiceExport[i]));
     RecordProperty("authored_voice_export_difference", testing::PrintToString(maxDifference));
     EXPECT_GT(maxDifference, 2e-6);
+
+    // Keep the exact same decision and other DSP settings while changing only
+    // the selected section's bands. A test with identical profile bands cannot
+    // detect a renderer that ignores the section selection.
+    voiceRequest.expectedSettingsRevision = voiceContext.settingsRevision;
+    std::copy(chestBand.begin(), chestBand.end(), voiceRequest.voiceProfiles.vocal[1].begin());
+    ASSERT_EQ(engine->updateM5Configuration(voiceRequest).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(
+        prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
+    const auto alternate = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(alternate);
+    ASSERT_TRUE(startAt());
+    const auto alternateLive = liveAudio(frames, 193, PathStatus::Ready);
+    engine->stopTransport();
+    std::vector<float> alternateExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*alternate, alternateExport));
+    compare("authored_voice_alternate_live_export", alternateLive, alternateExport, firstSample,
+            193, 257, voiceLatency, false);
+    ASSERT_EQ(alternateExport.size(), voiceExport.size());
+    EXPECT_TRUE(
+        std::equal(voiceExport.begin(), voiceExport.begin() + 2 * 1024, alternateExport.begin()));
+    double sectionDifference = 0.0;
+    for (std::size_t i = 2 * 4096; i < 2 * 5500; ++i)
+        sectionDifference =
+            std::max(sectionDifference, std::abs(double(voiceExport[i]) - alternateExport[i]));
+    EXPECT_GT(sectionDifference, 1e-4);
 }
 
 TEST_F(AudioEngineM5ProductionParity,
        AuthoredVoiceDecisionSurvivesStoppedSeekIntoLiveAndPinnedExport) {
     using namespace dsp::m5;
+    const auto memoryBefore = Engine::m5MemoryUsageForTest();
     const auto initial = engine->m5ProjectContext().value();
     auto request = authoredRequest(initial, 0.625F);
     request.voiceProfiles.presentMask = 3;
@@ -3958,7 +3991,7 @@ TEST_F(AudioEngineM5ProductionParity,
     request.voiceProfiles.sectionCount = 1;
     request.voiceProfiles.sections[0] = {firstSample + 2048, firstSample + 6144, 2};
     constexpr std::array<float, 8> chestBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
-    constexpr std::array<float, 8> falsettoBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
+    constexpr std::array<float, 8> falsettoBand{220, 10, -60, 20, 0.1F, 5, -3, 1};
     std::copy(chestBand.begin(), chestBand.end(), request.voiceProfiles.vocal[0].begin());
     std::copy(falsettoBand.begin(), falsettoBand.end(), request.voiceProfiles.vocal[1].begin());
     request.voiceProfiles.vocalSizes[0] = chestBand.size();
@@ -3966,7 +3999,7 @@ TEST_F(AudioEngineM5ProductionParity,
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
     const auto context = engine->m5ProjectContext().value();
     ASSERT_NO_FATAL_FAILURE(prepareAuthored(context, directory.path() / "m5"));
-    const auto snapshot = engine->captureM5ExportSnapshot();
+    auto snapshot = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(snapshot && snapshot->voiceDecisions);
     ASSERT_TRUE(startAt());
     engine->stopTransport();
@@ -4002,12 +4035,27 @@ TEST_F(AudioEngineM5ProductionParity,
     constexpr auto seek = sectionSample;
     ASSERT_TRUE(startAt(seek));
     const auto live = liveAudio(count, 113, PathStatus::Ready);
+    const auto memoryLive = Engine::m5MemoryUsageForTest();
     const auto latency = engine->m5PreparationStatus().effectiveLatencySamples;
     ASSERT_GT(latency, 0);
     engine->stopTransport();
     std::vector<float> offline;
     ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*snapshot, offline, seek + count));
     compare("authored_voice_stopped_seek", live, offline, seek, 113, 257, latency, false);
+
+    // Pin the section trace through engine teardown and render the same identity.
+    engine.reset();
+    const auto exportOnly = Engine::m5MemoryUsageForTest();
+    EXPECT_EQ(exportOnly.pcm, memoryBefore.pcm);
+    EXPECT_EQ(exportOnly.worker, memoryBefore.worker);
+    EXPECT_GE(exportOnly.timeline,
+              memoryBefore.timeline + snapshot->voiceDecisions->storageBytes());
+    EXPECT_LT(exportOnly.timeline, memoryLive.timeline);
+    std::vector<float> afterTeardown;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*snapshot, afterTeardown, seek + count));
+    EXPECT_EQ(afterTeardown, offline);
+    snapshot.reset();
+    EXPECT_EQ(Engine::m5MemoryUsageForTest().timeline, memoryBefore.timeline);
 
     RecordProperty("stopped_seek_section_sample", std::to_string(sectionSample));
     RecordProperty("stopped_seek_manual_sample", std::to_string(manualSample));
@@ -4068,6 +4116,9 @@ TEST_F(AudioEngineM5ProductionParity, VoiceWorkerReceivesOnlyCurrentCalibration)
     ASSERT_TRUE(pin);
     EXPECT_FALSE(pin->config.voiceProfile.enabled);
     EXPECT_FALSE(pin->voiceDecisions);
+    ASSERT_TRUE(startAt());
+    (void)liveAudio(256, 113, PathStatus::Ready);
+    engine->stopTransport();
 
     ASSERT_NO_FATAL_FAILURE(loadTone(1, 109, calibrationFrames, calibrationFrames));
     const auto replaced = engine->m5ProjectContext().value();
@@ -4079,6 +4130,151 @@ TEST_F(AudioEngineM5ProductionParity, VoiceWorkerReceivesOnlyCurrentCalibration)
         replaced.engineEpoch, status.preparationGeneration, streams, 1);
     ASSERT_TRUE(work && work->voicePolicy);
     EXPECT_FALSE(work->voicePolicy->chest.calibrated);
+}
+
+TEST_F(AudioEngineM5ProductionParity, CalibratedAuthoredAutoReachesLiveAndPinnedExport) {
+    using namespace dsp::m5;
+    constexpr std::int64_t calibrationFrames = 56000;
+    constexpr std::int64_t falsettoClip = 42;
+    ASSERT_NO_FATAL_FAILURE(loadTone(1, 216, calibrationFrames, calibrationFrames));
+    std::vector<float> falsettoPcm(2 * calibrationFrames);
+    for (std::int64_t i = 0; i < calibrationFrames; ++i) {
+        const auto phase = 6.283185307179586 * (i % 109) / 109;
+        falsettoPcm[2 * i] = static_cast<float>(0.32 * std::sin(phase));
+        falsettoPcm[2 * i + 1] = static_cast<float>(0.29 * std::sin(phase + 0.17));
+    }
+    auto falsettoTrack = tracks[1];
+    falsettoTrack.startFrame = firstSample + calibrationFrames;
+    falsettoTrack.wavPath = (directory.path() / "falsetto.wav").string();
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(falsettoTrack.wavPath, 48000, 2, dsp::WavFormat::Float32));
+    ASSERT_TRUE(writer.writeFrames(falsettoPcm.data(), calibrationFrames));
+    ASSERT_TRUE(writer.close());
+    tracks.push_back(falsettoTrack);
+    const auto falsetto =
+        std::make_shared<const Payload>(std::move(falsettoPcm), 48000, 2, calibrationFrames);
+    ASSERT_TRUE(engine->addPreparedClip(1, falsettoClip, falsetto, falsettoTrack.startFrame, 0,
+                                        calibrationFrames));
+    const auto initial = engine->m5ProjectContext().value();
+    auto request = authoredRequest(initial, 0.625F);
+    request.voiceProfiles.presentMask = 3;
+    request.voiceProfiles.mode = 1;
+    constexpr std::array<float, 8> chestBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
+    std::copy(chestBand.begin(), chestBand.end(), request.voiceProfiles.vocal[0].begin());
+    request.voiceProfiles.vocalSizes[0] = chestBand.size();
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto uncalibrated = engine->m5ProjectContext().value();
+    const auto cache = directory.path() / "m5";
+    constexpr auto seek = firstSample + 12000;
+    constexpr std::size_t count = 4096;
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(uncalibrated, cache));
+    const auto base = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(base);
+    ASSERT_FALSE(base->voiceDecisions);
+    ASSERT_TRUE(startAt(seek));
+    const auto baseLive = liveAudio(count, 113, PathStatus::Ready);
+    const auto baseLatency = engine->m5PreparationStatus().effectiveLatencySamples;
+    engine->stopTransport();
+    std::vector<float> baseExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*base, baseExport, seek + count));
+    compare("unavailable_auto_live_export", baseLive, baseExport, seek, 113, 257, baseLatency,
+            false);
+
+    Engine::M5VoiceCalibrationInputs inputs{};
+    for (std::size_t profile = 0; profile < inputs.size(); ++profile) {
+        std::uint64_t fingerprint = 0;
+        const auto clip = profile == 0 ? 12 : falsettoClip;
+        const auto measured = engine->calibrateM5VoiceClip(
+            uncalibrated, 1, clip,
+            profile == 0 ? VoiceProfileIdentity::Chest : VoiceProfileIdentity::Falsetto,
+            &fingerprint);
+        ASSERT_TRUE(measured.ok) << measured.error;
+        inputs[profile] = Engine::M5VoiceCalibrationInput{
+            .track = 1,
+            .clipId = clip,
+            .length = calibrationFrames,
+            .fingerprint = fingerprint,
+            .eligibleFrames = static_cast<std::int64_t>(measured.diagnostics.eligibleFrames),
+            .eligibleSpanSamples = measured.diagnostics.eligibleSpanSamples,
+            .medians = measured.profile.mu,
+            .scales = measured.profile.sigma,
+        };
+    }
+    request.expectedSettingsRevision = uncalibrated.settingsRevision;
+    request.voiceCalibration = inputs;
+    request.requiredVoiceCalibrationMask = 3;
+    request.voiceProfiles.sectionCount = 1;
+    request.voiceProfiles.sections[0] = {firstSample + 1024, firstSample + 2048, 2};
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto calibrated = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(calibrated, cache));
+
+    const auto snapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(snapshot);
+    EXPECT_TRUE(snapshot->config.voiceProfile.enabled);
+    EXPECT_EQ(snapshot->config.voiceProfile.mode, RegisterEstimator::Mode::Auto);
+    ASSERT_TRUE(snapshot->voiceDecisions);
+    const auto initialDecision = snapshot->voiceDecisions->at(snapshot->startSample);
+    EXPECT_TRUE(initialDecision.registerResult.neutral);
+    EXPECT_TRUE(initialDecision.usingBaseBands);
+    const auto sectionDecision = snapshot->voiceDecisions->at(firstSample + 1024);
+    EXPECT_TRUE(sectionDecision.profileApplied);
+    EXPECT_EQ(sectionDecision.effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_FALSE(snapshot->voiceDecisions->at(firstSample + 2048).profileApplied);
+    const auto autoDecision = snapshot->voiceDecisions->at(seek);
+    EXPECT_TRUE(autoDecision.registerResult.valid);
+    EXPECT_EQ(autoDecision.registerResult.label, RegisterEstimator::Result::Label::Chest);
+    EXPECT_TRUE(autoDecision.profileApplied);
+    EXPECT_FALSE(autoDecision.usingBaseBands);
+    engine->setPlayheadFrames(seek);
+    const auto stoppedDecision =
+        engine->captureM5VoiceDecisionAtStoppedPlayhead(snapshot->identity);
+    ASSERT_TRUE(stoppedDecision);
+    EXPECT_EQ(stoppedDecision->registerResult.label, autoDecision.registerResult.label);
+    EXPECT_EQ(stoppedDecision->profileApplied, autoDecision.profileApplied);
+
+    ASSERT_TRUE(startAt(seek));
+    const auto live = liveAudio(count, 113, PathStatus::Ready);
+    const auto status = engine->m5PreparationStatus();
+    const auto latency = status.effectiveLatencySamples;
+    ASSERT_EQ(latency, baseLatency);
+    ASSERT_GT(latency, 0);
+    EXPECT_EQ(status.effectiveVoiceMode, Engine::M5PreparationStatus::VoiceMode::Auto);
+    ASSERT_TRUE(status.voiceObservation);
+    const auto &observed = *status.voiceObservation;
+    EXPECT_GE(observed.sampleIndex, seek);
+    EXPECT_EQ(observed.revision, snapshot->identity.settingsRevision);
+    EXPECT_EQ(observed.registerResult.label, RegisterEstimator::Result::Label::Chest);
+    EXPECT_EQ(observed.registerResult.balance,
+              snapshot->voiceDecisions->at(observed.sampleIndex).registerResult.balance);
+    engine->stopTransport();
+    EXPECT_FALSE(engine->m5PreparationStatus().voiceObservation);
+    std::vector<float> offline;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*snapshot, offline, seek + count));
+    compare("calibrated_auto_live_export", live, offline, seek, 113, 257, latency, false);
+    ASSERT_EQ(offline.size(), baseExport.size());
+    double peakDifference = 0;
+    for (std::size_t i = 0; i < offline.size(); ++i)
+        peakDifference = std::max(peakDifference, std::abs(double(offline[i]) - baseExport[i]));
+    EXPECT_GT(peakDifference, 1e-4);
+
+    const auto falsettoSeek = firstSample + calibrationFrames + 18000;
+    const auto falsettoDecision = snapshot->voiceDecisions->at(falsettoSeek);
+    EXPECT_EQ(falsettoDecision.registerResult.label, RegisterEstimator::Result::Label::Falsetto);
+    EXPECT_GT(falsettoDecision.registerResult.balance, 0.65);
+    EXPECT_TRUE(falsettoDecision.profileApplied);
+    ASSERT_TRUE(startAt(falsettoSeek));
+    const auto falsettoLive = liveAudio(count, 192, PathStatus::Ready);
+    engine->stopTransport();
+    std::vector<float> falsettoExport;
+    ASSERT_NO_FATAL_FAILURE(
+        exportAudio(falsettoSeek, 311, &*snapshot, falsettoExport, falsettoSeek + count));
+    compare("calibrated_falsetto_live_export", falsettoLive, falsettoExport, falsettoSeek, 192, 311,
+            latency, false);
+
+    std::vector<float> pinnedBase;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*base, pinnedBase, seek + count));
+    EXPECT_EQ(pinnedBase, baseExport);
 }
 
 TEST_F(AudioEngineM5ProductionParity,

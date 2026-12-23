@@ -45,9 +45,11 @@ M5MetadataAllocator<char> M5MemoryReservation::metadataAllocator() const noexcep
 M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_ptr<Ledger> &ledger,
                                                             const Ledger::Usage &requested,
                                                             const M5RenderBudget &limits,
-                                                            bool chargeOwners) {
+                                                            bool chargeOwners,
+                                                            std::uint64_t voiceDecisionBytes) {
     if (requested.worker > requested.aggregate ||
-        requested.metadata > requested.aggregate - requested.worker)
+        requested.metadata > requested.aggregate - requested.worker ||
+        voiceDecisionBytes > requested.timeline)
         return {};
     const auto residentOnly = requested.aggregate - requested.worker - requested.metadata;
     if (requested.pcm > residentOnly || requested.timeline != residentOnly - requested.pcm)
@@ -58,6 +60,10 @@ M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_pt
                                                             limits.aggregate);
     auto resident = std::allocate_shared<M5MemoryReservation>(allocator, AllocationKey{}, ledger,
                                                               limits.aggregate);
+    auto voiceDecisions = voiceDecisionBytes == 0
+                              ? nullptr
+                              : std::allocate_shared<M5MemoryReservation>(
+                                    allocator, AllocationKey{}, ledger, limits.aggregate);
     const std::lock_guard lock(ledger->mutex_);
     auto &used = ledger->usage_;
     const auto fits = [](std::uint64_t current, std::uint64_t bytes, std::uint64_t limit) {
@@ -79,11 +85,13 @@ M5MemoryReservation::Admission M5MemoryReservation::acquire(const std::shared_pt
     // releases every aggregate byte it was admitted for.
     resident->charged_ = {0,
                           requested.pcm,
-                          requested.timeline,
+                          requested.timeline - voiceDecisionBytes,
                           requested.metadata,
-                          requested.aggregate - requested.worker,
+                          requested.aggregate - requested.worker - voiceDecisionBytes,
                           0};
-    return {std::move(worker), std::move(resident)};
+    if (voiceDecisions)
+        voiceDecisions->charged_ = {0, 0, voiceDecisionBytes, 0, voiceDecisionBytes, 0};
+    return {std::move(worker), std::move(resident), std::move(voiceDecisions)};
 }
 
 std::shared_ptr<M5MemoryReservation>
@@ -269,9 +277,10 @@ bool M5RenderCoordinator::reserve(const Request &request, Entry &entry) noexcept
             memoryLedger_,
             {worker, request.residentPcmBytes, request.residentTimelineBytes, liveMetadata,
              requestAggregate, 0},
-            budget_, static_cast<bool>(request.renderFunction));
+            budget_, static_cast<bool>(request.renderFunction), request.voiceDecisionBytes);
         entry.workerReservation = std::move(admission.worker);
         entry.memoryReservation = std::move(admission.resident);
+        entry.voiceDecisionReservation = std::move(admission.voiceDecisions);
     } catch (...) {
     }
     if (!entry.memoryReservation) {
@@ -512,9 +521,12 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                              entry.preparationLimit,
                              entry.tuner,
                              entry.keysTail,
-                             entry.voicePolicy};
+                             entry.voicePolicy,
+                             entry.voiceDecisionReservation};
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
+        if (entry.submitted)
+            entry.voiceDecisionReservation.reset();
         return entry.submitted;
     } catch (...) {
         if (published.identity == requested_)

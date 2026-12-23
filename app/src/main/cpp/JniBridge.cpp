@@ -793,7 +793,7 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
     if (!engine)
         return nullptr;
     const auto status = engine->advanceM5Preparation();
-    // V4 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
+    // V5 layout: M5PreparationStatus.decode. Zero request IDs denote no bundle.
     const auto mask = [](const auto &config) -> jlong {
         using namespace dsp::m5;
         return config ? M5PcmStream | (config->requireModulation ? M5ModulationStream : 0U) |
@@ -801,8 +801,12 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
                             (config->keysTailEnabled ? M5KeysWetStream : 0U)
                       : 0;
     };
+    const auto voiceBits = [](double value) -> jlong {
+        return std::bit_cast<std::uint32_t>(static_cast<float>(value));
+    };
+    const auto &voice = status.voiceObservation;
     const jlong values[] = {
-        4,
+        5,
         static_cast<jlong>(status.state),
         static_cast<jlong>(status.selection),
         status.blockResult ? static_cast<jlong>(*status.blockResult) : -1,
@@ -828,7 +832,18 @@ Java_com_daw_audio_AudioEngineBridge_nativeAdvanceM5Preparation(JNIEnv *env, job
         static_cast<jlong>(status.effectiveConfigurationIdentity),
         status.blockResult == dsp::m5::M5PathStatus::Ready && status.effective
             ? (status.effective->ghost.enabled ? 1 : 0)
-            : -1};
+            : -1,
+        static_cast<jlong>(status.effectiveVoiceMode),
+        voice ? static_cast<jlong>(voice->registerResult.label) : -1,
+        voice && voice->profileApplied
+            ? (voice->effectiveProfile == dsp::m5::VoiceProfileIdentity::Chest ? 1 : 2)
+            : 0,
+        voice ? voiceBits(voice->registerResult.balance) : 0,
+        voice ? voiceBits(voice->pitchConfidence) : 0,
+        voice ? voiceBits(voice->registerResult.confidence) : 0,
+        voice && voice->registerResult.valid ? 1 : 0,
+        voice && !voice->usingBaseBands ? 1 : 0,
+        voice ? static_cast<jlong>(voice->sampleIndex) : -1};
     auto result = env->NewLongArray(static_cast<jsize>(std::size(values)));
     if (result != nullptr)
         env->SetLongArrayRegion(result, 0, static_cast<jsize>(std::size(values)), values);

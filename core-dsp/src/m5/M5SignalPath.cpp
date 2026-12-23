@@ -294,7 +294,7 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                                    const float *vocalL, const float *vocalR, const float *vocalKeyL,
                                    const float *vocalKeyR, float *otherL, float *otherR,
                                    float *wetL, float *wetR, float *masterL, float *masterR,
-                                   std::size_t frames) noexcept {
+                                   std::size_t frames, bool vocalProfileRendered) noexcept {
     const auto initial = preflight(frames);
     if (initial != M5PathStatus::Ready)
         return initial;
@@ -401,6 +401,7 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
     }
 
     mirror_.setRevision(modulationRevision_);
+    VoiceProfileObservation voiceObservation;
     for (std::size_t i = 0; i < frames; ++i) {
         const auto &modulation = modulationFrames_[i];
         if (modulationFrame_ != modulation.frameIndex) {
@@ -422,12 +423,18 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         if (readFeatures_ != nullptr && featuresContext_ != nullptr)
             (void)readFeatures_(featuresContext_, modulation, features);
         const auto sample = projectSample_ + static_cast<std::int64_t>(i);
-        if (voiceDecisionTimeline_ != nullptr)
-            (void)voiceProfile_.processPrepared(vocalLeft_.data() + i, vocalRight_.data() + i,
-                                                *voiceDecisionTimeline_, sample);
+        if (vocalProfileRendered)
+            voiceObservation = preparedVoiceAt(i);
+        else if (voiceDecisionTimeline_ != nullptr)
+            voiceObservation = voiceProfile_.processPrepared(
+                vocalLeft_.data() + i, vocalRight_.data() + i, *voiceDecisionTimeline_, sample);
         else
-            (void)voiceProfile_.process(vocalLeft_.data() + i, vocalRight_.data() + i, modulation,
-                                        sample);
+            voiceObservation = voiceProfile_.process(vocalLeft_.data() + i, vocalRight_.data() + i,
+                                                     modulation, sample);
+        if (voiceDecisionTimeline_ != nullptr && readFeatures_ == nullptr) {
+            features.balance = voiceObservation.registerResult.balance;
+            features.activity = voiceObservation.registerResult.activity;
+        }
         if (keysRolesEnabled_ && riffDuckDb_ > 0.0F &&
             (modulation.validFlags & ModulationFrame::ValidEnvelope) &&
             std::isfinite(modulation.vocalEnvelope)) {
@@ -519,7 +526,7 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                      vocalRight_[i] + delayedWetR_[i];
     }
     if (frames != 0)
-        voiceProfileObservation_.publish(voiceProfile_.lastObservation());
+        voiceProfileObservation_.publish(voiceObservation);
     projectSample_ += static_cast<std::int64_t>(frames);
     return M5PathStatus::Ready;
 }
@@ -560,7 +567,8 @@ void M5SignalPath::processGlueInterleaved(float *stereo, std::size_t frames) noe
 
 M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const float *vocal,
                                               const float *vocalKey, float *other, float *wet,
-                                              float *master, std::size_t frames) noexcept {
+                                              float *master, std::size_t frames,
+                                              bool vocalProfileRendered) noexcept {
     if (frames > kMaxFrames || bass == nullptr || riff == nullptr || vocal == nullptr ||
         vocalKey == nullptr || other == nullptr || wet == nullptr || master == nullptr)
         return M5PathStatus::Invalid;
@@ -579,10 +587,11 @@ M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const fl
         otherL_[i] = other[2 * i];
         otherR_[i] = other[2 * i + 1];
     }
-    const auto state = process(bassL_.data(), bassR_.data(), riffL_.data(), riffR_.data(),
-                               vocalInL_.data(), vocalInR_.data(), vocalKeyL_.data(),
-                               vocalKeyR_.data(), otherL_.data(), otherR_.data(), wetOutL_.data(),
-                               wetOutR_.data(), masterOutL_.data(), masterOutR_.data(), frames);
+    const auto state =
+        process(bassL_.data(), bassR_.data(), riffL_.data(), riffR_.data(), vocalInL_.data(),
+                vocalInR_.data(), vocalKeyL_.data(), vocalKeyR_.data(), otherL_.data(),
+                otherR_.data(), wetOutL_.data(), wetOutR_.data(), masterOutL_.data(),
+                masterOutR_.data(), frames, vocalProfileRendered);
     if (state != M5PathStatus::Ready)
         return state;
     for (std::size_t i = 0; i < frames; ++i) {

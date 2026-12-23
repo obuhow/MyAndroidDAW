@@ -297,6 +297,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     };
 
     struct M5PreparationStatus {
+        enum class VoiceMode { Base, Manual, Auto, Section };
         dsp::m5::M5RenderCoordinator::State state = dsp::m5::M5RenderCoordinator::State::Disabled;
         std::optional<dsp::m5::M5RenderCoordinator::PublishedBundle> ready{};
         std::optional<dsp::m5::M5RenderCoordinator::PublishedBundle> active{};
@@ -318,6 +319,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t preparationGeneration = 0;
         std::uint32_t completedStreams = 0;
         std::uint32_t requiredStreams = 0;
+        VoiceMode effectiveVoiceMode = VoiceMode::Base;
+        std::optional<dsp::m5::VoiceProfileObservation> voiceObservation{};
     };
 
     static constexpr std::uint32_t kM5ConfigurationVersion = 1;
@@ -658,6 +661,9 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] bool matchesM5VoiceContextLocked(const M5ProjectContext &) const noexcept;
     [[nodiscard]] bool stageM5VoicePolicyLocked(dsp::m5::VoiceProfileProjectionConfig &,
                                                 std::uint64_t settingsRevision) const noexcept;
+    [[nodiscard]] bool
+    bindM5VoicePolicyLocked(dsp::m5::M5SignalPathConfig &, const dsp::m5::M5RenderIdentity &,
+                            const dsp::m5::VoiceProfileDecisionTimeline *) const noexcept;
     [[nodiscard]] bool matchesM5ContextLocked(const dsp::m5::M5RenderIdentity &, std::string_view,
                                               std::uint64_t sessionGeneration,
                                               std::uint64_t engineEpoch) const noexcept;

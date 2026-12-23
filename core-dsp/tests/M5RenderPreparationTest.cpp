@@ -691,8 +691,10 @@ TEST(M5RenderPreparationTest, VoiceDecisionsUseReservedBundleMemoryAndPublishAto
                              .sourcePcm = requestValue.sourcePcm};
     const auto withoutDecisions = M5RenderPreparation::reservation(config, work);
     work.voicePolicy = policy;
-    const auto limits = M5RenderPreparation::reservation(config, work);
+    std::uint64_t voiceDecisionBytes = 0;
+    const auto limits = M5RenderPreparation::reservation(config, work, &voiceDecisionBytes);
     EXPECT_GT(limits.residentTimeline, withoutDecisions.residentTimeline);
+    EXPECT_EQ(limits.residentTimeline - withoutDecisions.residentTimeline, voiceDecisionBytes);
     EXPECT_EQ(limits.diskCache, withoutDecisions.diskCache);
     EXPECT_EQ(limits.aggregate - withoutDecisions.aggregate,
               limits.residentTimeline - withoutDecisions.residentTimeline);
@@ -707,6 +709,7 @@ TEST(M5RenderPreparationTest, VoiceDecisionsUseReservedBundleMemoryAndPublishAto
     EXPECT_TRUE(std::filesystem::is_empty(cache.path()));
 
     requestValue.voicePolicy = policy;
+    requestValue.voiceDecisionBytes = voiceDecisionBytes;
     requestValue.workerTempBytes = limits.workerTemp;
     requestValue.residentTimelineBytes = limits.residentTimeline;
     requestValue.residentPcmBytes = limits.residentPcm;
@@ -731,12 +734,13 @@ TEST(M5RenderPreparationTest, VoiceDecisionsUseReservedBundleMemoryAndPublishAto
     EXPECT_FALSE(decisions->at(kEnd - 204).profileApplied);
     EXPECT_FALSE(decisions->at(kEnd - 101).profileApplied);
 
-    auto pin = coordinator.activeResources()->sharedResource(Stream::Modulation);
-    ASSERT_EQ(pin.get(), modulation);
+    auto pin = coordinator.activeResources()->sharedVoiceDecisions();
+    ASSERT_EQ(pin.get(), decisions);
     ASSERT_TRUE(coordinator.deactivateAtStoppedBoundary());
     EXPECT_EQ(coordinator.residentBundleCount(), 0u);
-    EXPECT_EQ(coordinator.residentTimelineBytes(), limits.residentTimeline);
-    EXPECT_TRUE(decisions->at(kEnd - 203).profileApplied);
+    EXPECT_EQ(coordinator.residentPcmBytes(), 0u);
+    EXPECT_EQ(coordinator.residentTimelineBytes(), voiceDecisionBytes);
+    EXPECT_TRUE(pin->at(kEnd - 203).profileApplied);
     pin.reset();
     EXPECT_EQ(coordinator.residentTimelineBytes(), 0u);
 }

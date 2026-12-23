@@ -64,6 +64,7 @@ struct M5RenderWorkRequest {
     MicroTunerConfig tuner{};
     KeysTailReturnConfig keysTail{};
     std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy{};
+    std::shared_ptr<const M5MemoryReservation> voiceDecisionReservation{};
 };
 
 class M5RenderWorker {

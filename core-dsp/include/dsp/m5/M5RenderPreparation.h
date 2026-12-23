@@ -43,7 +43,8 @@ class M5RenderPreparation {
     static bool validPcmRequest(const M5RenderWorkRequest &,
                                 std::uint64_t residentGeneration = 0) noexcept;
     // Same storage estimate used by worker preflight, before applying limits.
-    static M5RenderBudget reservation(const Config &, const M5RenderWorkRequest &) noexcept;
+    static M5RenderBudget reservation(const Config &, const M5RenderWorkRequest &,
+                                      std::uint64_t *voiceDecisionBytes = nullptr) noexcept;
     void prepare(const M5RenderWorkRequest &, const std::atomic_bool &,
                  M5RenderWorker::CompletionSink) const noexcept;
     static M5RenderWorker::RenderFunction callback(Config);

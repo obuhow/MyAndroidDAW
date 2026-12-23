@@ -5,6 +5,19 @@ enum class M5PreparationState {
 }
 
 enum class M5PathStatus { Disabled, Ready, Missing, Stale, Invalid, Unavailable }
+enum class M5VoiceMode { Base, Manual, Auto, Section }
+enum class M5VoiceRegister { Unknown, Chest, Falsetto }
+
+data class M5VoiceObservation(
+    val sampleIndex: Long,
+    val register: M5VoiceRegister,
+    val effectiveProfile: M5VoiceRegister?,
+    val balance: Float,
+    val pitchConfidence: Float,
+    val classifierConfidence: Float,
+    val valid: Boolean,
+    val usingBaseBands: Boolean,
+)
 
 /** Native identity of one committed preparation input, within this engine session. */
 data class M5PreparationInput(val generation: Long, val sourceRevision: Long, val settingsRevision: Long)
@@ -56,6 +69,8 @@ data class M5PreparationStatus(
     val effectiveGlueMix: Float? = null,
     val effectiveConfigurationIdentity: Long? = null,
     val effectiveGhostEnabled: Boolean? = null,
+    val effectiveVoiceMode: M5VoiceMode = M5VoiceMode.Base,
+    val voiceObservation: M5VoiceObservation? = null,
 ) {
     val fallbackReason: M5PathStatus?
         get() = if (requestedStreams != 0 && effectiveStreams == 0) {
@@ -71,6 +86,7 @@ data class M5PreparationStatus(
                 2L -> 19
                 3L -> 20
                 4L -> 21
+                5L -> 30
                 else -> return null
             }
             if (values == null || values.size != width) return null
@@ -102,6 +118,30 @@ data class M5PreparationStatus(
             if (ghost != null && (ghost !in -1L..1L ||
                     (ghost != -1L) != (block == M5PathStatus.Ready && values[10] != 0L))
             ) return null
+            val voiceMode = if (width == 30) {
+                M5VoiceMode.entries.firstOrNull { it.ordinal.toLong() == values[21] } ?: return null
+            } else M5VoiceMode.Base
+            val voice = if (width != 30) null else if (values[22] == -1L) {
+                if (voiceMode != M5VoiceMode.Base || (23..28).any { values[it] != 0L } || values[29] != -1L)
+                    return null
+                null
+            } else {
+                if (block != M5PathStatus.Ready || values[10] == 0L ||
+                    values[22] !in 0L..2L || values[23] !in 0L..2L ||
+                    values[27] !in 0L..1L || values[28] !in 0L..1L || values[29] < 0L
+                ) return null
+                fun unitFloat(index: Int): Float? = values[index]
+                    .takeIf { it in 0L..Int.MAX_VALUE.toLong() }
+                    ?.let { Float.fromBits(it.toInt()) }
+                    ?.takeIf { it in 0f..1f }
+                M5VoiceObservation(
+                    values[29],
+                    M5VoiceRegister.entries[values[22].toInt()],
+                    values[23].takeIf { it != 0L }?.let { M5VoiceRegister.entries[it.toInt()] },
+                    unitFloat(24) ?: return null, unitFloat(25) ?: return null,
+                    unitFloat(26) ?: return null, values[27] == 1L, values[28] == 0L,
+                )
+            }
             return M5PreparationStatus(
                 state, selection, block, values[4], values[5],
                 values[6].takeIf { it != 0L }?.let { M5PreparationInput(it, values[7], values[8]) },
@@ -109,6 +149,7 @@ data class M5PreparationStatus(
                 values[14].toInt(), values[15] == 1L, values[16], values[17], glueMix,
                 effectiveConfiguration?.takeIf { it != 0L },
                 ghost?.takeIf { it != -1L }?.let { it == 1L },
+                voiceMode, voice,
             )
         }
     }

@@ -215,6 +215,27 @@ class M5SessionIntegrationTest {
         assertEquals(true, M5PreparationStatus.decode(withGhost)?.effectiveGhostEnabled)
         assertEquals(false, M5PreparationStatus.decode(withGhost.copyOf().also { it[20] = 0 })?.effectiveGhostEnabled)
         assertNull(M5PreparationStatus.decode(withGhost.copyOf().also { it[20] = -1 }))
+        val withAuto = withGhost.copyOf(30).also {
+            it[0] = 5
+            it[21] = 2
+            it[22] = 2
+            it[23] = 2
+            it[24] = 0.92f.toBits().toLong()
+            it[25] = 0.97f.toBits().toLong()
+            it[26] = 0.83f.toBits().toLong()
+            it[27] = 1
+            it[28] = 1
+            it[29] = 19_200
+        }
+        val decoded = checkNotNull(M5PreparationStatus.decode(withAuto))
+        assertEquals(M5VoiceMode.Auto, decoded.effectiveVoiceMode)
+        assertEquals(
+            M5VoiceObservation(19_200, M5VoiceRegister.Falsetto, M5VoiceRegister.Falsetto,
+                0.92f, 0.97f, 0.83f, valid = true, usingBaseBands = false),
+            decoded.voiceObservation,
+        )
+        assertNull(M5PreparationStatus.decode(withAuto.copyOf().also { it[26] = Float.NaN.toBits().toLong() }))
+        assertNull(M5PreparationStatus.decode(withAuto.copyOf().also { it[29] = -1 }))
     }
 
     private fun status(state: M5PreparationState = M5PreparationState.Stale) =

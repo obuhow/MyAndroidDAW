@@ -74,6 +74,8 @@ class M5RenderCoordinator {
         MicroTunerConfig tuner{};
         KeysTailReturnConfig keysTail{};
         std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy{};
+        // Part of residentTimelineBytes; may outlive Live with an export pin.
+        std::uint64_t voiceDecisionBytes = 0;
     };
 
     struct PublishedBundle {
@@ -179,6 +181,7 @@ class M5RenderCoordinator {
     struct Entry {
         std::shared_ptr<const M5MemoryReservation> workerReservation;
         std::shared_ptr<const M5MemoryReservation> memoryReservation;
+        std::shared_ptr<const M5MemoryReservation> voiceDecisionReservation;
         std::unique_ptr<M5RenderBundle> bundle;
         PublishedBundle published{};
         State state = State::Disabled;

@@ -1327,6 +1327,31 @@ bool AudioEngine::stageM5VoicePolicyLocked(dsp::m5::VoiceProfileProjectionConfig
     return true;
 }
 
+bool AudioEngine::bindM5VoicePolicyLocked(
+    dsp::m5::M5SignalPathConfig &config, const dsp::m5::M5RenderIdentity &identity,
+    const dsp::m5::VoiceProfileDecisionTimeline *decisions) const noexcept {
+    using Mode = dsp::m5::RegisterEstimator::Mode;
+    if (m5AuthoredVoiceProfiles_.mode == 0 && m5AuthoredVoiceProfiles_.active == 0 &&
+        m5AuthoredVoiceProfiles_.sectionCount == 0)
+        return true;
+
+    dsp::m5::VoiceProfileProjectionConfig policy{};
+    if (!stageM5VoicePolicyLocked(policy, identity.settingsRevision))
+        return false;
+    const bool calibratedAuto = policy.hasChest && policy.hasFalsetto && policy.chest.calibrated &&
+                                policy.falsetto.calibrated;
+    // Sections are explicit overrides even if the session's Auto is unavailable.
+    // Otherwise unavailable Auto leaves M5 running with the base style.
+    if (policy.mode == Mode::Auto && !calibratedAuto && policy.sectionCount == 0)
+        return true;
+    if (!decisions || !decisions->matches(identity))
+        return false;
+    policy.enabled = true;
+    config.voiceProfile = policy;
+    config.voiceDecisionTimeline = decisions;
+    return true;
+}
+
 namespace {
 constexpr std::uint64_t kM5FingerprintOffset = 14695981039346656037ULL;
 constexpr std::uint64_t kM5VoiceBytesPerFrame = 3 * sizeof(float);
@@ -1713,7 +1738,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
             VoiceProfileProjectionConfig policy{};
             if (!stageM5VoicePolicyLocked(policy, id.settingsRevision))
                 return std::nullopt;
-            // Enable only the worker's decision trace. The renderer config stays gated.
+            // Keep a trace for stopped observation, including neutral Auto decisions.
             policy.enabled = true;
             work.voicePolicy =
                 std::allocate_shared<const VoiceProfileProjectionConfig>(allocator, policy);
@@ -2573,17 +2598,8 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     config.modulation = modulation ? modulation->modulationProvider() : nullptr;
     config.harmonic = harmonic ? harmonic->harmonicProvider() : nullptr;
     const auto voiceDecisions = resources->sharedVoiceDecisions();
-    // Production Auto remains gated. Explicit Manual and its authored section
-    // overrides may consume the prepared trace; pure Auto stays worker-only.
-    if (m5AuthoredVoiceProfiles_.mode == 0 &&
-        (m5AuthoredVoiceProfiles_.active != 0 || m5AuthoredVoiceProfiles_.sectionCount != 0)) {
-        if (!stageM5VoicePolicyLocked(config.voiceProfile, identity.settingsRevision))
-            return;
-        config.voiceProfile.enabled = true;
-        if (!voiceDecisions)
-            return;
-        config.voiceDecisionTimeline = voiceDecisions.get();
-    }
+    if (!bindM5VoicePolicyLocked(config, identity, voiceDecisions.get()))
+        return;
     const auto frames = static_cast<std::uint32_t>(std::min<std::int64_t>(
         pcm->initialWindowFrames(), resources->endSample() - config.projectSample));
     // startTransport holds both operation locks: edits cannot invalidate this
@@ -2764,7 +2780,7 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
         work->backings = std::move(backings);
         const M5RenderPreparation::Config config{
             .cacheRoot = {}, .budget = intent.budget, .tuner = intent.tuner};
-        reserve = M5RenderPreparation::reservation(config, *work);
+        reserve = M5RenderPreparation::reservation(config, *work, &request.voiceDecisionBytes);
         const auto allocator = m5Coordinator_.metadataAllocator();
         // Charge the immutable path before copying it. Construct the worker's
         // filesystem objects only after its workspace has been reserved.
@@ -2982,13 +2998,41 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
             result.blockResult = static_cast<M5PathStatus>(block);
         if (!result.blockResult || result.blockResult == M5PathStatus::Ready) {
             if (const auto *config = m5Coordinator_.activeConfiguration()) {
+                const auto &voice = config->voiceProfile;
+                VoiceProfileObservation observation;
+                if (result.blockResult == M5PathStatus::Ready && voice.enabled &&
+                    active->identity.settingsRevision == m5PreparationSettingsRevision_ &&
+                    active->identity.sourceRevision == result.sourceRevision &&
+                    signalPath_.tryReadM5VoiceObservation(observation) &&
+                    observation.revision == voice.revision &&
+                    observation.sampleIndex >= active->identity.startSample &&
+                    observation.sampleIndex < active->identity.endSample) {
+                    using VoiceMode = M5PreparationStatus::VoiceMode;
+                    using Mode = RegisterEstimator::Mode;
+                    const auto sections = std::span(voice.sections).first(voice.sectionCount);
+                    const auto section = std::ranges::lower_bound(
+                        sections, observation.sampleIndex + 1, {}, &VoiceProfileSection::endSample);
+                    if (section != sections.end() &&
+                        section->startSample <= observation.sampleIndex) {
+                        if (observation.profileApplied)
+                            result.effectiveVoiceMode = VoiceMode::Section;
+                    } else if (voice.mode == Mode::Auto && voice.hasChest && voice.hasFalsetto &&
+                               voice.chest.calibrated && voice.falsetto.calibrated) {
+                        result.effectiveVoiceMode = VoiceMode::Auto;
+                    } else if (observation.profileApplied) {
+                        result.effectiveVoiceMode = VoiceMode::Manual;
+                    }
+                    result.voiceObservation = observation;
+                }
                 result.effective = *config;
                 result.effectiveConfigurationIdentity = m5ActiveConfigurationIdentity_;
                 result.effective->modulation = nullptr;
                 result.effective->harmonic = nullptr;
                 result.effective->featuresContext = nullptr;
                 result.effective->readFeatures = nullptr;
+                result.effective->voiceDecisionTimeline = nullptr;
                 result.effective->tunedBass = {};
+                result.effective->tunedKeys = {};
                 result.effective->keysTail = {};
             }
         }
@@ -3475,17 +3519,12 @@ std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *
     config.modulation = nullptr;
     config.harmonic = nullptr;
     dsp::M5ExportSnapshot snapshot;
-    // Keep Export on the same explicit-Manual gate as Live. Authored Auto is
-    // prepared for a future checkpoint but never activated by this renderer.
-    if (m5AuthoredVoiceProfiles_.mode == 0 &&
-        (m5AuthoredVoiceProfiles_.active != 0 || m5AuthoredVoiceProfiles_.sectionCount != 0)) {
-        if (!stageM5VoicePolicyLocked(config.voiceProfile, published->identity.settingsRevision))
-            return std::nullopt;
-        config.voiceProfile.enabled = true;
-        snapshot.voiceDecisions = resources->sharedVoiceDecisions();
-        if (!snapshot.voiceDecisions)
-            return std::nullopt;
-        config.voiceDecisionTimeline = snapshot.voiceDecisions.get();
+    const auto voiceDecisions = resources->sharedVoiceDecisions();
+    if (!bindM5VoicePolicyLocked(config, published->identity, voiceDecisions.get()))
+        return std::nullopt;
+    if (config.voiceDecisionTimeline) {
+        snapshot.voiceDecisions = voiceDecisions;
+        config.voiceDecisionTimeline = nullptr;
     }
 
     snapshot.config = config;

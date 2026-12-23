@@ -1500,6 +1500,7 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     auto pin = engine->captureM5ExportSnapshot();
     require(pin && pin->bass && pin->keysWet && pin->modulation && pin->harmonic,
             "pin all four production backing stores");
+    const auto ready = Engine::m5MemoryUsageForTest();
     require(engine->startTransport() && engine->m5PreparationStatus().active,
             "activate first production generation");
     const auto active = Engine::m5MemoryUsageForTest();
@@ -1551,9 +1552,12 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     require(engine->advanceM5Preparation().state == State::Ready,
             "the deferred generation must remain Ready after reclamation");
     const auto reclaimed = Engine::m5MemoryUsageForTest();
+    printProductionLifetime("reclaimed_with_export_pin", disk->load());
+    // Compare against Ready: the active graph's delay and reverb state has
+    // already been released, while the old export's backing is still charged.
     require(reclaimed.pcm == active.pcm && reclaimed.timeline == active.timeline &&
-                reclaimed.aggregate > active.aggregate &&
-                reclaimed.aggregate < retiring.aggregate && disk->load() == overlappingDisk,
+                reclaimed.aggregate > ready.aggregate && reclaimed.aggregate < retiring.aggregate &&
+                disk->load() == overlappingDisk,
             "reclamation must release Live but preserve the pinned directory");
     auto secondPin = *pin;
     engine.reset();
@@ -1593,7 +1597,7 @@ void verifyProductionOwnership(const std::filesystem::path &root) {
     std::filesystem::create_directory_symlink(cache.filename(), cache);
     secondPin = {};
     require(disk->load() == overlappingDisk &&
-                Engine::m5MemoryUsageForTest().aggregate > active.aggregate,
+                Engine::m5MemoryUsageForTest().aggregate > ready.aggregate,
             "failed disk cleanup incorrectly released the disk or cleanup path charge");
     printProductionLifetime("replacement_and_cleanup_pending", disk->load());
     std::filesystem::remove(cache);

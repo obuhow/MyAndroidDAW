@@ -589,6 +589,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     // moved into it.
     void clearTrackClipsLocked(std::int32_t trackIndex, bool advanceSourceRevision = true);
     void publishTrackEq(std::size_t index, const dsp::ChannelEqParams &params) noexcept;
+    [[nodiscard]] dsp::ChannelEqParams trackEqParams(std::size_t index) const noexcept;
     void publishClipSlotLocked(TrackClipSlot &slot, std::shared_ptr<const ClipPayload> payload,
                                std::int64_t startFrame, std::int64_t trimStartFrames,
                                std::int64_t lengthFrames, bool advanceSourceRevision = true);

@@ -32,6 +32,11 @@ class M5PreparationPcmSource {
     virtual ~M5PreparationPcmSource() = default;
     virtual bool covers(std::int64_t start, std::int64_t end, std::int32_t rate) const noexcept = 0;
     virtual bool read(std::int64_t start, std::span<float> interleaved) const = 0;
+    // Production render passes consume a contiguous stream from the range start.
+    // The audible input can apply channel inserts that the analysis input omits.
+    virtual bool readForRender(std::int64_t start, std::span<float> interleaved) const {
+        return read(start, interleaved);
+    }
     // Project-backed sources can bind the complete role set to one request.
     virtual bool matchesRequest(const M5RenderWorkRequest &, std::uint64_t) const noexcept {
         return true;

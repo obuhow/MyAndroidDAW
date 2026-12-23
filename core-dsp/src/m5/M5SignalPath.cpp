@@ -98,6 +98,7 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
     modulation_ = config.modulation;
     harmonic_ = config.harmonic;
     voiceDecisionTimeline_ = config.voiceDecisionTimeline;
+    voicePolicyEnabled_ = config.voiceProfile.enabled;
     tunedBass_ = config.tunedBass;
     tunedKeys_ = config.tunedKeys;
     keysTail_ = config.keysTail;
@@ -479,12 +480,17 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         else
             voiceObservation = voiceProfile_.process(vocalLeft_.data() + i, vocalRight_.data() + i,
                                                      modulation, sample);
-        if (readFeatures_ != nullptr && featuresContext_ != nullptr) {
-            (void)readFeatures_(featuresContext_, modulation, features);
-        } else {
+        const bool hasFeatureCallback = readFeatures_ != nullptr && featuresContext_ != nullptr;
+        if (voicePolicyEnabled_ && !hasFeatureCallback) {
             features.balance = voiceObservation.registerResult.balance;
             features.activity = voiceObservation.registerResult.activity;
+        } else if (!voicePolicyEnabled_ &&
+                   (modulation.validFlags & ModulationFrame::ValidEnvelope) &&
+                   std::isfinite(modulation.vocalEnvelope)) {
+            features.activity = std::clamp<double>(modulation.vocalEnvelope, 0.0, 1.0);
         }
+        if (hasFeatureCallback)
+            (void)readFeatures_(featuresContext_, modulation, features);
         if (keysRolesEnabled_ && riffDuckDb_ > 0.0F &&
             (modulation.validFlags & ModulationFrame::ValidEnvelope) &&
             std::isfinite(modulation.vocalEnvelope)) {

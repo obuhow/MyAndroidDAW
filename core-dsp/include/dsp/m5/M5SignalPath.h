@@ -167,6 +167,7 @@ class M5SignalPath {
     MicroDetune microDetune_{};
     Glue glue_{};
     VoiceProfileProjection voiceProfile_{};
+    bool voicePolicyEnabled_ = false;
     VoiceProfileObservationSnapshot voiceProfileObservation_{};
     SympatheticResonator resonator_{};
     GhostHarmonySelector selector_{};

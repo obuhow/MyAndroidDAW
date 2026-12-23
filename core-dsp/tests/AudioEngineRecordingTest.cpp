@@ -3360,7 +3360,7 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStor
     ASSERT_TRUE(send && send->keysWet);
     EXPECT_EQ(send->bass, original->bass);
     EXPECT_EQ(send->modulation, original->modulation);
-    EXPECT_NE(send->harmonic, original->harmonic); // Harmony analyzes the Keys send.
+    EXPECT_EQ(send->harmonic, original->harmonic); // Harmony analyzes the unsent Keys input.
     EXPECT_NE(send->keysWet, original->keysWet);
     EXPECT_NE(send->generation, original->generation);
     std::vector<float> sendAudio;
@@ -3403,6 +3403,95 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStor
     EXPECT_NE(dryAudio, sendAudio);
     ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*original, oldPinAgain));
     EXPECT_EQ(oldPinAgain, originalAudio);
+}
+
+TEST_F(AudioEngineM5ProductionParity, RoleMixRebuildsTunedRiffAndKeysWetWithoutReanalyzing) {
+    constexpr std::size_t riff = 2, keysBass = 3;
+    constexpr auto keysRole = dsp::TrackRole::Keys;
+    tracks[keysBass].role = keysRole;
+    auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0);
+    request.tuner.followAmount01 = 0;
+    std::array strips{
+        Engine::ProjectTrackMix{riff, tracks[riff].params, keysRole, tracks[riff].reverbSend, {}},
+        Engine::ProjectTrackMix{
+            keysBass, tracks[keysBass].params, keysRole, 0, {}, dsp::M5KeysRole::Bass},
+    };
+    Engine::M5TimelineUpdate update{false, 0b1111, {}, {}, 0, strips};
+    ASSERT_EQ(engine->updateM5Configuration(request, false, &update).result,
+              ConfigurationResult::Accepted);
+    const auto cache = directory.path() / "m5";
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto legacy = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(legacy && legacy->bass);
+
+    request.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
+    request.keysRolesEnabled = true;
+    ASSERT_EQ(engine->updateM5Configuration(request, false, &update).result,
+              ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto split = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(split && split->bass && split->keysWet);
+    EXPECT_EQ(split->identity.sourceRevision, legacy->identity.sourceRevision);
+    EXPECT_NE(split->identity.sourcePcm, legacy->identity.sourcePcm);
+    EXPECT_NE(split->bass, legacy->bass);
+    EXPECT_EQ(split->modulation, legacy->modulation);
+    EXPECT_EQ(split->harmonic, legacy->harmonic);
+    EXPECT_EQ(split->keysWet, legacy->keysWet);
+
+    const auto pcmAt = [&](const auto &store, auto &output) {
+        ASSERT_EQ(store->read(firstSample, output, store->config().identity),
+                  dsp::m5::M5CacheStatus::Ready);
+    };
+    const auto peakDelta = [](const auto &a, const auto &b) {
+        float peak = 0.0F;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            peak = std::max(peak, std::abs(a[i] - b[i]));
+        return peak;
+    };
+    std::array<float, 4096> dryBefore{}, wetBefore{}, dryAfter{}, wetAfter{}, bassSendWet{};
+    ASSERT_NO_FATAL_FAILURE(pcmAt(split->bass, dryBefore));
+    ASSERT_NO_FATAL_FAILURE(pcmAt(split->keysWet, wetBefore));
+    request.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
+    strips[0].eq = {.enabled = true, .midGainDb = -12, .midFreqHz = 440};
+    ASSERT_EQ(engine->updateM5Configuration(request, false, &update).result,
+              ConfigurationResult::Accepted);
+    ASSERT_FALSE(engine->captureM5ExportSnapshot());
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto eq = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(eq && eq->bass && eq->keysWet);
+    EXPECT_EQ(eq->modulation, split->modulation);
+    EXPECT_EQ(eq->harmonic, split->harmonic);
+    ASSERT_NO_FATAL_FAILURE(pcmAt(eq->bass, dryAfter));
+    ASSERT_NO_FATAL_FAILURE(pcmAt(eq->keysWet, wetAfter));
+    EXPECT_GT(peakDelta(dryAfter, dryBefore), 1e-3F);
+    EXPECT_GT(peakDelta(wetAfter, wetBefore), 1e-5F);
+
+    request.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
+    strips[1].reverbSend = 0.75F;
+    ASSERT_EQ(engine->updateM5Configuration(request, false, &update).result,
+              ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto wet = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(wet && wet->keysWet);
+    EXPECT_EQ(wet->bass, eq->bass);
+    EXPECT_EQ(wet->modulation, eq->modulation);
+    EXPECT_EQ(wet->harmonic, eq->harmonic);
+    ASSERT_NO_FATAL_FAILURE(pcmAt(wet->keysWet, bassSendWet));
+    EXPECT_GT(peakDelta(bassSendWet, wetAfter), 1e-5F);
+
+    tracks[riff].eq = strips[0].eq;
+    tracks[keysBass].m5KeysRole = dsp::M5KeysRole::Bass;
+    tracks[keysBass].reverbSend = strips[1].reverbSend;
+    ASSERT_TRUE(startAt());
+    const auto live = liveAudio(frames, 197, PathStatus::Ready);
+    const auto latency = engine->m5PreparationStatus().effectiveLatencySamples;
+    engine->stopTransport();
+    std::vector<float> offline;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*wet, offline));
+    ASSERT_GE(offline.size(), live.size());
+    compare("tuned_riff_role_mix", live, std::span(offline).first(live.size()), firstSample, 197,
+            257, latency, false);
 }
 
 TEST(M5AuthoredVoiceProjectionTest, DecodesBandsIdentitySectionsAndRevisionWithoutActivation) {
@@ -4102,8 +4191,11 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
     compare("authored_keys_profile_live_export", keysLive, keysExport, firstSample, 199, 257,
             voiceLatency, false);
     ASSERT_EQ(keysExport.size(), alternateExport.size());
-    EXPECT_TRUE(
-        std::equal(keysExport.begin(), keysExport.begin() + 2 * 2049, alternateExport.begin()));
+    // Glue's latency-aligned oversampling filter can ring around the section
+    // boundary. The prefix before that window must still null exactly.
+    ASSERT_LT(voiceLatency, 2048);
+    EXPECT_TRUE(std::equal(keysExport.begin(), keysExport.begin() + 2 * (2048 - voiceLatency),
+                           alternateExport.begin()));
     double keysDifference = 0;
     for (std::size_t i = 2 * 4096; i < 2 * 5500; ++i)
         keysDifference =

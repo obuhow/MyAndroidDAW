@@ -354,9 +354,10 @@ TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
                               .keysTailEnabled = true};
     config.tunedBass = {&tuned, constantPcm, 1, 1, 48000, 0, frames, true};
     config.keysTail = {&tail, constantPcm, 2, 2, 48000, 0, frames, true};
-    dsp::SignalPath path, reference;
+    dsp::SignalPath path, reference, readyReference;
     path.prepare(48000);
     reference.prepare(48000);
+    readyReference.prepare(48000);
     ASSERT_TRUE(path.configureM5(config));
     ASSERT_TRUE(path.m5Applied());
 
@@ -373,15 +374,18 @@ TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
         };
         const auto [pcmFailure, pathFailure] = failures[block / 3 % failures.size()];
         tail.status = success ? M5PcmStatus::Ready : pcmFailure;
-        auto referenceTracks = tracks;
-        if (success)
+        reference.process(tracks, expected.data(), frames, 1.0F, {}, reverb);
+        if (success) {
+            auto referenceTracks = tracks;
             referenceTracks[1].reverbSend = 0.0F;
-        reference.process(referenceTracks, expected.data(), frames, 1.0F, {}, reverb);
+            readyReference.reset();
+            readyReference.process(referenceTracks, expected.data(), frames, 1.0F, {}, reverb);
+        }
         path.setM5ProjectSample(0);
         path.process(tracks, output.data(), frames, 1.0F, {}, reverb);
         for (std::size_t i = 0; i < output.size(); ++i) {
-            // The M4 reference owns the same reverb history and original post-fader sends,
-            // except that KeysTail takes over the Keys send on successful blocks.
+            // Ready begins a fresh ordinary return without Keys. Fallback
+            // uses the uninterrupted M4 return with all original sends.
             const auto dryAndTailDelta =
                 success ? tuned.value - bass[i] * center + tail.value : 0.0F;
             EXPECT_NEAR(output[i], expected[i] + dryAndTailDelta, 2e-6F)
@@ -416,6 +420,42 @@ TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
     }
     EXPECT_EQ(tuned.reads, 24U);
     EXPECT_EQ(tail.reads, 24U); // Failure is injected after the prepared Bass read.
+}
+
+TEST(M5SignalPathTest, LegacyMirrorUsesEnvelopeAndUnavailableAutoStaysNeutral) {
+    constexpr std::size_t frames = 2048;
+    std::array<float, 2 * frames> riff{}, legacy{}, autoWithoutCalibration{}, dry{};
+    for (std::size_t i = 0; i < riff.size(); ++i)
+        riff[i] = 0.25F * std::sin(2.0 * std::numbers::pi * (i / 2) / 480.0);
+    TestModulationProvider modulation;
+    modulation.vocalPresent = true;
+    M5SignalPathConfig config;
+    config.enabled = true;
+    config.requireTunedBass = config.requireHarmonic = false;
+    config.modulation = &modulation;
+    config.modulationRevision = modulation.identity();
+    config.mirror.enabled = true;
+    const dsp::SignalPathTrack track{
+        .data = riff.data(), .numFrames = frames, .role = dsp::TrackRole::Keys};
+    auto path = std::make_unique<dsp::SignalPath>();
+    path->prepare(48000);
+    const auto render = [&](auto &output) {
+        path->reset();
+        ASSERT_TRUE(path->configureM5(config));
+        path->process(std::span(&track, 1), output.data(), frames, 1.0F, {}, {});
+        EXPECT_EQ(path->m5Status(), M5PathStatus::Ready);
+    };
+    ASSERT_NO_FATAL_FAILURE(render(legacy));
+    config.voiceProfile.enabled = true;
+    config.voiceProfile.mode = dsp::m5::RegisterEstimator::Mode::Auto;
+    ASSERT_NO_FATAL_FAILURE(render(autoWithoutCalibration));
+    config.mirror.enabled = false;
+    ASSERT_NO_FATAL_FAILURE(render(dry));
+    float legacyPeakDelta = 0;
+    for (std::size_t i = 0; i < legacy.size(); ++i)
+        legacyPeakDelta = std::max(legacyPeakDelta, std::abs(legacy[i] - dry[i]));
+    EXPECT_GT(legacyPeakDelta, 1e-4F);
+    EXPECT_EQ(autoWithoutCalibration, dry);
 }
 
 TEST(M5SignalPathTest, BlockGateKeepsConfigurationButDetachRequiresFreshBorrowedSources) {

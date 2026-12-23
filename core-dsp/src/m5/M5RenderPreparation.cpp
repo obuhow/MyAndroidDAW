@@ -266,13 +266,8 @@ Status analyze(const M5RenderWorkRequest &work, const Layout &layout, std::size_
         if (modulation && !modulation->consume(sample, lead, vocalBlock, &*modulationSink,
                                                TimelineSink::append<ModulationFrame>))
             return modulationSink->resourceLimited ? Status::ResourceLimited : Status::Failed;
-        auto harmonicKeys =
+        const auto harmonicKeys =
             work.keysPcm ? std::span<const float>(keysBlock) : std::span<const float>(bassBlock);
-        if (harmonic && work.keysSendPcm) {
-            if (!mix(*work.keysSendPcm, keysBlock))
-                return Status::Failed;
-            harmonicKeys = keysBlock;
-        }
         if (harmonic && !harmonic->consume(sample, harmonicKeys, bassBlock, &*harmonicSink,
                                            TimelineSink::append<HarmonicContextFrame>))
             return harmonicSink->resourceLimited ? Status::ResourceLimited : Status::Failed;
@@ -323,7 +318,7 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
                                              std::span<float> left, std::span<float> right) {
                                       auto &input = *static_cast<Input *>(context);
                                       const auto block = input.scratch.first(2 * left.size());
-                                      if (!input.pcm.read(input.start + first, block))
+                                      if (!input.pcm.readForRender(input.start + first, block))
                                           return false;
                                       for (std::size_t i = 0; i < left.size(); ++i) {
                                           left[i] = block[2 * i];
@@ -345,7 +340,7 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
                 return Status::Cancelled;
             const auto count = std::min<std::int64_t>(config.partition, frames - first);
             const auto block = std::span(interleaved).first(2 * count);
-            if (!target->read(work.startSample + first, block) ||
+            if (!target->readForRender(work.startSample + first, block) ||
                 !std::all_of(block.begin(), block.end(),
                              [](float x) { return std::isfinite(x); }) ||
                 !store.append(block))
@@ -487,11 +482,13 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
             return Status::Failed;
         struct WetIo {
             const M5PreparationPcmSource &keys;
+            bool separateSend;
             M5PcmStore &output;
             std::array<float, 2 * M5RenderSession::kMaxPartition> scratch;
         } io{*(work.keysSendPcm ? work.keysSendPcm
                : work.keysPcm   ? work.keysPcm
                                 : work.sourcePcm),
+             work.keysSendPcm != nullptr,
              wet,
              {}};
         const auto renderWet = [&] {
@@ -503,7 +500,10 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
                  .context = &io,
                  .readSend =
                      [](void *context, std::int64_t sample, std::span<float> output) {
-                         return static_cast<WetIo *>(context)->keys.read(sample, output);
+                         auto &io = *static_cast<WetIo *>(context);
+                         // Legacy callers can use the same PCM source for dry and wet.
+                         return io.separateSend ? io.keys.readForRender(sample, output)
+                                                : io.keys.read(sample, output);
                      },
                  .accumulate =
                      [](void *context, std::int64_t sample, std::span<const float> pcm) {

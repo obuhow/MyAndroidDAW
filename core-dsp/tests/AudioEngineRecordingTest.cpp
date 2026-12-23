@@ -2807,6 +2807,10 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
                 .glue = {.enabled = true, .driveDb = 9, .bias = 0.12, .mix = mix}};
     }
 
+    // The request borrows the context's project ID.
+    static Engine::M5ConfigurationRequest authoredRequest(const Engine::M5ProjectContext &&,
+                                                          float) = delete;
+
     void prepareAuthored(const Engine::M5ProjectContext &context,
                          const std::filesystem::path &cache) {
         ASSERT_EQ(engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
@@ -3540,9 +3544,12 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStor
     // Restore the export fixture's Vocal strip before comparing the send edit.
     engine->setTrackEqParams(1, {});
 
-    engine->beginM5ResourceUpdate(true);
+    ASSERT_TRUE(startAt());
+    ASSERT_TRUE(engine->m5PreparationStatus().active);
     engine->setTrackReverbSend(2, 0.2F);
-    engine->finishM5ResourceUpdate(true, false);
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_TRUE(engine->isTransportActive()); // A dependent edit resumes through M4.
+    engine->stopTransport();
     ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
     const auto send = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(send && send->keysWet);
@@ -3704,7 +3711,8 @@ TEST_F(AudioEngineM5ProductionParity, ChannelEqRunsThroughEmptyLiveBlocks) {
     compare("eq_gap_m4", ordinaryLive, std::span(ordinaryExport).first(ordinaryLive.size()),
             firstSample, 128, 257, 0, false);
 
-    const auto request = authoredRequest(engine->m5ProjectContext().value(), 0);
+    const auto context = engine->m5ProjectContext().value();
+    const auto request = authoredRequest(context, 0);
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
     ASSERT_NO_FATAL_FAILURE(
         prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
@@ -3730,7 +3738,8 @@ TEST_F(AudioEngineM5ProductionParity, EditsOutsidePreparedTracksKeepPreparedBack
     engine->setTrackRole(4, TrackRole::Keys); // Audible strip, but no source clips.
     engine->setTrackReverbSend(4, 0.5F);
     engine->setMasterReverbParams({.enabled = true});
-    const auto request = authoredRequest(engine->m5ProjectContext().value(), 0);
+    const auto context = engine->m5ProjectContext().value();
+    const auto request = authoredRequest(context, 0);
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
     ASSERT_NO_FATAL_FAILURE(
         prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
@@ -3747,9 +3756,108 @@ TEST_F(AudioEngineM5ProductionParity, EditsOutsidePreparedTracksKeepPreparedBack
     }
 }
 
+TEST_F(AudioEngineM5ProductionParity, MixerSendCoalescesWhenKeysWetIsDisabledOrOff) {
+    using namespace dsp::m5;
+    const auto cache = directory.path() / "m5";
+    for (const bool enableTail : {false, true}) {
+        // An enabled tail with reverb Off still provides an aligned silent stream.
+        engine->setMasterReverbParams({.enabled = !enableTail});
+        const auto context = engine->m5ProjectContext().value();
+        auto request = authoredRequest(context, 0);
+        request.keysTailEnabled = enableTail;
+        ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+        const auto required = enableTail ? streams : streams & ~M5KeysWetStream;
+        const auto submit = [&](const auto &current) {
+            return engine->submitCurrentM5Preparation(current.projectId, current.sessionGeneration,
+                                                      required, std::nullopt, cache, &current);
+        };
+        ASSERT_EQ(submit(engine->m5ProjectContext().value()), Result::Accepted);
+        before.entered.acquire();
+        before.resume.release();
+        ASSERT_TRUE(stopped(captures.back()));
+        const auto ready = engine->advanceM5Preparation();
+        ASSERT_TRUE(ready.ready);
+        const auto pin = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(pin);
+        EXPECT_EQ(static_cast<bool>(pin->keysWet), enableTail);
+
+        engine->setTrackReverbSend(2, 0.25F);
+        ASSERT_EQ(submit(engine->m5ProjectContext().value()), Result::Coalesced);
+        const auto stillReady = engine->m5PreparationStatus();
+        ASSERT_TRUE(stillReady.ready);
+        EXPECT_EQ(stillReady.ready->identity, ready.ready->identity);
+        EXPECT_EQ(stillReady.ready->generation, ready.ready->generation);
+
+        ASSERT_TRUE(startAt());
+        ASSERT_TRUE(engine->m5PreparationStatus().active);
+        const auto previousContext = engine->m5ProjectContext().value();
+        engine->setTrackReverbSend(2, 0.75F);
+        EXPECT_EQ(submit(previousContext), Result::Stale);
+        ASSERT_EQ(submit(engine->m5ProjectContext().value()), Result::Coalesced);
+        const auto active = engine->m5PreparationStatus().active;
+        ASSERT_TRUE(active);
+        EXPECT_EQ(active->identity, ready.ready->identity);
+        EXPECT_EQ(active->generation, ready.ready->generation);
+        EXPECT_TRUE(engine->isTransportActive());
+        engine->stopTransport();
+        const auto after = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->bass, pin->bass);
+        EXPECT_EQ(after->keysWet, pin->keysWet);
+    }
+}
+
+TEST_F(AudioEngineM5ProductionParity, InsertEditsRespectHalfOpenPreparedRange) {
+    using namespace dsp;
+    engine->setTrackRole(3, TrackRole::Keys);
+    engine->setTrackRole(4, TrackRole::Keys);
+    ASSERT_TRUE(engine->updateTrackClip(3, 14, end, 0, frames));
+    const auto early = std::make_shared<const Payload>(std::vector<float>(firstSample, 0.1F), 48000,
+                                                       1, firstSample);
+    ASSERT_TRUE(engine->addPreparedClip(4, 15, early, 0, 0, firstSample));
+    for (const auto track : {3, 4})
+        engine->setTrackReverbSend(track, 0.5F);
+    engine->setMasterReverbParams({.enabled = true});
+    ASSERT_NO_FATAL_FAILURE(prepareFull());
+    const auto pin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pin && pin->keysWet);
+    ASSERT_EQ(pin->identity.startSample, firstSample);
+    ASSERT_EQ(pin->identity.endSample, end);
+
+    ASSERT_TRUE(startAt());
+    ASSERT_TRUE(engine->m5PreparationStatus().active);
+    for (const auto track : {3, 4}) {
+        engine->setTrackEqParams(track, {.enabled = true, .midGainDb = -6});
+        engine->setTrackReverbSend(track, 0.9F);
+        const auto active = engine->m5PreparationStatus().active;
+        ASSERT_TRUE(active);
+        EXPECT_EQ(active->generation, pin->generation);
+        EXPECT_EQ(active->identity, pin->identity);
+    }
+    engine->setTrackReverbSend(2, 0.9F); // This clip overlaps the range.
+    EXPECT_FALSE(engine->m5PreparationStatus().active);
+    EXPECT_EQ(engine->m5PreparationStatus().state, State::Stale);
+}
+
+TEST_F(AudioEngineM5ProductionParity, OffRendersAlignedSilentWetWithoutKeys) {
+    using namespace dsp::m5;
+    ASSERT_TRUE(engine->removeTrackClip(2, 13));
+    const auto context = engine->m5ProjectContext().value();
+    ASSERT_EQ(engine->updateM5Configuration(authoredRequest(context, 0)).result,
+              ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), directory.path()));
+    const auto pin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pin && pin->keysWet);
+    std::vector<float> wet(2 * frames, 1.0F);
+    ASSERT_EQ(pin->keysWet->read(firstSample, wet, pin->keysWet->config().identity),
+              M5CacheStatus::Ready);
+    EXPECT_TRUE(std::ranges::all_of(wet, [](float sample) { return sample == 0.0F; }));
+}
+
 TEST_F(AudioEngineM5ProductionParity, PreparedKeysWetFollowsEffectiveModeAndRetainsOldPins) {
     using namespace dsp::m5;
-    auto request = authoredRequest(engine->m5ProjectContext().value(), 0);
+    const auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0);
     request.keysTail.followAmount01 = 0;
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
     const auto cache = directory.path() / "m5";

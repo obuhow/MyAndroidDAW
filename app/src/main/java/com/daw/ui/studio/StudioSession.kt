@@ -1134,6 +1134,13 @@ class StudioSession(context: Context) {
         )
     }
 
+    /** A send is a single native edit; the engine invalidates only dependent preparation. */
+    fun updateTrackReverbSend(trackId: Int, send: Float): Boolean = engineCommand { engineHandle ->
+        if (trackId !in 1..MAX_TRACKS || !send.isFinite()) return@engineCommand false
+        AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, trackId - 1, send.coerceIn(0f, 1f))
+        true
+    } == true
+
     /** Pushes the channel EQ of one track to the realtime engine (control thread only). */
     fun updateTrackEq(trackId: Int, eq: ChannelEqUi) {
         engineCommand { engineHandle ->

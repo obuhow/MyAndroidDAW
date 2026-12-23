@@ -1703,6 +1703,10 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
         generation == 0)
         return std::nullopt;
 
+    const auto wet = keysWetConfig(currentStyleSnapshot_, m5RequestedKeysTail_);
+    const bool needsKeysSend =
+        (requiredStreams & M5KeysWetStream) != 0 &&
+        dsp::effectiveReverbMode(wet.reverb, wet.styleBypass) != dsp::ReverbMode::Off;
     M5_PREPARATION_MEMORY(Capture);
     // Count each backing allocation once, including split clips and buffers shared by roles.
     const auto allocator = m5Coordinator_.metadataAllocator();
@@ -1757,13 +1761,14 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                     outputs[0] = {PreparationRole::Bass, 1.0F};
                     break;
                 case dsp::TrackRole::Keys: {
-                    const auto rawSend = trackReverbSend_[track].load(std::memory_order_relaxed);
                     outputs[0] = {m5KeysRole == dsp::M5KeysRole::Bass ? PreparationRole::Bass
                                                                       : PreparationRole::KeysDry,
                                   1.0F};
-                    outputs[1] = {PreparationRole::KeysSend,
-                                  std::isfinite(rawSend) ? std::clamp(rawSend, 0.0F, 1.0F) : 0.0F};
-                    outputCount = 2;
+                    if (needsKeysSend) {
+                        outputs[1] = {PreparationRole::KeysSend,
+                                      trackReverbSend_[track].load(std::memory_order_relaxed)};
+                        outputCount = 2;
+                    }
                     break;
                 }
                 default:
@@ -1782,9 +1787,9 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                     if (start < 0 || length < 0 ||
                         length > std::numeric_limits<std::int64_t>::max() - start)
                         return std::nullopt;
-                    const auto end = start + length;
-                    if (end <= id.startSample)
+                    if (!slot.controlDescriptor.overlaps(id.startSample, id.endSample))
                         continue;
+                    const auto end = start + length;
                     if (role == dsp::TrackRole::Vocal && track != *vocalTrack)
                         return std::nullopt; // Lead and audible Vocal aggregate must coincide.
                     if (pcm != slot.owner.get() ||
@@ -1818,10 +1823,6 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
 
         const bool hasKeys = !snapshot.clipsFor(PreparationRole::KeysDry).empty();
         const bool hasKeysSend = !snapshot.clipsFor(PreparationRole::KeysSend).empty();
-        const bool needsKeysSend =
-            (requiredStreams & M5KeysWetStream) != 0 &&
-            dsp::effectiveReverbMode(dsp::reverbParamsFromSnapshot(currentStyleSnapshot_),
-                                     currentStyleSnapshot_.styleBypass) != dsp::ReverbMode::Off;
         if (snapshot.clipsFor(PreparationRole::Bass).empty() ||
             snapshot.clipsFor(PreparationRole::Vocal).empty() ||
             (!hasKeys && m5RequestedConfig_.requireTunedKeys) || (!hasKeysSend && needsKeysSend))
@@ -1848,7 +1849,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
             work.keysSendPcm = std::allocate_shared<const PreparationPcm>(
                 allocator, pcm, PreparationRole::KeysSend);
         work.tuneKeys = m5RequestedConfig_.requireTunedKeys;
-        work.keysWet = keysWetConfig(currentStyleSnapshot_, m5RequestedKeysTail_);
+        work.keysWet = wet;
         if (m5RequestedConfig_.enabled && (requiredStreams & M5ModulationStream) != 0 &&
             (m5AuthoredVoiceProfiles_.presentMask != 0 || m5AuthoredVoiceProfiles_.mode != 0 ||
              m5AuthoredVoiceProfiles_.sectionCount != 0)) {
@@ -2444,6 +2445,10 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         std::uint64_t dryInserts = append(offset, postInsertPcmVersion);
         std::uint64_t wetInserts = append(offset, postInsertPcmVersion);
         const bool tuneKeys = m5RequestedConfig_.requireTunedKeys;
+        const auto wet = keysWetConfig(currentStyleSnapshot_, m5RequestedKeysTail_);
+        const auto wetMode = dsp::effectiveReverbMode(wet.reverb, wet.styleBypass);
+        const bool wantsWet = (requiredStreams & M5KeysWetStream) != 0;
+        const bool needsKeysSend = wantsWet && wetMode != dsp::ReverbMode::Off;
         std::int64_t start = std::numeric_limits<std::int64_t>::max();
         std::int64_t end = 0;
         std::optional<std::size_t> recordedVocal;
@@ -2464,8 +2469,6 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                                          : !trackMuted_[track].load(std::memory_order_relaxed);
             const auto gain = audible ? trackGain_[track].load(std::memory_order_relaxed) : 0.0F;
             const auto pan = trackPan_[track].load(std::memory_order_relaxed);
-            const auto rawSend = trackReverbSend_[track].load(std::memory_order_relaxed);
-            const auto send = std::isfinite(rawSend) ? std::clamp(rawSend, 0.0F, 1.0F) : 0.0F;
             const bool hasClips = trackHasClipsLocked(track);
             const auto eq = trackEqParams(track);
             const auto appendEq = [&](std::uint64_t input) {
@@ -2492,7 +2495,8 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                 } else {
                     keysInput = append(append(append(keysInput, track), bits(gain)), bits(pan));
                 }
-                if (hasClips && gain > 0 && send > 0.0F) {
+                if (const auto send = trackReverbSend_[track].load(std::memory_order_relaxed);
+                    needsKeysSend && hasClips && gain > 0 && send > 0.0F) {
                     keysSendInput =
                         append(append(append(keysSendInput, track), bits(gain * send)), bits(pan));
                     if (eq.enabled)
@@ -2563,20 +2567,17 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
             identity.microTuner = nonzero(tuning);
         }
         identity.reverb = kM5PreparationAlgorithmVersion;
-        auto tailDependency = append(append(identity.harmonic, identity.modulation), keysSendInput);
-        tailDependency = append(tailDependency, wetInserts);
-        if (m5RequestedConfig_.keysTailEnabled) {
-            const auto wet = keysWetConfig(currentStyleSnapshot_, m5RequestedKeysTail_);
+        identity.tail = kM5PreparationAlgorithmVersion;
+        if (wantsWet) {
             const auto &r = wet.reverb;
             const auto &tail = wet.tail;
-            const auto mode = dsp::effectiveReverbMode(r, wet.styleBypass);
-            auto reverb = append(offset, static_cast<std::uint64_t>(mode));
+            auto reverb = append(offset, static_cast<std::uint64_t>(wetMode));
             const auto addReverb = [&](const dsp::ReverbParams &params) {
                 for (const auto value :
                      {params.roomSize, params.damping, params.width, params.returnGain})
                     reverb = append(reverb, bits(value));
             };
-            switch (mode) {
+            switch (wetMode) {
             case dsp::ReverbMode::Off:
                 break;
             case dsp::ReverbMode::Stereo:
@@ -2591,17 +2592,19 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                 break;
             }
             identity.reverb = nonzero(reverb);
-            if (mode == dsp::ReverbMode::Off) {
-                tailDependency = reverb; // The aligned backing is silence.
-            } else {
+            auto tailDependency = reverb; // Off uses an aligned silent backing.
+            if (needsKeysSend) {
+                tailDependency =
+                    append(append(identity.harmonic, identity.modulation), keysSendInput);
+                tailDependency = append(tailDependency, wetInserts);
                 tailDependency = append(append(tailDependency, reverb), wet.styleBypass);
                 for (const auto value :
                      {tail.followAmount01, tail.maxShiftCents, tail.returnLevelDb, tail.tailHpfHz,
                       tail.tailLpfHz, tail.holdMs, tail.releaseMs})
                     tailDependency = append(tailDependency, bits(value));
             }
+            identity.tail = nonzero(tailDependency);
         }
-        identity.tail = nonzero(tailDependency);
         identity.algorithm = kM5PreparationAlgorithmVersion;
         identity.cacheFormat = M5PcmStore::kFormatVersion;
         engineEpoch = m5EngineEpoch_;
@@ -3498,7 +3501,18 @@ bool AudioEngine::trackContributesToPreparationLocked(std::size_t index) const n
                 return false;
         }
     }
-    return trackHasClipsLocked(index);
+    if (!m5CurrentPreparation_ && !m5ActivePreparation_ && !m5DeferredPreparation_)
+        return trackHasClipsLocked(index);
+
+    // A compatible refresh can be queued while an older generation is still active.
+    return std::ranges::any_of(trackClips_[index], [&](const auto &slot) {
+        const auto overlaps = [&](const auto &preparation) {
+            return preparation && slot.controlDescriptor.overlaps(preparation->identity.startSample,
+                                                                  preparation->identity.endSample);
+        };
+        return slot.owner && (overlaps(m5ActivePreparation_) || overlaps(m5CurrentPreparation_) ||
+                              overlaps(m5DeferredPreparation_));
+    });
 }
 
 // --- Spec 008: real-time channel EQ and master limiter --------------------------------
@@ -3573,13 +3587,12 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
     ControlLock lock(controlMutex_);
     const auto index = static_cast<std::size_t>(trackIndex);
     auto &value = trackReverbSend_[index];
-    const auto old = value.load(std::memory_order_relaxed);
-    if (old == send)
+    const auto safeSend = std::isfinite(send) ? std::clamp(send, 0.0F, 1.0F) : 0.0F;
+    if (value.load(std::memory_order_relaxed) == safeSend)
         return;
     const auto role = static_cast<dsp::TrackRole>(trackRole_[index].load());
     const bool rebuildPreparation =
         m5RequestedConfig_.keysTailEnabled && role == dsp::TrackRole::Keys &&
-        (old > 0.0F || send > 0.0F) &&
         dsp::effectiveReverbMode(dsp::reverbParamsFromSnapshot(currentStyleSnapshot_),
                                  currentStyleSnapshot_.styleBypass) != dsp::ReverbMode::Off &&
         trackContributesToPreparationLocked(index);
@@ -3587,7 +3600,7 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
         rememberM5BackingsLocked();
     const auto transition =
         beginM5TransitionLocked(lock, rebuildPreparation, M5RestartPolicy::PlaybackOnly);
-    value.store(send, std::memory_order_relaxed);
+    value.store(safeSend, std::memory_order_relaxed);
     if (rebuildPreparation)
         bumpM5SettingsRevisionLocked(true);
     else

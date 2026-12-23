@@ -545,6 +545,10 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::int64_t start = 0;
         std::int64_t trim = 0;
         std::int64_t length = 0;
+
+        [[nodiscard]] bool overlaps(std::int64_t first, std::int64_t last) const noexcept {
+            return length > 0 && start < last && length > first - start;
+        }
     };
 
     // The callback pins one descriptor at a time and announces PCM access via audioReaders_.

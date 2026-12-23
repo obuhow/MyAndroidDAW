@@ -988,6 +988,13 @@ fun StudioApp() {
         session.updateTrackEq(trackId, eq)
     }
 
+    fun updateTrackReverbSend(trackId: Int, send: Float) {
+        val track = tracks.firstOrNull { it.id == trackId } ?: return
+        val level = send.coerceIn(0f, 1f)
+        if (track.reverbSend == level || !session.updateTrackReverbSend(trackId, level)) return
+        tracks = tracks.map { if (it.id == trackId) it.copy(reverbSend = level) else it }
+    }
+
     /** Committed EQ change (toggle / reset / double tap reset): one undo step at once. */
     fun commitTrackEq(trackId: Int, eq: ChannelEqUi) = editTimeline {
         val before = tracks.firstOrNull { it.id == trackId } ?: return@editTimeline
@@ -1486,7 +1493,7 @@ fun StudioApp() {
                             editTimeline { updateTrack(trackId) { it.copy(pan = pan) } }
                         },
                         onTrackReverbSendChange = { trackId, send ->
-                            editTimeline { updateTrack(trackId) { it.copy(reverbSend = send.coerceIn(0f, 1f)) } }
+                            editTimeline { updateTrackReverbSend(trackId, send) }
                         },
                     )
                 }

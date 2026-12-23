@@ -721,7 +721,6 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::size_t vocalTrack;
         dsp::m5::M5RenderBudget budget;
         dsp::m5::MicroTunerConfig tuner{};
-        dsp::m5::KeysTailReturnConfig keysTail{};
         // Native Linux/Android path, including its terminator. No borrowed pathname.
         std::array<char, 4096> cacheRoot{};
     };

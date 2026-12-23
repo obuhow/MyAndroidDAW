@@ -1,6 +1,6 @@
 #pragma once
 
-#include "dsp/m5/KeysTailControl.h"
+#include "dsp/m5/KeysWetRouting.h"
 #include "dsp/m5/M5RenderBundle.h"
 #include "dsp/m5/VoiceMasterMicroTuner.h"
 
@@ -25,6 +25,13 @@ struct M5RenderProjectProvenance {
     std::uint64_t sessionGeneration = 0;
 };
 
+// Mutable insert history belongs to one offline pass, never to a captured source.
+class M5PreparationPcmReader {
+  public:
+    virtual ~M5PreparationPcmReader() = default;
+    virtual bool read(std::int64_t start, std::span<float> interleaved) = 0;
+};
+
 // An immutable, non-RT stereo source. Implementations fill bounded blocks in
 // absolute project coordinates without copying the project's PCM into the request.
 class M5PreparationPcmSource {
@@ -32,11 +39,9 @@ class M5PreparationPcmSource {
     virtual ~M5PreparationPcmSource() = default;
     virtual bool covers(std::int64_t start, std::int64_t end, std::int32_t rate) const noexcept = 0;
     virtual bool read(std::int64_t start, std::span<float> interleaved) const = 0;
-    // Production render passes consume a contiguous stream from the range start.
-    // The audible input can apply channel inserts that the analysis input omits.
-    virtual bool readForRender(std::int64_t start, std::span<float> interleaved) const {
-        return read(start, interleaved);
-    }
+    // A reader borrows this source and starts at the captured range start.
+    // Sources with no inserts can use their stateless read directly.
+    virtual std::unique_ptr<M5PreparationPcmReader> openRenderReader() const { return {}; }
     // Project-backed sources can bind the complete role set to one request.
     virtual bool matchesRequest(const M5RenderWorkRequest &, std::uint64_t) const noexcept {
         return true;
@@ -67,7 +72,7 @@ struct M5RenderWorkRequest {
     M5PreparedBackings backings{};
     M5RenderBudget preparationLimit{};
     MicroTunerConfig tuner{};
-    KeysTailReturnConfig keysTail{};
+    KeysWetConfig keysWet{};
     std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy{};
     std::shared_ptr<const M5MemoryReservation> voiceDecisionReservation{};
 };

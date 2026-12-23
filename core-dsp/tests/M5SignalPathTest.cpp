@@ -352,8 +352,8 @@ TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
                               .requireModulation = false,
                               .requireHarmonic = false,
                               .keysTailEnabled = true};
-    config.tunedBass = {&tuned, constantPcm, 1, 1, 48000, 0, frames, true};
-    config.keysTail = {&tail, constantPcm, 2, 2, 48000, 0, frames, true};
+    config.tunedBass = {&tuned, constantPcm, 1, 1, 48000, 0, 4 * frames, true};
+    config.keysTail = {&tail, constantPcm, 2, 2, 48000, 0, 4 * frames, true};
     dsp::SignalPath path, reference, readyReference;
     path.prepare(48000);
     reference.prepare(48000);
@@ -362,9 +362,11 @@ TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
     ASSERT_TRUE(path.m5Applied());
 
     for (int block = 0; block < 24; ++block) {
-        const bool success = block % 3 == 0;
-        if (block != 0) {
-            ASSERT_TRUE(path.configureM5(config)); // Each case is an independent activation.
+        const auto blockInActivation = block % 4;
+        const bool success = blockInActivation < 3;
+        if (blockInActivation == 0) {
+            ASSERT_TRUE(path.configureM5(config));
+            readyReference.reset();
         }
         constexpr std::array failures{
             std::pair{M5PcmStatus::Missing, M5PathStatus::Missing},
@@ -372,16 +374,15 @@ TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
             std::pair{M5PcmStatus::Invalid, M5PathStatus::Invalid},
             std::pair{M5PcmStatus::Unavailable, M5PathStatus::Unavailable},
         };
-        const auto [pcmFailure, pathFailure] = failures[block / 3 % failures.size()];
+        const auto [pcmFailure, pathFailure] = failures[block / 4 % failures.size()];
         tail.status = success ? M5PcmStatus::Ready : pcmFailure;
         reference.process(tracks, expected.data(), frames, 1.0F, {}, reverb);
         if (success) {
             auto referenceTracks = tracks;
             referenceTracks[1].reverbSend = 0.0F;
-            readyReference.reset();
             readyReference.process(referenceTracks, expected.data(), frames, 1.0F, {}, reverb);
         }
-        path.setM5ProjectSample(0);
+        path.setM5ProjectSample(blockInActivation * frames);
         path.process(tracks, output.data(), frames, 1.0F, {}, reverb);
         for (std::size_t i = 0; i < output.size(); ++i) {
             // Ready begins a fresh ordinary return without Keys. Fallback

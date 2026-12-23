@@ -14,6 +14,8 @@ struct ReverbParams {
     float damping = 0.45f;    // 0..1
     float width = 1.0f;       // 0..1 (stereo image)
     float returnGain = 0.50f; // 0..1.5 (master return level)
+
+    bool operator==(const ReverbParams &) const = default;
 };
 
 // Spec 009: stereo algorithmic reverb (Freeverb topology: 8 comb filters and

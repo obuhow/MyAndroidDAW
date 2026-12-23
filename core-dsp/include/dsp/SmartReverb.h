@@ -28,6 +28,8 @@ struct SmartReverbParams {
     ReverbParams reverb{};
     // Independent master bus settings, used by SignalPath when SmartReverb is bypassed.
     ReverbParams masterReverb{};
+
+    bool operator==(const SmartReverbParams &) const = default;
 };
 
 class SmartReverb {

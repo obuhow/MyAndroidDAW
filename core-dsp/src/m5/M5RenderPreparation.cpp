@@ -299,6 +299,15 @@ struct DrySink {
     }
 };
 
+struct RenderInput {
+    const M5PreparationPcmSource &source;
+    std::unique_ptr<M5PreparationPcmReader> reader;
+
+    bool read(std::int64_t sample, std::span<float> output) {
+        return reader ? reader->read(sample, output) : source.read(sample, output);
+    }
+};
+
 Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRequest &work,
                  M5PcmStore &store, const ModulationControlProvider *modulation,
                  const HarmonicControlProvider *harmonic, PitchRenderCancellation stop) {
@@ -308,17 +317,18 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
     const auto &target = work.tuneKeys ? work.keysPcm : work.sourcePcm;
     if (!target)
         return Status::Failed;
+    RenderInput targetInput{*target, target->openRenderReader()};
     if (modulation) {
         struct Input {
-            const M5PreparationPcmSource &pcm;
+            RenderInput &pcm;
             std::int64_t start;
             std::span<float> scratch;
-        } input{*target, work.startSample, interleaved};
+        } input{targetInput, work.startSample, interleaved};
         RenderStereoSource source{&input, [](void *context, std::int64_t first,
                                              std::span<float> left, std::span<float> right) {
                                       auto &input = *static_cast<Input *>(context);
                                       const auto block = input.scratch.first(2 * left.size());
-                                      if (!input.pcm.readForRender(input.start + first, block))
+                                      if (!input.pcm.read(input.start + first, block))
                                           return false;
                                       for (std::size_t i = 0; i < left.size(); ++i) {
                                           left[i] = block[2 * i];
@@ -340,7 +350,7 @@ Status renderDry(const M5RenderPreparation::Config &config, const M5RenderWorkRe
                 return Status::Cancelled;
             const auto count = std::min<std::int64_t>(config.partition, frames - first);
             const auto block = std::span(interleaved).first(2 * count);
-            if (!target->readForRender(work.startSample + first, block) ||
+            if (!targetInput.read(work.startSample + first, block) ||
                 !std::all_of(block.begin(), block.end(),
                              [](float x) { return std::isfinite(x); }) ||
                 !store.append(block))
@@ -467,54 +477,61 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         M5_PREPARATION_MEMORY_BY_ROLE(pcm, PcmPrefetch, TimelinePrefetch);
         return std::make_unique<M5Prefetch>(1);
     };
-    const RenderedWetIdentity wetIdentity{.keysRevision = keysRevision,
-                                          .modulationRevision = id.modulation,
-                                          .harmonicRevision = id.harmonic,
-                                          .settingsRevision = id.settingsRevision,
-                                          .startSample = id.startSample,
-                                          .endSample = id.endSample,
-                                          .sampleRate = work.sampleRate};
+    const bool useDuckKey =
+        work.vocalPcm &&
+        effectiveReverbMode(config.wet.reverb, config.wet.styleBypass) == ReverbMode::Smart &&
+        config.wet.reverb.duckingEnabled;
+    const RenderedWetIdentity wetIdentity{
+        .keysRevision = keysRevision,
+        .duckKeyRevision =
+            useDuckKey ? (id.modulation != 0 ? id.modulation : id.sourceRevision) : 0,
+        .modulationRevision = id.modulation,
+        .harmonicRevision = id.harmonic,
+        .settingsRevision = id.settingsRevision,
+        .startSample = id.startSample,
+        .endSample = id.endSample,
+        .sampleRate = work.sampleRate};
     if (layout.wet && !backings.keysWet) {
         auto wet = M5PcmStore::create(path / "keys-wet.pcm",
                                       {id, 7, 2, pcmPageFrames, id.startSample, id.endSample},
                                       nullptr, allocator);
         if (!wet.beginAccumulation())
             return Status::Failed;
+        M5_PREPARATION_MEMORY(KeysTail);
+        const auto &keys = *(work.keysSendPcm ? work.keysSendPcm
+                             : work.keysPcm   ? work.keysPcm
+                                              : work.sourcePcm);
         struct WetIo {
-            const M5PreparationPcmSource &keys;
-            bool separateSend;
+            RenderInput keys;
+            const M5PreparationPcmSource *vocal;
             M5PcmStore &output;
             std::array<float, 2 * M5RenderSession::kMaxPartition> scratch;
-        } io{*(work.keysSendPcm ? work.keysSendPcm
-               : work.keysPcm   ? work.keysPcm
-                                : work.sourcePcm),
-             work.keysSendPcm != nullptr,
+        } io{{keys, work.keysSendPcm ? keys.openRenderReader() : nullptr},
+             work.vocalPcm.get(),
              wet,
              {}};
-        const auto renderWet = [&] {
-            M5_PREPARATION_MEMORY(KeysTail);
-            return KeysTailRenderer::renderContinuous(
-                {.identity = wetIdentity,
-                 .initial = config.wet,
-                 .changes = {},
-                 .context = &io,
-                 .readSend =
-                     [](void *context, std::int64_t sample, std::span<float> output) {
-                         auto &io = *static_cast<WetIo *>(context);
-                         // Legacy callers can use the same PCM source for dry and wet.
-                         return io.separateSend ? io.keys.readForRender(sample, output)
-                                                : io.keys.read(sample, output);
-                     },
-                 .accumulate =
-                     [](void *context, std::int64_t sample, std::span<const float> pcm) {
-                         auto &io = *static_cast<WetIo *>(context);
-                         return io.output.accumulate(sample, pcm, io.scratch);
-                     },
-                 .modulationProvider = pagedModulation ? &*pagedModulation : nullptr,
-                 .harmonicProvider = pagedHarmonic ? &*pagedHarmonic : nullptr},
-                config.partition, stop);
+        const auto readDuckKey = +[](void *context, std::int64_t sample, std::span<float> output) {
+            return static_cast<WetIo *>(context)->vocal->read(sample, output);
         };
-        const auto result = renderWet();
+        const auto result = KeysTailRenderer::renderContinuous(
+            {.identity = wetIdentity,
+             .initial = config.wet,
+             .changes = {},
+             .context = &io,
+             .readSend =
+                 [](void *context, std::int64_t sample, std::span<float> output) {
+                     auto &io = *static_cast<WetIo *>(context);
+                     return io.keys.read(sample, output);
+                 },
+             .readDuckKey = useDuckKey ? readDuckKey : nullptr,
+             .accumulate =
+                 [](void *context, std::int64_t sample, std::span<const float> pcm) {
+                     auto &io = *static_cast<WetIo *>(context);
+                     return io.output.accumulate(sample, pcm, io.scratch);
+                 },
+             .modulationProvider = pagedModulation ? &*pagedModulation : nullptr,
+             .harmonicProvider = pagedHarmonic ? &*pagedHarmonic : nullptr},
+            config.partition, stop);
         if (result != RenderedWetStatus::Ready || !wet.finalize())
             return result == RenderedWetStatus::Cancelled ? Status::Cancelled : Status::Failed;
         backings.keysWet = M5BackingStore<M5PcmStore>::pin(std::move(wet), directory);

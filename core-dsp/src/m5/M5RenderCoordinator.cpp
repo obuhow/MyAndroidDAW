@@ -415,7 +415,7 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->backings = requestValue.backings;
     entry->preparationLimit = requestValue.preparationLimit;
     entry->tuner = requestValue.tuner;
-    entry->keysTail = requestValue.keysTail;
+    entry->keysWet = requestValue.keysWet;
     entry->voicePolicy = requestValue.voicePolicy;
     ++residentCount_;
     setRequested(requestValue);
@@ -522,7 +522,7 @@ bool M5RenderCoordinator::submit(Entry &entry) noexcept {
                              entry.backings,
                              entry.preparationLimit,
                              entry.tuner,
-                             entry.keysTail,
+                             entry.keysWet,
                              entry.voicePolicy,
                              entry.voiceDecisionReservation};
     try {

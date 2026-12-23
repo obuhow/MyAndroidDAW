@@ -72,7 +72,7 @@ class M5RenderCoordinator {
         M5PreparedBackings backings{};
         ResourceBudget preparationLimit{};
         MicroTunerConfig tuner{};
-        KeysTailReturnConfig keysTail{};
+        KeysWetConfig keysWet{};
         std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy{};
         // Part of residentTimelineBytes; may outlive Live with an export pin.
         std::uint64_t voiceDecisionBytes = 0;
@@ -207,7 +207,7 @@ class M5RenderCoordinator {
         M5PreparedBackings backings;
         ResourceBudget preparationLimit{};
         MicroTunerConfig tuner{};
-        KeysTailReturnConfig keysTail{};
+        KeysWetConfig keysWet{};
         std::shared_ptr<const VoiceProfileProjectionConfig> voicePolicy;
     };
 

@@ -988,7 +988,7 @@ fun StudioApp() {
         session.updateTrackEq(trackId, eq)
     }
 
-    fun updateTrackReverbSend(trackId: Int, send: Float) {
+    suspend fun updateTrackReverbSend(trackId: Int, send: Float) {
         val track = tracks.firstOrNull { it.id == trackId } ?: return
         val level = send.coerceIn(0f, 1f)
         if (track.reverbSend == level || !session.updateTrackReverbSend(trackId, level)) return

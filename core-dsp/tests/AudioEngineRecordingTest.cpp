@@ -2823,11 +2823,13 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
     }
 
     void exportAudio(std::int64_t start, std::size_t partition, const Snapshot *snapshot,
-                     std::vector<float> &pcm, std::int64_t endSample = end) {
+                     std::vector<float> &pcm, std::int64_t endSample = end,
+                     std::span<const dsp::MixdownTrackSpec> clips = {}) {
         const auto output = (directory.path() / "production-export.wav").string();
         const auto result = dsp::exportMixToWav(
-            tracks, output, dsp::WavFormat::Float32, 1.0F, partition, limiter, reverb,
-            {false, start, endSample}, {}, 1.0F, false, 48000, snapshot);
+            clips.empty() ? std::span<const dsp::MixdownTrackSpec>(tracks) : clips, output,
+            dsp::WavFormat::Float32, 1.0F, partition, limiter, reverb, {false, start, endSample},
+            {}, 1.0F, false, 48000, snapshot);
         ASSERT_TRUE(result.ok) << result.error;
         EXPECT_EQ(result.effective,
                   snapshot ? dsp::ExportProcessing::M5 : dsp::ExportProcessing::M4);
@@ -3696,8 +3698,23 @@ TEST_F(AudioEngineM5ProductionParity, RoleMixRebuildsTunedRiffAndKeysWetWithoutR
 
 TEST_F(AudioEngineM5ProductionParity, ChannelEqRunsThroughEmptyLiveBlocks) {
     constexpr std::size_t keysFrames = 640; // Ends exactly on a Live block boundary.
+    constexpr auto resumeSample = firstSample + 2 * keysFrames;
     ASSERT_NO_FATAL_FAILURE(loadTone(2, 109, keysFrames, keysFrames));
+    const std::vector<float> resumedPcm(2 * keysFrames, 0.12F);
+    const auto keysPcm = std::make_shared<const Payload>(resumedPcm, 48000, 2, keysFrames);
+    ASSERT_TRUE(engine->addPreparedClip(2, 21, keysPcm, resumeSample, 0, keysFrames));
     tracks[2].eq = {.enabled = true, .hpfEnabled = true, .hpfFreqHz = 40};
+    // Export the same lane with two distinct clips so the EQ state spans the gap.
+    auto resumed = tracks[2];
+    resumed.wavPath = (directory.path() / "resumed-keys.wav").string();
+    resumed.startFrame = resumeSample;
+    dsp::WavWriter writer;
+    ASSERT_TRUE(writer.open(resumed.wavPath, 48000, 2, dsp::WavFormat::Float32));
+    ASSERT_TRUE(writer.writeFrames(resumedPcm.data(), keysFrames));
+    ASSERT_TRUE(writer.close());
+    auto clips = std::vector(tracks.begin(), tracks.end());
+    clips[2].trackIndex = resumed.trackIndex = 2;
+    clips.push_back(resumed);
     engine->setTrackEqParams(2, tracks[2].eq);
     reverb.enabled = true;
     engine->setMasterReverbParams(reverb);
@@ -3706,7 +3723,7 @@ TEST_F(AudioEngineM5ProductionParity, ChannelEqRunsThroughEmptyLiveBlocks) {
     const auto ordinaryLive = liveAudio(frames, 128, std::nullopt);
     engine->stopTransport();
     std::vector<float> ordinaryExport;
-    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, nullptr, ordinaryExport));
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, nullptr, ordinaryExport, end, clips));
     ASSERT_GE(ordinaryExport.size(), ordinaryLive.size());
     compare("eq_gap_m4", ordinaryLive, std::span(ordinaryExport).first(ordinaryLive.size()),
             firstSample, 128, 257, 0, false);
@@ -3723,7 +3740,7 @@ TEST_F(AudioEngineM5ProductionParity, ChannelEqRunsThroughEmptyLiveBlocks) {
     const auto latency = engine->m5PreparationStatus().effectiveLatencySamples;
     engine->stopTransport();
     std::vector<float> offline;
-    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*pin, offline));
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*pin, offline, end, clips));
     ASSERT_GE(offline.size(), live.size());
     compare("eq_gap_m5", live, std::span(offline).first(live.size()), firstSample, 128, 257,
             latency, false);
@@ -3837,6 +3854,61 @@ TEST_F(AudioEngineM5ProductionParity, InsertEditsRespectHalfOpenPreparedRange) {
     engine->setTrackReverbSend(2, 0.9F); // This clip overlaps the range.
     EXPECT_FALSE(engine->m5PreparationStatus().active);
     EXPECT_EQ(engine->m5PreparationStatus().state, State::Stale);
+}
+
+TEST_F(AudioEngineM5ProductionParity, MixerSendRevokesWiderDeferredRangeWithoutStoppingActive) {
+    using namespace dsp;
+    engine->setTrackRole(3, TrackRole::Keys);
+    ASSERT_TRUE(engine->updateTrackClip(3, 14, end, 0, frames));
+    engine->setMasterReverbParams({.enabled = true});
+    ASSERT_NO_FATAL_FAILURE(prepareFull());
+    ASSERT_TRUE(startAt());
+    block();
+    const auto playing = engine->m5PreparationStatus();
+    ASSERT_TRUE(playing.active);
+    ASSERT_EQ(playing.active->identity.endSample, end);
+    ASSERT_GT(playing.effectiveLatencySamples, 0);
+    const auto stream = Streams::output;
+    ASSERT_EQ(submitWithIdentity(playing.active->identity, engine->m5ProjectContext().value(), {},
+                                 {}, streams),
+              Result::Accepted);
+    before.entered.acquire();
+    const auto submitWider = [&] {
+        const auto context = engine->m5ProjectContext().value();
+        return engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
+                                                  streams, 1, directory.path() / "wider", &context);
+    };
+    ASSERT_EQ(submitWider(), Result::Backpressured);
+    const auto deferred = engine->m5PreparationStatus();
+    ASSERT_TRUE(deferred.requestedIdentity);
+    EXPECT_EQ(deferred.requestedIdentity->endSample, end + frames);
+
+    engine->setTrackReverbSend(3, 0.9F);
+    const auto edited = engine->m5PreparationStatus();
+    EXPECT_FALSE(edited.requestedIdentity);
+    ASSERT_TRUE(edited.active);
+    EXPECT_EQ(edited.active->identity, playing.active->identity);
+    EXPECT_EQ(edited.effectiveLatencySamples, playing.effectiveLatencySamples);
+
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    EXPECT_EQ(submitWider(), Result::Backpressured);
+    const auto replacement = engine->advanceM5Preparation();
+    ASSERT_TRUE(replacement.requestedIdentity);
+    EXPECT_NE(replacement.requestedIdentity, deferred.requestedIdentity);
+    ASSERT_TRUE(replacement.active);
+    EXPECT_EQ(replacement.active->generation, playing.active->generation);
+    EXPECT_EQ(Streams::output, stream);
+    EXPECT_EQ(stream->closes, 0);
+
+    engine->stopTransport();
+    ASSERT_EQ(engine->advanceM5Preparation().state, State::Rendering);
+    before.entered.acquire();
+    before.resume.release();
+    ASSERT_TRUE(stopped(captures.back()));
+    const auto ready = engine->advanceM5Preparation();
+    ASSERT_TRUE(ready.ready);
+    EXPECT_EQ(ready.ready->identity, replacement.requestedIdentity);
 }
 
 TEST_F(AudioEngineM5ProductionParity, OffRendersAlignedSilentWetWithoutKeys) {

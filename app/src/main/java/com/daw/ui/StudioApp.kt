@@ -1835,6 +1835,7 @@ fun StudioApp() {
                         measuredRegisters = voiceCalibration.forVocalClips(tracks, clips)
                             .filterValues { it.hasAdmissionEvidence }.keys,
                         measuringRegister = measuringRegister,
+                        voiceSections = voiceSections,
                         onCalibrate = { profile ->
                             val chosen = selectedVocalClip()
                             val expected = session.configurationVersion()
@@ -1853,10 +1854,10 @@ fun StudioApp() {
                                 }
                             }
                         },
-                        onApply = { settings ->
+                        onApply = { settings, sections ->
                             applyStyle {
                                 commitStyleEdit(requestM5 = true) { before ->
-                                    val updated = before.copy(m5 = settings)
+                                    val updated = before.copy(m5 = settings, voiceSections = sections)
                                     updated.copy(stylePreset = before.stylePreset?.let { updated.styleForSave() })
                                 }
                             }

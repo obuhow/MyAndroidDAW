@@ -28,7 +28,9 @@ import com.daw.ui.studio.M5PreparationStatus
 import com.daw.ui.studio.MIN_GHOST_SUSTAIN_MS
 import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
+import com.daw.ui.studio.ProjectVoiceSection
 import com.daw.ui.studio.VoiceProfile
+import com.daw.ui.studio.toNativeVoiceSections
 import com.daw.ui.theme.StudioText
 import java.util.Locale
 import kotlin.math.abs
@@ -44,11 +46,16 @@ internal fun M5Panel(
     selectedVocalName: String?,
     measuredRegisters: Set<String>,
     measuringRegister: String?,
+    voiceSections: List<ProjectVoiceSection>,
     onCalibrate: (String) -> Unit,
-    onApply: (M5StyleSettings) -> Unit,
+    onApply: (M5StyleSettings, List<ProjectVoiceSection>) -> Unit,
 ) {
     var draft by remember(settings) { mutableStateOf(settings) }
+    var sectionDraft by remember(voiceSections) {
+        mutableStateOf(voiceSections.map { VoiceSectionDraft.from(it) })
+    }
     var advanced by remember { mutableStateOf(false) }
+    var sectionError by remember { mutableStateOf<String?>(null) }
     val acoustics = draft.adaptiveAcoustics
     val tuner = acoustics.microTuner
     val tail = draft.keysTailReturn
@@ -108,7 +115,70 @@ internal fun M5Panel(
                 Text("$label: $action")
             }
         }
-        Text("Автовыбор пока недоступен.", style = MaterialTheme.typography.bodySmall)
+        Text("Секции проекта · абсолютная шкала сэмплов", style = StudioText.Mono)
+        Text(
+            "Ручная политика применяется только в указанных интервалах. Пустой список оставляет выбор профиля без секционного override.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        sectionDraft.forEachIndexed { index, section ->
+            Row(
+                Modifier.fillMaxWidth().testTag("m5_voice_section_$index"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = section.startSample,
+                    onValueChange = { value ->
+                        sectionDraft = sectionDraft.updated(index) { it.copy(startSample = value) }
+                        sectionError = null
+                    },
+                    label = { Text("Начало") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f).testTag("m5_voice_section_${index}_start"),
+                )
+                OutlinedTextField(
+                    value = section.endSample,
+                    onValueChange = { value ->
+                        sectionDraft = sectionDraft.updated(index) { it.copy(endSample = value) }
+                        sectionError = null
+                    },
+                    label = { Text("Конец") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f).testTag("m5_voice_section_${index}_end"),
+                )
+                FilterChip(
+                    selected = section.profile == "chest",
+                    onClick = {
+                        sectionDraft = sectionDraft.updated(index) {
+                            it.copy(profile = if (it.profile == "chest") "falsetto" else "chest")
+                        }
+                        sectionError = null
+                    },
+                    label = { Text(if (section.profile == "chest") "Грудной" else "Фальцет") },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+                TextButton(
+                    onClick = {
+                        sectionDraft = sectionDraft.toMutableList().also { it.removeAt(index) }
+                        sectionError = null
+                    },
+                    modifier = Modifier.testTag("m5_voice_section_${index}_remove"),
+                ) { Text("Удалить") }
+            }
+        }
+        TextButton(
+            onClick = {
+                val start = sectionDraft.lastOrNull()?.endSample?.toLongOrNull() ?: 0L
+                val end = (start + 48_000L).coerceAtLeast(start + 1L)
+                sectionDraft = sectionDraft + VoiceSectionDraft(start.toString(), end.toString(), "chest")
+                sectionError = null
+            },
+            enabled = sectionDraft.size < 128,
+            modifier = Modifier.testTag("m5_voice_section_add"),
+        ) { Text("Добавить секцию") }
+        sectionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         M5Slider("Бас", "Защищает басовую ноту от приглушения голосом.", roles.bassProtect01, 0f..1f, "m5_bass", ::percent) {
             draft = draft.copy(keysRoles = roles.copy(bassProtect01 = it))
         }
@@ -139,7 +209,9 @@ internal fun M5Panel(
                 draft = draft.copy(keysTailReturn = tail.copy(enabled = it))
             }
         }
-        val requestChanged = acceptedConfiguration.copy(voiceSections = emptyList()) != draft.sessionConfiguration()
+        val parsedSections = sectionDraft.toProjectVoiceSections()
+        val request = draft.sessionConfiguration().copy(voiceSections = parsedSections.orEmpty())
+        val requestChanged = acceptedConfiguration != request
         val unsupportedGhost = !draft.supportsGhostActivation(draft.sessionConfiguration())
         val unsupportedTuner = !draft.supportsTunerActivation(draft.sessionConfiguration())
         if (unsupportedGhost) Text("Длительность Ghost Harmony меньше 150 мс. Значение сохранено; запрос M5 недоступен.")
@@ -147,8 +219,16 @@ internal fun M5Panel(
         if (transportRunning && requestChanged) Text("Остановите транспорт, чтобы изменить запрос M5.")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                onClick = { onApply(draft) },
+                onClick = {
+                    val sections = sectionDraft.toProjectVoiceSections()
+                    if (sections == null) {
+                        sectionError = "Проверьте секции: начало >= 0, конец > начала, интервалы не пересекаются."
+                    } else {
+                        onApply(draft, sections)
+                    }
+                },
                 enabled = !applying && !unsupportedGhost && !unsupportedTuner &&
+                    parsedSections != null &&
                     (draft != settings || requestChanged) &&
                     !(transportRunning && requestChanged),
                 modifier = Modifier.testTag("m5_apply"),
@@ -157,6 +237,33 @@ internal fun M5Panel(
         }
     }
 }
+
+private data class VoiceSectionDraft(
+    val startSample: String,
+    val endSample: String,
+    val profile: String,
+) {
+    companion object {
+        fun from(section: ProjectVoiceSection) = VoiceSectionDraft(
+            section.startSample.toString(), section.endSample.toString(), section.profile,
+        )
+    }
+}
+
+private fun List<VoiceSectionDraft>.updated(
+    index: Int,
+    change: (VoiceSectionDraft) -> VoiceSectionDraft,
+): List<VoiceSectionDraft> = toMutableList().also { it[index] = change(it[index]) }
+
+private fun List<VoiceSectionDraft>.toProjectVoiceSections(): List<ProjectVoiceSection>? = runCatching {
+    map { draft ->
+        ProjectVoiceSection(
+            draft.startSample.toLongOrNull() ?: error("invalid start"),
+            draft.endSample.toLongOrNull() ?: error("invalid end"),
+            draft.profile,
+        )
+    }.also { it.toNativeVoiceSections() }
+}.getOrNull()
 
 @Composable
 private fun M5AdvancedSettings(settings: M5StyleSettings, change: (M5StyleSettings) -> Unit) {

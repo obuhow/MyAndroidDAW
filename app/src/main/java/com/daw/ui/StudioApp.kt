@@ -2068,10 +2068,8 @@ fun StudioApp() {
                 if (generation != projectOperations.generation || !session.isReady) return@launch
                 val processing = result.processing
                 val reason = processing?.fallbackReason
-                val offerM4 = m4FallbackReason == null && !result.ok && processing?.requested == ExportProcessing.M5 &&
-                    processing.effective == ExportProcessing.None &&
-                    (reason == M5PathStatus.Missing || reason == M5PathStatus.Unavailable)
-                if (offerM4 && reason != null) exportM4Offer = generation to reason
+                val fallback = reason?.takeIf { m4FallbackReason == null && result.canSelectM4 }
+                if (fallback != null) exportM4Offer = generation to fallback
                 exportResultText = if (result.ok) {
                     val peakDb = if (result.peakLinear > 0.00001f) {
                         20f * log10(result.peakLinear)
@@ -2098,7 +2096,7 @@ fun StudioApp() {
                         }
                         if (result.peakLinear > 1.0f) append("\nWarning: the mix clips above 0 dBFS.")
                     }
-                } else if (offerM4) {
+                } else if (fallback != null) {
                     "${result.error}. You can export the M4 mix now, or wait for M5 preparation and retry. " +
                         "A deferred preparation may require stopping playback."
                 } else {

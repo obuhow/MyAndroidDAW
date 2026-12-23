@@ -469,6 +469,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         dsp::StyleSnapshotData snapshot;
         float intensity;
         bool bypass;
+        std::uint64_t configurationIdentity;
 
         void apply(std::span<dsp::MixdownTrackSpec> tracks,
                    dsp::SmartReverbParams &reverb) const noexcept;

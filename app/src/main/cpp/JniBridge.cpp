@@ -2065,7 +2065,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                 return nullptr;
             }
             worker.pending = [job, specs = std::move(specs), format, masterGain, limiterParams,
-                              range, smartReverbParams, style, m5Snapshot, styleToken, selectedM4,
+                              range, smartReverbParams, style, m5Snapshot, selectedM4,
                               m4FallbackReason] {
                 std::string response;
                 bool rendered = false;
@@ -2078,10 +2078,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                         result.requested = dsp::ExportProcessing::M5;
                         if (result.ok) {
                             result.fallbackReason = static_cast<PathStatus>(m4FallbackReason);
-                            // The immutable M4 style capture is the effective configuration;
-                            // the fallback does not consume a prepared M5 bundle.
-                            result.effectiveConfigurationIdentity =
-                                static_cast<std::uint64_t>(styleToken);
+                            result.effectiveConfigurationIdentity = style->configurationIdentity;
                         }
                     }
                     rendered = result.ok;

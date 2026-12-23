@@ -698,11 +698,19 @@ fun ExportWavDialog(
         confirmButton = {
             when {
                 resultText != null && onExportM4 != null -> {
-                    TextButton(
-                        onClick = { onExportM4(format, range) },
-                        modifier = Modifier.testTag("export_m4"),
-                    ) {
-                        Text("Export M4 mix", style = StudioText.MonoSmall)
+                    Row {
+                        TextButton(
+                            onClick = { onExport(format, range) },
+                            modifier = Modifier.testTag("export_retry_m5"),
+                        ) {
+                            Text("Retry M5", style = StudioText.MonoSmall)
+                        }
+                        TextButton(
+                            onClick = { onExportM4(format, range) },
+                            modifier = Modifier.testTag("export_m4"),
+                        ) {
+                            Text("Export M4 mix", style = StudioText.MonoSmall)
+                        }
                     }
                 }
                 resultText != null -> {

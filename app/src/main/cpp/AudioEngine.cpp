@@ -3768,7 +3768,8 @@ void AudioEngine::applyStyleToMixdown(std::span<dsp::MixdownTrackSpec> tracks,
 
 AudioEngine::ExportStyle AudioEngine::exportStyle() const noexcept {
     const std::lock_guard lock(controlMutex_);
-    return {currentStyleSnapshot_, styleIntensity(), styleBypass()};
+    return {currentStyleSnapshot_, styleIntensity(), styleBypass(),
+            m5ProjectContext_.settingsRevision};
 }
 
 dsp::m5::M5MetadataAllocator<char> AudioEngine::m5ExportAllocator() {

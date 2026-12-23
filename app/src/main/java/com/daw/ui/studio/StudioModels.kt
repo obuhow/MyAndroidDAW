@@ -329,6 +329,7 @@ data class WavExportResult(
     val peakLinear: Float = 0.0f,
     val error: String = "",
     val processing: ExportProcessingStatus? = null,
+    val canSelectM4: Boolean = false,
 )
 
 /**

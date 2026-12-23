@@ -5482,7 +5482,13 @@ TEST_F(AudioEngineM5ProductionParity, StoppedSeekMatchesPreparedDiskPcmAndColdDs
 
 TEST_F(AudioEngineM5ProductionParity, DisabledAndCacheFailureMatchCompleteM4) {
     reverb.enabled = true;
+    const auto oldStyle = engine->exportStyle();
     engine->setMasterReverbParams(reverb);
+    const auto committedStyle = engine->exportStyle();
+    EXPECT_NE(committedStyle.configurationIdentity, oldStyle.configurationIdentity);
+    EXPECT_EQ(engine->exportStyle().configurationIdentity, committedStyle.configurationIdentity);
+    EXPECT_FALSE(oldStyle.snapshot.masterReverb.enabled);
+    EXPECT_TRUE(committedStyle.snapshot.masterReverb.enabled);
     ASSERT_NO_FATAL_FAILURE(prepareFull(false));
     std::vector<float> offline;
     ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 128, nullptr, offline));

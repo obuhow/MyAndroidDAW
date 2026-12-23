@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Environment
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -452,8 +453,7 @@ class StudioSession(context: Context) {
         }
     }
 
-    /** Polls the engine snapshot (30-60 Hz, outside the audio callback). */
-    suspend fun poll() = readyOnIo(Unit) {
+    private suspend fun advanceM5Preparation(): M5PreparationStatus? =
         m5PumpMutex.withLock {
             val epoch = synchronized(engineLock) { m5ObservationEpoch }
             // The JNI registry owns in-flight calls even if release() retires
@@ -467,12 +467,16 @@ class StudioSession(context: Context) {
                         ))
                     },
                 )
-            }.let { status ->
+            }.also { status ->
                 synchronized(engineLock) {
                     if (m5ObservationEpoch == epoch) lifecycle.publish { mutableM5Status.value = status }
                 }
             }
         }
+
+    /** Polls the engine snapshot (30-60 Hz, outside the audio callback). */
+    suspend fun poll() = readyOnIo(Unit) {
+        advanceM5Preparation()
         engineCommand { engineHandle ->
             if (pendingTake != null && !AudioEngineBridge.nativeIsRecordingActive(engineHandle)) {
                 finishRecordingLocked(engineHandle)
@@ -926,6 +930,10 @@ class StudioSession(context: Context) {
 
     /** Play: seeks if requested and starts the prepared timeline under one engine command. */
     internal suspend fun startTransport(playbackRevision: Long, selectedClipStart: Long?) = readyOnIo(false) {
+        m5PumpMutex.withLock { startTransportLocked(playbackRevision, selectedClipStart) }
+    }
+
+    private fun startTransportLocked(playbackRevision: Long, selectedClipStart: Long?) =
         engineCommand { engineHandle ->
             if (!timelinePlaybackRequests.isCurrent(playbackRevision)) return@engineCommand false
             if (selectedClipStart != null) {
@@ -944,17 +952,24 @@ class StudioSession(context: Context) {
             }
             opened
         } ?: false
-    }
 
     suspend fun stopTransport() = readyOnIo(Unit) {
-        engineCommand { engineHandle ->
-            val hasTakeResult = pendingTake != null || recordingCompletion.value != null
-            finishRecordingLocked(engineHandle)
-            AudioEngineBridge.nativeStopTransport(engineHandle)
-            openCalibrationRoute = null
-            lifecycle.publish {
-                autoLatencyAvailable = false
-                if (!hasTakeResult) status = "Transport stopped"
+        m5PumpMutex.withLock {
+            val hasTakeResult = engineCommand { engineHandle ->
+                val hadTake = pendingTake != null || recordingCompletion.value != null
+                finishRecordingLocked(engineHandle)
+                hadTake
+            } ?: return@withLock
+
+            // Stop can wait for Oboe. The registry pins this call without holding
+            // the monitor used by synchronous Studio commands.
+            lifecycle.runReady(AudioEngineBridge::nativeStopTransport) ?: return@withLock
+            synchronized(engineLock) {
+                openCalibrationRoute = null
+                lifecycle.publish {
+                    autoLatencyAvailable = false
+                    if (!hasTakeResult) status = "Transport stopped"
+                }
             }
         }
         Unit
@@ -1000,9 +1015,17 @@ class StudioSession(context: Context) {
         source: InputSource,
         identity: ClipOperations.Reservation,
     ): Boolean = readyOnIo(false) {
+        m5PumpMutex.withLock { startRecordingLocked(trackId, source, identity) }
+    }
+
+    private fun startRecordingLocked(
+        trackId: Int,
+        source: InputSource,
+        identity: ClipOperations.Reservation,
+    ): Boolean {
         val takePath = uniqueTakePath(trackId)
         val take = RecordingTake(identity, trackId, takePath)
-        engineCommand { engineHandle ->
+        return engineCommand { engineHandle ->
             if (pendingTake != null || recordingCompletion.value != null) return@engineCommand false
             val opened = AudioEngineBridge.nativeStartRecording(
                 engineHandle,
@@ -1477,40 +1500,66 @@ class StudioSession(context: Context) {
     ): WavExportResult = withContext(Dispatchers.IO) {
         var styleToken = 0L
         var m5SnapshotToken = 0L
+        var captureFailure: M5PathStatus? = null
         try {
-            val (project, settings) = publication.capture {
-                val project = snapshot()
-                engineCommand { handle ->
+            suspend fun capture() = publication.capture {
+                lifecycle.runReady { handle ->
+                    val token = if (m4FallbackReason == null) {
+                        AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
+                    } else {
+                        0L
+                    }
+                    captureFailure = when (token) {
+                        -1L -> M5PathStatus.Missing
+                        -2L -> M5PathStatus.Unavailable
+                        else -> null
+                    }
+                    if (captureFailure != null) return@runReady null
+                    m5SnapshotToken = token
+                    styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
+                    if (styleToken == 0L) return@runReady null
+                    val project = snapshot()
                     val gain = dbToLinearGain(project.masterGainDb)
                     val range = exportRangeFrames(exportRange, project.bpm, project.timeSignature)
-                    styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
-                    if (styleToken != 0L && m4FallbackReason == null) {
-                        m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
-                    }
-                    project to ExportSettings(gain, project.masterLimiter, range, styleToken, m5SnapshotToken, m4FallbackReason)
+                    project to ExportSettings(
+                        gain, project.masterLimiter, range, styleToken, m5SnapshotToken, m4FallbackReason,
+                    )
                 }
-            } ?: return@withContext unavailableExport
-            if (styleToken == 0L) return@withContext unavailableExport
-            val captureFailure = when (m5SnapshotToken) {
-                -1L -> M5PathStatus.Missing
-                -2L -> M5PathStatus.Unavailable
-                else -> null
             }
-            if (captureFailure != null) {
+
+            var captured = capture()
+            // Preparation runs outside project/engine locks. Stop, retirement and
+            // project replacement can proceed while the worker produces a pin.
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            while (captureFailure == M5PathStatus.Missing && publication.isCurrent()) {
+                val state = advanceM5Preparation()?.state
+                if (state == M5PreparationState.Ready || state == M5PreparationState.Active) {
+                    captured = capture()
+                    break
+                }
+                if (state != M5PreparationState.Pending && state != M5PreparationState.Rendering ||
+                    SystemClock.elapsedRealtime() >= deadline
+                ) break
+                delay(50)
+            }
+            val failure = captureFailure
+            if (failure != null && publication.isCurrent()) {
                 return@withContext WavExportResult(
                     ok = false,
-                    error = if (captureFailure == M5PathStatus.Missing) "M5 preparation is not ready for export"
+                    error = if (failure == M5PathStatus.Missing) "M5 preparation is not ready for export"
                         else "Could not retain the M5 export snapshot",
-                    processing = ExportProcessingStatus(ExportProcessing.M5, ExportProcessing.None, captureFailure, 0u, 0u),
+                    processing = ExportProcessingStatus(ExportProcessing.M5, ExportProcessing.None, failure, 0u, 0u),
+                    canSelectM4 = true,
                 )
             }
+            val (project, settings) = captured ?: return@withContext unavailableExport
             renderExport(
                 project.tracks, project.clips, formatId, exportRange.auto,
                 settings, publication,
             )
         } finally {
             if (styleToken != 0L) AudioEngineBridge.nativeReleaseExportStyle(styleToken)
-            if (m5SnapshotToken != 0L && m5SnapshotToken != -1L && m5SnapshotToken != -2L) {
+            if (m5SnapshotToken != 0L) {
                 AudioEngineBridge.nativeReleaseM5ExportSnapshot(m5SnapshotToken)
             }
         }
@@ -1670,6 +1719,9 @@ class StudioSession(context: Context) {
                             )
                                 .joinToString("|").ifBlank { "Offline mixdown failed" },
                             processing = processing,
+                            canSelectM4 = processing?.requested == ExportProcessing.M5 &&
+                                processing.effective == ExportProcessing.None &&
+                                processing.fallbackReason == M5PathStatus.Missing,
                         )
                     }
                     val framesWritten = parts.getOrNull(1)?.toLongOrNull() ?: 0L

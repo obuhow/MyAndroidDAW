@@ -1020,6 +1020,25 @@ extended witnesses and device/HIL remain unverified.
   SHA, production stopped-seek, common sample-indexed Live/pinned Export,
   T8.1e/P08, independent review and T9/HIL remain open; Auto stays disabled.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `e513112`
+
+- Documentation candidate `e5131127e1c4f162bc980b9c9d7398fdc30c850b`, tree
+  `796d793ec493f3a7bb08cd6e250caa4783d1f284`; Mandatory run
+  [51208951635](https://github.com/obuhow/MyAndroidDAW/actions/runs/51208951635)
+  was confirmed by Actions API with the exact full `head_sha`. The run's
+  successful rerun (attempt 2) is terminal `success` in the Actions UI, with
+  all five jobs green: Release, ASan/UBSan, TSan, `clang-format` and Android
+  debug APK/Kotlin tests. ASan/UBSan Test, evidence upload and stopped-boundary
+  repetition all passed; artifacts are `core-dsp-asan-ubsan-evidence`
+  (`sha256:5dc6759052bad88a476872aa13a4f523bf535faea826fbc6cb4fda457159128a`)
+  and `core-dsp-asan-ubsan-stopped-boundary`
+  (`sha256:43374eca0bea211f4110ce350de15e1bccd8cece6c152005c3ab286d1fe67931`).
+  The final REST status query was temporarily rate-limited after terminal UI
+  confirmation; no source behavior changed.
+- Full Extended exact-SHA, production stopped-seek, common sample-indexed
+  Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain open;
+  Auto stays disabled.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

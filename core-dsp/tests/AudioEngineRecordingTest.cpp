@@ -3948,6 +3948,72 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
     EXPECT_GT(maxDifference, 2e-6);
 }
 
+TEST_F(AudioEngineM5ProductionParity,
+       AuthoredVoiceDecisionSurvivesStoppedSeekIntoLiveAndPinnedExport) {
+    using namespace dsp::m5;
+    const auto initial = engine->m5ProjectContext().value();
+    auto request = authoredRequest(initial, 0.625F);
+    request.voiceProfiles.presentMask = 3;
+    request.voiceProfiles.active = 1;
+    request.voiceProfiles.sectionCount = 1;
+    request.voiceProfiles.sections[0] = {firstSample + 2048, firstSample + 6144, 2};
+    constexpr std::array<float, 8> chestBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
+    constexpr std::array<float, 8> falsettoBand{220, 10, -60, 20, 0.1F, 5, -24, 1};
+    std::copy(chestBand.begin(), chestBand.end(), request.voiceProfiles.vocal[0].begin());
+    std::copy(falsettoBand.begin(), falsettoBand.end(), request.voiceProfiles.vocal[1].begin());
+    request.voiceProfiles.vocalSizes[0] = chestBand.size();
+    request.voiceProfiles.vocalSizes[1] = falsettoBand.size();
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto context = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(context, directory.path() / "m5"));
+    const auto snapshot = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(snapshot && snapshot->voiceDecisions);
+    ASSERT_TRUE(startAt());
+    engine->stopTransport();
+
+    constexpr auto sectionSample = firstSample + 4096;
+    constexpr auto manualSample = firstSample + 8192;
+    engine->setPlayheadFrames(sectionSample);
+    const auto stoppedSection = engine->captureM5VoiceDecisionAtStoppedPlayhead(snapshot->identity);
+    ASSERT_TRUE(stoppedSection);
+    const auto pinnedSection = snapshot->voiceDecisions->at(sectionSample);
+    EXPECT_EQ(stoppedSection->sampleIndex, sectionSample);
+    EXPECT_EQ(stoppedSection->revision, context.settingsRevision);
+    EXPECT_EQ(stoppedSection->effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_TRUE(stoppedSection->profileApplied);
+    EXPECT_EQ(stoppedSection->revision, pinnedSection.revision);
+    EXPECT_EQ(stoppedSection->effectiveProfile, pinnedSection.effectiveProfile);
+    EXPECT_EQ(stoppedSection->profileApplied, pinnedSection.profileApplied);
+    EXPECT_EQ(stoppedSection->usingBaseBands, pinnedSection.usingBaseBands);
+
+    engine->setPlayheadFrames(manualSample);
+    const auto stoppedManual = engine->captureM5VoiceDecisionAtStoppedPlayhead(snapshot->identity);
+    ASSERT_TRUE(stoppedManual);
+    const auto pinnedManual = snapshot->voiceDecisions->at(manualSample);
+    EXPECT_EQ(stoppedManual->sampleIndex, manualSample);
+    EXPECT_EQ(stoppedManual->effectiveProfile, VoiceProfileIdentity::Chest);
+    EXPECT_TRUE(stoppedManual->profileApplied);
+    EXPECT_EQ(stoppedManual->revision, pinnedManual.revision);
+    EXPECT_EQ(stoppedManual->effectiveProfile, pinnedManual.effectiveProfile);
+    EXPECT_EQ(stoppedManual->profileApplied, pinnedManual.profileApplied);
+    EXPECT_EQ(stoppedManual->usingBaseBands, pinnedManual.usingBaseBands);
+
+    constexpr std::size_t count = 4096;
+    constexpr auto seek = sectionSample;
+    ASSERT_TRUE(startAt(seek));
+    const auto live = liveAudio(count, 113, PathStatus::Ready);
+    const auto latency = engine->m5PreparationStatus().effectiveLatencySamples;
+    ASSERT_GT(latency, 0);
+    engine->stopTransport();
+    std::vector<float> offline;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*snapshot, offline, seek + count));
+    compare("authored_voice_stopped_seek", live, offline, seek, 113, 257, latency, false);
+
+    RecordProperty("stopped_seek_section_sample", std::to_string(sectionSample));
+    RecordProperty("stopped_seek_manual_sample", std::to_string(manualSample));
+    RecordProperty("stopped_seek_export_frames", std::to_string(offline.size() / 2));
+}
+
 TEST_F(AudioEngineM5ProductionParity, VoiceWorkerReceivesOnlyCurrentCalibration) {
     using namespace dsp::m5;
     constexpr std::int64_t calibrationFrames = 56000;

@@ -395,3 +395,26 @@
   - Documentation candidate `334ade0b27e7d762e5c544ff8ab77e34547482bf`, tree `3ce73b313df94ea0e06626fa9eab9382625e8d68`, Mandatory [51236700987](https://github.com/obuhow/MyAndroidDAW/actions/runs/51236700987) was located on the exact pushed commit. The terminal Actions UI reports `success`; all five jobs passed, including ASan/UBSan evidence upload and stopped-boundary repetition. REST API terminal queries were rate-limited; no source behavior changed. Full Extended exact-SHA and remaining product/acceptance gates stay open; Auto remains disabled.
   - Documentation candidate `c020536326dbe80719fbda606fd783e88657b8d8`, tree `fd87e19b1baabd3d4c9e4ceb7aaa24121a33604f`, Mandatory [51239434962](https://github.com/obuhow/MyAndroidDAW/actions/runs/51239434962) was located on the exact pushed commit. The terminal Actions UI reports `success`; all five jobs passed, including ASan/UBSan evidence upload and stopped-boundary repetition. REST API terminal queries were rate-limited; no source behavior changed. Full Extended exact-SHA and remaining product/acceptance gates stay open; Auto remains disabled.
   - Documentation candidate `a17101df1b455878366fd91b2f7d272eff60bf72`, tree `c15df3400b3286d017eeb13fedb0f26d7cd93eb5`, Mandatory [51242123432](https://github.com/obuhow/MyAndroidDAW/actions/runs/51242123432) completed `completed/success` in the Actions API on the exact full `head_sha`. All five jobs passed: Release, ASan/UBSan, TSan, `clang-format`, and Android debug APK/Kotlin tests. No source behavior changed. Full Extended exact-SHA and remaining product/acceptance gates stay open; Auto remains disabled.
+## C — T8.1d, authored Manual/section consumption in Live and pinned Export
+
+- Feature branch `feat/m5-t81d-voice-register`, source candidate
+  `1e7ff1e7ccea72489744af7ae9167fa850eff51e`, tree
+  `df6d7106331014a78ecd8ea0e843d8da19a32d36`. The checkpoint adds
+  `AudioEngineM5ProductionParity.AuthoredVoiceDecisionsAreConsumedByLiveAndPinnedExport`
+  and records the result in the handoff.
+- The witness uses the normal AudioEngine configuration/preparation path, creates
+  a baseline and an authored Manual/section snapshot, and compares Live callback
+  output with pinned OfflineMixdown output from the same settings/source revision
+  on the same absolute project-sample scale. Live blocks are 128 frames; Export
+  blocks are 257 frames.
+- Focused Release CTest passed **4/4** in 1.81 s, including the new witness and
+  three stopped-seek/voice lifecycle cases. Standalone XML evidence passed **1/1**
+  in 0.428 s: 47-frame effective latency, 32,674 aligned samples, zero
+  non-finite values, zero bit differences, zero maximum absolute error and zero
+  RMS error for Live versus pinned Export. The authored policy changed both Live
+  and Export versus baseline by max absolute difference `0.2641612664`.
+- This closes the authored Manual/section prepared-decision consumption witness
+  for Live and pinned Export. Production Auto remains disabled; T8.1e/P08, Full
+  Extended, exact-SHA Mandatory, independent review and T9/HIL remain open.
+- Required next step: run Mandatory once for exact `head_sha`
+  `1e7ff1e7ccea72489744af7ae9167fa850eff51e` and record terminal job status.

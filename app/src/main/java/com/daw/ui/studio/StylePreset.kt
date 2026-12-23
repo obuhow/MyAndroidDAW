@@ -5,7 +5,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
- * Author style preset (Spec 014, schema v4).
+ * Author style preset (Spec 014, schema v4/v5).
  *
  * Stores the three smart-mixing subsystems (vocal dynamic EQ, synth unmasking
  * and smart reverb) as a single immutable value object. Parsing follows the
@@ -65,6 +65,8 @@ data class StylePreset(
     val smartReverb: StyleSmartReverb = StyleSmartReverb(),
     val m5: M5StyleSettings = M5StyleSettings(),
     val presetOrigin: String = "user",
+    /** Absent means do not touch destination track EQ or send during import. */
+    val portableRoleMix: List<PortableRoleMixEntry>? = null,
 ) {
     fun processingLines(): List<String> {
         val lines = mutableListOf<String>()
@@ -323,10 +325,18 @@ object StylePresetParser {
                 M5StyleSettings()
             }
         } else M5StyleSettings()
+        val portableRoleMix = if (!legacy && styleObj != null && styleObj.has("portableRoleMix")) {
+            parsePortableRoleMix(styleObj.get("portableRoleMix"), errors, warnings)
+        } else null
         val origin = if (legacy) "user" else readString(styleObj, "presetOrigin", errors, "style.presetOrigin", default = "user")
         warnUnknown(json, setOf("schemaVersion", "presetName", "author", "description", "createdAt", "style"), "", warnings)
         val m4Keys = setOf("vocalDynamicEq", "synthUnmasking", "smartReverb")
-        warnUnknown(styleObj, if (legacy) m4Keys else m4Keys + AdaptiveAcousticsJson.keys + "presetOrigin", "style.", warnings)
+        warnUnknown(
+            styleObj,
+            if (legacy) m4Keys else m4Keys + AdaptiveAcousticsJson.keys + setOf("presetOrigin", "portableRoleMix"),
+            "style.",
+            warnings,
+        )
         warnUnknown(vdeObj, setOf("enabled", "bands"), "style.vocalDynamicEq.", warnings)
         warnUnknown(suObj, setOf("enabled", "mode", "vocalFormants", "bands"), "style.synthUnmasking.", warnings)
         warnUnknown(srObj, StylePresetSerializer.reverbJson(StyleSmartReverb()).keys().asSequence().toSet(), "style.smartReverb.", warnings)
@@ -350,6 +360,7 @@ object StylePresetParser {
             unmaskingBands = suBands,
             smartReverb = reverb,
             m5 = m5,
+            portableRoleMix = portableRoleMix,
             presetOrigin = origin,
         )
         return if (validate(preset, stored)) StylePresetParseResult(preset, warnings = warnings)
@@ -384,6 +395,15 @@ object StylePresetParser {
         if (preset.unmaskingMode !in UNMASK_MODES) return false
         if (preset.vocalDynamicEqBands.size > 8 || preset.unmaskingBands.size > 6) return false
         if (preset.vocalFormants.size > 6 || preset.vocalFormants.any { it !in 20..20000 }) return false
+        if (preset.portableRoleMix != null) {
+            if (preset.portableRoleMix.size > TrackRole.entries.size ||
+                preset.portableRoleMix.map { it.role }.toSet().size != preset.portableRoleMix.size ||
+                preset.portableRoleMix.any { it.eq == null && it.reverbSend == null }
+            ) return false
+            if (preset.portableRoleMix.any { it.reverbSend != null &&
+                    (!it.reverbSend.isFinite() || it.reverbSend !in 0f..1f) }) return false
+            if (preset.portableRoleMix.any { it.eq != null && !validChannelEq(it.eq) }) return false
+        }
         fun finite(vararg values: Float): Boolean = values.all { it.isFinite() }
         for (b in preset.vocalDynamicEqBands) {
             if (!finite(b.frequencyHz, b.q, b.thresholdDb, b.ratio, b.attackMs, b.releaseMs, b.depthDb)) return false
@@ -418,6 +438,14 @@ object StylePresetParser {
         if (r.wetGainDb !in -60f..12f) return false
         if (r.dryGainDb !in -60f..12f) return false
         return true
+    }
+
+    private fun validChannelEq(eq: ChannelEqUi): Boolean {
+        fun finite(vararg values: Float): Boolean = values.all { it.isFinite() }
+        return finite(eq.hpfFreqHz, eq.lowGainDb, eq.midGainDb, eq.midFreqHz, eq.highGainDb) &&
+            eq.hpfFreqHz in 20f..300f && eq.lowGainDb in -12f..12f &&
+            eq.midGainDb in -12f..12f && eq.midFreqHz in 250f..6000f &&
+            eq.highGainDb in -12f..12f
     }
 
     // ---------- helpers ----------
@@ -646,6 +674,74 @@ object StylePresetParser {
         )
     }
 
+    private fun parsePortableRoleMix(
+        value: Any,
+        errors: MutableList<String>,
+        warnings: MutableList<String>,
+    ): List<PortableRoleMixEntry>? {
+        if (value !is JSONArray) {
+            errors += "style.portableRoleMix: expected array, got ${typeName(value)}"
+            return null
+        }
+        if (value.length() > TrackRole.entries.size) {
+            errors += "style.portableRoleMix: expected at most ${TrackRole.entries.size} roles"
+        }
+        val result = mutableListOf<PortableRoleMixEntry>()
+        for (index in 0 until value.length()) {
+            val item = value.optJSONObject(index)
+            val path = "style.portableRoleMix[$index]"
+            if (item == null) {
+                errors += "$path: expected object"
+                continue
+            }
+            val roleName = readString(item, "role", errors, "$path.role", required = true)
+            val role = TrackRole.entries.firstOrNull { it.name == roleName }
+            if (role == null) {
+                errors += "$path.role: unknown role '$roleName'"
+            }
+            val hasEq = item.has("eq")
+            val hasSend = item.has("reverbSend")
+            if (!hasEq && !hasSend) errors += "$path: expected eq or reverbSend"
+            val eq = if (hasEq) parsePortableEq(item.get("eq"), errors, "$path.eq", warnings) else null
+            val send = if (hasSend) readFloat(item, "reverbSend", 0f, errors, "$path.reverbSend", 0f..1f) else null
+            warnUnknown(item, setOf("role", "eq", "reverbSend"), "$path.", warnings)
+            if (role != null) result += PortableRoleMixEntry(role, eq, send)
+        }
+        if (result.map { it.role }.toSet().size != result.size) {
+            errors += "style.portableRoleMix: each role may occur only once"
+        }
+        return result
+    }
+
+    private fun parsePortableEq(
+        value: Any,
+        errors: MutableList<String>,
+        path: String,
+        warnings: MutableList<String>,
+    ): ChannelEqUi? {
+        if (value !is JSONObject) {
+            errors += "$path: expected object, got ${typeName(value)}"
+            return null
+        }
+        val requiredFields = setOf(
+            "enabled", "hpfEnabled", "hpfFreqHz", "lowGainDb", "midGainDb", "midFreqHz", "highGainDb",
+        )
+        requiredFields.filterNot(value::has).forEach { field ->
+            errors += "$path.$field: required field missing"
+        }
+        val eq = ChannelEqUi(
+            enabled = readBoolean(value, "enabled", errors, "$path.enabled", false),
+            hpfEnabled = readBoolean(value, "hpfEnabled", errors, "$path.hpfEnabled", false),
+            hpfFreqHz = readFloat(value, "hpfFreqHz", 80f, errors, "$path.hpfFreqHz", 20f..300f),
+            lowGainDb = readFloat(value, "lowGainDb", 0f, errors, "$path.lowGainDb", -12f..12f),
+            midGainDb = readFloat(value, "midGainDb", 0f, errors, "$path.midGainDb", -12f..12f),
+            midFreqHz = readFloat(value, "midFreqHz", 1000f, errors, "$path.midFreqHz", 250f..6000f),
+            highGainDb = readFloat(value, "highGainDb", 0f, errors, "$path.highGainDb", -12f..12f),
+        )
+        warnUnknown(value, setOf("enabled", "hpfEnabled", "hpfFreqHz", "lowGainDb", "midGainDb", "midFreqHz", "highGainDb"), "$path.", warnings)
+        return eq
+    }
+
     /**
      * Applies [json] only when it parses into a valid preset. Returns a non-null
      * error message (in the UI form "Пресет не применён: <name>. <reason>")
@@ -801,6 +897,28 @@ object StylePresetSerializer {
             .put("smartReverb", reverbJson(preset.smartReverb))
             .put("presetOrigin", preset.presetOrigin)
         AdaptiveAcousticsJson.writeInto(style, preset.m5, stored)
+        if (preset.schemaVersion >= 5 && preset.portableRoleMix != null) {
+            val roleMix = JSONArray()
+            preset.portableRoleMix.forEach { entry ->
+                val item = JSONObject().put("role", entry.role.name)
+                entry.eq?.let { eq ->
+                    item.put(
+                        "eq",
+                        JSONObject()
+                            .put("enabled", eq.enabled)
+                            .put("hpfEnabled", eq.hpfEnabled)
+                            .put("hpfFreqHz", eq.hpfFreqHz.toDouble())
+                            .put("lowGainDb", eq.lowGainDb.toDouble())
+                            .put("midGainDb", eq.midGainDb.toDouble())
+                            .put("midFreqHz", eq.midFreqHz.toDouble())
+                            .put("highGainDb", eq.highGainDb.toDouble()),
+                    )
+                }
+                entry.reverbSend?.let { item.put("reverbSend", it.toDouble()) }
+                roleMix.put(item)
+            }
+            style.put("portableRoleMix", roleMix)
+        }
 
         return JSONObject()
             .put("schemaVersion", preset.schemaVersion)

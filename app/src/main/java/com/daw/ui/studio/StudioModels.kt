@@ -31,6 +31,88 @@ data class ChannelEqUi(
     val highGainDb: Float = 0f,
 )
 
+/**
+ * Optional portable M3 values for one track role.
+ *
+ * A null field is intentionally different from a zero value: null leaves the
+ * destination value unchanged, while zero is an authored value to apply.
+ * Track IDs never enter this record; mapping is resolved by the caller.
+ */
+data class PortableRoleMixEntry(
+    val role: TrackRole,
+    val eq: ChannelEqUi? = null,
+    val reverbSend: Float? = null,
+)
+
+data class PortableRoleMixCaptureResult(
+    val mix: List<PortableRoleMixEntry> = emptyList(),
+    val error: String? = null,
+) {
+    val isSuccess: Boolean get() = error == null
+}
+
+data class PortableRoleMixApplyResult(
+    val snapshot: ProjectSnapshot? = null,
+    val error: String? = null,
+) {
+    val isSuccess: Boolean get() = snapshot != null && error == null
+}
+
+/** Capture one value per role, using only an explicitly selected source track. */
+internal fun capturePortableRoleMix(
+    snapshot: ProjectSnapshot,
+    sourceTrackIds: Map<TrackRole, Int>,
+): PortableRoleMixCaptureResult {
+    val selected = mutableListOf<PortableRoleMixEntry>()
+    for ((role, trackId) in sourceTrackIds) {
+        val track = snapshot.tracks.firstOrNull { it.id == trackId }
+            ?: return PortableRoleMixCaptureResult(error = "Источник для роли ${role.name} не найден")
+        if (track.role != role) {
+            return PortableRoleMixCaptureResult(error = "Источник $trackId не имеет роли ${role.name}")
+        }
+        selected += PortableRoleMixEntry(role, track.eq, track.reverbSend)
+    }
+    return PortableRoleMixCaptureResult(selected)
+}
+
+/**
+ * Applies role-scoped values as one immutable snapshot operation. A role with
+ * several destination tracks is ambiguous unless its destination is explicit.
+ */
+internal fun applyPortableRoleMix(
+    snapshot: ProjectSnapshot,
+    mix: List<PortableRoleMixEntry>?,
+    destinationTrackIds: Map<TrackRole, Int> = emptyMap(),
+): PortableRoleMixApplyResult {
+    if (mix == null) return PortableRoleMixApplyResult(snapshot)
+    if (mix.map { it.role }.toSet().size != mix.size) {
+        return PortableRoleMixApplyResult(error = "В portable role mix повторяется роль")
+    }
+    val tracks = snapshot.tracks.toMutableList()
+    for (entry in mix) {
+        val candidates = tracks.filter { it.role == entry.role }
+        val targetId = destinationTrackIds[entry.role]
+        val target = when {
+            targetId != null -> candidates.firstOrNull { it.id == targetId }
+            candidates.size == 1 -> candidates.single()
+            candidates.isEmpty() -> return PortableRoleMixApplyResult(
+                error = "Для роли ${entry.role.name} нет дорожки назначения",
+            )
+            else -> return PortableRoleMixApplyResult(
+                error = "Для роли ${entry.role.name} требуется явная дорожка назначения",
+            )
+        } ?: return PortableRoleMixApplyResult(
+            error = "Дорожка назначения $targetId не соответствует роли ${entry.role.name}",
+        )
+        val replacement = target.copy(
+            eq = entry.eq ?: target.eq,
+            reverbSend = entry.reverbSend ?: target.reverbSend,
+        )
+        tracks[tracks.indexOf(target)] = replacement
+    }
+    return PortableRoleMixApplyResult(snapshot.copy(tracks = tracks))
+}
+
 /** Master limiter state (Spec 008), mirrored 1:1 from `dsp::MasterLimiterParams`. */
 data class MasterLimiterUi(
     val enabled: Boolean = false,

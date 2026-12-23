@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -38,7 +39,7 @@ internal fun UserStylePresets(
     store: StylePresetStore,
     entries: List<StoredStylePreset>,
     appliedId: String?,
-    currentStyle: () -> StylePreset,
+    currentStyle: (includeRoleMix: Boolean) -> StylePreset,
     canMeasure: Boolean,
     measure: suspend (StylePreset) -> StylePreset?,
     apply: suspend (StoredStylePreset) -> Unit,
@@ -54,6 +55,7 @@ internal fun UserStylePresets(
     var busy by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf<PresetNameAction?>(null) }
     var name by remember { mutableStateOf("") }
+    var includeRoleMix by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<StoredStylePreset?>(null) }
     var exportText by remember { mutableStateOf<String?>(null) }
 
@@ -76,6 +78,7 @@ internal fun UserStylePresets(
 
     fun openName(action: PresetNameAction, initial: String = "") {
         name = initial
+        includeRoleMix = false
         naming = action
     }
 
@@ -106,7 +109,7 @@ internal fun UserStylePresets(
 
     Column(Modifier.fillMaxWidth().testTag("m5_user_presets")) {
         Text("Мои пресеты", style = StudioText.Mono)
-        Text("Библиотека хранит настройки стиля и M5. Импорт и сохранение не меняют звук.")
+        Text("Библиотека хранит стиль, M5 и однозначные EQ/Sends по ролям. Импорт и сохранение не меняют звук.")
         entries.forEach { entry ->
             val pick = { selectedId = entry.id }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -156,10 +159,25 @@ internal fun UserStylePresets(
         AlertDialog(
             onDismissRequest = { naming = null },
             title = { Text(action.title) },
-            text = { OutlinedTextField(name, { name = it }, label = { Text("Имя пресета") }, singleLine = true) },
+            text = {
+                Column {
+                    OutlinedTextField(name, { name = it }, label = { Text("Имя пресета") }, singleLine = true)
+                    if (action != PresetNameAction.Rename) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = includeRoleMix,
+                                onCheckedChange = { includeRoleMix = it },
+                                modifier = Modifier.testTag("m5_save_role_mix"),
+                            )
+                            Text("Включить EQ/Sends для ролей с одной дорожкой")
+                        }
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     val entered = name
+                    val saveRoleMix = includeRoleMix
                     naming = null
                     runOperation {
                         val entry = when (action) {
@@ -168,7 +186,7 @@ internal fun UserStylePresets(
                                 rename(target, entered)
                             }
                             PresetNameAction.Save, PresetNameAction.Measure -> {
-                                val current = currentStyle()
+                                val current = currentStyle(saveRoleMix)
                                 val preset = if (action == PresetNameAction.Measure) {
                                     checkNotNull(measure(current)) { "Не удалось проанализировать выбранный вокальный клип" }
                                 } else current

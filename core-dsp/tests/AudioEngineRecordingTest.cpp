@@ -3242,6 +3242,86 @@ TEST_F(AudioEngineM5ProductionParity, ReplacementClearsRetiredSoloAndAllowsTrack
     EXPECT_TRUE(std::ranges::any_of(reused, [](float sample) { return std::abs(sample) > 1e-5F; }));
 }
 
+TEST_F(AudioEngineM5ProductionParity, RoleMixBatchChangesDryEqAndWetSendInLiveAndExport) {
+    reverb = {.enabled = true, .roomSize = 0.65F};
+    engine->setMasterReverbParams(reverb);
+    auto context = engine->m5ProjectContext().value();
+    ASSERT_EQ(engine->updateM5Configuration(authoredRequest(context, 0)).result,
+              ConfigurationResult::Accepted);
+    context = engine->m5ProjectContext().value();
+    const auto cache = directory.path() / "m5";
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(context, cache));
+    const auto baseline = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(baseline);
+    const auto originalTracks = tracks;
+    std::vector<float> baselineExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*baseline, baselineExport));
+
+    constexpr std::size_t vocal = 1, guitar = 3;
+    const dsp::ChannelEqParams guitarEq{.enabled = true, .midGainDb = -12, .midFreqHz = 366};
+    std::array strips{
+        Engine::ProjectTrackMix{guitar, tracks[guitar].params, dsp::TrackRole::Guitar, 0, guitarEq},
+        Engine::ProjectTrackMix{vocal, tracks[vocal].params, dsp::TrackRole::Vocal, 1.1F, {}},
+    };
+    Engine::M5TimelineUpdate update{false, 0b1111, {}, {}, 0, strips};
+    auto request = authoredRequest(context, 0);
+    EXPECT_EQ(engine->updateM5Configuration(request, false, &update).result,
+              ConfigurationResult::Invalid);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, context.settingsRevision);
+    const auto afterRejection = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(afterRejection);
+    EXPECT_EQ(afterRejection->identity, baseline->identity);
+    ASSERT_TRUE(startAt());
+    const auto rejectedLive = liveAudio(frames, 113, PathStatus::Ready);
+    const auto latency = engine->m5PreparationStatus().effectiveLatencySamples;
+    engine->stopTransport();
+    compare("role_mix_rejected_live", rejectedLive, baselineExport, firstSample, 113, 257, latency,
+            false);
+
+    strips[1].reverbSend = 0.65F;
+    const auto accepted = engine->updateM5Configuration(request, false, &update);
+    ASSERT_EQ(accepted.result, ConfigurationResult::Accepted);
+    EXPECT_EQ(accepted.acceptedSettingsRevision, context.settingsRevision + 1);
+    const auto edited = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(edited, cache));
+    const auto pin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(pin->configurationIdentity, accepted.acceptedSettingsRevision);
+
+    tracks[guitar].eq = guitarEq;
+    std::vector<float> eqOnly;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*pin, eqOnly));
+    tracks[vocal].reverbSend = strips[1].reverbSend;
+    std::vector<float> withSend;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*pin, withSend));
+    ASSERT_TRUE(startAt());
+    const auto live = liveAudio(frames, 193, PathStatus::Ready);
+    engine->stopTransport();
+    compare("role_mix_live_export", live, withSend, firstSample, 193, 257, latency, false);
+
+    const auto peakDifference = [](std::span<const float> a, std::span<const float> b) {
+        double peak = 0;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            peak = std::max(peak, std::abs(double(a[i]) - b[i]));
+        return peak;
+    };
+    ASSERT_EQ(eqOnly.size(), baselineExport.size());
+    ASSERT_EQ(eqOnly.size(), withSend.size());
+    const auto eqDelta = peakDifference(std::span(eqOnly).first(2 * sendEnd),
+                                        std::span(baselineExport).first(2 * sendEnd));
+    const auto wetDelta = peakDifference(std::span(withSend).subspan(2 * sendEnd),
+                                         std::span(eqOnly).subspan(2 * sendEnd));
+    RecordProperty("role_mix_eq_delta", testing::PrintToString(eqDelta));
+    RecordProperty("role_mix_wet_delta", testing::PrintToString(wetDelta));
+    EXPECT_GT(eqDelta, 1e-3);
+    EXPECT_GT(wetDelta, 1e-5);
+
+    tracks = originalTracks;
+    std::vector<float> pinnedAgain;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*baseline, pinnedAgain));
+    EXPECT_EQ(pinnedAgain, baselineExport);
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredEditReusesOnlyUnchangedBackingStores) {
     auto context = engine->m5ProjectContext().value();
     ASSERT_EQ(engine->updateM5Configuration(authoredRequest(context, 0.625F)).result,

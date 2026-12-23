@@ -18,12 +18,22 @@ internal fun ProjectSnapshot.withoutStylePreset() = copy(
     m5 = M5StyleSettings(),
 )
 
-internal fun ProjectSnapshot.styleForSave(): StylePreset {
+internal fun ProjectSnapshot.styleForSave(includeRoleMix: Boolean = false): StylePreset {
     val base = stylePreset ?: StylePreset(
         vocalDynamicEqEnabled = false, unmaskingEnabled = false,
         smartReverb = StyleSmartReverb(enabled = false),
     )
-    return base.copy(m5 = m5, presetOrigin = if (m5 != base.m5) "user" else base.presetOrigin)
+    val portableRoleMix = if (includeRoleMix) {
+        val uniqueRoleSources = tracks.groupBy { it.role }
+            .mapNotNull { (role, roleTracks) -> roleTracks.singleOrNull()?.let { role to it.id } }
+            .toMap()
+        capturePortableRoleMix(this, uniqueRoleSources).mix.takeIf { it.isNotEmpty() }
+    } else null
+    return base.copy(
+        m5 = m5,
+        portableRoleMix = portableRoleMix,
+        presetOrigin = if (m5 != base.m5) "user" else base.presetOrigin,
+    )
 }
 
 internal fun StylePreset.withMeasuredVoice(analysis: VoiceAnalysisUi): StylePreset {

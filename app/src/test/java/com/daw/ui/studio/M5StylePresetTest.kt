@@ -59,6 +59,141 @@ class M5StylePresetTest {
     }
 
     @Test
+    fun portableRoleMixRoundTripsAbsentAndExplicitZeroValues() {
+        val mix = listOf(
+            PortableRoleMixEntry(
+                TrackRole.KEYS,
+                eq = ChannelEqUi(enabled = true, midGainDb = -4f),
+                reverbSend = 0f,
+            ),
+            PortableRoleMixEntry(TrackRole.VOCAL, eq = null, reverbSend = 0.35f),
+        )
+        val preset = StylePreset(presetName = "Portable", portableRoleMix = mix)
+        val restored = StylePresetParser.parse(StylePresetSerializer.serializeToString(preset)).getOrThrow()
+        assertEquals(mix, restored.portableRoleMix)
+        val missingEqField = StylePresetSerializer.serialize(preset)
+        missingEqField.getJSONObject("style").getJSONArray("portableRoleMix")
+            .getJSONObject(0).getJSONObject("eq").remove("midGainDb")
+        assertTrue(StylePresetParser.parse(missingEqField.toString()).errors.isNotEmpty())
+
+        val absent = StylePreset(presetName = "Absent", portableRoleMix = listOf(
+            PortableRoleMixEntry(TrackRole.KEYS, eq = null, reverbSend = null),
+        ))
+        assertFalse(StylePresetParser.validate(absent))
+    }
+
+    @Test
+    fun savingPortableStyleCapturesOnlyUnambiguousRolesWithoutProjectIds() {
+        val project = ProjectSnapshot(
+            tracks = listOf(
+                TrackUi(
+                    7, "Vocal renamed", role = TrackRole.VOCAL,
+                    eq = ChannelEqUi(enabled = true, highGainDb = 2f), reverbSend = 0f,
+                ),
+                TrackUi(12, "Keys one", role = TrackRole.KEYS, reverbSend = 0.2f),
+                TrackUi(19, "Keys two", role = TrackRole.KEYS, reverbSend = 0.5f),
+                TrackUi(23, "Bass", role = TrackRole.BASS, reverbSend = 0.7f),
+            ),
+            clips = emptyList(), bpm = 120.0, timeSignature = TimeSignatureUi(4, 4),
+            masterGainDb = 0f,
+        )
+
+        assertNull(project.styleForSave().portableRoleMix)
+        val preset = project.styleForSave(includeRoleMix = true).copy(presetName = "Saved portable mix")
+        assertEquals(listOf(TrackRole.VOCAL, TrackRole.BASS), preset.portableRoleMix?.map { it.role })
+        assertEquals(ChannelEqUi(enabled = true, highGainDb = 2f), preset.portableRoleMix?.first()?.eq)
+        assertEquals(0f, preset.portableRoleMix?.first()?.reverbSend)
+
+        val entries = StylePresetSerializer.serialize(preset).getJSONObject("style")
+            .getJSONArray("portableRoleMix")
+        for (index in 0 until entries.length()) {
+            val entry = entries.getJSONObject(index)
+            assertFalse(entry.has("id"))
+            assertFalse(entry.has("name"))
+        }
+    }
+
+    @Test
+    fun portableRoleCaptureRequiresAnExistingTrackWithTheSelectedRole() {
+        val project = ProjectSnapshot(
+            tracks = listOf(TrackUi(7, "Vocal", role = TrackRole.VOCAL, reverbSend = 0.3f)),
+            clips = emptyList(), bpm = 120.0, timeSignature = TimeSignatureUi(4, 4),
+            masterGainDb = 0f,
+        )
+        val captured = capturePortableRoleMix(project, mapOf(TrackRole.VOCAL to 7))
+        assertTrue(captured.isSuccess)
+        assertEquals(0.3f, captured.mix.single().reverbSend)
+
+        assertFalse(capturePortableRoleMix(project, mapOf(TrackRole.KEYS to 7)).isSuccess)
+        assertFalse(capturePortableRoleMix(project, mapOf(TrackRole.VOCAL to 19)).isSuccess)
+    }
+
+    @Test
+    fun portableRoleMixUsesDestinationRoleAndRejectsAmbiguityAtomically() {
+        val base = ProjectSnapshot(
+            tracks = listOf(
+                TrackUi(27, "Renamed vocal", role = TrackRole.VOCAL, reverbSend = 0.6f),
+                TrackUi(82, "Keys A", role = TrackRole.KEYS, reverbSend = 0.2f),
+                TrackUi(89, "Keys B", role = TrackRole.KEYS, reverbSend = 0.4f),
+            ),
+            clips = emptyList(), bpm = 120.0, timeSignature = TimeSignatureUi(4, 4),
+            masterGainDb = 0f,
+        )
+        val mix = listOf(PortableRoleMixEntry(TrackRole.VOCAL, reverbSend = 0f))
+        val applied = applyPortableRoleMix(base, mix)
+        assertTrue(applied.isSuccess)
+        assertEquals(0f, applied.snapshot!!.tracks.first().reverbSend)
+        assertEquals(0.2f, applied.snapshot.tracks[1].reverbSend)
+
+        val absentParameter = applyPortableRoleMix(
+            base,
+            listOf(PortableRoleMixEntry(TrackRole.VOCAL, eq = ChannelEqUi(enabled = true))),
+        )
+        assertTrue(absentParameter.isSuccess)
+        assertEquals(0.6f, absentParameter.snapshot!!.tracks.first().reverbSend)
+        assertEquals(base, applyPortableRoleMix(base, null).snapshot)
+
+        val ambiguous = applyPortableRoleMix(
+            base,
+            listOf(
+                PortableRoleMixEntry(TrackRole.VOCAL, reverbSend = 0f),
+                PortableRoleMixEntry(TrackRole.KEYS, reverbSend = 0f),
+            ),
+        )
+        assertFalse(ambiguous.isSuccess)
+        assertNull(ambiguous.snapshot)
+        assertEquals(0.6f, base.tracks.first().reverbSend)
+        assertEquals(0.2f, base.tracks[1].reverbSend)
+        assertEquals(0.4f, base.tracks[2].reverbSend)
+
+        val missingRole = applyPortableRoleMix(
+            base.copy(tracks = base.tracks.take(1)),
+            listOf(
+                PortableRoleMixEntry(TrackRole.VOCAL, reverbSend = 0f),
+                PortableRoleMixEntry(TrackRole.KEYS, reverbSend = 0f),
+            ),
+        )
+        assertFalse(missingRole.isSuccess)
+        assertNull(missingRole.snapshot)
+        assertEquals(0.6f, base.tracks.first().reverbSend)
+
+        val explicitlyMapped = applyPortableRoleMix(
+            base,
+            listOf(PortableRoleMixEntry(TrackRole.KEYS, reverbSend = 0f)),
+            destinationTrackIds = mapOf(TrackRole.KEYS to 89),
+        )
+        assertTrue(explicitlyMapped.isSuccess)
+        assertEquals(0.2f, explicitlyMapped.snapshot!!.tracks[1].reverbSend)
+        assertEquals(0f, explicitlyMapped.snapshot.tracks[2].reverbSend)
+
+        val foreignId = applyPortableRoleMix(
+            base, mix, destinationTrackIds = mapOf(TrackRole.VOCAL to 999),
+        )
+        assertFalse(foreignId.isSuccess)
+        assertNull(foreignId.snapshot)
+    }
+
+    @Test
     fun v5RejectsMalformedKnownFieldsAndBadRangesAsAWhole() {
         val mutations: List<JSONObject.() -> Unit> = listOf(
             { put("schemaVersion", 6) },

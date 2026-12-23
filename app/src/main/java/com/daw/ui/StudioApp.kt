@@ -92,6 +92,7 @@ import com.daw.ui.studio.ProjectSummary
 import com.daw.ui.studio.ProjectVoiceAnalysis
 import com.daw.ui.studio.ProjectVoiceCalibration
 import com.daw.ui.studio.ProjectVoiceSection
+import com.daw.ui.studio.applyPortableRoleMix
 import com.daw.ui.studio.EngineState
 import com.daw.ui.studio.StudioSession
 import com.daw.ui.studio.StudioTab
@@ -396,21 +397,41 @@ fun StudioApp() {
         state: ProjectSnapshot,
         requestM5: Boolean = false,
         reapplyM4: Boolean = false,
-    ): Boolean {
+        trackChanges: List<TrackUi>,
+        generation: Long,
+    ): ProjectSnapshot? {
         val requested = requestedConfiguration(state, requestM5)
-        if (!canApplyStyleParameters(state, requested)) return false
+        if (!canApplyStyleParameters(state, requested)) return null
         val changesRequest = requested != session.acceptedM5Configuration
         val changesStyle = !state.stylePreset.hasSameM4Settings(appliedStylePreset)
         val bypass = if (changesStyle || reapplyM4) false else null
-        if (!changesRequest && !changesStyle && (bypass == null || bypass == session.styleBypass) &&
-            state.styleIntensity == session.styleIntensity
-        ) return true
-        return session.updateM5Configuration(
-            requested, style = state.stylePreset, applyM4 = changesStyle,
-            intensity = state.styleIntensity, bypass = bypass,
-        ).also { accepted ->
-            if (!accepted) session.updateStatus("Стиль не применён: проверьте настройки и остановите транспорт.")
+        val needsStyleUpdate = changesRequest || changesStyle ||
+            (bypass != null && bypass != session.styleBypass) || state.styleIntensity != session.styleIntensity
+        if (trackChanges.isNotEmpty()) {
+            val expected = session.configurationVersion()
+            return expected?.let {
+                session.commitTimeline(
+                    state, trackChanges, reload = false, nextProject = null,
+                    configuration = requested, applyM4 = changesStyle || reapplyM4,
+                    bypass = bypass, expected = it,
+                    canCommit = {
+                        !timelineNeedsSync && !projectOperations.presetRecoveryRequired &&
+                            projectOperations.isCurrent(it.projectId, generation)
+                    },
+                )
+            }.also { committed ->
+                if (committed == null) {
+                    session.updateStatus("Пресет не применён: настройки дорожек или стиля отклонены.")
+                }
+            }
         }
+        if (!needsStyleUpdate) return state
+        val accepted = session.updateM5Configuration(
+            requested, style = state.stylePreset, applyM4 = changesStyle || reapplyM4,
+            intensity = state.styleIntensity, bypass = bypass,
+        )
+        if (!accepted) session.updateStatus("Стиль не применён: проверьте настройки и остановите транспорт.")
+        return state.takeIf { accepted }
     }
 
     fun publishStyle(state: ProjectSnapshot) {
@@ -649,7 +670,7 @@ fun StudioApp() {
     suspend fun commitStyleEdit(
         requestM5: Boolean = false,
         reapplyM4: Boolean = false,
-        change: suspend (ProjectSnapshot) -> ProjectSnapshot,
+        change: suspend (ProjectSnapshot) -> ProjectSnapshot?,
     ): Boolean {
         val generation = projectOperations.generation
         return clipCommitMutex.withLock {
@@ -659,13 +680,24 @@ fun StudioApp() {
             }
             withContext(NonCancellable) {
                 val previous = currentSnapshot()
-                val next = change(previous)
+                val next = change(previous) ?: return@withContext false
+                var committed = next
                 val accepted = commitStyleDialogEdit(
                     previous, next,
-                    apply = { applyStyleParameters(it, requestM5 = requestM5, reapplyM4 = reapplyM4) },
-                ) { before, after ->
+                    apply = { candidate ->
+                        val previousTracks = previous.tracks.associateBy { it.id }
+                        val trackChanges = candidate.tracks.filter { previousTracks[it.id] != it }
+                        val result = applyStyleParameters(
+                            candidate, requestM5 = requestM5, reapplyM4 = reapplyM4,
+                            trackChanges = trackChanges, generation = generation,
+                        )
+                        if (result != null) committed = result
+                        result != null
+                    },
+                ) { before, _ ->
                     undoRedo.push(before)
-                    publishStyle(after)
+                    tracks = committed.tracks
+                    publishStyle(committed)
                     historyState += 1
                 }
                 if (accepted && previous != next) {
@@ -683,7 +715,12 @@ fun StudioApp() {
     suspend fun applyLibraryPreset(entry: StoredStylePreset): Boolean = commitStyleEdit(reapplyM4 = true) {
         val current = withContext(Dispatchers.IO) { presetStore.resolve(entry.id, null) }
             ?: error("Пресет недоступен")
-        it.copy(
+        val withRoleMix = applyPortableRoleMix(it, current.preset.portableRoleMix)
+        if (!withRoleMix.isSuccess) {
+            session.updateStatus("Пресет не применён: ${withRoleMix.error}")
+            return@commitStyleEdit null
+        }
+        withRoleMix.snapshot!!.copy(
             presetId = current.id, stylePresetName = current.preset.presetName,
             stylePreset = current.preset, m5 = current.preset.m5,
         )
@@ -1857,8 +1894,15 @@ fun StudioApp() {
                         onApply = { settings, sections ->
                             applyStyle {
                                 commitStyleEdit(requestM5 = true) { before ->
-                                    val updated = before.copy(m5 = settings, voiceSections = sections)
-                                    updated.copy(stylePreset = before.stylePreset?.let { updated.styleForSave() })
+                                    before.copy(
+                                        m5 = settings, voiceSections = sections,
+                                        stylePreset = before.stylePreset?.let { preset ->
+                                            preset.copy(
+                                                m5 = settings,
+                                                presetOrigin = if (settings == preset.m5) preset.presetOrigin else "user",
+                                            )
+                                        },
+                                    )
                                 }
                             }
                         },
@@ -1900,7 +1944,7 @@ fun StudioApp() {
                         store = presetStore,
                         entries = presetEntries.filterNot { it.factory },
                         appliedId = appliedPresetId,
-                        currentStyle = { currentSnapshot().styleForSave() },
+                        currentStyle = { includeRoleMix -> currentSnapshot().styleForSave(includeRoleMix) },
                         canMeasure = selectedVocal != null && !voiceAnalysisBusy,
                         measure = { style ->
                             val run = selectedVocal?.let(voiceAnalysisOperation::start)

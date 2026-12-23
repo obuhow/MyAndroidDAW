@@ -497,7 +497,6 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
                                       nullptr, allocator);
         if (!wet.beginAccumulation())
             return Status::Failed;
-        M5_PREPARATION_MEMORY(KeysTail);
         const auto &keys = *(work.keysSendPcm ? work.keysSendPcm
                              : work.keysPcm   ? work.keysPcm
                                               : work.sourcePcm);
@@ -513,25 +512,28 @@ Status buildResources(const M5RenderPreparation::Config &config, const M5RenderW
         const auto readDuckKey = +[](void *context, std::int64_t sample, std::span<float> output) {
             return static_cast<WetIo *>(context)->vocal->read(sample, output);
         };
-        const auto result = KeysTailRenderer::renderContinuous(
-            {.identity = wetIdentity,
-             .initial = config.wet,
-             .changes = {},
-             .context = &io,
-             .readSend =
-                 [](void *context, std::int64_t sample, std::span<float> output) {
-                     auto &io = *static_cast<WetIo *>(context);
-                     return io.keys.read(sample, output);
-                 },
-             .readDuckKey = useDuckKey ? readDuckKey : nullptr,
-             .accumulate =
-                 [](void *context, std::int64_t sample, std::span<const float> pcm) {
-                     auto &io = *static_cast<WetIo *>(context);
-                     return io.output.accumulate(sample, pcm, io.scratch);
-                 },
-             .modulationProvider = pagedModulation ? &*pagedModulation : nullptr,
-             .harmonicProvider = pagedHarmonic ? &*pagedHarmonic : nullptr},
-            config.partition, stop);
+        const auto result = [&] {
+            M5_PREPARATION_MEMORY(KeysTail);
+            return KeysTailRenderer::renderContinuous(
+                {.identity = wetIdentity,
+                 .initial = config.wet,
+                 .changes = {},
+                 .context = &io,
+                 .readSend =
+                     [](void *context, std::int64_t sample, std::span<float> output) {
+                         auto &io = *static_cast<WetIo *>(context);
+                         return io.keys.read(sample, output);
+                     },
+                 .readDuckKey = useDuckKey ? readDuckKey : nullptr,
+                 .accumulate =
+                     [](void *context, std::int64_t sample, std::span<const float> pcm) {
+                         auto &io = *static_cast<WetIo *>(context);
+                         return io.output.accumulate(sample, pcm, io.scratch);
+                     },
+                 .modulationProvider = pagedModulation ? &*pagedModulation : nullptr,
+                 .harmonicProvider = pagedHarmonic ? &*pagedHarmonic : nullptr},
+                config.partition, stop);
+        }();
         if (result != RenderedWetStatus::Ready || !wet.finalize())
             return result == RenderedWetStatus::Cancelled ? Status::Cancelled : Status::Failed;
         backings.keysWet = M5BackingStore<M5PcmStore>::pin(std::move(wet), directory);

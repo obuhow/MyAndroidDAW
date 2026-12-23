@@ -1818,10 +1818,13 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
 
         const bool hasKeys = !snapshot.clipsFor(PreparationRole::KeysDry).empty();
         const bool hasKeysSend = !snapshot.clipsFor(PreparationRole::KeysSend).empty();
+        const bool needsKeysSend =
+            (requiredStreams & M5KeysWetStream) != 0 &&
+            dsp::effectiveReverbMode(dsp::reverbParamsFromSnapshot(currentStyleSnapshot_),
+                                     currentStyleSnapshot_.styleBypass) != dsp::ReverbMode::Off;
         if (snapshot.clipsFor(PreparationRole::Bass).empty() ||
             snapshot.clipsFor(PreparationRole::Vocal).empty() ||
-            (!hasKeys && m5RequestedConfig_.requireTunedKeys) ||
-            (!hasKeysSend && (requiredStreams & M5KeysWetStream) != 0))
+            (!hasKeys && m5RequestedConfig_.requireTunedKeys) || (!hasKeysSend && needsKeysSend))
             return std::nullopt;
         const auto pcm =
             std::allocate_shared<const PreparationSnapshot>(allocator, std::move(snapshot));
@@ -2189,14 +2192,14 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
                 (send > 0 || trackReverbSend_[index].load() > 0) &&
                 dsp::effectiveReverbMode(dsp::reverbParamsFromSnapshot(style), style.styleBypass) !=
                     dsp::ReverbMode::Off;
+            const bool contributes = trackContributesToPreparationLocked(index);
             changedPreparedTrackMix |=
                 ((role == dsp::TrackRole::Bass || role == dsp::TrackRole::Keys ||
                   role == dsp::TrackRole::Vocal) &&
                  (trackGain_[index].load() != mix.gain ||
                   (role != dsp::TrackRole::Vocal && trackPan_[index].load() != mix.pan))) ||
-                ((preparedDry || preparedWet) && eqChanged &&
-                 trackContributesToPreparationLocked(index)) ||
-                (preparedWet && trackReverbSend_[index].load() != send);
+                ((preparedDry || preparedWet) && eqChanged && contributes) ||
+                (preparedWet && contributes && trackReverbSend_[index].load() != send);
         }
         if (const auto &mix = timeline->masterMix) {
             if ((timeline->reload && mixMask != timeline->tracks) ||
@@ -2463,6 +2466,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
             const auto pan = trackPan_[track].load(std::memory_order_relaxed);
             const auto rawSend = trackReverbSend_[track].load(std::memory_order_relaxed);
             const auto send = std::isfinite(rawSend) ? std::clamp(rawSend, 0.0F, 1.0F) : 0.0F;
+            const bool hasClips = trackHasClipsLocked(track);
             const auto eq = trackEqParams(track);
             const auto appendEq = [&](std::uint64_t input) {
                 input = append(append(input, track), eq.hpfEnabled);
@@ -2471,7 +2475,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                     input = append(input, bits(value));
                 return input;
             };
-            if (eq.enabled && gain > 0 &&
+            if (hasClips && eq.enabled && gain > 0 &&
                 isM5TunedTrack(m5RequestedConfig_, static_cast<dsp::TrackRole>(role),
                                static_cast<dsp::M5KeysRole>(m5KeysRole)))
                 dryInserts = appendEq(dryInserts);
@@ -2488,10 +2492,12 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                 } else {
                     keysInput = append(append(append(keysInput, track), bits(gain)), bits(pan));
                 }
-                keysSendInput =
-                    append(append(append(keysSendInput, track), bits(gain * send)), bits(pan));
-                if (eq.enabled && gain > 0 && send > 0.0F)
-                    wetInserts = appendEq(wetInserts);
+                if (hasClips && gain > 0 && send > 0.0F) {
+                    keysSendInput =
+                        append(append(append(keysSendInput, track), bits(gain * send)), bits(pan));
+                    if (eq.enabled)
+                        wetInserts = appendEq(wetInserts);
+                }
                 break;
             default:
                 break;
@@ -3475,18 +3481,24 @@ void AudioEngine::setMasterGain(float gain) noexcept {
     masterGainLinear_.store(safeGain, std::memory_order_relaxed);
 }
 
+bool AudioEngine::trackHasClipsLocked(std::size_t index) const noexcept {
+    return std::ranges::any_of(trackClips_[index], [](const auto &slot) {
+        return slot.owner && slot.controlDescriptor.length > 0;
+    });
+}
+
 bool AudioEngine::trackContributesToPreparationLocked(std::size_t index) const noexcept {
     if (m5RetiredTracks_[index] || !(trackGain_[index].load() > 0.0F))
         return false;
-    if (trackSolo_[index].load())
-        return true;
-    if (trackMuted_[index].load())
-        return false;
-    for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
-        if (!m5RetiredTracks_[track] && trackSolo_[track].load())
+    if (!trackSolo_[index].load()) {
+        if (trackMuted_[index].load())
             return false;
+        for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+            if (!m5RetiredTracks_[track] && trackSolo_[track].load())
+                return false;
+        }
     }
-    return true;
+    return trackHasClipsLocked(index);
 }
 
 // --- Spec 008: real-time channel EQ and master limiter --------------------------------
@@ -3559,14 +3571,27 @@ void AudioEngine::setTrackReverbSend(std::int32_t trackIndex, float send) noexce
     }
     const std::lock_guard operation(streamOperationMutex_);
     ControlLock lock(controlMutex_);
-    auto &value = trackReverbSend_[static_cast<std::size_t>(trackIndex)];
-    const bool changed = value.load() != send;
-    if (changed)
+    const auto index = static_cast<std::size_t>(trackIndex);
+    auto &value = trackReverbSend_[index];
+    const auto old = value.load(std::memory_order_relaxed);
+    if (old == send)
+        return;
+    const auto role = static_cast<dsp::TrackRole>(trackRole_[index].load());
+    const bool rebuildPreparation =
+        m5RequestedConfig_.keysTailEnabled && role == dsp::TrackRole::Keys &&
+        (old > 0.0F || send > 0.0F) &&
+        dsp::effectiveReverbMode(dsp::reverbParamsFromSnapshot(currentStyleSnapshot_),
+                                 currentStyleSnapshot_.styleBypass) != dsp::ReverbMode::Off &&
+        trackContributesToPreparationLocked(index);
+    if (rebuildPreparation)
         rememberM5BackingsLocked();
-    const auto transition = beginM5TransitionLocked(lock, changed, M5RestartPolicy::PlaybackOnly);
+    const auto transition =
+        beginM5TransitionLocked(lock, rebuildPreparation, M5RestartPolicy::PlaybackOnly);
     value.store(send, std::memory_order_relaxed);
-    if (changed)
+    if (rebuildPreparation)
         bumpM5SettingsRevisionLocked(true);
+    else
+        ++m5ProjectContext_.settingsRevision;
     finishM5TransitionLocked(lock, transition);
 }
 
@@ -4368,13 +4393,18 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 const auto generation = blockOwners[track];
                 auto &slots = trackClips_[track];
                 bool hasOverlap = false;
+                bool hasClip = false;
                 auto &scratch = trackScratch_[track];
 
                 // Every clip of the track is summed into the same stereo scratch buffer.
                 for (auto &slot : slots) {
                     (void)slot.descriptor.acquire();
                     const auto [payload, clipStart, trim, clipLength] = slot.descriptor.readable();
-                    if (payload == nullptr || clipLength <= 0 || clipStart >= blockEnd) {
+                    if (payload == nullptr || clipLength <= 0) {
+                        continue;
+                    }
+                    hasClip = true;
+                    if (clipStart >= blockEnd) {
                         continue;
                     }
                     const auto clipEnd = clipStart + std::min(clipLength, blockEnd - clipStart);
@@ -4418,8 +4448,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                     }
                 }
 
-                if (!hasOverlap)
-                    continue;
+                if (!hasOverlap) {
+                    if (!hasClip || !eqParams[track].enabled)
+                        continue;
+                    // Match Export's padded track: Channel EQ keeps running in clip gaps.
+                    std::fill_n(scratch.data(), chunkFrames * 2, 0.0F);
+                }
 
                 // Drop a clip scan that raced with retirement before touching DSP state.
                 if (trackGeneration_[track].load() != generation) {
@@ -4433,7 +4467,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 params.solo = trackSolo_[track].load(std::memory_order_relaxed);
 
                 const bool audible = trackIsAudible(params, anySolo);
-                if (audible && params.gain > 0.0F) {
+                if (hasOverlap && audible && params.gain > 0.0F) {
                     const auto [panLeft, panRight] = panGains(params.pan);
                     float trackPeak = peaks[track];
                     // The scratch buffer is always stereo-interleaved (mono clips were
@@ -4448,8 +4482,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 }
 
                 // The global solo state is known on the audio thread, but a soloed track
-                // without an overlapping clip is absent from this block's span. Normalise
-                // solo into mute so SignalPath still silences every other track then.
+                // can be absent from this block's span. Normalise solo into mute so
+                // SignalPath still silences every other track then.
                 params.muted = !audible;
                 params.solo = false;
 
@@ -4468,7 +4502,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 spt.sourceTrackIndex = static_cast<std::int32_t>(track);
                 spt.mix = params;
                 spt.eq = eqParams[track];
-                spt.eqActive = eqEnabled_[track].load(std::memory_order_relaxed);
+                spt.eqActive = spt.eq.enabled;
                 spt.role =
                     static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
                 spt.m5KeysRole = static_cast<dsp::M5KeysRole>(

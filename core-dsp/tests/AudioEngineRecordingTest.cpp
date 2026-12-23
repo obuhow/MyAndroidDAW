@@ -698,21 +698,22 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsStaleIdentityGenerationAndSettings)
     EXPECT_EQ(settings.sourceRevision, first.sourceRevision);
     EXPECT_GT(settings.settingsRevision, first.settingsRevision);
     EXPECT_TRUE(capture(settings, 1));
+    const auto beforeSend = engine->m5ProjectContext().value();
     engine->setTrackReverbSend(0, 0.5F);
-    EXPECT_FALSE(capture(settings, 1));
-    const auto withSend = snapshotIdentity(*engine);
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeSend.settingsRevision + 1);
+    EXPECT_TRUE(capture(settings, 1)); // Bass send is outside prepared Keys wet.
     const auto beforeReverb = engine->m5ProjectContext().value();
     engine->setMasterReverbParams({.enabled = true});
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeReverb.settingsRevision + 1);
     EXPECT_EQ(engine->submitCurrentM5Preparation("A", 1, M5PcmStream, 1, {}, &beforeReverb),
               M5RenderCoordinator::RequestResult::Stale);
-    EXPECT_TRUE(capture(withSend, 1)); // The prepared inputs are still compatible.
+    EXPECT_TRUE(capture(settings, 1)); // The prepared inputs are still compatible.
     engine->setMasterReverbParams({.enabled = true});
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeReverb.settingsRevision + 1);
     const auto beforeEq = engine->m5ProjectContext().value();
     engine->setTrackEqParams(0, {.enabled = true});
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeEq.settingsRevision + 1);
-    EXPECT_TRUE(capture(withSend, 1)); // M5 is disabled; Channel EQ affects no derived inputs.
+    EXPECT_TRUE(capture(settings, 1)); // M5 is disabled; Channel EQ affects no derived inputs.
     EXPECT_EQ(engine->submitCurrentM5Preparation("A", 1, M5PcmStream, 1, {}, &beforeEq),
               M5RenderCoordinator::RequestResult::Stale);
     const auto withEq = snapshotIdentity(*engine);
@@ -897,9 +898,10 @@ TEST_F(AudioEngineRecording, CapturedPreparationReplaysAfterPartialCancellationA
     const M5RenderPreparation render(config);
     using Status = M5CompletionStatus;
     using Results = std::vector<M5StreamCompletion>;
-    const auto run = [&](const M5RenderPreparation &pass, std::atomic_bool &cancel) {
+    const auto run = [&](const M5RenderPreparation &pass, std::atomic_bool &cancel,
+                         const M5RenderWorkRequest &request) {
         Results completions;
-        pass.prepare(*snapshot, cancel, [&](M5StreamCompletion completion) {
+        pass.prepare(request, cancel, [&](M5StreamCompletion completion) {
             completions.push_back(std::move(completion));
         });
         return completions;
@@ -919,7 +921,7 @@ TEST_F(AudioEngineRecording, CapturedPreparationReplaysAfterPartialCancellationA
                 cancel.store(true);
             return false;
         };
-        const auto terminal = run(render, cancel);
+        const auto terminal = run(render, cancel, *snapshot);
         daw::test::beforeM5RenderPcmRead = {};
         EXPECT_TRUE(readAfterFirstBlock);
         ASSERT_EQ(terminal.size(), 1U);
@@ -929,9 +931,9 @@ TEST_F(AudioEngineRecording, CapturedPreparationReplaysAfterPartialCancellationA
     }
 
     std::atomic_bool cancel{false};
-    const auto retry = run(render, cancel);
+    const auto retry = run(render, cancel, *snapshot);
     config.partition = 251;
-    const auto repeat = run(M5RenderPreparation(config), cancel);
+    const auto repeat = run(M5RenderPreparation(config), cancel, *snapshot);
     ASSERT_EQ(retry.size(), 2U);
     ASSERT_EQ(repeat.size(), 2U);
     std::vector<float> actual(2 * frames), again(actual.size());
@@ -959,7 +961,7 @@ TEST_F(AudioEngineRecording, CapturedPreparationReplaysAfterPartialCancellationA
         std::fill(input.begin() + 2 * edges[i - 1], input.begin() + 2 * edges[i], 0.25F);
     SmartReverbParams params;
     params.masterReverb = stereo;
-    const std::vector<float> vocal(input.size(), 0.25F);
+    std::vector<float> vocal(input.size(), 0.25F);
     const auto verifySend = [&](std::span<const float> rendered, const SmartReverbParams &reverb) {
         wetGraph->reset();
         dryGraph->reset();
@@ -994,16 +996,24 @@ TEST_F(AudioEngineRecording, CapturedPreparationReplaysAfterPartialCancellationA
     verifySend(actual, params);
 
     // The Vocal reaches Smart's detector, but cancels out of the wet-only oracle.
-    SmartReverbParams smart{.enabled = true,
-                            .wetEqEnabled = false,
-                            .preDelayMs = 0.0F,
-                            .duckThresholdDb = -40.0F,
-                            .reverb = stereo};
+    const SmartReverbParams smart{.enabled = true,
+                                  .wetEqEnabled = false,
+                                  .preDelayMs = 0.0F,
+                                  .duckingEnabled = true,
+                                  .duckThresholdDb = -40.0F,
+                                  .reverb = stereo};
+    config.wet.reverb = smart;
+    engine->setTrackMixParams(1, 0.0F, 0.0F, false, false);
+    auto quietIdentity = snapshotIdentity(*engine);
+    quietIdentity.startSample = 0;
+    quietIdentity.endSample = frames;
+    const auto quiet = engine->captureM5PreparationRequest(quietIdentity, "A", kProjectGeneration,
+                                                           engine->m5ProjectContext()->engineEpoch,
+                                                           7, M5PcmStream | M5KeysWetStream, 1);
+    ASSERT_TRUE(quiet);
     float duckedPeak = 0.0F;
-    for (const bool duck : {true, false}) {
-        smart.duckingEnabled = duck;
-        config.wet.reverb = smart;
-        const auto result = run(M5RenderPreparation(config), cancel);
+    for (const auto *request : {&*snapshot, &*quiet}) {
+        const auto result = run(M5RenderPreparation(config), cancel, *request);
         ASSERT_EQ(result.size(), 2U);
         ASSERT_EQ(result.back().stream, M5RenderStream::KeysWet);
         ASSERT_EQ(result.back().status, Status::Ready);
@@ -1012,10 +1022,12 @@ TEST_F(AudioEngineRecording, CapturedPreparationReplaysAfterPartialCancellationA
         ASSERT_EQ(resource->store().read(0, actual, resource->store().config().identity),
                   M5CacheStatus::Ready);
         const float peak = verifySend(actual, smart);
-        if (duck)
+        if (request == &*snapshot) {
             duckedPeak = peak;
-        else
+            std::ranges::fill(vocal, 0.0F);
+        } else {
             EXPECT_LT(duckedPeak, peak * 0.5F);
+        }
     }
 }
 
@@ -1196,12 +1208,18 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsMissingAndAmbiguousVocalMapping) {
     EXPECT_FALSE(capture(std::nullopt));
     EXPECT_FALSE(capture(0));                     // Bass cannot be selected as Vocal.
     EXPECT_FALSE(capture(2));                     // Vocal role alone does not supply PCM.
-    EXPECT_FALSE(capture(1, M5KeysWetStream));    // Missing Keys cannot produce a wet stream.
+    EXPECT_TRUE(capture(1, M5KeysWetStream));     // Off produces an aligned silent wet stream.
     EXPECT_FALSE(capture(1, M5ModulationStream)); // Missing analysis revision and range.
     ASSERT_TRUE(engine->addPreparedClip(2, 3, pcm, 10, 0, 4));
     EXPECT_FALSE(capture(1)); // Two contributing Vocal tracks.
     engine->setTrackMixParams(2, 1.0F, 0.0F, true, false);
     EXPECT_TRUE(capture(1));
+    const auto preparedIdentity = snapshotIdentity(*engine);
+    engine->setMasterReverbParams({.enabled = true});
+    EXPECT_TRUE(engine->captureM5PreparationRequest(preparedIdentity, "A", kProjectGeneration,
+                                                    epoch, 7, M5PcmStream, 1));
+    EXPECT_FALSE(engine->captureM5PreparationRequest(preparedIdentity, "A", kProjectGeneration,
+                                                     epoch, 7, M5KeysWetStream, 1));
 }
 
 TEST_F(AudioEngineRecording, M5CaptureRejectsInvalidPcmDimensionsAndBounds) {
@@ -3669,12 +3687,48 @@ TEST_F(AudioEngineM5ProductionParity, RoleMixRebuildsTunedRiffAndKeysWetWithoutR
             257, latency, false);
 }
 
-TEST_F(AudioEngineM5ProductionParity, EqEditsOnSilentKeysKeepPreparedBackings) {
+TEST_F(AudioEngineM5ProductionParity, ChannelEqRunsThroughEmptyLiveBlocks) {
+    constexpr std::size_t keysFrames = 640; // Ends exactly on a Live block boundary.
+    ASSERT_NO_FATAL_FAILURE(loadTone(2, 109, keysFrames, keysFrames));
+    tracks[2].eq = {.enabled = true, .hpfEnabled = true, .hpfFreqHz = 40};
+    engine->setTrackEqParams(2, tracks[2].eq);
+    reverb.enabled = true;
+    engine->setMasterReverbParams(reverb);
+
+    ASSERT_TRUE(startAt());
+    const auto ordinaryLive = liveAudio(frames, 128, std::nullopt);
+    engine->stopTransport();
+    std::vector<float> ordinaryExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, nullptr, ordinaryExport));
+    ASSERT_GE(ordinaryExport.size(), ordinaryLive.size());
+    compare("eq_gap_m4", ordinaryLive, std::span(ordinaryExport).first(ordinaryLive.size()),
+            firstSample, 128, 257, 0, false);
+
+    const auto request = authoredRequest(engine->m5ProjectContext().value(), 0);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(
+        prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
+    const auto pin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pin && pin->keysWet);
+    ASSERT_TRUE(startAt());
+    const auto live = liveAudio(frames, 128, PathStatus::Ready);
+    const auto latency = engine->m5PreparationStatus().effectiveLatencySamples;
+    engine->stopTransport();
+    std::vector<float> offline;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, &*pin, offline));
+    ASSERT_GE(offline.size(), live.size());
+    compare("eq_gap_m5", live, std::span(offline).first(live.size()), firstSample, 128, 257,
+            latency, false);
+}
+
+TEST_F(AudioEngineM5ProductionParity, EditsOutsidePreparedTracksKeepPreparedBackings) {
     using namespace dsp;
     engine->setTrackRole(3, TrackRole::Keys);
     engine->setTrackReverbSend(3, 0.5F);
     engine->setTrackMixParams(3, 0.75F, 0.25F, true, false);
     engine->setTrackMixParams(2, 0.0F, -0.25F, false, false);
+    engine->setTrackRole(4, TrackRole::Keys); // Audible strip, but no source clips.
+    engine->setTrackReverbSend(4, 0.5F);
     engine->setMasterReverbParams({.enabled = true});
     const auto request = authoredRequest(engine->m5ProjectContext().value(), 0);
     ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
@@ -3682,8 +3736,9 @@ TEST_F(AudioEngineM5ProductionParity, EqEditsOnSilentKeysKeepPreparedBackings) {
         prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
     const auto before = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(before && before->keysWet);
-    for (const auto track : {2, 3}) {
+    for (const auto track : {2, 3, 4}) {
         engine->setTrackEqParams(track, {.enabled = true, .midGainDb = -6});
+        engine->setTrackReverbSend(track, 0.9F);
         const auto after = engine->captureM5ExportSnapshot();
         ASSERT_TRUE(after);
         EXPECT_EQ(after->generation, before->generation);
@@ -5291,7 +5346,7 @@ TEST_F(AudioEngineM5StoppedBoundary, ReadyInvalidatedBeforeStartCannotBecomeActi
     ASSERT_TRUE(engine->setM5Configuration(configuration(), version));
     ASSERT_TRUE(prepare());
     ASSERT_TRUE(engine->m5PreparationStatus().ready);
-    engine->setTrackReverbSend(0, 0.25F);
+    engine->setTrackMixParams(0, 0.75F, 0.0F, false, false);
     ASSERT_TRUE(startAt());
     const auto status = engine->m5PreparationStatus();
     EXPECT_EQ(status.state, State::Stale);
@@ -5321,7 +5376,7 @@ TEST_F(AudioEngineM5StoppedBoundary, CommitSerializesWithACompetingSettingsEdit)
     publication.resume.release();
     publication.entered.acquire();
     EXPECT_TRUE(engine->m5PreparationStatus().active);
-    engine->setTrackReverbSend(0, 0.25F);
+    engine->setTrackMixParams(0, 0.75F, 0.0F, false, false);
     publication.resume.release();
     starter.join();
     daw::test::beforeM5ActivationCommit = nullptr;
@@ -5612,7 +5667,6 @@ TEST_F(AudioEngineM5Transition, PlaybackOnlyAllowlistUsesTheSameBoundary) {
              engine->setTrackEqParams(0, {.enabled = changed, .lowGainDb = changed ? 3.0F : 0});
          },
          false},
-        {"Send", [&](bool changed) { engine->setTrackReverbSend(0, changed ? 0.25F : 0); }, false},
         {"Style preset",
          [&](bool changed) {
              constexpr std::array<float, 8> band{1000, 1, -20, 2, 10, 100, -6, 1};

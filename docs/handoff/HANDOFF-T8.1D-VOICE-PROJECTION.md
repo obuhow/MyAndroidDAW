@@ -1226,6 +1226,27 @@ extended witnesses and device/HIL remain unverified.
   the remaining product gates. Do not substitute this run or local targeted
   results for a green Mandatory result.
 
+### Mandatory exact-SHA success — candidate `0f1e023`
+
+- Mandatory run [51254337448](https://github.com/obuhow/MyAndroidDAW/actions/runs/51254337448)
+  completed `success` on exact candidate SHA
+  `0f1e0234c7e0ae018829a94e7e65e842fd211744` for
+  `feat/m5-t81d-voice-register`. The run duration was 15m38s and all five
+  jobs reached terminal `success`: `clang-format` (19s), `core-dsp Release`
+  (4m23s), `core-dsp ASan + UBSan` (15m33s), `core-dsp TSan` (9m15s), and
+  `Android debug APK` (2m24s, including successful `assembleDebug` and
+  `testDebugUnitTest`).
+- The run produced four artifacts: `app-debug-apk`, `kotlin-junit-xml`,
+  `core-dsp-asan-ubsan-evidence`, and
+  `core-dsp-asan-ubsan-stopped-boundary`. This is the required Mandatory
+  exact-SHA success for the authored consumption candidate. It does not close
+  Full Extended, T8.1e/P08, independent review or T9/HIL, and Auto remains
+  disabled.
+- The next product gate is production stopped-seek evidence, followed by the
+  common absolute sample-indexed Live/pinned Export witness. Do not claim
+  acceptance until Full Extended exact-SHA and the remaining product,
+  independent-review and T9/HIL criteria are also green.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

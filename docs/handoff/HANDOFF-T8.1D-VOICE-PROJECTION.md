@@ -1203,6 +1203,29 @@ extended witnesses and device/HIL remain unverified.
   close T8.1e/P08, Full Extended, independent review, Mandatory exact-SHA CI or
   T9/HIL. Auto remains disabled.
 
+### Mandatory exact-SHA follow-up — candidate `1e7ff1e`
+
+- Mandatory run [51249643725](https://github.com/obuhow/MyAndroidDAW/actions/runs/51249643725)
+  reached terminal `failure` for candidate
+  `1e7ff1e7ccea72489744af7ae9167fa850eff51e`. The Actions UI identifies the
+  pushed commit and branch as `feat/m5-t81d-voice-register`; the full SHA is
+  the exact local and pushed HEAD recorded above. All five jobs are terminal:
+  `clang-format` passed in 19s, `core-dsp Release` passed in 4m41s,
+  `core-dsp TSan` passed in 13m30s, and `Android debug APK` passed in 3m24s.
+  `core-dsp ASan + UBSan` is the only failed job, at 2m44s; its sole error
+  annotation is `The operation was canceled.`
+- The public run page exposes no failing CTest name or sanitizer diagnostic;
+  ASan/UBSan test, evidence-upload and stopped-boundary repetition details are
+  unavailable because the job was canceled. This is an infrastructure/runner
+  interruption signal, not a reproduced source failure, so no source change
+  is justified by this run. The four completed jobs do not make Mandatory
+  green. No product gate advanced; Full Extended exact-SHA, T8.1e/P08,
+  independent review and T9/HIL remain open, and Auto remains disabled.
+- Required next step: obtain an exact-SHA Mandatory success (or authenticated
+  ASan/UBSan logs identifying a reproducible source failure) before advancing
+  the remaining product gates. Do not substitute this run or local targeted
+  results for a green Mandatory result.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

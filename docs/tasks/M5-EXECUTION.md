@@ -418,3 +418,20 @@
   Extended, exact-SHA Mandatory, independent review and T9/HIL remain open.
 - Required next step: run Mandatory once for exact `head_sha`
   `1e7ff1e7ccea72489744af7ae9167fa850eff51e` and record terminal job status.
+
+- Mandatory [51249643725](https://github.com/obuhow/MyAndroidDAW/actions/runs/51249643725)
+  reached terminal `failure` on exact candidate SHA
+  `1e7ff1e7ccea72489744af7ae9167fa850eff51e`. The Actions UI identified the
+  pushed commit on `feat/m5-t81d-voice-register`; all five jobs are terminal:
+  `clang-format` passed (19s), `core-dsp Release` passed (4m41s), `core-dsp
+  TSan` passed (13m30s), and `Android debug APK` passed (3m24s). The only
+  failed job was `core-dsp ASan + UBSan` (2m44s), with the sole public error
+  annotation `The operation was canceled.`
+- No failing CTest name or sanitizer diagnostic is exposed publicly; the
+  canceled ASan/UBSan job did not provide test, evidence-upload, or
+  stopped-boundary repetition evidence. This does not reproduce a source
+  failure, so no source correction is justified. Mandatory remains not green;
+  no product gate advanced, Auto remains disabled, and Full Extended,
+  T8.1e/P08, independent review and T9/HIL remain open. The next required
+  action is an exact-SHA Mandatory success or authenticated diagnostic of a
+  reproducible source failure.

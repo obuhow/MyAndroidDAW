@@ -416,8 +416,10 @@
 - This closes the authored Manual/section prepared-decision consumption witness
   for Live and pinned Export. Production Auto remains disabled; T8.1e/P08, Full
   Extended, exact-SHA Mandatory, independent review and T9/HIL remain open.
-- Required next step: run Mandatory once for exact `head_sha`
-  `1e7ff1e7ccea72489744af7ae9167fa850eff51e` and record terminal job status.
+- Required next step at registration was to run Mandatory once for exact
+  `head_sha` `1e7ff1e7ccea72489744af7ae9167fa850eff51e` and record terminal
+  job status; that run is recorded below as failed due to ASan/UBSan
+  cancellation.
 
 - Mandatory [51249643725](https://github.com/obuhow/MyAndroidDAW/actions/runs/51249643725)
   reached terminal `failure` on exact candidate SHA
@@ -435,3 +437,18 @@
   T8.1e/P08, independent review and T9/HIL remain open. The next required
   action is an exact-SHA Mandatory success or authenticated diagnostic of a
   reproducible source failure.
+
+- Mandatory [51254337448](https://github.com/obuhow/MyAndroidDAW/actions/runs/51254337448)
+  completed terminal `success` on exact candidate SHA
+  `0f1e0234c7e0ae018829a94e7e65e842fd211744` for
+  `feat/m5-t81d-voice-register`. The run lasted 15m38s; all five jobs passed:
+  `clang-format` (19s), `core-dsp Release` (4m23s), `core-dsp ASan + UBSan`
+  (15m33s), `core-dsp TSan` (9m15s), and `Android debug APK` (2m24s,
+  including successful `assembleDebug` and `testDebugUnitTest`).
+- Four artifacts were produced: `app-debug-apk`, `kotlin-junit-xml`,
+  `core-dsp-asan-ubsan-evidence`, and
+  `core-dsp-asan-ubsan-stopped-boundary`. Mandatory is now green for this
+  candidate. The product gates remain open in order: production stopped seek,
+  shared sample-indexed Live/pinned Export evidence, Full Extended exact-SHA,
+  T8.1e/P08, independent review and T9/HIL; Auto remains disabled and no
+  acceptance is claimed.

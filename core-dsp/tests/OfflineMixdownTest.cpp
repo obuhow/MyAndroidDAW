@@ -135,10 +135,10 @@ TEST(OfflineMixdownTest, M5RangeStartingAfterSnapshotIsRejectedBeforeResourceLoo
         dsp::exportMixToWav(std::span(&track, 1), output.pathString(), dsp::WavFormat::Float32,
                             1.0f, 64, {}, {}, {false, 200, 300}, {}, 1.0f, false, 48000, &snapshot);
     EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, "Invalid M5 export snapshot");
+    EXPECT_EQ(result.error, "M5 preparation does not cover the export range");
     EXPECT_EQ(result.requested, dsp::ExportProcessing::M5);
     EXPECT_EQ(result.effective, dsp::ExportProcessing::None);
-    EXPECT_EQ(result.fallbackReason, dsp::m5::M5PathStatus::Invalid);
+    EXPECT_EQ(result.fallbackReason, dsp::m5::M5PathStatus::Missing);
     EXPECT_FALSE(std::filesystem::exists(output.path()));
 }
 
@@ -216,6 +216,16 @@ TEST(OfflineMixdownTest, M5PdcKeepsBothRangeBoundaryImpulses) {
         }
     }
 
+    track.lengthFrames = end;
+    snapshot.config.microDetune.enabled = true;
+    const auto clamped = dsp::exportMixToWav(
+        std::span(&track, 1), output.pathString(), dsp::WavFormat::Float32, 1.0F, 47, {}, {},
+        {false, begin, end + 1000}, {}, 1.0F, false, 48000, &snapshot);
+    ASSERT_TRUE(clamped.ok) << clamped.error;
+    EXPECT_EQ(clamped.effective, dsp::ExportProcessing::M5);
+    EXPECT_EQ(clamped.framesWritten, count);
+    track.lengthFrames = 0;
+
     track.reverbSend = 1.0F;
     dsp::SmartReverbParams reverb;
     reverb.enabled = true;
@@ -256,10 +266,10 @@ TEST(OfflineMixdownTest, M5ExportValidatesHalfOpenWindowAndLeavesExistingDestina
         Reason reason;
     };
     const std::array cases{
-        Case{{false, 19, 99}, Reason::Invalid},  Case{{false, 20, 100}, Reason::Missing},
-        Case{{false, 99, 100}, Reason::Missing}, Case{{false, 100, 101}, Reason::Invalid},
-        Case{{false, 20, 101}, Reason::Invalid}, Case{{false, 20, INT64_MAX}, Reason::Invalid},
-        Case{{true, 0, 0}, Reason::Invalid},     Case{{false, 20, 20}, Reason::Invalid},
+        Case{{false, 19, 99}, Reason::Missing},  Case{{false, 20, 100}, Reason::Missing},
+        Case{{false, 99, 100}, Reason::Missing}, Case{{false, 100, 101}, Reason::Missing},
+        Case{{false, 20, 101}, Reason::Missing}, Case{{false, 20, INT64_MAX}, Reason::Missing},
+        Case{{true, 0, 0}, Reason::Missing},     Case{{false, 20, 20}, Reason::Invalid},
         Case{{false, 20, -1}, Reason::Invalid},  Case{{false, -1, 100}, Reason::Invalid},
         Case{{false, 400, 0}, Reason::Invalid}};
     for (const auto &scenario : cases) {

@@ -214,7 +214,7 @@ fun StudioApp() {
     var exportDialogOpen by remember { mutableStateOf(false) }
     var exportInProgress by remember { mutableStateOf(false) }
     var exportResultText by remember { mutableStateOf<String?>(null) }
-    var exportM4OfferGeneration by remember { mutableStateOf<Long?>(null) }
+    var exportM4Offer by remember { mutableStateOf<Pair<Long, M5PathStatus>?>(null) }
     var snapEnabled by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<Int?>(null) }
     var zoomDpPerBeat by remember { mutableFloatStateOf(24f) }
@@ -2044,12 +2044,12 @@ fun StudioApp() {
     }
 
     if (exportDialogOpen) {
-        fun exportWav(format: WavExportFormat, exportRange: ExportRangeUi, exportM4: Boolean) {
+        fun exportWav(format: WavExportFormat, exportRange: ExportRangeUi, m4FallbackReason: M5PathStatus?) {
             val generation = projectOperations.generation
-            if (exportInProgress || (exportM4 && exportM4OfferGeneration != generation)) return
+            if (exportInProgress || (m4FallbackReason != null && exportM4Offer != (generation to m4FallbackReason))) return
             exportInProgress = true
             exportResultText = null
-            exportM4OfferGeneration = null
+            exportM4Offer = null
             scope.launch {
                 val publication = session.exportPublication(coroutineContext.job, clipCommitMutex) {
                     !projectOperations.presetRecoveryRequired && generation == projectOperations.generation
@@ -2060,16 +2060,18 @@ fun StudioApp() {
                         format.nativeValue,
                         exportRange,
                         publication,
-                        exportM4 = exportM4,
+                        m4FallbackReason = m4FallbackReason,
                     )
                 } finally {
                     exportInProgress = false
                 }
                 if (generation != projectOperations.generation || !session.isReady) return@launch
                 val processing = result.processing
-                val offerM4 = !exportM4 && !result.ok && processing?.requested == ExportProcessing.M5 &&
-                    processing.effective == ExportProcessing.None && processing.fallbackReason == M5PathStatus.Missing
-                if (offerM4) exportM4OfferGeneration = generation
+                val reason = processing?.fallbackReason
+                val offerM4 = m4FallbackReason == null && !result.ok && processing?.requested == ExportProcessing.M5 &&
+                    processing.effective == ExportProcessing.None &&
+                    (reason == M5PathStatus.Missing || reason == M5PathStatus.Unavailable)
+                if (offerM4 && reason != null) exportM4Offer = generation to reason
                 exportResultText = if (result.ok) {
                     val peakDb = if (result.peakLinear > 0.00001f) {
                         20f * log10(result.peakLinear)
@@ -2087,7 +2089,10 @@ fun StudioApp() {
                             }
                             ExportProcessing.M4 -> {
                                 append("\nProcessing: M4")
-                                if (exportM4) append(" (selected fallback)")
+                                if (processing.requested == ExportProcessing.M5) {
+                                    append(" (selected fallback from M5: ${processing.fallbackReason})")
+                                    append(" · configuration ${processing.effectiveConfigurationIdentity}")
+                                }
                             }
                             else -> Unit
                         }
@@ -2106,15 +2111,15 @@ fun StudioApp() {
                 if (!exportInProgress) {
                     exportDialogOpen = false
                     exportResultText = null
-                    exportM4OfferGeneration = null
+                    exportM4Offer = null
                 }
             },
-            onExport = { format, range -> exportWav(format, range, exportM4 = false) },
+            onExport = { format, range -> exportWav(format, range, m4FallbackReason = null) },
             isExporting = exportInProgress,
             resultText = exportResultText,
-            onExportM4 = if (exportM4OfferGeneration == projectOperations.generation) {
-                { format, range -> exportWav(format, range, exportM4 = true) }
-            } else null,
+            onExportM4 = exportM4Offer?.takeIf { it.first == projectOperations.generation }?.let { (_, reason) ->
+                { format, range -> exportWav(format, range, reason) }
+            },
         )
     }
 

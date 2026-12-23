@@ -15,6 +15,13 @@ class M5SessionIntegrationTest {
         assertNull(M5PreparationStatus.decode(active.copyOf().also { it[19] = 0 }))
         val export = ExportProcessingStatus.decode(listOf("2", "2", "0", "12", "4", "7"))
         assertEquals(7uL, export?.effectiveConfigurationIdentity)
+        val fallback = ExportProcessingStatus.decode(listOf("2", "1", "2", "0", "0", "8"))
+        assertEquals(ExportProcessing.M5, fallback?.requested)
+        assertEquals(ExportProcessing.M4, fallback?.effective)
+        assertEquals(M5PathStatus.Missing, fallback?.fallbackReason)
+        assertEquals(8uL, fallback?.effectiveConfigurationIdentity)
+        assertEquals(0uL, fallback?.requestId)
+        assertNull(ExportProcessingStatus.decode(listOf("2", "1", "0", "0", "0", "8")))
     }
 
     @Test

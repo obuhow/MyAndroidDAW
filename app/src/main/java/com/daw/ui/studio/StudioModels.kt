@@ -309,7 +309,9 @@ data class ExportProcessingStatus(
             val effective = ExportProcessing.entries.getOrNull(fields[1].toIntOrNull() ?: -1) ?: return null
             val reason = M5PathStatus.entries.getOrNull(fields[2].toIntOrNull() ?: -1) ?: return null
             val identity = fields[5].toULongOrNull() ?: return null
-            if ((identity != 0uL) != (effective == ExportProcessing.M5)) return null
+            val selectedM4 = requested == ExportProcessing.M5 && effective == ExportProcessing.M4
+            if ((identity != 0uL) != (effective == ExportProcessing.M5 || selectedM4)) return null
+            if (selectedM4 && reason != M5PathStatus.Missing && reason != M5PathStatus.Unavailable) return null
             return ExportProcessingStatus(
                 requested, effective, reason.takeUnless { it == M5PathStatus.Disabled },
                 fields[3].toULongOrNull() ?: return null, fields[4].toULongOrNull() ?: return null,

@@ -383,11 +383,13 @@ object AudioEngineBridge {
 
     external fun nativeCaptureExportStyle(handle: Long): Long
     external fun nativeReleaseExportStyle(token: Long)
+    /** 0: M5 disabled; -1: no Ready bundle; -2: snapshot could not be retained. */
     external fun nativeCaptureM5ExportSnapshot(handle: Long): Long
     external fun nativeReleaseM5ExportSnapshot(token: Long)
     external fun nativeStartExportMixToWav(
         styleToken: Long,
         m5SnapshotToken: Long,
+        m4FallbackReason: Int,
         wavPaths: Array<String>,
         startFrames: LongArray,
         trimStartFrames: LongArray,

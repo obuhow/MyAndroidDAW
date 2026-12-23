@@ -365,14 +365,17 @@ MixdownResult exportMixToWav(std::span<const MixdownTrackSpec> tracks,
             m5Snapshot->generation == 0 || m5Snapshot->startSample >= m5Snapshot->endSample ||
             m5Snapshot->identity.startSample != m5Snapshot->startSample ||
             m5Snapshot->identity.endSample != m5Snapshot->endSample ||
-            m5Snapshot->identity.sampleRate != static_cast<std::int32_t>(commonSampleRate) ||
-            (!range.autoRange && range.endFrame > m5Snapshot->endSample) ||
-            exportProjectStart < m5Snapshot->startSample ||
+            m5Snapshot->identity.sampleRate != static_cast<std::int32_t>(commonSampleRate)) {
+            result.error = "Invalid M5 export snapshot";
+            return result;
+        }
+        // Validate the actual render window, after clamping the custom end to the project.
+        if (exportProjectStart < m5Snapshot->startSample ||
             exportProjectStart >= m5Snapshot->endSample ||
             static_cast<std::uint64_t>(maxFrames) >
                 static_cast<std::uint64_t>(m5Snapshot->endSample - exportProjectStart)) {
-            result.error = "Invalid M5 export snapshot";
-            result.fallbackReason = m5::M5PathStatus::Invalid;
+            result.error = "M5 preparation does not cover the export range";
+            result.fallbackReason = m5::M5PathStatus::Missing;
             return result;
         }
         auto config = m5Snapshot->config;

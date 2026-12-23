@@ -1473,7 +1473,7 @@ class StudioSession(context: Context) {
         formatId: Int,
         exportRange: ExportRangeUi,
         publication: ExportPublication,
-        exportM4: Boolean = false,
+        m4FallbackReason: M5PathStatus? = null,
     ): WavExportResult = withContext(Dispatchers.IO) {
         var styleToken = 0L
         var m5SnapshotToken = 0L
@@ -1484,15 +1484,24 @@ class StudioSession(context: Context) {
                     val gain = dbToLinearGain(project.masterGainDb)
                     val range = exportRangeFrames(exportRange, project.bpm, project.timeSignature)
                     styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
-                    if (!exportM4) m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
-                    project to ExportSettings(gain, project.masterLimiter, range, styleToken, m5SnapshotToken)
+                    if (styleToken != 0L && m4FallbackReason == null) {
+                        m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
+                    }
+                    project to ExportSettings(gain, project.masterLimiter, range, styleToken, m5SnapshotToken, m4FallbackReason)
                 }
             } ?: return@withContext unavailableExport
             if (styleToken == 0L) return@withContext unavailableExport
-            if (m5SnapshotToken == -1L) {
+            val captureFailure = when (m5SnapshotToken) {
+                -1L -> M5PathStatus.Missing
+                -2L -> M5PathStatus.Unavailable
+                else -> null
+            }
+            if (captureFailure != null) {
                 return@withContext WavExportResult(
-                    ok = false, error = "M5 preparation is not ready for export",
-                    processing = ExportProcessingStatus(ExportProcessing.M5, ExportProcessing.None, M5PathStatus.Missing, 0u, 0u),
+                    ok = false,
+                    error = if (captureFailure == M5PathStatus.Missing) "M5 preparation is not ready for export"
+                        else "Could not retain the M5 export snapshot",
+                    processing = ExportProcessingStatus(ExportProcessing.M5, ExportProcessing.None, captureFailure, 0u, 0u),
                 )
             }
             renderExport(
@@ -1501,7 +1510,7 @@ class StudioSession(context: Context) {
             )
         } finally {
             if (styleToken != 0L) AudioEngineBridge.nativeReleaseExportStyle(styleToken)
-            if (m5SnapshotToken != 0L && m5SnapshotToken != -1L) {
+            if (m5SnapshotToken != 0L && m5SnapshotToken != -1L && m5SnapshotToken != -2L) {
                 AudioEngineBridge.nativeReleaseM5ExportSnapshot(m5SnapshotToken)
             }
         }
@@ -1516,6 +1525,7 @@ class StudioSession(context: Context) {
         val frames: Pair<Long, Long>,
         val styleToken: Long,
         val m5SnapshotToken: Long,
+        val m4FallbackReason: M5PathStatus?,
     )
 
     private suspend fun renderExport(
@@ -1605,6 +1615,7 @@ class StudioSession(context: Context) {
                     val started = AudioEngineBridge.nativeStartExportMixToWav(
                         settings.styleToken,
                         settings.m5SnapshotToken,
+                        (settings.m4FallbackReason ?: M5PathStatus.Disabled).ordinal,
                         wavPaths,
                         startFrames,
                         trimStartFrames,

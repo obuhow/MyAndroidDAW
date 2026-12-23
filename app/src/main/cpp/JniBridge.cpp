@@ -1781,9 +1781,9 @@ Java_com_daw_audio_AudioEngineBridge_nativeCaptureM5ExportSnapshot(JNIEnv *, job
         return requested ? -1 : 0;
     const auto token = m5ExportSnapshots().insert(std::allocate_shared<const dsp::M5ExportSnapshot>(
         daw::AudioEngine::m5ExportAllocator(), std::move(*snapshot)));
-    return token != 0 ? static_cast<jlong>(token) : -1;
+    return token != 0 ? static_cast<jlong>(token) : -2;
 } catch (...) {
-    return -1;
+    return -2;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1794,29 +1794,35 @@ Java_com_daw_audio_AudioEngineBridge_nativeReleaseM5ExportSnapshot(JNIEnv *, job
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeStartExportMixToWav(
-    JNIEnv *env, jobject, jlong styleToken, jlong m5SnapshotToken, jobjectArray wavPaths,
-    jlongArray startFrames, jlongArray trimStartFrames, jlongArray lengthFrames, jfloatArray gains,
-    jfloatArray pans, jbooleanArray muted, jbooleanArray solo, jfloat masterGain,
-    jstring outputWavPath, jint formatId, jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled,
-    jfloatArray eqHpfFreqHz, jfloatArray eqLowGainDb, jfloatArray eqMidGainDb,
-    jfloatArray eqMidFreqHz, jfloatArray eqHighGainDb, jboolean limiterEnabled,
-    jfloat limiterCeilingDb, jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles,
+    JNIEnv *env, jobject, jlong styleToken, jlong m5SnapshotToken, jint m4FallbackReason,
+    jobjectArray wavPaths, jlongArray startFrames, jlongArray trimStartFrames,
+    jlongArray lengthFrames, jfloatArray gains, jfloatArray pans, jbooleanArray muted,
+    jbooleanArray solo, jfloat masterGain, jstring outputWavPath, jint formatId,
+    jbooleanArray eqEnabled, jbooleanArray eqHpfEnabled, jfloatArray eqHpfFreqHz,
+    jfloatArray eqLowGainDb, jfloatArray eqMidGainDb, jfloatArray eqMidFreqHz,
+    jfloatArray eqHighGainDb, jboolean limiterEnabled, jfloat limiterCeilingDb,
+    jfloat limiterReleaseMs, jfloatArray reverbSends, jintArray trackRoles,
     jintArray trackM5KeysRoles, jintArray trackIndices, jlong exportStartFrame,
     jlong exportEndFrame, jboolean autoRange) try {
-    const auto jniError = [env, m5SnapshotToken](const std::string &message,
-                                                 dsp::m5::M5PathStatus reason =
-                                                     dsp::m5::M5PathStatus::Invalid) -> jstring {
+    using PathStatus = dsp::m5::M5PathStatus;
+    const bool selectedM4 = m4FallbackReason != static_cast<jint>(PathStatus::Disabled);
+    const bool requestedM5 = m5SnapshotToken != 0 || selectedM4;
+    const auto jniError = [env, requestedM5](const std::string &message,
+                                             PathStatus reason = PathStatus::Invalid) -> jstring {
         if (env->ExceptionCheck())
             return nullptr;
-        const auto requested =
-            m5SnapshotToken == 0 ? dsp::ExportProcessing::M4 : dsp::ExportProcessing::M5;
-        const auto response = "ERROR|" + message + "|" +
-                              std::to_string(static_cast<int>(requested)) + "|" +
-                              std::to_string(static_cast<int>(dsp::ExportProcessing::None)) + "|" +
-                              std::to_string(static_cast<int>(reason)) + "|0|0";
+        dsp::MixdownResult failure;
+        failure.requested = requestedM5 ? dsp::ExportProcessing::M5 : dsp::ExportProcessing::M4;
+        failure.fallbackReason = reason;
+        const auto response = "ERROR|" + message + exportProcessingFields(failure);
         return env->NewStringUTF(response.c_str());
     };
 
+    if (selectedM4 && (m5SnapshotToken != 0 ||
+                       (m4FallbackReason != static_cast<jint>(PathStatus::Missing) &&
+                        m4FallbackReason != static_cast<jint>(PathStatus::Unavailable)))) {
+        return jniError("Invalid M4 fallback selection");
+    }
     if (wavPaths == nullptr || startFrames == nullptr || trimStartFrames == nullptr ||
         lengthFrames == nullptr || gains == nullptr || pans == nullptr || muted == nullptr ||
         solo == nullptr || outputWavPath == nullptr || trackRoles == nullptr ||
@@ -2047,7 +2053,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                 return jniError("An export is already in progress",
                                 dsp::m5::M5PathStatus::Unavailable);
         }
-        auto job = std::make_shared<ExportJob>(outputPath, bool(m5Snapshot));
+        auto job = std::make_shared<ExportJob>(outputPath, requestedM5);
         const auto token = worker.jobs.insert(job);
         if (token == 0)
             return jniError("Could not register export");
@@ -2059,14 +2065,25 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_native
                 return nullptr;
             }
             worker.pending = [job, specs = std::move(specs), format, masterGain, limiterParams,
-                              range, smartReverbParams, style, m5Snapshot] {
+                              range, smartReverbParams, style, m5Snapshot, styleToken, selectedM4,
+                              m4FallbackReason] {
                 std::string response;
                 bool rendered = false;
                 try {
-                    const auto result = dsp::exportMixToWav(
+                    auto result = dsp::exportMixToWav(
                         specs, job->outputPath, format, masterGain, 1024, limiterParams,
                         smartReverbParams.masterReverb, range, smartReverbParams, style->intensity,
                         style->bypass, 48'000, m5Snapshot.get(), &job->cancelled);
+                    if (selectedM4) {
+                        result.requested = dsp::ExportProcessing::M5;
+                        if (result.ok) {
+                            result.fallbackReason = static_cast<PathStatus>(m4FallbackReason);
+                            // The immutable M4 style capture is the effective configuration;
+                            // the fallback does not consume a prepared M5 bundle.
+                            result.effectiveConfigurationIdentity =
+                                static_cast<std::uint64_t>(styleToken);
+                        }
+                    }
                     rendered = result.ok;
                     const auto processing = exportProcessingFields(result);
                     response = result.ok ? "OK|" + std::to_string(result.framesWritten) + "|" +

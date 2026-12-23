@@ -74,6 +74,8 @@ import com.daw.ui.studio.ChannelEqUi
 import com.daw.ui.studio.ClipTrackMoveStatus
 import com.daw.ui.studio.ClipUi
 import com.daw.ui.studio.EQ_CURVE_FREQS_HZ
+import com.daw.ui.studio.ExportProcessing
+import com.daw.ui.studio.ExportRangeUi
 import com.daw.ui.studio.MAX_CLIPS_PER_TRACK
 import com.daw.ui.studio.ClipOperations
 import com.daw.ui.studio.evaluateClipTrackMove
@@ -81,6 +83,7 @@ import com.daw.ui.studio.MAX_TRACKS
 import com.daw.ui.studio.MasterLimiterUi
 import com.daw.ui.studio.MasterReverbUi
 import com.daw.ui.studio.AdaptiveAcousticsJson
+import com.daw.ui.studio.M5PathStatus
 import com.daw.ui.studio.M5SessionConfiguration
 import com.daw.ui.studio.M5StyleSettings
 import com.daw.ui.studio.ProjectFile
@@ -211,6 +214,7 @@ fun StudioApp() {
     var exportDialogOpen by remember { mutableStateOf(false) }
     var exportInProgress by remember { mutableStateOf(false) }
     var exportResultText by remember { mutableStateOf<String?>(null) }
+    var exportM4OfferGeneration by remember { mutableStateOf<Long?>(null) }
     var snapEnabled by remember { mutableStateOf(true) }
     var selectedClipId by remember { mutableStateOf<Int?>(null) }
     var zoomDpPerBeat by remember { mutableFloatStateOf(24f) }
@@ -2040,59 +2044,77 @@ fun StudioApp() {
     }
 
     if (exportDialogOpen) {
+        fun exportWav(format: WavExportFormat, exportRange: ExportRangeUi, exportM4: Boolean) {
+            val generation = projectOperations.generation
+            if (exportInProgress || (exportM4 && exportM4OfferGeneration != generation)) return
+            exportInProgress = true
+            exportResultText = null
+            exportM4OfferGeneration = null
+            scope.launch {
+                val publication = session.exportPublication(coroutineContext.job, clipCommitMutex) {
+                    !projectOperations.presetRecoveryRequired && generation == projectOperations.generation
+                }
+                val result = try {
+                    session.exportMix(
+                        ::currentSnapshot,
+                        format.nativeValue,
+                        exportRange,
+                        publication,
+                        exportM4 = exportM4,
+                    )
+                } finally {
+                    exportInProgress = false
+                }
+                if (generation != projectOperations.generation || !session.isReady) return@launch
+                val processing = result.processing
+                val offerM4 = !exportM4 && !result.ok && processing?.requested == ExportProcessing.M5 &&
+                    processing.effective == ExportProcessing.None && processing.fallbackReason == M5PathStatus.Missing
+                if (offerM4) exportM4OfferGeneration = generation
+                exportResultText = if (result.ok) {
+                    val peakDb = if (result.peakLinear > 0.00001f) {
+                        20f * log10(result.peakLinear)
+                    } else {
+                        -60f
+                    }
+                    buildString {
+                        appendLine("Saved: ${result.location}")
+                        appendLine("Duration: ${String.format(Locale.US, "%.2f s", result.durationSeconds)}")
+                        append("Peak: ${String.format(Locale.US, "%.2f dBFS", peakDb)}")
+                        when (processing?.effective) {
+                            ExportProcessing.M5 -> {
+                                append("\nProcessing: M5 · request ${processing.requestId}, ")
+                                append("generation ${processing.generation}, configuration ${processing.effectiveConfigurationIdentity}")
+                            }
+                            ExportProcessing.M4 -> {
+                                append("\nProcessing: M4")
+                                if (exportM4) append(" (selected fallback)")
+                            }
+                            else -> Unit
+                        }
+                        if (result.peakLinear > 1.0f) append("\nWarning: the mix clips above 0 dBFS.")
+                    }
+                } else if (offerM4) {
+                    "${result.error}. You can export the M4 mix now, or wait for M5 preparation and retry. " +
+                        "A deferred preparation may require stopping playback."
+                } else {
+                    "Export failed:\n${result.error}"
+                }
+            }
+        }
         ExportWavDialog(
             onDismiss = {
                 if (!exportInProgress) {
                     exportDialogOpen = false
                     exportResultText = null
+                    exportM4OfferGeneration = null
                 }
             },
-            onExport = { format, exportRange ->
-                val generation = projectOperations.generation
-                exportInProgress = true
-                exportResultText = null
-                scope.launch {
-                    val publication = session.exportPublication(coroutineContext.job, clipCommitMutex) {
-                        !projectOperations.presetRecoveryRequired && generation == projectOperations.generation
-                    }
-                    val result = try {
-                        session.exportMix(
-                            ::currentSnapshot,
-                            format.nativeValue,
-                            exportRange,
-                            publication,
-                        )
-                    } finally {
-                        exportInProgress = false
-                    }
-                    if (generation != projectOperations.generation || !session.isReady) return@launch
-                    exportResultText = if (result.ok) {
-                        val peakDb = if (result.peakLinear > 0.00001f) {
-                            20f * log10(result.peakLinear)
-                        } else {
-                            -60f
-                        }
-                        val warning = if (result.peakLinear > 1.0f) {
-                            "\nWarning: the mix clips above 0 dBFS."
-                        } else {
-                            ""
-                        }
-                        buildString {
-                            appendLine("Saved: ${result.location}")
-                            append("Duration: ")
-                            append(String.format(Locale.US, "%.2f s", result.durationSeconds))
-                            appendLine()
-                            append("Peak: ")
-                            append(String.format(Locale.US, "%.2f dBFS", peakDb))
-                            append(warning)
-                        }
-                    } else {
-                        "Export failed:\n${result.error}"
-                    }
-                }
-            },
+            onExport = { format, range -> exportWav(format, range, exportM4 = false) },
             isExporting = exportInProgress,
             resultText = exportResultText,
+            onExportM4 = if (exportM4OfferGeneration == projectOperations.generation) {
+                { format, range -> exportWav(format, range, exportM4 = true) }
+            } else null,
         )
     }
 

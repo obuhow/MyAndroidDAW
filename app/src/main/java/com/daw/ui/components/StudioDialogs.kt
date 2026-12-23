@@ -563,6 +563,7 @@ fun ExportWavDialog(
     isExporting: Boolean = false,
     resultText: String? = null,
     initialRange: ExportRangeUi = ExportRangeUi(),
+    onExportM4: ((WavExportFormat, ExportRangeUi) -> Unit)? = null,
 ) {
     var format by remember { mutableStateOf(WavExportFormat.PCM24) }
     var range by remember { mutableStateOf(initialRange) }
@@ -696,6 +697,14 @@ fun ExportWavDialog(
         },
         confirmButton = {
             when {
+                resultText != null && onExportM4 != null -> {
+                    TextButton(
+                        onClick = { onExportM4(format, range) },
+                        modifier = Modifier.testTag("export_m4"),
+                    ) {
+                        Text("Export M4 mix", style = StudioText.MonoSmall)
+                    }
+                }
                 resultText != null -> {
                     TextButton(
                         onClick = onDismiss,
@@ -724,7 +733,7 @@ fun ExportWavDialog(
                 }
             }
         },
-        dismissButton = if (!isExporting && resultText == null) {
+        dismissButton = if (!isExporting && (resultText == null || onExportM4 != null)) {
             {
                 TextButton(onClick = onDismiss, modifier = Modifier.testTag("export_cancel")) {
                     Text("Cancel", style = StudioText.MonoSmall)

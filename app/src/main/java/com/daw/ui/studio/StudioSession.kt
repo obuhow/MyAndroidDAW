@@ -1136,12 +1136,16 @@ class StudioSession(context: Context) {
 
     /** A send is a single native edit; the engine invalidates only dependent preparation. */
     suspend fun updateTrackReverbSend(trackId: Int, send: Float): Boolean = readyOnIo(false) {
-        engineCommand { engineHandle ->
-            if (trackId !in 1..MAX_TRACKS || send !in 0f..1f) return@engineCommand false
-            invalidateM5ObservationLocked()
-            AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, trackId - 1, send)
-            true
-        } == true
+        if (trackId !in 1..MAX_TRACKS || send !in 0f..1f) return@readyOnIo false
+        m5PumpMutex.withLock {
+            synchronized(engineLock) { invalidateM5ObservationLocked() }
+            // The pump cannot publish while native control commits the edit. A stream
+            // restart must not hold the monitor shared by synchronous UI commands.
+            lifecycle.runReady { engineHandle ->
+                AudioEngineBridge.nativeSetTrackReverbSend(engineHandle, trackId - 1, send)
+                true
+            } == true
+        }
     }
 
     /** Pushes the channel EQ of one track to the realtime engine (control thread only). */
@@ -1469,6 +1473,7 @@ class StudioSession(context: Context) {
         formatId: Int,
         exportRange: ExportRangeUi,
         publication: ExportPublication,
+        exportM4: Boolean = false,
     ): WavExportResult = withContext(Dispatchers.IO) {
         var styleToken = 0L
         var m5SnapshotToken = 0L
@@ -1479,7 +1484,7 @@ class StudioSession(context: Context) {
                     val gain = dbToLinearGain(project.masterGainDb)
                     val range = exportRangeFrames(exportRange, project.bpm, project.timeSignature)
                     styleToken = AudioEngineBridge.nativeCaptureExportStyle(handle)
-                    m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
+                    if (!exportM4) m5SnapshotToken = AudioEngineBridge.nativeCaptureM5ExportSnapshot(handle)
                     project to ExportSettings(gain, project.masterLimiter, range, styleToken, m5SnapshotToken)
                 }
             } ?: return@withContext unavailableExport

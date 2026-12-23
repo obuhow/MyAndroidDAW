@@ -3901,6 +3901,14 @@ TEST_F(AudioEngineM5ProductionParity, MixerSendRevokesWiderDeferredRangeWithoutS
     EXPECT_EQ(Streams::output, stream);
     EXPECT_EQ(stream->closes, 0);
 
+    engine->setTrackReverbSend(4, 0.7F); // Generic strip, outside the prepared Keys send bus.
+    EXPECT_NE(engine->m5PreparationStatus().settingsRevision, replacement.settingsRevision);
+    submitWider(); // The Studio pump observes the new project settings revision.
+    const auto unchanged = engine->advanceM5Preparation();
+    EXPECT_EQ(unchanged.requestedIdentity, replacement.requestedIdentity);
+    ASSERT_TRUE(unchanged.active);
+    EXPECT_EQ(unchanged.active->identity, playing.active->identity);
+
     engine->stopTransport();
     ASSERT_EQ(engine->advanceM5Preparation().state, State::Rendering);
     before.entered.acquire();

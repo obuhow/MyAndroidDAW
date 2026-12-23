@@ -379,7 +379,7 @@ class M5StylePresetTest {
             effective: Long = 0,
             requested: Long = 15,
         ): String {
-            val active = if (state == M5PreparationState.Active) 9L else 0L
+            val active = if (state == M5PreparationState.Active || effective != 0L) 9L else 0L
             val selection = block ?: M5PathStatus.Missing
             val status = M5PreparationStatus.decode(longArrayOf(
                 2, state.ordinal.toLong(), selection.ordinal.toLong(), block?.ordinal?.toLong() ?: -1,
@@ -396,6 +396,10 @@ class M5StylePresetTest {
         val effective = text(M5PreparationState.Active, block = M5PathStatus.Ready, effective = 15)
         assertTrue(effective.contains("59 отсч."))
         assertTrue(effective.contains("Glue Mix 75%"))
+        val deferred = text(M5PreparationState.Deferred, block = M5PathStatus.Ready, effective = 15)
+        assertTrue(deferred.contains("M5 активен"))
+        assertTrue(deferred.contains("отложена"))
+        assertFalse(deferred.contains("обычный микс"))
         assertTrue(text(M5PreparationState.Active, block = M5PathStatus.Invalid).contains("Обычный микс"))
         assertTrue(text(M5PreparationState.Stale).contains("устарели"))
         assertTrue(text(M5PreparationState.ResourceLimited).contains("лимит ресурсов"))

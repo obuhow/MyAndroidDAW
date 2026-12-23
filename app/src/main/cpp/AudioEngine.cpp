@@ -2912,6 +2912,15 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
             return Result::Coalesced;
     }
 
+    if (expected && m5DeferredPreparation_) {
+        const auto &deferred = *m5DeferredPreparation_;
+        auto equivalent = identity;
+        equivalent.request = deferred.identity.request;
+        if (equivalent == deferred.identity && deferred.vocalTrack == *vocalTrack &&
+            deferred.requiredStreams == requiredStreams)
+            return Result::Backpressured;
+    }
+
     // The automatic pump must not stop compatible playback to prepare a different range.
     // A dependent edit already removed an incompatible Active at its commit boundary.
     if (expected && m5ActivePreparation_ && !compatibleM5RefreshLocked(intent)) {

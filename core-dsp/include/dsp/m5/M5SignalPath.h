@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dsp/SidechainUnmasker.h"
+#include "dsp/SmartReverb.h"
 #include "dsp/m5/BreathGroove.h"
 #include "dsp/m5/DelayCompensation.h"
 #include "dsp/m5/GhostHarmony.h"
@@ -117,14 +118,15 @@ class M5SignalPath {
                          float *wetR, float *masterL, float *masterR, std::size_t frames,
                          bool vocalProfileRendered = false,
                          std::span<const VoiceProfileWeights> voiceMix = {},
-                         float styleAmount = 1.0F) noexcept;
+                         float styleAmount = 1.0F, ReverbStyleRamp keysWetGain = {}) noexcept;
     // Interleaved stereo buffers contain at least 2 * frames floats. Input and
     // output buffers may alias where the corresponding planar contract allows it.
     M5PathStatus processInterleaved(float *bass, float *riff, const float *vocal,
                                     const float *vocalKey, float *other, float *wet, float *master,
                                     std::size_t frames, bool vocalProfileRendered = false,
                                     std::span<const VoiceProfileWeights> voiceMix = {},
-                                    float styleAmount = 1.0F) noexcept;
+                                    float styleAmount = 1.0F,
+                                    ReverbStyleRamp keysWetGain = {}) noexcept;
     [[nodiscard]] VoiceProfileObservation preparedVoiceAt(std::size_t frame) const noexcept {
         return voiceDecisionTimeline_ && !postRoll_
                    ? voiceDecisionTimeline_->at(projectSample_ + static_cast<std::int64_t>(frame))

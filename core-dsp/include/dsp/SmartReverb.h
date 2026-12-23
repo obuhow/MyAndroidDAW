@@ -32,6 +32,17 @@ struct SmartReverbParams {
     bool operator==(const SmartReverbParams &) const = default;
 };
 
+struct ReverbStyleRamp {
+    float current = 1.0F;
+    float target = 1.0F;
+    float coefficient = 0.0F;
+
+    float advance() noexcept {
+        current += (target - current) * coefficient;
+        return current;
+    }
+};
+
 class SmartReverb {
   public:
     static constexpr float kMaxPreDelayMs = 100.0f;

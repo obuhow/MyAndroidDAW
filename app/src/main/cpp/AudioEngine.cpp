@@ -1129,7 +1129,7 @@ enum class PreparationRole : std::size_t { Bass, Vocal, KeysDry, KeysSend };
 dsp::m5::KeysWetConfig keysWetConfig(const dsp::StyleSnapshotData &style,
                                      const dsp::m5::KeysTailReturnConfig &tail) noexcept {
     const auto reverb = dsp::reverbParamsFromSnapshot(style);
-    dsp::m5::KeysWetConfig wet{.tail = tail, .tailEnabled = true};
+    dsp::m5::KeysWetConfig wet{.tailEnabled = true};
     switch (dsp::effectiveReverbMode(reverb, style.styleBypass)) {
     case dsp::ReverbMode::Off:
         break;
@@ -1138,6 +1138,9 @@ dsp::m5::KeysWetConfig keysWetConfig(const dsp::StyleSnapshotData &style,
         stereo.setParams(dsp::stereoReverbParams(reverb));
         wet.reverb.masterReverb = stereo.params();
         wet.styleBypass = style.styleBypass;
+        // Even without tail shaping, a retiring generation uses releaseMs.
+        wet.tail =
+            wet.styleBypass ? dsp::m5::KeysTailReturnConfig{.releaseMs = tail.releaseMs} : tail;
         break;
     }
     case dsp::ReverbMode::Smart: {
@@ -1145,6 +1148,7 @@ dsp::m5::KeysWetConfig keysWetConfig(const dsp::StyleSnapshotData &style,
         smart.setParams(reverb);
         wet.reverb = smart.params();
         wet.reverb.masterReverb = {};
+        wet.tail = tail;
         break;
     }
     }
@@ -1258,7 +1262,6 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
             const auto end = start + static_cast<std::int64_t>(frames);
             std::ranges::fill(out, 0.0F);
             std::array<float, 2 * dsp::m5::M5RenderSession::kMaxPartition> scratch;
-            std::array<bool, dsp::m5::M5RenderSession::kMaxPartition> covered;
             auto trackBlock = std::span(scratch).first(out.size());
             const auto &clips = source_.snapshot_->clipsFor(source_.role_);
             for (auto first = clips.begin(); first != clips.end();) {
@@ -1268,31 +1271,14 @@ class PreparationPcm final : public dsp::m5::M5PreparationPcmSource {
                     });
                 if (first->leftGain != 0.0F || first->rightGain != 0.0F) {
                     std::ranges::fill(trackBlock, 0.0F);
-                    std::fill_n(covered.begin(), frames, false);
-                    for (auto clip = first; clip != last; ++clip) {
-                        const auto from = std::max(start, clip->start);
-                        const auto to = std::min(end, clip->end);
-                        if (from >= to)
-                            continue;
+                    for (auto clip = first; clip != last; ++clip)
                         addClip(*clip, start, trackBlock, 1.0F, 1.0F);
-                        std::fill(covered.begin() + (from - start), covered.begin() + (to - start),
-                                  true);
-                    }
-                    // The ordinary tap does not process a track when it is absent.
-                    // Use clip coverage so an offline block edge cannot extend that tap.
-                    const auto coverageEnd = covered.begin() + frames;
-                    auto cursor = covered.begin();
-                    while ((cursor = std::find(cursor, coverageEnd, true)) != coverageEnd) {
-                        const auto after = std::find(cursor, coverageEnd, false);
-                        const auto offset = static_cast<std::size_t>(cursor - covered.begin());
-                        const auto count = static_cast<std::size_t>(after - cursor);
-                        eq_[first->track].processStereoInPlace(trackBlock.data() + 2 * offset,
-                                                               count);
-                        for (std::size_t i = 2 * offset; i < 2 * (offset + count); i += 2) {
-                            out[i] += trackBlock[i] * first->leftGain;
-                            out[i + 1] += trackBlock[i + 1] * first->rightGain;
-                        }
-                        cursor = after;
+                    // The prepared lane represents the whole timeline. Feed silence
+                    // through the post-EQ tap in gaps, including wholly empty blocks.
+                    eq_[first->track].processStereoInPlace(trackBlock.data(), frames);
+                    for (std::size_t i = 0; i < out.size(); i += 2) {
+                        out[i] += trackBlock[i] * first->leftGain;
+                        out[i + 1] += trackBlock[i + 1] * first->rightGain;
                     }
                 }
                 first = last;
@@ -1835,9 +1821,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
         if (snapshot.clipsFor(PreparationRole::Bass).empty() ||
             snapshot.clipsFor(PreparationRole::Vocal).empty() ||
             (!hasKeys && m5RequestedConfig_.requireTunedKeys) ||
-            (!hasKeysSend && (requiredStreams & M5KeysWetStream) != 0 &&
-             dsp::effectiveReverbMode(dsp::reverbParamsFromSnapshot(currentStyleSnapshot_),
-                                      currentStyleSnapshot_.styleBypass) != dsp::ReverbMode::Off))
+            (!hasKeysSend && (requiredStreams & M5KeysWetStream) != 0))
             return std::nullopt;
         const auto pcm =
             std::allocate_shared<const PreparationSnapshot>(allocator, std::move(snapshot));
@@ -2210,7 +2194,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
                   role == dsp::TrackRole::Vocal) &&
                  (trackGain_[index].load() != mix.gain ||
                   (role != dsp::TrackRole::Vocal && trackPan_[index].load() != mix.pan))) ||
-                ((preparedDry || preparedWet) && eqChanged) ||
+                ((preparedDry || preparedWet) && eqChanged &&
+                 trackContributesToPreparationLocked(index)) ||
                 (preparedWet && trackReverbSend_[index].load() != send);
         }
         if (const auto &mix = timeline->masterMix) {
@@ -2452,8 +2437,9 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         std::uint64_t vocalInput = sourceSeed;
         std::uint64_t keysInput = sourceSeed;
         std::uint64_t keysSendInput = sourceSeed;
-        std::uint64_t dryInserts = offset;
-        std::uint64_t wetInserts = offset;
+        constexpr std::uint64_t postInsertPcmVersion = 2; // Continuous EQ through clip gaps.
+        std::uint64_t dryInserts = append(offset, postInsertPcmVersion);
+        std::uint64_t wetInserts = append(offset, postInsertPcmVersion);
         const bool tuneKeys = m5RequestedConfig_.requireTunedKeys;
         std::int64_t start = std::numeric_limits<std::int64_t>::max();
         std::int64_t end = 0;
@@ -2573,10 +2559,10 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         identity.reverb = kM5PreparationAlgorithmVersion;
         auto tailDependency = append(append(identity.harmonic, identity.modulation), keysSendInput);
         tailDependency = append(tailDependency, wetInserts);
-        const auto &tail = m5RequestedKeysTail_;
         if (m5RequestedConfig_.keysTailEnabled) {
-            const auto wet = keysWetConfig(currentStyleSnapshot_, tail);
+            const auto wet = keysWetConfig(currentStyleSnapshot_, m5RequestedKeysTail_);
             const auto &r = wet.reverb;
+            const auto &tail = wet.tail;
             const auto mode = dsp::effectiveReverbMode(r, wet.styleBypass);
             auto reverb = append(offset, static_cast<std::uint64_t>(mode));
             const auto addReverb = [&](const dsp::ReverbParams &params) {
@@ -2603,12 +2589,10 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                 tailDependency = reverb; // The aligned backing is silence.
             } else {
                 tailDependency = append(append(tailDependency, reverb), wet.styleBypass);
-                if (!wet.styleBypass) {
-                    for (const auto value :
-                         {tail.followAmount01, tail.maxShiftCents, tail.returnLevelDb,
-                          tail.tailHpfHz, tail.tailLpfHz, tail.holdMs, tail.releaseMs})
-                        tailDependency = append(tailDependency, bits(value));
-                }
+                for (const auto value :
+                     {tail.followAmount01, tail.maxShiftCents, tail.returnLevelDb, tail.tailHpfHz,
+                      tail.tailLpfHz, tail.holdMs, tail.releaseMs})
+                    tailDependency = append(tailDependency, bits(value));
             }
         }
         identity.tail = nonzero(tailDependency);
@@ -3491,6 +3475,20 @@ void AudioEngine::setMasterGain(float gain) noexcept {
     masterGainLinear_.store(safeGain, std::memory_order_relaxed);
 }
 
+bool AudioEngine::trackContributesToPreparationLocked(std::size_t index) const noexcept {
+    if (m5RetiredTracks_[index] || !(trackGain_[index].load() > 0.0F))
+        return false;
+    if (trackSolo_[index].load())
+        return true;
+    if (trackMuted_[index].load())
+        return false;
+    for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
+        if (!m5RetiredTracks_[track] && trackSolo_[track].load())
+            return false;
+    }
+    return true;
+}
+
 // --- Spec 008: real-time channel EQ and master limiter --------------------------------
 
 void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
@@ -3511,8 +3509,9 @@ void AudioEngine::setTrackEqParams(std::int32_t trackIndex,
         trackReverbSend_[index].load() > 0 &&
         dsp::effectiveReverbMode(dsp::reverbParamsFromSnapshot(currentStyleSnapshot_),
                                  currentStyleSnapshot_.styleBypass) != dsp::ReverbMode::Off;
-    const bool rebuildPreparation =
-        changed && (old.enabled || params.enabled) && (preparedDry || preparedWet);
+    const bool rebuildPreparation = changed && (old.enabled || params.enabled) &&
+                                    (preparedDry || preparedWet) &&
+                                    trackContributesToPreparationLocked(index);
     if (rebuildPreparation)
         rememberM5BackingsLocked();
     const auto transition =

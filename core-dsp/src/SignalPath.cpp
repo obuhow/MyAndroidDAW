@@ -718,6 +718,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     const float dryMasterGain = masterGain >= 0.0f && std::isfinite(masterGain) ? masterGain : 1.0f;
     const float styleWetTarget = std::clamp(styleTarget, 0.0f, 1.0f);
     const float initialWetGain = reverbStyleGain_;
+    const ReverbStyleRamp styleWetRamp{initialWetGain, styleWetTarget, reverbRampCoeff_};
     const auto processWet = [&](SmartReverb &smart, StereoReverb &stereo, float *send) {
         if (smartMode) {
             smart.setParams(reverbParams);
@@ -735,13 +736,13 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             output[i] = (vocalBus_[i] + keysBus_[i] + otherBus_[i]) * dryMasterGain;
 
         if (smartMode) {
-            float gain = initialWetGain;
+            auto ramp = styleWetRamp;
             for (std::size_t i = 0; i < sampleCount; i += 2) {
-                gain += (styleWetTarget - gain) * reverbRampCoeff_;
+                const float gain = ramp.advance();
                 output[i] += sendBuffer_[i] * masterGain * gain;
                 output[i + 1] += sendBuffer_[i + 1] * masterGain * gain;
             }
-            reverbStyleGain_ = gain;
+            reverbStyleGain_ = ramp.current;
         } else {
             if (reverbActive) {
                 for (std::size_t i = 0; i < sampleCount; ++i)
@@ -769,7 +770,8 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                                       : std::span<m5::VoiceProfileWeights>{};
         m5Status_ = m5Path_->processInterleaved(
             keysBassBus_.data(), keysRiffBus_.data(), vocal, vocalKey_.data(), m5OtherBus_.data(),
-            m5WetBuffer_.data(), outStereo, numFrames, voiceMix != nullptr, weights, intensity);
+            m5WetBuffer_.data(), outStereo, numFrames, voiceMix != nullptr, weights, intensity,
+            smartMode ? styleWetRamp : ReverbStyleRamp{});
         if (m5Status_ == m5::M5PathStatus::Ready) {
             // Advance the original M4 mix/limiter without contributing it to
             // the Ready output. The input bus is no longer needed by M5.
@@ -780,9 +782,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             if (reverbActive && m5Reverb)
                 processWet(m5Reverb->smart, m5Reverb->stereo, send);
             if (smartMode) {
-                float gain = initialWetGain;
+                auto ramp = styleWetRamp;
                 for (std::size_t i = 0; i < sampleCount; i += 2) {
-                    gain += (styleWetTarget - gain) * reverbRampCoeff_;
+                    const float gain = ramp.advance();
                     send[i] *= gain;
                     send[i + 1] *= gain;
                 }

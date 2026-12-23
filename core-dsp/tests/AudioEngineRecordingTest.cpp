@@ -709,8 +709,12 @@ TEST_F(AudioEngineRecording, M5CaptureRejectsStaleIdentityGenerationAndSettings)
     EXPECT_TRUE(capture(withSend, 1)); // The prepared inputs are still compatible.
     engine->setMasterReverbParams({.enabled = true});
     EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeReverb.settingsRevision + 1);
+    const auto beforeEq = engine->m5ProjectContext().value();
     engine->setTrackEqParams(0, {.enabled = true});
-    EXPECT_FALSE(capture(withSend, 1));
+    EXPECT_EQ(engine->m5ProjectContext()->settingsRevision, beforeEq.settingsRevision + 1);
+    EXPECT_TRUE(capture(withSend, 1)); // M5 is disabled; Channel EQ affects no derived inputs.
+    EXPECT_EQ(engine->submitCurrentM5Preparation("A", 1, M5PcmStream, 1, {}, &beforeEq),
+              M5RenderCoordinator::RequestResult::Stale);
     const auto withEq = snapshotIdentity(*engine);
     engine->setStyleBypass(true);
     EXPECT_FALSE(capture(withEq, 1));
@@ -943,38 +947,76 @@ TEST_F(AudioEngineRecording, CapturedPreparationReplaysAfterPartialCancellationA
     }
     ASSERT_EQ(retry.back().stream, M5RenderStream::KeysWet);
 
-    // Independent oracle: subtract the ordinary dry mix from the ordinary
-    // live graph. Submit clip-aligned blocks, including a wholly absent lane.
+    // Independent oracle: subtract the dry mix from the existing Stereo
+    // send path fed a continuous track, as in the offline mix. Its block
+    // boundaries intentionally straddle clip starts, ends and silent gaps.
     auto wetGraph = std::make_unique<SignalPath>();
     auto dryGraph = std::make_unique<SignalPath>();
     wetGraph->prepare(48000);
     dryGraph->prepare(48000);
-    std::vector<float> input(2 * frames, 0.25F), wet(2 * frames), dry(wet.size());
+    std::vector<float> input(2 * frames), wet(2 * frames), dry(wet.size());
+    for (std::size_t i = 2; i < edges.size(); i += 2)
+        std::fill(input.begin() + 2 * edges[i - 1], input.begin() + 2 * edges[i], 0.25F);
     SmartReverbParams params;
     params.masterReverb = stereo;
-    for (std::size_t i = 1; i < edges.size(); ++i) {
-        const auto start = edges[i - 1];
-        const auto count = static_cast<std::size_t>(edges[i] - start);
-        const SignalPathTrack track{.data = input.data(),
-                                    .numFrames = count,
-                                    .trackIndex = 2,
-                                    .mix = {.gain = gain, .pan = pan},
-                                    .eq = eq,
-                                    .eqActive = true,
-                                    .role = TrackRole::Keys,
-                                    .reverbSend = send};
-        const auto tracks = i % 2 == 0 ? std::span(&track, 1) : std::span<const SignalPathTrack>{};
-        wetGraph->process(tracks, wet.data() + 2 * start, count, 1, {}, params);
-        dryGraph->process(tracks, dry.data() + 2 * start, count, 1, {}, {});
+    const std::vector<float> vocal(input.size(), 0.25F);
+    const auto verifySend = [&](std::span<const float> rendered, const SmartReverbParams &reverb) {
+        wetGraph->reset();
+        dryGraph->reset();
+        for (std::int64_t start = 0; start < frames; start += 173) {
+            const auto count =
+                static_cast<std::size_t>(std::min<std::int64_t>(173, frames - start));
+            const std::array tracks{SignalPathTrack{.data = vocal.data() + 2 * start,
+                                                    .numFrames = count,
+                                                    .trackIndex = 1,
+                                                    .role = TrackRole::Vocal},
+                                    SignalPathTrack{.data = input.data() + 2 * start,
+                                                    .numFrames = count,
+                                                    .trackIndex = 2,
+                                                    .mix = {.gain = gain, .pan = pan},
+                                                    .eq = eq,
+                                                    .eqActive = true,
+                                                    .role = TrackRole::Keys,
+                                                    .reverbSend = send}};
+            wetGraph->process(tracks, wet.data() + 2 * start, count, 1, {}, reverb);
+            dryGraph->process(tracks, dry.data() + 2 * start, count, 1, {}, {});
+        }
+        float peak = 0, error = 0;
+        for (std::size_t i = 0; i < rendered.size(); ++i) {
+            const auto reference = wet[i] - dry[i];
+            peak = std::max(peak, std::abs(reference));
+            error = std::max(error, std::abs(rendered[i] - reference));
+        }
+        EXPECT_GT(peak, 1e-4F);
+        EXPECT_LE(error, 2e-7F);
+        return peak;
+    };
+    verifySend(actual, params);
+
+    // The Vocal reaches Smart's detector, but cancels out of the wet-only oracle.
+    SmartReverbParams smart{.enabled = true,
+                            .wetEqEnabled = false,
+                            .preDelayMs = 0.0F,
+                            .duckThresholdDb = -40.0F,
+                            .reverb = stereo};
+    float duckedPeak = 0.0F;
+    for (const bool duck : {true, false}) {
+        smart.duckingEnabled = duck;
+        config.wet.reverb = smart;
+        const auto result = run(M5RenderPreparation(config), cancel);
+        ASSERT_EQ(result.size(), 2U);
+        ASSERT_EQ(result.back().stream, M5RenderStream::KeysWet);
+        ASSERT_EQ(result.back().status, Status::Ready);
+        const auto *resource = dynamic_cast<const M5PcmResource *>(result.back().resource.get());
+        ASSERT_TRUE(resource);
+        ASSERT_EQ(resource->store().read(0, actual, resource->store().config().identity),
+                  M5CacheStatus::Ready);
+        const float peak = verifySend(actual, smart);
+        if (duck)
+            duckedPeak = peak;
+        else
+            EXPECT_LT(duckedPeak, peak * 0.5F);
     }
-    float peak = 0, error = 0;
-    for (std::size_t i = 0; i < actual.size(); ++i) {
-        const auto reference = wet[i] - dry[i];
-        peak = std::max(peak, std::abs(reference));
-        error = std::max(error, std::abs(actual[i] - reference));
-    }
-    EXPECT_GT(peak, 1e-4F);
-    EXPECT_LE(error, 2e-7F);
 }
 
 TEST_F(AudioEngineRecording, M5CaptureIsGatedAcrossProjectResourceReplacement) {
@@ -3627,6 +3669,29 @@ TEST_F(AudioEngineM5ProductionParity, RoleMixRebuildsTunedRiffAndKeysWetWithoutR
             257, latency, false);
 }
 
+TEST_F(AudioEngineM5ProductionParity, EqEditsOnSilentKeysKeepPreparedBackings) {
+    using namespace dsp;
+    engine->setTrackRole(3, TrackRole::Keys);
+    engine->setTrackReverbSend(3, 0.5F);
+    engine->setTrackMixParams(3, 0.75F, 0.25F, true, false);
+    engine->setTrackMixParams(2, 0.0F, -0.25F, false, false);
+    engine->setMasterReverbParams({.enabled = true});
+    const auto request = authoredRequest(engine->m5ProjectContext().value(), 0);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(
+        prepareAuthored(engine->m5ProjectContext().value(), directory.path() / "m5"));
+    const auto before = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(before && before->keysWet);
+    for (const auto track : {2, 3}) {
+        engine->setTrackEqParams(track, {.enabled = true, .midGainDb = -6});
+        const auto after = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(after);
+        EXPECT_EQ(after->generation, before->generation);
+        EXPECT_EQ(after->keysWet, before->keysWet);
+        EXPECT_EQ(after->bass, before->bass);
+    }
+}
+
 TEST_F(AudioEngineM5ProductionParity, PreparedKeysWetFollowsEffectiveModeAndRetainsOldPins) {
     using namespace dsp::m5;
     auto request = authoredRequest(engine->m5ProjectContext().value(), 0);
@@ -3693,6 +3758,18 @@ TEST_F(AudioEngineM5ProductionParity, PreparedKeysWetFollowsEffectiveModeAndReta
     EXPECT_EQ(bypassPcm, silent);
     ASSERT_NO_FATAL_FAILURE(pcm(*smart, pinnedAgain));
     EXPECT_EQ(pinnedAgain, smartPcm);
+
+    engine->setMasterReverbParams({.enabled = true, .roomSize = 0.72F});
+    ASSERT_NO_FATAL_FAILURE(prepare());
+    const auto bypassStereo = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(bypassStereo);
+    request.expectedSettingsRevision = engine->m5ProjectContext()->settingsRevision;
+    request.keysTail.releaseMs = 350;
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(prepare());
+    const auto longerRelease = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(longerRelease);
+    verifyBackings(*bypassStereo, *longerRelease);
 }
 
 TEST(M5AuthoredVoiceProjectionTest, DecodesBandsIdentitySectionsAndRevisionWithoutActivation) {
@@ -4416,6 +4493,7 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
 TEST_F(AudioEngineM5ProductionParity,
        AuthoredVoiceDecisionSurvivesStoppedSeekIntoLiveAndPinnedExport) {
     using namespace dsp::m5;
+    ASSERT_NO_FATAL_FAILURE(loadTone(2, 109, frames));
     const auto memoryBefore = Engine::m5MemoryUsageForTest();
     const auto initial = engine->m5ProjectContext().value();
     auto request = authoredRequest(initial, 0.625F);
@@ -4438,7 +4516,7 @@ TEST_F(AudioEngineM5ProductionParity,
     engine->stopTransport();
 
     constexpr auto sectionSample = firstSample + 4096;
-    constexpr auto manualSample = firstSample + 8192;
+    constexpr auto manualSample = firstSample + 12288;
     engine->setPlayheadFrames(sectionSample);
     const auto stoppedSection = engine->captureM5VoiceDecisionAtStoppedPlayhead(snapshot->identity);
     ASSERT_TRUE(stoppedSection);
@@ -4459,6 +4537,7 @@ TEST_F(AudioEngineM5ProductionParity,
     EXPECT_EQ(stoppedManual->sampleIndex, manualSample);
     EXPECT_EQ(stoppedManual->effectiveProfile, VoiceProfileIdentity::Chest);
     EXPECT_TRUE(stoppedManual->profileApplied);
+    EXPECT_FALSE(stoppedManual->registerResult.valid);
     EXPECT_EQ(stoppedManual->revision, pinnedManual.revision);
     EXPECT_EQ(stoppedManual->effectiveProfile, pinnedManual.effectiveProfile);
     EXPECT_EQ(stoppedManual->profileApplied, pinnedManual.profileApplied);
@@ -4475,6 +4554,25 @@ TEST_F(AudioEngineM5ProductionParity,
     std::vector<float> offline;
     ASSERT_NO_FATAL_FAILURE(exportAudio(seek, 257, &*snapshot, offline, seek + count));
     compare("authored_voice_stopped_seek", live, offline, seek, 113, 257, latency, false);
+
+    // Seek into the Vocal pause while Riff still plays. Neither the prepared
+    // Export decision nor the live observation may drop the Manual selection.
+    constexpr std::size_t pauseFrames = 1024;
+    ASSERT_TRUE(startAt(manualSample));
+    const auto pauseLive = liveAudio(pauseFrames, 113, PathStatus::Ready);
+    const auto pauseDecision = engine->m5PreparationStatus().voiceObservation;
+    ASSERT_TRUE(pauseDecision);
+    EXPECT_TRUE(pauseDecision->profileApplied);
+    EXPECT_EQ(pauseDecision->effectiveProfile, VoiceProfileIdentity::Chest);
+    EXPECT_FALSE(pauseDecision->registerResult.valid);
+    engine->stopTransport();
+    std::vector<float> pauseExport;
+    ASSERT_NO_FATAL_FAILURE(
+        exportAudio(manualSample, 257, &*snapshot, pauseExport, manualSample + pauseFrames));
+    compare("authored_voice_manual_pause", pauseLive, pauseExport, manualSample, 113, 257, latency,
+            false);
+    EXPECT_TRUE(
+        std::ranges::any_of(pauseExport, [](float sample) { return std::abs(sample) > .01F; }));
 
     // Pin the section trace through engine teardown and render the same identity.
     engine.reset();

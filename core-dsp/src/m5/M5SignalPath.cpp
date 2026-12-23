@@ -371,8 +371,8 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                                    const float *vocalKeyR, float *otherL, float *otherR,
                                    float *wetL, float *wetR, float *masterL, float *masterR,
                                    std::size_t frames, bool vocalProfileRendered,
-                                   std::span<const VoiceProfileWeights> voiceMix,
-                                   float styleAmount) noexcept {
+                                   std::span<const VoiceProfileWeights> voiceMix, float styleAmount,
+                                   ReverbStyleRamp keysWetGain) noexcept {
     const auto initial = preflight(frames);
     if (initial != M5PathStatus::Ready)
         return initial;
@@ -559,8 +559,9 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
             wetRight_[i] += harmony;
         }
         if (keysTailEnabled_) {
-            wetLeft_[i] += tailPcm_[2 * i];
-            wetRight_[i] += tailPcm_[2 * i + 1];
+            const float gain = keysWetGain.advance();
+            wetLeft_[i] += tailPcm_[2 * i] * gain;
+            wetRight_[i] += tailPcm_[2 * i + 1] * gain;
         }
         wetL[i] = wetLeft_[i];
         wetR[i] = wetRight_[i];
@@ -626,7 +627,8 @@ M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const fl
                                               float *master, std::size_t frames,
                                               bool vocalProfileRendered,
                                               std::span<const VoiceProfileWeights> voiceMix,
-                                              float styleAmount) noexcept {
+                                              float styleAmount,
+                                              ReverbStyleRamp keysWetGain) noexcept {
     if (frames > kMaxFrames || bass == nullptr || riff == nullptr || vocal == nullptr ||
         vocalKey == nullptr || other == nullptr || wet == nullptr || master == nullptr)
         return M5PathStatus::Invalid;
@@ -645,11 +647,11 @@ M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const fl
         otherL_[i] = other[2 * i];
         otherR_[i] = other[2 * i + 1];
     }
-    const auto state =
-        process(bassL_.data(), bassR_.data(), riffL_.data(), riffR_.data(), vocalInL_.data(),
-                vocalInR_.data(), vocalKeyL_.data(), vocalKeyR_.data(), otherL_.data(),
-                otherR_.data(), wetOutL_.data(), wetOutR_.data(), masterOutL_.data(),
-                masterOutR_.data(), frames, vocalProfileRendered, voiceMix, styleAmount);
+    const auto state = process(bassL_.data(), bassR_.data(), riffL_.data(), riffR_.data(),
+                               vocalInL_.data(), vocalInR_.data(), vocalKeyL_.data(),
+                               vocalKeyR_.data(), otherL_.data(), otherR_.data(), wetOutL_.data(),
+                               wetOutR_.data(), masterOutL_.data(), masterOutR_.data(), frames,
+                               vocalProfileRendered, voiceMix, styleAmount, keysWetGain);
     if (state != M5PathStatus::Ready)
         return state;
     for (std::size_t i = 0; i < frames; ++i) {

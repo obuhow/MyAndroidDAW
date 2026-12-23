@@ -327,6 +327,39 @@ TEST(M5SignalPathTest, BassProtectionIsVocalConditionedInDynamicMode) {
     EXPECT_GT(duckVocalAttenuation, 0.05F);
 }
 
+TEST(M5SignalPathTest, PreparedSmartWetFollowsStyleRampAndStereoIgnoresIt) {
+    constexpr std::size_t frames = 128;
+    constexpr std::size_t blocks = 64;
+    std::array<float, 2 * frames> output{};
+    ConstantPcm wet{.value = 0.0625F};
+    M5SignalPathConfig config{.enabled = true,
+                              .requireModulation = false,
+                              .requireHarmonic = false,
+                              .requireTunedBass = false,
+                              .keysTailEnabled = true};
+    config.keysTail = {&wet, constantPcm, 1, 1, 48000, 0, blocks * frames, true};
+    dsp::SignalPath path;
+    path.prepare(48000);
+    const dsp::SmartReverbParams reverb{.enabled = true, .masterReverb = {.enabled = true}};
+    ASSERT_TRUE(path.configureM5(config));
+    for (std::size_t block = 0; block < blocks; ++block) {
+        path.setM5ProjectSample(static_cast<std::int64_t>(block * frames));
+        path.process({}, output.data(), frames, 1.0F, {}, reverb, 0.0F);
+        ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            const double elapsed = static_cast<double>(block * frames + frame + 1);
+            const auto expected = std::exp(-elapsed / 480.0) * wet.value;
+            EXPECT_NEAR(output[2 * frame], expected, 2e-7);
+            EXPECT_EQ(output[2 * frame], output[2 * frame + 1]);
+        }
+    }
+    ASSERT_TRUE(path.configureM5(config));
+    path.setM5ProjectSample(0);
+    path.process({}, output.data(), frames, 1.0F, {}, reverb, 0.0F, true);
+    ASSERT_EQ(path.m5Status(), M5PathStatus::Ready);
+    EXPECT_TRUE(std::ranges::all_of(output, [&](float sample) { return sample == wet.value; }));
+}
+
 TEST(M5SignalPathTest, ProjectBassAndWetOwnershipCommitOnlyOnSuccessfulBlock) {
     constexpr std::size_t frames = 256;
     constexpr float center = 0.7071067811865475244F;

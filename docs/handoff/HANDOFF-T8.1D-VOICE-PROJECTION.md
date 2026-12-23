@@ -1111,6 +1111,21 @@ extended witnesses and device/HIL remain unverified.
   Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain open;
   Auto stays disabled.
 
+### Documentation checkpoint exact-SHA CI follow-up — candidate `7802977`
+
+- Documentation candidate `7802977d25b03cc7a5c7555bbf9f969807494b97`, tree
+  `61dab5c0b7ea02e2b1f0ac6741abde7d05305e0f`; Mandatory run
+  [51231329805](https://github.com/obuhow/MyAndroidDAW/actions/runs/51231329805)
+  was located on the exact pushed commit. The terminal Actions UI reports
+  `success`, with all five jobs green: Release, ASan/UBSan, TSan,
+  `clang-format` and Android debug APK/Kotlin tests. ASan/UBSan Test, evidence
+  upload and stopped-boundary repetition passed. The REST API was rate-limited
+  during terminal checks, so terminal status is recorded from the Actions UI;
+  no source behavior changed.
+- Full Extended exact-SHA, production stopped-seek, common sample-indexed
+  Live/pinned Export, T8.1e/P08, independent review and T9/HIL remain open;
+  Auto stays disabled.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native

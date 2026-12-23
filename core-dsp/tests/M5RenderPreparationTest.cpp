@@ -709,12 +709,24 @@ TEST(M5RenderPreparationTest, VoiceDecisionsUseReservedBundleMemoryAndPublishAto
     EXPECT_TRUE(std::filesystem::is_empty(cache.path()));
 
     requestValue.voicePolicy = policy;
-    requestValue.voiceDecisionBytes = voiceDecisionBytes;
     requestValue.workerTempBytes = limits.workerTemp;
     requestValue.residentTimelineBytes = limits.residentTimeline;
     requestValue.residentPcmBytes = limits.residentPcm;
     requestValue.diskCacheBytes = limits.diskCache;
     requestValue.renderFunction = M5RenderPreparation::callback(config);
+    {
+        M5RenderCoordinator coordinator(nullptr, 1, kGeneration);
+        EXPECT_EQ(coordinator.request(requestValue), M5RenderCoordinator::RequestResult::Invalid);
+        requestValue.voiceDecisionBytes = voiceDecisionBytes - 1;
+        ASSERT_EQ(coordinator.request(requestValue), M5RenderCoordinator::RequestResult::Accepted);
+        ASSERT_TRUE(coordinator.beginRendering(work.identity));
+        ASSERT_EQ(advanceThroughStop(coordinator, 1), 2u);
+        EXPECT_EQ(coordinator.state(), State::ResourceLimited);
+        EXPECT_EQ(coordinator.residentTimelineBytes(), 0u);
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(cache.path()));
+
+    requestValue.voiceDecisionBytes = voiceDecisionBytes;
     M5RenderCoordinator coordinator(nullptr, 2, kGeneration);
     ASSERT_EQ(coordinator.request(requestValue), M5RenderCoordinator::RequestResult::Accepted);
     ASSERT_TRUE(coordinator.beginRendering(work.identity));

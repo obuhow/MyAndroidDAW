@@ -48,9 +48,58 @@ inline float blockPeakDb(const float *data, std::size_t frames, std::uint32_t ch
 
 } // namespace
 
+struct SignalPath::PreparedVoiceMix {
+    struct VocalInsert {
+        std::array<DynamicBiquadEQ, 2> profileEq{DynamicBiquadEQ{48000.0, 2, 0},
+                                                 DynamicBiquadEQ{48000.0, 2, 0}};
+        ChannelEq channelEq;
+        std::size_t channels = 0;
+
+        void reset() noexcept {
+            for (auto &eq : profileEq)
+                eq.reset();
+            channelEq.reset();
+            channels = 0;
+        }
+    };
+    std::array<VocalInsert, kMaxTracks> vocals;
+    bool hasVocalBands = false;
+    std::array<float, 2 * kMaxFrames> vocalBus{}, vocalScratch{}, profileScratch{}, sends{};
+    std::array<m5::VoiceProfileWeights, kMaxFrames> weights{};
+    m5::VoiceProfileWeights current{}, from{}, target{};
+    std::size_t rampFrames = 1;
+    std::size_t elapsed = 0;
+    bool primed = false;
+
+    void setTarget(std::size_t frame, const m5::VoiceProfileObservation &voice) noexcept {
+        m5::VoiceProfileWeights next{};
+        if (voice.profileApplied)
+            next[voice.effectiveProfile == m5::VoiceProfileIdentity::Chest ? 0 : 1] = 1.0F;
+        if (!primed) {
+            current = target = next;
+            elapsed = rampFrames;
+            primed = true;
+        } else if (next != target) {
+            from = current;
+            target = next;
+            elapsed = 0;
+        }
+        // Start at the exact previous mix, including when a short section
+        // reverses a transition before it has reached its target.
+        if (elapsed < rampFrames) {
+            const auto t = static_cast<float>(elapsed++) / static_cast<float>(rampFrames);
+            for (std::size_t i = 0; i < current.size(); ++i)
+                current[i] = std::lerp(from[i], target[i], t);
+        } else {
+            current = target;
+        }
+        weights[frame] = current;
+    }
+};
+
 void SignalPath::prepare(double sampleRate) {
     m5Configured_ = false;
-    m5PreparedVoice_ = false;
+    preparedVoiceMix_.reset();
     m5Status_ = m5::M5PathStatus::Disabled;
     m5Path_ = std::make_unique<m5::M5SignalPath>();
     m5Path_->prepare(m5::M5SignalPathConfig{});
@@ -62,19 +111,13 @@ void SignalPath::prepare(double sampleRate) {
 
     for (auto &state : trackStates_) {
         state.vocalEq.prepare(sampleRate, kMaxFrames);
-        for (auto &eq : state.voiceProfileEq)
-            eq.prepare(sampleRate, kMaxFrames);
         state.channelEq.prepare(sampleRate);
-        state.profileChannelEq.prepare(sampleRate);
     }
 
     for (auto &buf : trackScratch_) {
         buf.assign(2 * kMaxFrames, 0.0f);
     }
     vocalBus_.assign(2 * kMaxFrames, 0.0f);
-    m5VocalBus_.assign(2 * kMaxFrames, 0.0f);
-    m5VocalScratch_.assign(2 * kMaxFrames, 0.0f);
-    profileScratch_.assign(2 * kMaxFrames, 0.0f);
     keysBus_.assign(2 * kMaxFrames, 0.0f);
     keysBassBus_.assign(2 * kMaxFrames, 0.0f);
     keysRiffBus_.assign(2 * kMaxFrames, 0.0f);
@@ -109,16 +152,27 @@ bool SignalPath::configureM5(const m5::M5SignalPathConfig &config,
     const bool prepared = m5Path_->prepare(config, allocator);
     m5Status_ = m5Path_->status();
     m5Configured_ = prepared && m5Status_ == m5::M5PathStatus::Ready;
-    m5PreparedVoice_ =
-        m5Configured_ && config.voiceProfile.enabled && config.voiceDecisionTimeline != nullptr;
-    if (m5PreparedVoice_) {
+    preparedVoiceMix_.reset();
+    if (m5Configured_ && config.voiceProfile.enabled && config.voiceDecisionTimeline != nullptr) {
         const auto &voice = config.voiceProfile;
-        for (auto &state : trackStates_) {
-            state.voiceProfileEq[0].setBands(voice.chest.dynamicBands.data(),
-                                             voice.hasChest ? voice.chest.dynamicBandCount : 0);
-            state.voiceProfileEq[1].setBands(voice.falsetto.dynamicBands.data(),
-                                             voice.hasFalsetto ? voice.falsetto.dynamicBandCount
-                                                               : 0);
+        try {
+            preparedVoiceMix_ = std::allocate_shared<PreparedVoiceMix>(allocator);
+        } catch (const std::bad_alloc &) {
+            detachM5();
+            m5Status_ = m5::M5PathStatus::Unavailable;
+            return false;
+        }
+        auto &mix = *preparedVoiceMix_;
+        mix.rampFrames = static_cast<std::size_t>(0.010 * config.sampleRate);
+        const auto chestCount = voice.hasChest ? voice.chest.dynamicBandCount : 0;
+        const auto falsettoCount = voice.hasFalsetto ? voice.falsetto.dynamicBandCount : 0;
+        mix.hasVocalBands = chestCount != 0 || falsettoCount != 0;
+        for (auto &vocal : mix.vocals) {
+            vocal.channelEq.prepare(sampleRate_);
+            vocal.profileEq[0].setSampleRate(sampleRate_);
+            vocal.profileEq[1].setSampleRate(sampleRate_);
+            vocal.profileEq[0].setBands(voice.chest.dynamicBands.data(), chestCount);
+            vocal.profileEq[1].setBands(voice.falsetto.dynamicBands.data(), falsettoCount);
         }
     }
     if (m5Configured_)
@@ -128,7 +182,7 @@ bool SignalPath::configureM5(const m5::M5SignalPathConfig &config,
 
 void SignalPath::detachM5() noexcept {
     m5Configured_ = false;
-    m5PreparedVoice_ = false;
+    preparedVoiceMix_.reset();
     m5Status_ = m5::M5PathStatus::Disabled;
     if (m5Path_ != nullptr)
         m5Path_->prepare(m5::M5SignalPathConfig{});
@@ -152,16 +206,12 @@ void SignalPath::setSilenceThresholdDb(float db) noexcept {
 void SignalPath::TrackState::reset(std::size_t newOwner) noexcept {
     vocalEq.setBands(nullptr, 0);
     vocalEq.reset();
-    for (auto &eq : voiceProfileEq)
-        eq.reset();
     channelEq.reset();
-    profileChannelEq.reset();
     hasEqParams = false;
     owner = newOwner;
     gateGain = 1.0f;
     wasPresent = false;
     detectorChannels = 0;
-    profileChannels = 0;
     for (auto &band : dynamicReductionDb) {
         band.fill(0.0f);
     }
@@ -182,6 +232,11 @@ void SignalPath::reset() noexcept {
     unmasker_.reset();
     for (auto &state : trackStates_) {
         state.reset(kUnspecifiedTrack);
+    }
+    if (preparedVoiceMix_) {
+        preparedVoiceMix_->primed = false;
+        for (auto &vocal : preparedVoiceMix_->vocals)
+            vocal.reset();
     }
     if (m5Path_ != nullptr)
         m5Path_->reset();
@@ -231,15 +286,14 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         }
     }
     const float intensity = styleAmount_;
-    const bool usePreparedVoice = m5PreparedVoice_ && m5Configured_ && !m5FallbackLatched_;
-    if (usePreparedVoice) {
-        std::fill_n(m5VocalBus_.data(), sampleCount, 0.0F);
-        for (std::size_t frame = 0; frame < numFrames; ++frame) {
-            const auto voice = m5Path_->preparedVoiceAt(frame);
-            voiceEqSelection_[frame] =
-                !voice.usingBaseBands
-                    ? (voice.effectiveProfile == m5::VoiceProfileIdentity::Chest ? 0 : 1)
-                    : -1;
+    auto *voiceMix = m5Configured_ && !m5FallbackLatched_ ? preparedVoiceMix_.get() : nullptr;
+    const bool renderProfileVocals = voiceMix && voiceMix->hasVocalBands;
+    if (voiceMix) {
+        for (std::size_t frame = 0; frame < numFrames; ++frame)
+            voiceMix->setTarget(frame, m5Path_->preparedVoiceAt(frame));
+        if (renderProfileVocals) {
+            std::fill_n(voiceMix->vocalBus.data(), sampleCount, 0.0F);
+            std::fill_n(voiceMix->sends.data(), sampleCount, 0.0F);
         }
     }
 
@@ -300,6 +354,8 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         const auto owner = t.trackIndex == kUnspecifiedTrack ? kUnspecifiedTrack : t.trackId;
         if (state.owner != owner) {
             state.reset(owner);
+            if (voiceMix)
+                voiceMix->vocals[slot].reset();
         }
         for (auto &band : state.dynamicReductionDb) {
             band.fill(0.0f);
@@ -378,13 +434,16 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 
         // Keep the complete M4 insert and send history for Policy C. The
         // adaptive dry copy selects a profile instead of cascading both EQs.
-        const bool profileVocal = usePreparedVoice && t.role == TrackRole::Vocal;
+        const bool profileVocal = renderProfileVocals && t.role == TrackRole::Vocal;
+        auto *profileVocalScratch = profileVocal ? voiceMix->vocalScratch.data() : nullptr;
         if (profileVocal) {
-            state.profileChannels = ch;
+            auto &vocal = voiceMix->vocals[slot];
+            vocal.channels = ch;
             const auto samples = numFrames * ch;
-            std::copy_n(scratch.data(), samples, m5VocalScratch_.data());
-            for (std::size_t profile = 0; profile < state.voiceProfileEq.size(); ++profile) {
-                auto &eq = state.voiceProfileEq[profile];
+            std::copy_n(scratch.data(), samples, profileVocalScratch);
+            auto *profileScratch = voiceMix->profileScratch.data();
+            for (std::size_t profile = 0; profile < vocal.profileEq.size(); ++profile) {
+                auto &eq = vocal.profileEq[profile];
                 if (eq.numBands() == 0)
                     continue;
                 updateVocalBands(eq, eq.bands().data(), eq.numBands());
@@ -393,17 +452,19 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                     continue;
                 }
                 if (src)
-                    std::copy_n(src, samples, profileScratch_.data());
+                    std::copy_n(src, samples, profileScratch);
                 else
-                    std::fill_n(profileScratch_.data(), samples, 0.0F);
+                    std::fill_n(profileScratch, samples, 0.0F);
                 if (ch == 1)
-                    eq.processMonoInPlace(profileScratch_.data(), numFrames);
+                    eq.processMonoInPlace(profileScratch, numFrames);
                 else
-                    eq.processStereoInPlace(profileScratch_.data(), numFrames);
+                    eq.processStereoInPlace(profileScratch, numFrames);
                 for (std::size_t f = 0; f < numFrames; ++f) {
-                    if (voiceEqSelection_[f] == static_cast<int>(profile))
-                        std::copy_n(profileScratch_.data() + f * ch, ch,
-                                    m5VocalScratch_.data() + f * ch);
+                    const auto weight = voiceMix->weights[f][profile];
+                    for (std::size_t c = 0; c < ch; ++c) {
+                        const auto i = f * ch + c;
+                        profileVocalScratch[i] += weight * (profileScratch[i] - scratch[i]);
+                    }
                 }
             }
         }
@@ -412,18 +473,21 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             auto &eq = state.channelEq;
             if (!state.hasEqParams || state.lastEqParams != t.eq) {
                 eq.setParams(t.eq);
-                state.profileChannelEq.setParams(t.eq);
                 state.lastEqParams = t.eq;
                 state.hasEqParams = true;
             }
+            if (profileVocal)
+                voiceMix->vocals[slot].channelEq.setParams(t.eq);
             if (ch == 1) {
                 eq.processMonoInPlace(scratch.data(), numFrames);
                 if (profileVocal)
-                    state.profileChannelEq.processMonoInPlace(m5VocalScratch_.data(), numFrames);
+                    voiceMix->vocals[slot].channelEq.processMonoInPlace(profileVocalScratch,
+                                                                        numFrames);
             } else {
                 eq.processStereoInPlace(scratch.data(), numFrames);
                 if (profileVocal)
-                    state.profileChannelEq.processStereoInPlace(m5VocalScratch_.data(), numFrames);
+                    voiceMix->vocals[slot].channelEq.processStereoInPlace(profileVocalScratch,
+                                                                          numFrames);
             }
         }
 
@@ -461,9 +525,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                     scratch[2 * f + 1] *= gate;
                 }
                 if (profileVocal) {
-                    m5VocalScratch_[f * ch] *= gate;
+                    profileVocalScratch[f * ch] *= gate;
                     if (ch == 2)
-                        m5VocalScratch_[2 * f + 1] *= gate;
+                        profileVocalScratch[2 * f + 1] *= gate;
                 }
             }
             state.gateGain = gate;
@@ -472,7 +536,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             for (std::size_t f = 0; f < count; ++f) {
                 scratch[f] *= gate;
                 if (profileVocal)
-                    m5VocalScratch_[f] *= gate;
+                    profileVocalScratch[f] *= gate;
             }
         }
         presentNow[slot] = true;
@@ -508,10 +572,11 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             bus[2 * f] += (std::isfinite(left) ? left : 0.0f) * leftGain;
             bus[2 * f + 1] += (std::isfinite(right) ? right : 0.0f) * rightGain;
             if (profileVocal) {
-                const float profileLeft = m5VocalScratch_[f * ch];
-                const float profileRight = m5VocalScratch_[f * ch + rightOffset];
-                m5VocalBus_[2 * f] += (std::isfinite(profileLeft) ? profileLeft : 0.0F) * leftGain;
-                m5VocalBus_[2 * f + 1] +=
+                const float profileLeft = profileVocalScratch[f * ch];
+                const float profileRight = profileVocalScratch[f * ch + rightOffset];
+                voiceMix->vocalBus[2 * f] +=
+                    (std::isfinite(profileLeft) ? profileLeft : 0.0F) * leftGain;
+                voiceMix->vocalBus[2 * f + 1] +=
                     (std::isfinite(profileRight) ? profileRight : 0.0F) * rightGain;
             }
             if (m5Configured_ && t.role != TrackRole::Vocal) {
@@ -528,6 +593,11 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             for (std::size_t f = 0; f < numFrames; ++f) {
                 sendBuffer_[2 * f] += scratch[f * ch] * sendLeft;
                 sendBuffer_[2 * f + 1] += scratch[f * ch + rightOffset] * sendRight;
+                if (renderProfileVocals) {
+                    const auto *source = profileVocal ? profileVocalScratch : scratch.data();
+                    voiceMix->sends[2 * f] += source[f * ch] * sendLeft;
+                    voiceMix->sends[2 * f + 1] += source[f * ch + rightOffset] * sendRight;
+                }
                 if (t.role == TrackRole::Keys) {
                     keysSendBuffer_[2 * f] += scratch[f * ch] * sendLeft;
                     keysSendBuffer_[2 * f + 1] += scratch[f * ch + rightOffset] * sendRight;
@@ -545,10 +615,11 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             updateVocalBands(eq, eq.bands().data(), eq.numBands());
             eq.advance(nullptr, state.detectorChannels, numFrames);
         }
-        if (usePreparedVoice && !state.wasPresent && state.profileChannels != 0) {
-            for (auto &eq : state.voiceProfileEq) {
+        if (renderProfileVocals && !state.wasPresent && voiceMix->vocals[slot].channels != 0) {
+            auto &vocal = voiceMix->vocals[slot];
+            for (auto &eq : vocal.profileEq) {
                 updateVocalBands(eq, eq.bands().data(), eq.numBands());
-                eq.advance(nullptr, state.profileChannels, numFrames);
+                eq.advance(nullptr, vocal.channels, numFrames);
             }
         }
     }
@@ -619,11 +690,14 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     // prepared dependency is unavailable, the original M4 buses below remain
     // authoritative and no partial adaptive contribution is mixed.
     if (m5Configured_ && !m5FallbackLatched_ && m5Path_ != nullptr) {
-        const auto &vocal = usePreparedVoice ? m5VocalBus_ : vocalBus_;
+        const auto *vocal = renderProfileVocals ? voiceMix->vocalBus.data() : vocalBus_.data();
+        const auto weights = voiceMix ? std::span(voiceMix->weights).first(numFrames)
+                                      : std::span<m5::VoiceProfileWeights>{};
         m5Status_ = m5Path_->processInterleaved(
-            keysBassBus_.data(), keysRiffBus_.data(), vocal.data(), vocalKey_.data(),
-            m5OtherBus_.data(), m5WetBuffer_.data(), outStereo, numFrames, usePreparedVoice);
+            keysBassBus_.data(), keysRiffBus_.data(), vocal, vocalKey_.data(), m5OtherBus_.data(),
+            m5WetBuffer_.data(), outStereo, numFrames, voiceMix != nullptr, weights, intensity);
         if (m5Status_ == m5::M5PathStatus::Ready) {
+            auto *send = renderProfileVocals ? voiceMix->sends.data() : sendBuffer_.data();
             // M5 has produced the aligned musical sum and its harmonic/tail return.
             // Keep Vocal/Other sends and any Keys sends not owned by KeysTail.
             for (std::size_t i = 0; i < sampleCount; ++i)
@@ -631,31 +705,30 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
             if (reverbActive) {
                 if (m5Path_->keysTailEnabled()) {
                     for (std::size_t i = 0; i < sampleCount; ++i)
-                        sendBuffer_[i] -= keysSendBuffer_[i];
+                        send[i] -= keysSendBuffer_[i];
                 }
                 if (smartMode) {
                     smartReverb_.setParams(reverbParams);
-                    smartReverb_.processWetStereoInPlace(vocalKey_.data(), sendBuffer_.data(),
-                                                         numFrames);
+                    smartReverb_.processWetStereoInPlace(vocalKey_.data(), send, numFrames);
                 } else {
                     stereoReverb_.setParams(stereoReverbParams(reverbParams));
-                    stereoReverb_.processWetStereoInPlace(sendBuffer_.data(), numFrames);
+                    stereoReverb_.processWetStereoInPlace(send, numFrames);
                 }
                 if (smartMode) {
                     float gain = reverbStyleGain_;
                     const float coeff = reverbRampCoeff_;
                     for (std::size_t i = 0; i < sampleCount; i += 2) {
                         gain += (styleWetTarget - gain) * coeff;
-                        sendBuffer_[i] *= gain;
-                        sendBuffer_[i + 1] *= gain;
+                        send[i] *= gain;
+                        send[i + 1] *= gain;
                     }
                     reverbStyleGain_ = gain;
                 }
             }
-            m5Path_->alignReverbReturn(sendBuffer_.data(), numFrames);
+            m5Path_->alignReverbReturn(send, numFrames);
             if (reverbActive) {
                 for (std::size_t i = 0; i < sampleCount; ++i)
-                    outStereo[i] += sendBuffer_[i] * masterGain;
+                    outStereo[i] += send[i] * masterGain;
             }
             m5Path_->processGlueInterleaved(outStereo, numFrames);
             limiter_.setParams(limiterParams);

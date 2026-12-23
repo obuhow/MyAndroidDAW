@@ -26,6 +26,8 @@ enum class M5PathStatus : std::uint8_t { Disabled, Ready, Missing, Stale, Invali
 enum class M5PcmStatus : std::uint8_t { Ready, Missing, Stale, Invalid, Unavailable };
 using M5PcmRead = M5PcmStatus (*)(void *, std::int64_t, std::span<float>) noexcept;
 using M5FeaturesRead = bool (*)(void *, const ModulationFrame &, TimbralFeatures &) noexcept;
+// Weights of the Chest and Falsetto branches; the base branch retains the remainder.
+using VoiceProfileWeights = std::array<float, 2>;
 
 // Borrowed immutable source. The owner must keep context and its backing data alive
 // until the stopped boundary that detaches this configuration.
@@ -112,12 +114,16 @@ class M5SignalPath {
                          const float *vocalL, const float *vocalR, const float *vocalKeyL,
                          const float *vocalKeyR, float *otherL, float *otherR, float *wetL,
                          float *wetR, float *masterL, float *masterR, std::size_t frames,
-                         bool vocalProfileRendered = false) noexcept;
+                         bool vocalProfileRendered = false,
+                         std::span<const VoiceProfileWeights> voiceMix = {},
+                         float styleAmount = 1.0F) noexcept;
     // Interleaved stereo buffers contain at least 2 * frames floats. Input and
     // output buffers may alias where the corresponding planar contract allows it.
     M5PathStatus processInterleaved(float *bass, float *riff, const float *vocal,
                                     const float *vocalKey, float *other, float *wet, float *master,
-                                    std::size_t frames, bool vocalProfileRendered = false) noexcept;
+                                    std::size_t frames, bool vocalProfileRendered = false,
+                                    std::span<const VoiceProfileWeights> voiceMix = {},
+                                    float styleAmount = 1.0F) noexcept;
     [[nodiscard]] VoiceProfileObservation preparedVoiceAt(std::size_t frame) const noexcept {
         return voiceDecisionTimeline_ && !postRoll_
                    ? voiceDecisionTimeline_->at(projectSample_ + static_cast<std::int64_t>(frame))
@@ -129,6 +135,10 @@ class M5SignalPath {
 
   private:
     M5PathStatus preflight(std::size_t frames) const noexcept;
+    void processKeysUnmasking(float *left, float *right, std::size_t frames,
+                              SidechainUnmasker &base, bool bass,
+                              std::span<const VoiceProfileWeights> voiceMix,
+                              float styleAmount) noexcept;
     bool prepared_ = false;
     bool enabled_ = false;
     M5PathStatus status_ = M5PathStatus::Disabled;
@@ -147,6 +157,9 @@ class M5SignalPath {
     float riffDuckDb_ = 0.0F;
     SidechainUnmasker riffUnmasker_{};
     SidechainUnmasker bassUnmasker_{};
+    std::array<SidechainUnmasker, 2> profileRiffUnmaskers_{}, profileBassUnmaskers_{};
+    std::array<std::array<SidechainBandConfig, SidechainUnmasker::kMaxBands>, 2>
+        profileKeysBands_{};
     TimbralMirror mirror_{};
     BreathGroove breath_{};
     Tremolo tremolo_{};

@@ -111,8 +111,10 @@ bool VoiceProfileProjection::DecisionPolicy::prepare(
     hasChest = config.hasChest && config.chest.present && VoiceProfile::validate(config.chest);
     hasFalsetto =
         config.hasFalsetto && config.falsetto.present && VoiceProfile::validate(config.falsetto);
-    chestUsesBase = !hasChest || config.chest.dynamicBandCount == 0;
-    falsettoUsesBase = !hasFalsetto || config.falsetto.dynamicBandCount == 0;
+    chestUsesBase =
+        !hasChest || (config.chest.dynamicBandCount == 0 && config.chest.sidechainBandCount == 0);
+    falsettoUsesBase = !hasFalsetto || (config.falsetto.dynamicBandCount == 0 &&
+                                        config.falsetto.sidechainBandCount == 0);
     estimator = RegisterEstimator(RegisterEstimator::Config{config.sampleRate});
     if (hasChest)
         estimator.setChestProfile(config.chest);

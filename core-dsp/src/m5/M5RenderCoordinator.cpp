@@ -307,8 +307,10 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     const auto &identity = requestValue.identity;
     if (!identity.valid() || requestValue.requiredStreams == 0 ||
         requestValue.endSample < requestValue.startSample || capacity_ == 0 ||
-        (requestValue.voicePolicy && (!requestValue.renderFunction ||
-                                      (requestValue.requiredStreams & M5ModulationStream) == 0)) ||
+        (requestValue.voicePolicy &&
+         (!requestValue.renderFunction || requestValue.voiceDecisionBytes == 0 ||
+          (requestValue.requiredStreams & M5ModulationStream) == 0)) ||
+        (!requestValue.voicePolicy && requestValue.voiceDecisionBytes != 0) ||
         nextGeneration_ == std::numeric_limits<std::uint64_t>::max())
         return RequestResult::Invalid;
     if (requested_.valid() && identity.request < requested_.request)

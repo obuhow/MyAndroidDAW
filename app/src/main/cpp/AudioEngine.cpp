@@ -1330,7 +1330,6 @@ bool AudioEngine::stageM5VoicePolicyLocked(dsp::m5::VoiceProfileProjectionConfig
 bool AudioEngine::bindM5VoicePolicyLocked(
     dsp::m5::M5SignalPathConfig &config, const dsp::m5::M5RenderIdentity &identity,
     const dsp::m5::VoiceProfileDecisionTimeline *decisions) const noexcept {
-    using Mode = dsp::m5::RegisterEstimator::Mode;
     if (m5AuthoredVoiceProfiles_.mode == 0 && m5AuthoredVoiceProfiles_.active == 0 &&
         m5AuthoredVoiceProfiles_.sectionCount == 0)
         return true;
@@ -1338,14 +1337,10 @@ bool AudioEngine::bindM5VoicePolicyLocked(
     dsp::m5::VoiceProfileProjectionConfig policy{};
     if (!stageM5VoicePolicyLocked(policy, identity.settingsRevision))
         return false;
-    const bool calibratedAuto = policy.hasChest && policy.hasFalsetto && policy.chest.calibrated &&
-                                policy.falsetto.calibrated;
-    // Sections are explicit overrides even if the session's Auto is unavailable.
-    // Otherwise unavailable Auto leaves M5 running with the base style.
-    if (policy.mode == Mode::Auto && !calibratedAuto && policy.sectionCount == 0)
-        return true;
     if (!decisions || !decisions->matches(identity))
         return false;
+    // Even unavailable Auto has a neutral trace. Explicit sections can override
+    // it without changing the default Mirror behavior outside their intervals.
     policy.enabled = true;
     config.voiceProfile = policy;
     config.voiceDecisionTimeline = decisions;

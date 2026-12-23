@@ -72,6 +72,7 @@ class M5MemoryReservation final {
     M5MemoryReservation(const M5MemoryReservation &) = delete;
     M5MemoryReservation &operator=(const M5MemoryReservation &) = delete;
     [[nodiscard]] M5MetadataAllocator<char> metadataAllocator() const noexcept;
+    [[nodiscard]] std::uint64_t reservedTimelineBytes() const noexcept { return charged_.timeline; }
 
   private:
     std::shared_ptr<Ledger> ledger_;

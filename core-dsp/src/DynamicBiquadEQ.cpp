@@ -37,10 +37,15 @@ DynamicBiquadEQ::DynamicBiquadEQ(std::int32_t sampleRate, std::int32_t maxChanne
     prepare(1024);
 }
 
-DynamicBiquadEQ::DynamicBiquadEQ(double sampleRate, int maxChannels) noexcept {
+DynamicBiquadEQ::DynamicBiquadEQ(double sampleRate, int maxChannels) noexcept
+    : DynamicBiquadEQ(sampleRate, maxChannels, 1024) {}
+
+DynamicBiquadEQ::DynamicBiquadEQ(double sampleRate, int maxChannels,
+                                 std::size_t scratchFrames) noexcept {
     setSampleRate(sampleRate);
     maxChannels_ = std::clamp(maxChannels, 1, static_cast<int>(kMaxChannels));
-    prepare(1024);
+    if (scratchFrames != 0)
+        prepare(scratchFrames);
 }
 
 void DynamicBiquadEQ::setSampleRate(std::int32_t sampleRate) noexcept {

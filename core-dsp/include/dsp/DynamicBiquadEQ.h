@@ -31,6 +31,8 @@ class DynamicBiquadEQ final {
     DynamicBiquadEQ() noexcept;
     explicit DynamicBiquadEQ(std::int32_t sampleRate, std::int32_t maxChannels = 2) noexcept;
     explicit DynamicBiquadEQ(double sampleRate, int maxChannels = 2) noexcept;
+    // Callers with their own working buffers can omit the reserved block buffer.
+    DynamicBiquadEQ(double sampleRate, int maxChannels, std::size_t scratchFrames) noexcept;
     explicit DynamicBiquadEQ(float sampleRate, int maxChannels = 2) noexcept
         : DynamicBiquadEQ(static_cast<double>(sampleRate), maxChannels) {}
     ~DynamicBiquadEQ() = default;

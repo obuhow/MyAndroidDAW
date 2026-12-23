@@ -150,6 +150,25 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
         status_ = M5PathStatus::Invalid;
         return false;
     }
+    const std::array profiles{&voiceProfileConfig.chest, &voiceProfileConfig.falsetto};
+    const std::array available{voiceProfileConfig.hasChest, voiceProfileConfig.hasFalsetto};
+    for (std::size_t i = 0; i < profiles.size(); ++i) {
+        const auto count =
+            voiceDecisionTimeline_ && voiceProfileConfig.enabled && available[i]
+                ? std::min(profiles[i]->sidechainBandCount, SidechainUnmasker::kMaxBands)
+                : 0;
+        auto &bands = profileKeysBands_[i];
+        std::copy_n(profiles[i]->sidechainBands.begin(), count, bands.begin());
+        auto &riff = profileRiffUnmaskers_[i];
+        auto &bass = profileBassUnmaskers_[i];
+        riff.prepare(sampleRate_);
+        bass.prepare(sampleRate_);
+        riff.setMode(count != 0 ? UnmaskingMode::SidechainDynamic : UnmaskingMode::Off);
+        bass.setMode(keysRolesEnabled_ && count != 0 ? UnmaskingMode::SidechainDynamic
+                                                     : UnmaskingMode::Off);
+        riff.setSidechainBands(bands.data(), count);
+        bass.setSidechainBands(bands.data(), count);
+    }
 
     auto breathConfig = config.breath;
     breathConfig.sampleRate = config.sampleRate;
@@ -223,6 +242,10 @@ bool M5SignalPath::prepare(const M5SignalPathConfig &config,
 void M5SignalPath::reset() noexcept {
     bassUnmasker_.reset();
     riffUnmasker_.reset();
+    for (auto &unmasker : profileBassUnmaskers_)
+        unmasker.reset();
+    for (auto &unmasker : profileRiffUnmaskers_)
+        unmasker.reset();
     mirror_.reset();
     voiceProfile_.reset();
     voiceProfileObservation_.publish(voiceProfile_.lastObservation());
@@ -290,18 +313,72 @@ M5PathStatus M5SignalPath::preflight(std::size_t frames) const noexcept {
     return M5PathStatus::Ready;
 }
 
+void M5SignalPath::processKeysUnmasking(float *left, float *right, std::size_t frames,
+                                        SidechainUnmasker &base, bool bass,
+                                        std::span<const VoiceProfileWeights> voiceMix,
+                                        float styleAmount) noexcept {
+    auto &profiles = bass ? profileBassUnmaskers_ : profileRiffUnmaskers_;
+    const bool useBase = keysRolesEnabled_ && base.mode() != UnmaskingMode::Off;
+    const bool useProfiles = !voiceMix.empty() && (profiles[0].mode() != UnmaskingMode::Off ||
+                                                   profiles[1].mode() != UnmaskingMode::Off);
+    if (!useBase && !useProfiles)
+        return;
+    // The prepared PCM inputs have already been copied into the dry buses.
+    // Reuse their buffers for the common dry input and base output.
+    for (std::size_t i = 0; i < frames; ++i) {
+        pcm_[2 * i] = left[i];
+        pcm_[2 * i + 1] = right[i];
+        scratchC_[2 * i] = vocalKeyL_[i];
+        scratchC_[2 * i + 1] = vocalKeyR_[i];
+    }
+    if (useProfiles)
+        std::copy_n(pcm_.data(), 2 * frames, keysPcm_.data());
+    if (useBase)
+        base.processStereoInPlace(scratchC_.data(), pcm_.data(), frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        left[i] = pcm_[2 * i];
+        right[i] = pcm_[2 * i + 1];
+    }
+    if (!useProfiles)
+        return;
+    for (std::size_t profile = 0; profile < profiles.size(); ++profile) {
+        auto &unmasker = profiles[profile];
+        if (unmasker.mode() == UnmaskingMode::Off)
+            continue;
+        auto scaled = profileKeysBands_[profile];
+        const auto scale = bass ? styleAmount * (1.0F - bassProtection01_) : styleAmount;
+        const auto count = unmasker.sidechainBandCount();
+        for (std::size_t band = 0; band < count; ++band) {
+            if (!bass && keysRolesEnabled_)
+                scaled[band].maxReductionDb = std::max(scaled[band].maxReductionDb, -riffMaxCutDb_);
+            scaled[band].reductionScale *= scale;
+        }
+        unmasker.updateSidechainBands(scaled.data(), count);
+        std::copy_n(keysPcm_.data(), 2 * frames, scratchB_.data());
+        unmasker.processStereoInPlace(scratchC_.data(), scratchB_.data(), frames);
+        for (std::size_t i = 0; i < frames; ++i) {
+            const auto weight = voiceMix[i][profile];
+            left[i] += weight * (scratchB_[2 * i] - pcm_[2 * i]);
+            right[i] += weight * (scratchB_[2 * i + 1] - pcm_[2 * i + 1]);
+        }
+    }
+}
+
 M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, float *riffR,
                                    const float *vocalL, const float *vocalR, const float *vocalKeyL,
                                    const float *vocalKeyR, float *otherL, float *otherR,
                                    float *wetL, float *wetR, float *masterL, float *masterR,
-                                   std::size_t frames, bool vocalProfileRendered) noexcept {
+                                   std::size_t frames, bool vocalProfileRendered,
+                                   std::span<const VoiceProfileWeights> voiceMix,
+                                   float styleAmount) noexcept {
     const auto initial = preflight(frames);
     if (initial != M5PathStatus::Ready)
         return initial;
     if (bassL == nullptr || bassR == nullptr || riffL == nullptr || riffR == nullptr ||
         vocalL == nullptr || vocalR == nullptr || vocalKeyL == nullptr || vocalKeyR == nullptr ||
         otherL == nullptr || otherR == nullptr || wetL == nullptr || wetR == nullptr ||
-        masterL == nullptr || masterR == nullptr)
+        masterL == nullptr || masterR == nullptr ||
+        (!voiceMix.empty() && voiceMix.size() != frames))
         return M5PathStatus::Invalid;
 
     for (std::size_t i = 0; i < frames; ++i) {
@@ -373,32 +450,9 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         }
     }
 
-    if (keysRolesEnabled_ && bassUnmasker_.mode() != UnmaskingMode::Off) {
-        for (std::size_t i = 0; i < frames; ++i) {
-            scratchB_[2 * i] = bassL[i];
-            scratchB_[2 * i + 1] = bassR[i];
-            scratchC_[2 * i] = vocalKeyL_[i];
-            scratchC_[2 * i + 1] = vocalKeyR_[i];
-        }
-        bassUnmasker_.processStereoInPlace(scratchC_.data(), scratchB_.data(), frames);
-        for (std::size_t i = 0; i < frames; ++i) {
-            bassL[i] = scratchB_[2 * i];
-            bassR[i] = scratchB_[2 * i + 1];
-        }
-    }
-    if (keysRolesEnabled_ && riffUnmasker_.mode() != UnmaskingMode::Off) {
-        for (std::size_t i = 0; i < frames; ++i) {
-            scratchB_[2 * i] = scratchA_[i];
-            scratchB_[2 * i + 1] = scratchA_[kMaxFrames + i];
-            scratchC_[2 * i] = vocalKeyL_[i];
-            scratchC_[2 * i + 1] = vocalKeyR_[i];
-        }
-        riffUnmasker_.processStereoInPlace(scratchC_.data(), scratchB_.data(), frames);
-        for (std::size_t i = 0; i < frames; ++i) {
-            scratchA_[i] = scratchB_[2 * i];
-            scratchA_[kMaxFrames + i] = scratchB_[2 * i + 1];
-        }
-    }
+    processKeysUnmasking(bassL, bassR, frames, bassUnmasker_, true, voiceMix, styleAmount);
+    processKeysUnmasking(scratchA_.data(), scratchA_.data() + kMaxFrames, frames, riffUnmasker_,
+                         false, voiceMix, styleAmount);
 
     mirror_.setRevision(modulationRevision_);
     VoiceProfileObservation voiceObservation;
@@ -413,15 +467,7 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
                 tremolo_.anchorProjectPhase(projectSample_ + static_cast<std::int64_t>(i));
             modulationFrame_ = modulation.frameIndex;
         }
-        TimbralFeatures features{};
-        features.revision = modulation.revision;
-        features.balance = 0.5;
-        features.activity = (modulation.validFlags & ModulationFrame::ValidEnvelope) &&
-                                    std::isfinite(modulation.vocalEnvelope)
-                                ? std::clamp<double>(modulation.vocalEnvelope, 0.0, 1.0)
-                                : 0.0;
-        if (readFeatures_ != nullptr && featuresContext_ != nullptr)
-            (void)readFeatures_(featuresContext_, modulation, features);
+        TimbralFeatures features{.revision = modulation.revision};
         const auto sample = projectSample_ + static_cast<std::int64_t>(i);
         if (vocalProfileRendered)
             voiceObservation = preparedVoiceAt(i);
@@ -431,7 +477,9 @@ M5PathStatus M5SignalPath::process(float *bassL, float *bassR, float *riffL, flo
         else
             voiceObservation = voiceProfile_.process(vocalLeft_.data() + i, vocalRight_.data() + i,
                                                      modulation, sample);
-        if (voiceDecisionTimeline_ != nullptr && readFeatures_ == nullptr) {
+        if (readFeatures_ != nullptr && featuresContext_ != nullptr) {
+            (void)readFeatures_(featuresContext_, modulation, features);
+        } else {
             features.balance = voiceObservation.registerResult.balance;
             features.activity = voiceObservation.registerResult.activity;
         }
@@ -568,7 +616,9 @@ void M5SignalPath::processGlueInterleaved(float *stereo, std::size_t frames) noe
 M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const float *vocal,
                                               const float *vocalKey, float *other, float *wet,
                                               float *master, std::size_t frames,
-                                              bool vocalProfileRendered) noexcept {
+                                              bool vocalProfileRendered,
+                                              std::span<const VoiceProfileWeights> voiceMix,
+                                              float styleAmount) noexcept {
     if (frames > kMaxFrames || bass == nullptr || riff == nullptr || vocal == nullptr ||
         vocalKey == nullptr || other == nullptr || wet == nullptr || master == nullptr)
         return M5PathStatus::Invalid;
@@ -591,7 +641,7 @@ M5PathStatus M5SignalPath::processInterleaved(float *bass, float *riff, const fl
         process(bassL_.data(), bassR_.data(), riffL_.data(), riffR_.data(), vocalInL_.data(),
                 vocalInR_.data(), vocalKeyL_.data(), vocalKeyR_.data(), otherL_.data(),
                 otherR_.data(), wetOutL_.data(), wetOutR_.data(), masterOutL_.data(),
-                masterOutR_.data(), frames, vocalProfileRendered);
+                masterOutR_.data(), frames, vocalProfileRendered, voiceMix, styleAmount);
     if (state != M5PathStatus::Ready)
         return state;
     for (std::size_t i = 0; i < frames; ++i) {

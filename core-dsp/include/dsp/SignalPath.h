@@ -192,9 +192,7 @@ class SignalPath {
     SidechainUnmasker unmasker_{};
     struct TrackState {
         DynamicBiquadEQ vocalEq{};
-        std::array<DynamicBiquadEQ, 2> voiceProfileEq{};
         ChannelEq channelEq{};
-        ChannelEq profileChannelEq{};
         ChannelEqParams lastEqParams{};
         std::size_t owner = static_cast<std::size_t>(-1);
         float gateGain = 1.0f;
@@ -202,19 +200,15 @@ class SignalPath {
         bool wasPresent = false;
         std::array<std::array<float, 2>, DynamicBiquadEQ::kMaxBands> dynamicReductionDb{};
         std::size_t detectorChannels = 0;
-        std::size_t profileChannels = 0;
 
         void reset(std::size_t newOwner) noexcept;
     };
     std::array<TrackState, kMaxTracks> trackStates_{};
+    struct PreparedVoiceMix;
+    std::shared_ptr<PreparedVoiceMix> preparedVoiceMix_;
 
     std::array<std::vector<float>, kMaxTracks> trackScratch_{};
     std::vector<float> vocalBus_;
-    std::vector<float> m5VocalBus_;
-    std::vector<float> m5VocalScratch_;
-    std::vector<float> profileScratch_;
-    std::array<int, kMaxFrames> voiceEqSelection_{};
-    bool m5PreparedVoice_ = false;
     std::vector<float> keysBus_;
     std::vector<float> keysBassBus_;
     std::vector<float> keysRiffBus_;

@@ -156,6 +156,13 @@ Status preflight(const M5RenderPreparation::Config &config, const M5RenderWorkRe
     const auto bytes = storage(config, work, layout);
     const auto &limit = config.budget;
     const auto &reserved = work.budget;
+    if (work.voicePolicy &&
+        (!work.voiceDecisionReservation || !work.memoryReservation ||
+         work.voiceDecisionReservation == work.memoryReservation ||
+         work.voiceDecisionReservation->reservedTimelineBytes() < layout.voiceDecisionBytes ||
+         work.memoryReservation->reservedTimelineBytes() <
+             bytes.residentTimeline - layout.voiceDecisionBytes))
+        return Status::ResourceLimited;
     if (bytes.workerTemp >
             std::min({limit.workerTemp, reserved.workerTemp, M5RenderBudget::kWorkerTemp}) ||
         bytes.residentPcm >

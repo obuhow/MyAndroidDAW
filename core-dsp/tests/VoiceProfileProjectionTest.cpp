@@ -309,6 +309,51 @@ TEST(VoiceProfileProjectionTest, SelectedAudioMatchesIndependentEqAndDiffersFrom
     EXPECT_GT(difference, 100.0);
 }
 
+TEST(VoiceProfileProjectionTest,
+     RuntimeAndPreparedProjectionMatchAcrossZeroFedGapAndProfileTransition) {
+    constexpr std::int64_t length = 10800;
+    const auto config = autoPolicy();
+    const auto timeline = voicedTimeline(length, 10000);
+    ASSERT_TRUE(timeline.valid());
+    const auto prepared = VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 4096);
+    ASSERT_TRUE(prepared);
+    EXPECT_FALSE(prepared->at(9247).profileApplied);
+    EXPECT_TRUE(prepared->at(9248).profileApplied);
+
+    const TimelineReader reader(timeline);
+    VoiceProfileProjection runtime;
+    VoiceProfileProjection pinned;
+    ASSERT_TRUE(runtime.prepare(config));
+    ASSERT_TRUE(pinned.prepare(config));
+
+    double maxDifference = 0.0;
+    double transitionFingerprint = 0.0;
+    for (std::int64_t sample = 0; sample < length; ++sample) {
+        const float impulse = sample == 0 || sample == 9248 ? 1.0F : 0.0F;
+        float runtimeLeft = impulse;
+        float runtimeRight = impulse;
+        float pinnedLeft = impulse;
+        float pinnedRight = impulse;
+        const auto runtimeObservation =
+            runtime.process(&runtimeLeft, &runtimeRight, reader.read(sample), sample);
+        const auto pinnedObservation =
+            pinned.processPrepared(&pinnedLeft, &pinnedRight, *prepared, sample);
+        EXPECT_EQ(runtimeObservation.profileApplied, pinnedObservation.profileApplied)
+            << "at sample " << sample;
+        maxDifference =
+            std::max(maxDifference, std::abs(static_cast<double>(runtimeLeft) - pinnedLeft));
+        maxDifference =
+            std::max(maxDifference, std::abs(static_cast<double>(runtimeRight) - pinnedRight));
+        if (sample >= 9248 && sample < 9300)
+            transitionFingerprint += std::abs(static_cast<double>(runtimeLeft));
+    }
+
+    RecordProperty("zero_fed_gap_live_prepared_max_difference", maxDifference);
+    RecordProperty("zero_fed_gap_transition_fingerprint", transitionFingerprint);
+    EXPECT_FLOAT_EQ(maxDifference, 0.0F);
+    EXPECT_GT(transitionFingerprint, 0.0);
+}
+
 TEST(VoiceProfileProjectionTest, ReprepareRemovesPreviouslyAvailableCalibration) {
     VoiceProfileProjection projection;
     VoiceProfileProjectionConfig config{};

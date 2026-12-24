@@ -311,14 +311,22 @@ TEST(VoiceProfileProjectionTest, SelectedAudioMatchesIndependentEqAndDiffersFrom
 
 TEST(VoiceProfileProjectionTest,
      RuntimeAndPreparedProjectionMatchAcrossZeroFedGapAndProfileTransition) {
-    constexpr std::int64_t length = 10800;
+    constexpr std::int64_t firstActivation = 9248;
+    constexpr std::int64_t gapStart = 10240;
+    constexpr std::int64_t nextActivation = gapStart + 512 + 7200;
+    constexpr std::int64_t length = nextActivation + 512;
     const auto config = autoPolicy();
-    const auto timeline = voicedTimeline(length, 10000);
+    const auto timeline = voicedTimeline(length, gapStart);
     ASSERT_TRUE(timeline.valid());
     const auto prepared = VoiceProfileDecisionTimeline::build(config, timeline, 11, 23, 4096);
     ASSERT_TRUE(prepared);
-    EXPECT_FALSE(prepared->at(9247).profileApplied);
-    EXPECT_TRUE(prepared->at(9248).profileApplied);
+    EXPECT_FALSE(prepared->at(firstActivation - 1).profileApplied);
+    EXPECT_TRUE(prepared->at(firstActivation).profileApplied);
+    EXPECT_TRUE(prepared->at(gapStart - 1).profileApplied);
+    EXPECT_FALSE(prepared->at(gapStart).registerResult.valid);
+    EXPECT_FALSE(prepared->at(gapStart).profileApplied);
+    EXPECT_FALSE(prepared->at(nextActivation - 1).profileApplied);
+    EXPECT_TRUE(prepared->at(nextActivation).profileApplied);
 
     const TimelineReader reader(timeline);
     VoiceProfileProjection runtime;
@@ -329,11 +337,14 @@ TEST(VoiceProfileProjectionTest,
     double maxDifference = 0.0;
     double transitionFingerprint = 0.0;
     for (std::int64_t sample = 0; sample < length; ++sample) {
-        const float impulse = sample == 0 || sample == 9248 ? 1.0F : 0.0F;
-        float runtimeLeft = impulse;
-        float runtimeRight = impulse;
-        float pinnedLeft = impulse;
-        float pinnedRight = impulse;
+        const float input =
+            sample >= firstActivation - 1024 && sample < firstActivation
+                ? static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 400 * sample / 48000))
+                : 0.0F;
+        float runtimeLeft = input;
+        float runtimeRight = input;
+        float pinnedLeft = input;
+        float pinnedRight = input;
         const auto runtimeObservation =
             runtime.process(&runtimeLeft, &runtimeRight, reader.read(sample), sample);
         const auto pinnedObservation =
@@ -344,7 +355,7 @@ TEST(VoiceProfileProjectionTest,
             std::max(maxDifference, std::abs(static_cast<double>(runtimeLeft) - pinnedLeft));
         maxDifference =
             std::max(maxDifference, std::abs(static_cast<double>(runtimeRight) - pinnedRight));
-        if (sample >= 9248 && sample < 9300)
+        if (sample >= firstActivation && sample < gapStart)
             transitionFingerprint += std::abs(static_cast<double>(runtimeLeft));
     }
 

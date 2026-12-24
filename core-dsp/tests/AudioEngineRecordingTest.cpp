@@ -5072,6 +5072,14 @@ TEST_F(AudioEngineM5ProductionParity, VoicePolicyReplacesBundleAndReusesUnchange
 
 TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAndPinnedExport) {
     using namespace dsp::m5;
+    const auto &vocalPath = tracks[1].wavPath;
+    dsp::WavReader sourceBefore;
+    ASSERT_TRUE(sourceBefore.open(vocalPath));
+    ASSERT_EQ(sourceBefore.channels(), 2);
+    ASSERT_EQ(sourceBefore.totalFrames(), frames);
+    std::vector<float> originalVocal(2 * frames);
+    ASSERT_EQ(sourceBefore.readFrames(originalVocal.data(), frames), frames);
+
     const auto initial = engine->m5ProjectContext().value();
     auto baselineRequest = authoredRequest(initial, 0.625F);
     constexpr std::array<float, 8> baseKeysBand{440, 4, -48, 4, 2, 80, -9, 1};
@@ -5117,6 +5125,7 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
     ASSERT_EQ(engine->updateM5Configuration(voiceRequest).result, ConfigurationResult::Accepted);
     const auto voiceContext = engine->m5ProjectContext().value();
     ASSERT_EQ(voiceContext.settingsRevision, baselineContext.settingsRevision + 1);
+    EXPECT_EQ(voiceContext.sourceRevision, baselineContext.sourceRevision);
     ASSERT_NO_FATAL_FAILURE(prepareAuthored(voiceContext, directory.path() / "m5"));
     const auto voiceSnapshot = engine->captureM5ExportSnapshot();
     ASSERT_TRUE(voiceSnapshot);
@@ -5221,6 +5230,19 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceDecisionsAreConsumedByLiveAnd
     ASSERT_NO_FATAL_FAILURE(
         exportAudio(firstSample, 257, &*alternate, isolatedBassWithoutKeysBands));
     EXPECT_EQ(isolatedBassWithKeysBands, isolatedBassWithoutKeysBands);
+
+    dsp::WavReader sourceAfter;
+    ASSERT_TRUE(sourceAfter.open(vocalPath));
+    ASSERT_EQ(sourceAfter.channels(), sourceBefore.channels());
+    ASSERT_EQ(sourceAfter.totalFrames(), sourceBefore.totalFrames());
+    std::vector<float> renderedVocalSource(2 * frames);
+    ASSERT_EQ(sourceAfter.readFrames(renderedVocalSource.data(), frames), frames);
+    EXPECT_TRUE(std::equal(originalVocal.begin(), originalVocal.end(), renderedVocalSource.begin(),
+                           [](float before, float after) {
+                               return std::bit_cast<std::uint32_t>(before) ==
+                                      std::bit_cast<std::uint32_t>(after);
+                           }));
+    RecordProperty("recorded_vocal_pcm_compared_samples", std::to_string(originalVocal.size()));
 }
 
 TEST_F(AudioEngineM5ProductionParity,

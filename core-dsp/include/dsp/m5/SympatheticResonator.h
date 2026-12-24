@@ -17,6 +17,8 @@ class SympatheticResonator {
         double wetGainDb = -18;
         double modeCents = 0;
         bool enabled = false;
+
+        bool operator==(const Config &) const noexcept = default;
     };
 
     // The same fixed-coefficient modal section used by each voice.

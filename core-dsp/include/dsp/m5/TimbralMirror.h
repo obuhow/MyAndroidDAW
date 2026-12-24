@@ -34,6 +34,8 @@ struct TimbralMirrorConfig {
     double bypassCrossfadeMs = 20.0;
     std::size_t maxBlockFrames = 4096;
     double strength01 = 1.0;
+
+    bool operator==(const TimbralMirrorConfig &) const noexcept = default;
 };
 
 struct TimbralFeatures {

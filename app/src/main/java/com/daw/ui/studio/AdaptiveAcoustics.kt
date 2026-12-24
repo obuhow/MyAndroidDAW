@@ -128,6 +128,8 @@ data class M5StyleSettings(
         M5SessionConfiguration(
             enabled = true,
             keysTail = keysTailReturn.takeIf { it.enabled } ?: PresetKeysTailReturn(),
+            timbralMirror = adaptiveAcoustics.timbralMirror,
+            sympatheticResonator = adaptiveAcoustics.sympatheticResonator,
             glue = adaptiveAcoustics.glue.takeIf { it.enabled } ?: PresetGlue(enabled = false),
             breathGroove = adaptiveAcoustics.breathGroove.takeIf { it.enabled }
                 ?: PresetBreathGroove(enabled = false),

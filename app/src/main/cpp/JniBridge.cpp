@@ -503,7 +503,10 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     jlong nextGeneration, jfloatArray trackMix, jdoubleArray masterMix, jint voiceProfileMask,
     jint voiceProfileActive, jint voiceProfileMode, jfloatArray chestVocal, jfloatArray chestKeys,
     jfloatArray falsettoVocal, jfloatArray falsettoKeys, jlongArray voiceSections,
-    jlongArray voiceCalibration) try {
+    jlongArray voiceCalibration, jboolean mirrorEnabled, jfloat mirrorDeepLowMaxDb,
+    jfloat mirrorAirMaxDb, jfloat mirrorLowerMidMaxCutDb, jfloat mirrorArticulationMaxDb,
+    jfloat mirrorSmoothingMs, jboolean resonatorEnabled, jint resonatorMaxVoices, jfloat resonatorQ,
+    jfloat resonatorWetGainDb) try {
     using Engine = daw::AudioEngine;
     const auto invalid = static_cast<jint>(Engine::M5ConfigurationResult::Invalid);
     const auto engine = fromHandle(handle);
@@ -514,9 +517,10 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
     const auto validBoolean = [](jboolean value) {
         return value == JNI_TRUE || value == JNI_FALSE;
     };
-    for (auto value : {enabled, keysTailEnabled, glueEnabled, glueOversample, breathEnabled,
-                       breathBellows, ghostEnabled, ghostJi, ghostSixths, tunerJi, tunerNoteEvent,
-                       dynamicEnabled, unmaskEnabled, reverbEnabled, validateOnly})
+    for (auto value :
+         {enabled, keysTailEnabled, glueEnabled, glueOversample, breathEnabled, breathBellows,
+          ghostEnabled, ghostJi, ghostSixths, tunerJi, tunerNoteEvent, dynamicEnabled,
+          unmaskEnabled, reverbEnabled, validateOnly, mirrorEnabled, resonatorEnabled})
         if (!validBoolean(value))
             return invalid;
 
@@ -561,6 +565,16 @@ extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
                                  ? dsp::m5::MicroTunerConfig::JiScope::NoteEvent
                                  : dsp::m5::MicroTunerConfig::JiScope::TrackGlobal,
                   .applyAuthoredCommand = true},
+        .mirror = {.enabled = mirrorEnabled == JNI_TRUE,
+                   .deepLowMaxDb = mirrorDeepLowMaxDb,
+                   .airMaxDb = mirrorAirMaxDb,
+                   .lowerMidMaxCutDb = mirrorLowerMidMaxCutDb,
+                   .articulationMaxDb = mirrorArticulationMaxDb,
+                   .smoothingMs = mirrorSmoothingMs},
+        .resonator = {.maxVoices = resonatorMaxVoices,
+                      .q = resonatorQ,
+                      .wetGainDb = resonatorWetGainDb,
+                      .enabled = resonatorEnabled == JNI_TRUE},
         .keysTail = {.followAmount01 = keysTailFollow,
                      .maxShiftCents = keysTailMaxShift,
                      .returnLevelDb = keysTailLevelDb,

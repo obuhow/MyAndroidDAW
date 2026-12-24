@@ -2915,6 +2915,20 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
             EXPECT_EQ(snapshot->config.ghost, request.ghost);
             EXPECT_EQ(snapshot->config.ghostSelector, request.ghostSelector);
         }
+        if (request.mirror.enabled) {
+            EXPECT_EQ(snapshot->config.mirror.enabled, request.mirror.enabled);
+            EXPECT_EQ(snapshot->config.mirror.deepLowMaxDb, request.mirror.deepLowMaxDb);
+            EXPECT_EQ(snapshot->config.mirror.airMaxDb, request.mirror.airMaxDb);
+            EXPECT_EQ(snapshot->config.mirror.lowerMidMaxCutDb, request.mirror.lowerMidMaxCutDb);
+            EXPECT_EQ(snapshot->config.mirror.articulationMaxDb, request.mirror.articulationMaxDb);
+            EXPECT_EQ(snapshot->config.mirror.smoothingMs, request.mirror.smoothingMs);
+        }
+        if (request.resonator.enabled) {
+            EXPECT_EQ(snapshot->config.resonator.enabled, request.resonator.enabled);
+            EXPECT_EQ(snapshot->config.resonator.maxVoices, request.resonator.maxVoices);
+            EXPECT_EQ(snapshot->config.resonator.q, request.resonator.q);
+            EXPECT_EQ(snapshot->config.resonator.wetGainDb, request.resonator.wetGainDb);
+        }
         ASSERT_TRUE(startAt());
         live = liveAudio(renderFrames, 128, PathStatus::Ready);
         const auto status = engine->m5PreparationStatus();
@@ -3178,6 +3192,62 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGhostFieldsHaveIndependentProducti
     expectAuthoredPair(
         "ghost_gate", configure, [](auto &request) { request.ghost.releaseMs = 400; }, ghostFrames,
         ghostEnd, ghostClips);
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredMirrorAndResonatorFieldsHaveIndependentProductionAB) {
+    {
+        const auto context = engine->m5ProjectContext().value();
+        auto invalid = authoredRequest(context, 0);
+        invalid.mirror.deepLowMaxDb = std::numeric_limits<double>::quiet_NaN();
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        invalid = authoredRequest(context, 0);
+        invalid.resonator.q = 300.1;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+        invalid = authoredRequest(context, 0);
+        invalid.resonator.maxVoices = 9;
+        EXPECT_EQ(engine->updateM5Configuration(invalid).result, ConfigurationResult::Invalid);
+    }
+    const auto configureMirror = [](Engine::M5ConfigurationRequest &request) {
+        request.mirror = {.enabled = true,
+                          .deepLowMaxDb = 3,
+                          .airMaxDb = 2.5,
+                          .lowerMidMaxCutDb = 3.5,
+                          .articulationMaxDb = 2,
+                          .smoothingMs = 15};
+    };
+    expectAuthoredPair("mirror_enabled", configureMirror,
+                       [](auto &request) { request.mirror.enabled = false; });
+    expectAuthoredPair("mirror_deep_low", configureMirror,
+                       [](auto &request) { request.mirror.deepLowMaxDb = 1; });
+    expectAuthoredPair("mirror_air", configureMirror,
+                       [](auto &request) { request.mirror.airMaxDb = 1; });
+    expectAuthoredPair("mirror_lower_mid", configureMirror,
+                       [](auto &request) { request.mirror.lowerMidMaxCutDb = 1; });
+    expectAuthoredPair("mirror_articulation", configureMirror,
+                       [](auto &request) { request.mirror.articulationMaxDb = 1; });
+    expectAuthoredPair("mirror_smoothing", configureMirror,
+                       [](auto &request) { request.mirror.smoothingMs = 30; });
+
+    ASSERT_TRUE(engine->removeTrackClip(1, 12));
+    ASSERT_TRUE(engine->removeTrackClip(2, 13));
+    ASSERT_TRUE(engine->removeTrackClip(3, 14));
+    tracks[3].role = dsp::TrackRole::Keys;
+    tracks[3].m5KeysRole = dsp::M5KeysRole::Riff;
+    engine->setTrackRole(3, tracks[3].role);
+    ASSERT_NO_FATAL_FAILURE(loadTone(1, 216, frames, frames));
+    ASSERT_NO_FATAL_FAILURE(loadTone(2, 109, frames, frames));
+    ASSERT_NO_FATAL_FAILURE(loadTone(3, 131, frames, frames));
+    const auto configureResonator = [](Engine::M5ConfigurationRequest &request) {
+        request.resonator = {.maxVoices = 8, .q = 160, .wetGainDb = -18, .enabled = true};
+    };
+    expectAuthoredPair("resonator_enabled", configureResonator,
+                       [](auto &request) { request.resonator.enabled = false; });
+    expectAuthoredPair("resonator_voices", configureResonator,
+                       [](auto &request) { request.resonator.maxVoices = 4; });
+    expectAuthoredPair("resonator_q", configureResonator,
+                       [](auto &request) { request.resonator.q = 280; });
+    expectAuthoredPair("resonator_wet_gain", configureResonator,
+                       [](auto &request) { request.resonator.wetGainDb = -13; });
 }
 
 TEST_F(AudioEngineM5ProductionParity, AuthoredKeysRoleFieldsHaveIndependentProductionAB) {

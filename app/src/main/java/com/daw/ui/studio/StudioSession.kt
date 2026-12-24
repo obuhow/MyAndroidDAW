@@ -295,6 +295,11 @@ class StudioSession(context: Context) {
             profiles.presentMask, profiles.active, profiles.mode, profiles.chestVocal, profiles.chestKeys,
             profiles.falsettoVocal, profiles.falsettoKeys,
             sections, calibration,
+            configuration.timbralMirror.enabled, configuration.timbralMirror.deepLowMaxDb,
+            configuration.timbralMirror.airMaxDb, configuration.timbralMirror.lowerMidMaxCutDb,
+            configuration.timbralMirror.articulationMaxDb, configuration.timbralMirror.smoothingMs,
+            configuration.sympatheticResonator.enabled, configuration.sympatheticResonator.maxVoices,
+            configuration.sympatheticResonator.q, configuration.sympatheticResonator.wetGainDb,
         )
         val ack = M5ConfigurationAck.decode(result, values, validateOnly) ?: return null
         val outputGeneration = if (validateOnly) generation else timeline?.nextProject?.second ?: generation

@@ -2007,6 +2007,18 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
          !within(ghost.levelDb, -30, -24) || !within(ghost.lpfHz, 2500, 4000) ||
          !within(ghost.releaseMs, 400, 800)))
         return acknowledge(Result::Invalid);
+    const auto &mirror = request.mirror;
+    const auto &resonator = request.resonator;
+    if (request.enabled &&
+        (!std::isfinite(mirror.deepLowMaxDb) || !within(mirror.deepLowMaxDb, 0, 4) ||
+         !std::isfinite(mirror.airMaxDb) || !within(mirror.airMaxDb, 0, 4) ||
+         !std::isfinite(mirror.lowerMidMaxCutDb) || !within(mirror.lowerMidMaxCutDb, 0, 4) ||
+         !std::isfinite(mirror.articulationMaxDb) || !within(mirror.articulationMaxDb, 0, 4) ||
+         !std::isfinite(mirror.smoothingMs) || !within(mirror.smoothingMs, 15, 30) ||
+         resonator.maxVoices < 4 || resonator.maxVoices > 8 || !std::isfinite(resonator.q) ||
+         !within(resonator.q, 80, 300) || !std::isfinite(resonator.wetGainDb) ||
+         !within(resonator.wetGainDb, -24, -12)))
+        return acknowledge(Result::Invalid);
     MicroTunerConfig tuner{};
     if (request.enabled && request.tuner.applyAuthoredCommand) {
         const auto &authored = request.tuner;
@@ -2067,6 +2079,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
             next.ghost = ghost;
             next.ghostSelector = ghostSelector;
         }
+        next.mirror = mirror;
+        next.resonator = resonator;
     }
 
     auto voiceProfiles = request.voiceProfiles;
@@ -2141,6 +2155,8 @@ AudioEngine::updateM5Configuration(const M5ConfigurationRequest &request, bool v
          (next.glue != m5RequestedConfig_.glue || next.breath != m5RequestedConfig_.breath ||
           next.tremolo != m5RequestedConfig_.tremolo ||
           next.microDetune != m5RequestedConfig_.microDetune ||
+          next.mirror != m5RequestedConfig_.mirror ||
+          next.resonator != m5RequestedConfig_.resonator ||
           next.ghost != m5RequestedConfig_.ghost ||
           next.ghostSelector != m5RequestedConfig_.ghostSelector ||
           next.keysRolesEnabled != m5RequestedConfig_.keysRolesEnabled ||

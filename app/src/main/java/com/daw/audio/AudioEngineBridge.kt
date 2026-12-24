@@ -139,6 +139,16 @@ object AudioEngineBridge {
         falsettoKeys: FloatArray,
         voiceSections: LongArray,
         voiceCalibration: LongArray?,
+        mirrorEnabled: Boolean,
+        mirrorDeepLowMaxDb: Float,
+        mirrorAirMaxDb: Float,
+        mirrorLowerMidMaxCutDb: Float,
+        mirrorArticulationMaxDb: Float,
+        mirrorSmoothingMs: Float,
+        resonatorEnabled: Boolean,
+        resonatorMaxVoices: Int,
+        resonatorQ: Float,
+        resonatorWetGainDb: Float,
     ): Int
     external fun nativeSubmitM5Preparation(
         handle: Long,

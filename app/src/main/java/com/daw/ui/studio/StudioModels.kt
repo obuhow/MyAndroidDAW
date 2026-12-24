@@ -187,6 +187,8 @@ enum class M5KeysRole(val label: String, val nativeValue: Int) {
 data class M5SessionConfiguration(
     val enabled: Boolean = false,
     val keysTail: PresetKeysTailReturn = PresetKeysTailReturn(),
+    val timbralMirror: PresetTimbralMirror = PresetTimbralMirror(),
+    val sympatheticResonator: PresetResonator = PresetResonator(),
     val glue: PresetGlue = PresetGlue(enabled = false),
     val breathGroove: PresetBreathGroove = PresetBreathGroove(enabled = false),
     val ghost: PresetGhostHarmony = PresetGhostHarmony(enabled = false),
@@ -200,7 +202,7 @@ data class M5SessionConfiguration(
             (if (keysTail.enabled) M5_KEYS_WET_STREAM else 0)
 }
 
-internal const val M5_CONFIGURATION_WIRE_VERSION = 11
+internal const val M5_CONFIGURATION_WIRE_VERSION = 12
 internal const val M5_PREPARATION_ALGORITHM_VERSION = 1
 internal const val M5_CACHE_COMPATIBILITY_VERSION = 1
 internal const val M5_PCM_STREAM = 1

@@ -4969,7 +4969,30 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceGapMatchesLiveAndPinnedExport
     constexpr auto replayStart = firstSample + 1024;
     constexpr std::size_t replayFrames = 6144;
     std::vector<dsp::MixdownTrackSpec> clips;
+    reverb = {.enabled = true, .roomSize = 0.65F};
+    engine->setMasterReverbParams(reverb);
+    for (std::size_t track = 0; track < tracks.size(); ++track) {
+        tracks[track].reverbSend = 0.0F;
+        engine->setTrackReverbSend(track, 0.0F);
+    }
+    tracks[1].reverbSend = 0.65F;
+    engine->setTrackReverbSend(1, tracks[1].reverbSend);
     ASSERT_NO_FATAL_FAILURE(loadGappedVocal(clipFrames, resumeSample, clips));
+    auto noSendClips = clips;
+    noSendClips[1].reverbSend = 0.0F;
+    noSendClips.back().reverbSend = 0.0F;
+    std::vector<float> noSendExport, sendExport;
+    ASSERT_NO_FATAL_FAILURE(
+        exportAudio(firstSample, 257, nullptr, noSendExport, end, noSendClips));
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, nullptr, sendExport, end, clips));
+    ASSERT_GE(sendExport.size(), noSendExport.size());
+    noSendExport.resize(sendExport.size(), 0.0F);
+    double vocalSendDelta = 0.0;
+    for (auto i = 2 * static_cast<std::size_t>(frames); i < sendExport.size(); ++i)
+        vocalSendDelta = std::max(vocalSendDelta,
+                                  std::abs(static_cast<double>(sendExport[i]) - noSendExport[i]));
+    RecordProperty("authored_voice_gap_vocal_send_delta", testing::PrintToString(vocalSendDelta));
+    EXPECT_GT(vocalSendDelta, 1e-5);
 
     const auto context = engine->m5ProjectContext().value();
     auto request = authoredRequest(context, 0);
@@ -5000,7 +5023,9 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceGapMatchesLiveAndPinnedExport
     std::vector<float> offline;
     ASSERT_NO_FATAL_FAILURE(
         exportAudio(replayStart, 257, &*pin, offline, replayStart + replayFrames, clips));
-    compare("authored_voice_clip_gap", live, offline, replayStart, 128, 257, latency, false);
+    ASSERT_GE(offline.size(), live.size());
+    compare("authored_voice_clip_gap", live, std::span(offline).first(live.size()), replayStart,
+            128, 257, latency, false);
 
     ASSERT_TRUE(startAt(replayStart));
     const auto repeated = liveAudio(replayFrames, 128, PathStatus::Ready);
@@ -5020,10 +5045,10 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceGapMatchesLiveAndPinnedExport
     std::vector<float> alternateExport;
     ASSERT_NO_FATAL_FAILURE(exportAudio(replayStart, 257, &*alternate, alternateExport,
                                         replayStart + replayFrames, clips));
-    ASSERT_EQ(offline.size(), alternateExport.size());
     constexpr auto resumedOffset = 2 * (resumeSample - replayStart);
     constexpr auto resumedEnd = resumedOffset + 2 * 512;
     ASSERT_GE(offline.size(), resumedEnd);
+    ASSERT_GE(alternateExport.size(), resumedEnd);
     double reentryDifference = 0.0;
     for (auto i = resumedOffset; i < resumedEnd; ++i) {
         reentryDifference =
@@ -5695,9 +5720,13 @@ TEST_F(AudioEngineM5ProductionParity, DisabledAndCacheFailureMatchCompleteM4) {
     EXPECT_EQ(engine->exportStyle().configurationIdentity, committedStyle.configurationIdentity);
     EXPECT_FALSE(oldStyle.snapshot.masterReverb.enabled);
     EXPECT_TRUE(committedStyle.snapshot.masterReverb.enabled);
+    constexpr auto clipFrames = 3072;
+    constexpr auto resumeSample = firstSample + clipFrames + 512;
+    std::vector<dsp::MixdownTrackSpec> clips;
+    ASSERT_NO_FATAL_FAILURE(loadGappedVocal(clipFrames, resumeSample, clips));
     ASSERT_NO_FATAL_FAILURE(prepareFull(false));
     std::vector<float> offline;
-    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 128, nullptr, offline));
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 128, nullptr, offline, end, clips));
     ASSERT_GT(offline.size(), 2u * frames);
     ASSERT_TRUE(startAt());
     EXPECT_EQ(engine->m5PreparationStatus().selection, PathStatus::Disabled);

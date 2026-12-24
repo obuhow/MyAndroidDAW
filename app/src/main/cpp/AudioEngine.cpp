@@ -4429,6 +4429,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
             const std::int64_t blockEnd = currentPlayhead + static_cast<std::int64_t>(chunkFrames);
             std::size_t activeTracks = 0;
             std::uint64_t tappedGeneration = 0;
+            const bool renderVocalProfiles = signalPath_.m5RendersVocalProfiles();
 
             for (std::size_t track = 0; track < dsp::kMaxTracks; ++track) {
                 if (recording && static_cast<std::int32_t>(track) == recordingTrack) {
@@ -4492,10 +4493,14 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                     }
                 }
 
+                const auto role =
+                    static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
                 if (!hasOverlap) {
-                    if (!hasClip || !eqParams[track].enabled)
+                    const bool renderVocalGap =
+                        renderVocalProfiles && role == dsp::TrackRole::Vocal;
+                    if (!hasClip || (!eqParams[track].enabled && !renderVocalGap))
                         continue;
-                    // Match Export's padded track: Channel EQ keeps running in clip gaps.
+                    // Match Export's padded track for inserts that render through clip gaps.
                     std::fill_n(scratch.data(), chunkFrames * 2, 0.0F);
                 }
 
@@ -4547,8 +4552,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream, vo
                 spt.mix = params;
                 spt.eq = eqParams[track];
                 spt.eqActive = spt.eq.enabled;
-                spt.role =
-                    static_cast<dsp::TrackRole>(trackRole_[track].load(std::memory_order_relaxed));
+                spt.role = role;
                 spt.m5KeysRole = static_cast<dsp::M5KeysRole>(
                     trackM5KeysRole_[track].load(std::memory_order_relaxed));
                 spt.reverbSend = trackReverbSend_[track].load(std::memory_order_relaxed);

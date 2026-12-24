@@ -228,6 +228,11 @@ void SignalPath::setM5BlockEnabled(bool enabled) noexcept {
         m5Path_->setEnabled(m5Configured_);
 }
 
+bool SignalPath::m5RendersVocalProfiles() const noexcept {
+    return m5Configured_ && !m5FallbackLatched_ && preparedVoiceMix_ &&
+           preparedVoiceMix_->hasVocalBands;
+}
+
 void SignalPath::setSilenceThresholdDb(float db) noexcept {
     if (!std::isfinite(db)) {
         db = -50.0f;
@@ -325,7 +330,7 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
     const float intensity = styleAmount_;
     auto *voiceMix = m5Configured_ && !m5FallbackLatched_ ? preparedVoiceMix_.get() : nullptr;
     auto *m5Reverb = m5Configured_ && !m5FallbackLatched_ ? preparedM5Reverb_.get() : nullptr;
-    const bool renderProfileVocals = voiceMix && voiceMix->hasVocalBands;
+    const bool renderProfileVocals = m5RendersVocalProfiles();
     if (voiceMix) {
         for (std::size_t frame = 0; frame < numFrames; ++frame)
             voiceMix->setTarget(frame, m5Path_->preparedVoiceAt(frame));
@@ -481,10 +486,9 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                 if (eq.numBands() == 0)
                     continue;
                 updateVocalBands(eq, eq.bands().data(), eq.numBands());
-                if (!aboveSilence) {
-                    eq.advance(src, ch, numFrames);
-                    continue;
-                }
+                // The profile insert runs through zero input. Bypassing its
+                // output on quiet blocks would cut the filter tail at a
+                // different sample for each Live or Export block partition.
                 if (src)
                     std::copy_n(src, samples, profileScratch);
                 else

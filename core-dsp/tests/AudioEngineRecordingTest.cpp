@@ -4943,6 +4943,91 @@ TEST_F(AudioEngineM5ProductionParity, VoiceWorkerReceivesOnlyCurrentCalibration)
     EXPECT_FALSE(work->voicePolicy->chest.calibrated);
 }
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceGapMatchesLiveAndPinnedExportOnReplay) {
+    using dsp::m5::VoiceProfileIdentity;
+    constexpr std::size_t vocal = 1;
+    constexpr auto clipFrames = 3072;
+    constexpr auto gapStart = firstSample + clipFrames;
+    constexpr auto transition = gapStart + 256;
+    constexpr auto resumeSample = gapStart + 512;
+    constexpr auto replayStart = firstSample + 1024;
+    constexpr std::size_t replayFrames = 6144;
+    ASSERT_NO_FATAL_FAILURE(loadTone(vocal, 216, clipFrames, clipFrames));
+    auto resumed = tracks[vocal];
+    resumed.startFrame = resumeSample;
+    dsp::WavReader reader;
+    ASSERT_TRUE(reader.open(resumed.wavPath));
+    std::vector<float> resumedPcm(2 * clipFrames);
+    ASSERT_EQ(reader.readFrames(resumedPcm.data(), clipFrames), clipFrames);
+    const auto payload =
+        std::make_shared<const Payload>(std::move(resumedPcm), 48000, 2, clipFrames);
+    ASSERT_TRUE(engine->addPreparedClip(vocal, 42, payload, resumeSample, 0, clipFrames));
+    auto clips = std::vector(tracks.begin(), tracks.end());
+    clips.push_back(resumed);
+
+    const auto context = engine->m5ProjectContext().value();
+    auto request = authoredRequest(context, 0);
+    request.voiceProfiles.presentMask = 3;
+    request.voiceProfiles.sectionCount = 2;
+    request.voiceProfiles.sections[0] = {firstSample, transition, 1};
+    request.voiceProfiles.sections[1] = {transition, end, 2};
+    constexpr std::array<float, 8> chestBand{220, 4, -60, 20, 0.1F, 100, -24, 1};
+    constexpr std::array<float, 8> falsettoBand{220, 4, -60, 20, 0.1F, 100, -3, 1};
+    std::copy(chestBand.begin(), chestBand.end(), request.voiceProfiles.vocal[0].begin());
+    std::copy(falsettoBand.begin(), falsettoBand.end(), request.voiceProfiles.vocal[1].begin());
+    request.voiceProfiles.vocalSizes[0] = chestBand.size();
+    request.voiceProfiles.vocalSizes[1] = falsettoBand.size();
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto cache = directory.path() / "m5";
+    const auto authored = engine->m5ProjectContext().value();
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(authored, cache));
+    const auto pin = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(pin && pin->voiceDecisions);
+    EXPECT_EQ(pin->voiceDecisions->at(gapStart).effectiveProfile, VoiceProfileIdentity::Chest);
+    EXPECT_EQ(pin->voiceDecisions->at(transition).effectiveProfile, VoiceProfileIdentity::Falsetto);
+    EXPECT_TRUE(pin->voiceDecisions->at(resumeSample).profileApplied);
+
+    ASSERT_TRUE(startAt(replayStart));
+    const auto live = liveAudio(replayFrames, 128, PathStatus::Ready);
+    const auto latency = engine->m5PreparationStatus().effectiveLatencySamples;
+    engine->stopTransport();
+    std::vector<float> offline;
+    ASSERT_NO_FATAL_FAILURE(
+        exportAudio(replayStart, 257, &*pin, offline, replayStart + replayFrames, clips));
+    compare("authored_voice_clip_gap", live, offline, replayStart, 128, 257, latency, false);
+
+    ASSERT_TRUE(startAt(replayStart));
+    const auto repeated = liveAudio(replayFrames, 128, PathStatus::Ready);
+    engine->stopTransport();
+    EXPECT_EQ(repeated, live);
+    std::vector<float> repeatedExport;
+    ASSERT_NO_FATAL_FAILURE(
+        exportAudio(replayStart, 257, &*pin, repeatedExport, replayStart + replayFrames, clips));
+    EXPECT_EQ(repeatedExport, offline);
+
+    request.expectedSettingsRevision = authored.settingsRevision;
+    std::copy(chestBand.begin(), chestBand.end(), request.voiceProfiles.vocal[1].begin());
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(engine->m5ProjectContext().value(), cache));
+    const auto alternate = engine->captureM5ExportSnapshot();
+    ASSERT_TRUE(alternate);
+    std::vector<float> alternateExport;
+    ASSERT_NO_FATAL_FAILURE(exportAudio(replayStart, 257, &*alternate, alternateExport,
+                                        replayStart + replayFrames, clips));
+    ASSERT_EQ(offline.size(), alternateExport.size());
+    constexpr auto resumedOffset = 2 * (resumeSample - replayStart);
+    constexpr auto resumedEnd = resumedOffset + 2 * 512;
+    ASSERT_GE(offline.size(), resumedEnd);
+    double reentryDifference = 0.0;
+    for (auto i = resumedOffset; i < resumedEnd; ++i) {
+        reentryDifference =
+            std::max(reentryDifference, std::abs(double(offline[i]) - alternateExport[i]));
+    }
+    RecordProperty("authored_voice_clip_gap_reentry_profile_difference",
+                   testing::PrintToString(reentryDifference));
+    EXPECT_GT(reentryDifference, 1e-4);
+}
+
 TEST_F(AudioEngineM5ProductionParity, CalibratedAuthoredAutoReachesLiveAndPinnedExport) {
     using namespace dsp::m5;
     constexpr std::int64_t calibrationFrames = 56000;

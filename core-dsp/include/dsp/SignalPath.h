@@ -115,6 +115,7 @@ class SignalPath {
     // True when the ready M5 topology is enabled for the block. Processing may still
     // use the M4 fallback if an M5 dependency is unavailable for that block.
     [[nodiscard]] bool m5Applied() const noexcept { return m5Configured_; }
+    [[nodiscard]] bool m5RendersVocalProfiles() const noexcept;
     void setM5ProjectSample(std::int64_t sample) noexcept {
         if (m5Path_ != nullptr)
             m5Path_->setProjectSample(sample);

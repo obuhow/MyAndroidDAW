@@ -442,30 +442,35 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
         // The silence gate controls audible processing and applied reduction telemetry.
         const float trackLevelDb = blockPeakDb(scratch.data(), numFrames, ch);
         const bool aboveSilence = trackLevelDb >= silenceThresholdDb_;
+        const bool profileVocal = renderProfileVocals && t.role == TrackRole::Vocal;
+        const bool hasBaseVocalEq = t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0;
+        const bool renderQuietBase = profileVocal && hasBaseVocalEq && !aboveSilence;
 
         // DynamicBiquadEQ (insert, only vocals).
-        if (t.role == TrackRole::Vocal && t.dynamicEqBandCount > 0) {
+        if (hasBaseVocalEq) {
             const std::size_t bandCount =
                 std::min(t.dynamicEqBandCount, DynamicBiquadEQ::kMaxBands);
             updateVocalBands(state.vocalEq, t.dynamicEqBands, bandCount);
             state.detectorChannels = ch;
-            if (!aboveSilence) {
+            if (!aboveSilence && !renderQuietBase) {
                 // Keep the insert dry while its detector and filter histories advance.
                 state.vocalEq.advance(scratch.data(), ch, numFrames);
             }
         }
-        if (state.detectorChannels != 0 && aboveSilence) {
+        if (state.detectorChannels != 0 && (aboveSilence || renderQuietBase)) {
             if (ch == 1) {
                 state.vocalEq.processMonoInPlace(scratch.data(), numFrames);
             } else {
                 state.vocalEq.processStereoInPlace(scratch.data(), numFrames);
             }
-            for (std::size_t b = 0; b < state.vocalEq.numBands(); ++b) {
-                for (std::size_t channel = 0; channel < ch; ++channel) {
-                    const float r = state.vocalEq.lastBandReductionDb(b, channel);
-                    state.dynamicReductionDb[b][channel] = r;
-                    if (r < lastDynamicReductionDb_[b][channel]) {
-                        lastDynamicReductionDb_[b][channel] = r;
+            if (aboveSilence) {
+                for (std::size_t b = 0; b < state.vocalEq.numBands(); ++b) {
+                    for (std::size_t channel = 0; channel < ch; ++channel) {
+                        const float r = state.vocalEq.lastBandReductionDb(b, channel);
+                        state.dynamicReductionDb[b][channel] = r;
+                        if (r < lastDynamicReductionDb_[b][channel]) {
+                            lastDynamicReductionDb_[b][channel] = r;
+                        }
                     }
                 }
             }
@@ -473,7 +478,6 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
 
         // Keep the complete M4 insert and send history for Policy C. The
         // adaptive dry copy selects a profile instead of cascading both EQs.
-        const bool profileVocal = renderProfileVocals && t.role == TrackRole::Vocal;
         auto *profileVocalScratch = profileVocal ? voiceMix->vocalScratch.data() : nullptr;
         if (profileVocal) {
             auto &vocal = voiceMix->vocals[slot];
@@ -504,6 +508,14 @@ void SignalPath::process(std::span<const SignalPathTrack> tracks, float *outSter
                         profileVocalScratch[i] += weight * (profileScratch[i] - scratch[i]);
                     }
                 }
+            }
+            if (renderQuietBase) {
+                // Base EQ must also retain its tail in the M5 profile blend.
+                // Restore M4's quiet bypass before its channel EQ and send.
+                if (src)
+                    std::copy_n(src, samples, scratch.data());
+                else
+                    std::fill_n(scratch.data(), samples, 0.0F);
             }
         }
 

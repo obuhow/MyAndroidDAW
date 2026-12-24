@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 5,
+  "presetName": "Chest & Felt",
+  "author": "DAW",
+  "description": "M5 factory recipe: warm low-register vocal with chest articulation.",
+  "createdAt": "2026-12-02T14:30:00Z",
+  "style": {
+    "vocalDynamicEq": {
+      "bands": [
+        { "frequencyHz": 150, "q": 2.0, "thresholdDb": -20, "ratio": 4.0, "attackMs": 5, "releaseMs": 60, "depthDb": -6, "isActive": true },
+        { "frequencyHz": 3000, "q": 2.0, "thresholdDb": -20, "ratio": 4.0, "attackMs": 3, "releaseMs": 40, "depthDb": -5, "isActive": true }
+      ],
+      "enabled": true
+    },
+    "synthUnmasking": {
+      "mode": "sidechain_dynamic",
+      "bands": [
+        { "frequencyHz": 720, "q": 3.0, "thresholdDb": -20, "ratio": 4.0, "attackMs": 2, "releaseMs": 30, "maxReductionDb": -6, "isActive": true }
+      ],
+      "enabled": true,
+      "vocalFormants": [720, 1240, 2650]
+    },
+    "smartReverb": {
+      "wetHpfFreqHz": 600, "wetLpfFreqHz": 5000, "preDelayMs": 15,
+      "duckThresholdDb": -16, "duckRatio": 4.0, "duckAttackMs": 2, "duckReleaseMs": 80,
+      "decayTime": 0.6, "damping": 0.5, "wetGainDb": -20, "dryGainDb": 0, "enabled": false
+    },
+    "presetOrigin": "factory",
+    "adaptiveAcoustics": {
+      "enabled": true,
+      "microTuner": { "enabled": true, "followAmount01": 1.0, "fusionFrictionCents": 4.0, "maxShiftCents": 50.0, "slewCentsPerSec": 40.0, "justIntonation": false, "jiScope": "track_global" },
+      "timbralMirror": { "enabled": true, "deepLowMaxDb": 3.0, "airMaxDb": 2.5, "lowerMidMaxCutDb": 3.5, "articulationMaxDb": 2.0, "smoothingMs": 15.0 },
+      "sympatheticResonator": { "enabled": true, "maxVoices": 8, "mode": "modal_biquad", "q": 160.0, "wetGainDb": -18.0 },
+      "breathGroove": { "enabled": true, "maxDuckDb": 1.5, "bellowsPolarity": false, "tremoloDepth": 0.35, "tremoloDivision": 2, "stereoPhaseDeg": 90, "microDetuneMs": 0.1 },
+      "glue": { "enabled": true, "driveDb": 6.0, "bias": 0.08, "mix": 1.0, "oversample2x": true },
+      "ghostHarmony": { "enabled": true, "levelDb": -30.0, "lpfHz": 3000.0, "minSustainMs": 150, "justIntonation": false, "allowSixths": true, "allowedIntervals": [3] }
+    }
+  }
+}

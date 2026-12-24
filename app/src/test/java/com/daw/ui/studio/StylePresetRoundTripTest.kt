@@ -75,6 +75,19 @@ class StylePresetRoundTripTest {
     }
 
     @Test
+    fun m5FactoryPresetsRoundTripWithoutCalibrationPayload() {
+        for (file in listOf("chest_felt", "falsetto_air", "ghost_duet", "bellows_room")) {
+            val fixture = readPreset(file)
+            assertEquals(5, JSONObject(fixture).getInt("schemaVersion"))
+            val (original, reparsed) = assertFullRoundTrip(fixture)
+            assertTrue(original.m5.adaptiveAcoustics.enabled)
+            assertFalse(JSONObject(fixture).has("m5VoiceCalibration"))
+            assertFalse(JSONObject(fixture).getJSONObject("style").has("m5VoiceCalibration"))
+            assertEquals(original, reparsed)
+        }
+    }
+
+    @Test
     fun serializerEmitsEveryKnownV4Field() {
         val preset = parse(readPreset("dry_punchy"))
         val json = StylePresetSerializer.serialize(preset)

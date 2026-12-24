@@ -1,5 +1,6 @@
 #include "dsp/m5/M5RenderPreparation.h"
 #include "TemporaryPath.h"
+#include "dsp/TempoGrid.h"
 #include "dsp/m5/M5RenderCoordinator.h"
 #include "dsp/m5/M5ResidentReader.h"
 
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <numbers>
 #include <thread>
 
@@ -206,7 +208,8 @@ struct ResidentPcm {
 };
 
 void expectPreparedVocal(std::shared_ptr<const M5PreparationPcmSource> vocal,
-                         std::shared_ptr<const M5PreparationPcmSource> keys, bool audible) {
+                         std::shared_ptr<const M5PreparationPcmSource> keys, bool audible,
+                         double tempoBpm = 0.0) {
     dsp::test::UniqueTempDirectory cache("m5-prepared-vocal");
     auto id = request().identity;
     id.endSample = kStart + 16384;
@@ -217,6 +220,7 @@ void expectPreparedVocal(std::shared_ptr<const M5PreparationPcmSource> vocal,
                                    .startSample = kStart,
                                    .endSample = id.endSample,
                                    .sampleRate = kRate,
+                                   .tempoBpm = tempoBpm,
                                    .sourcePcm = stereoTones({65.406, 130.812}),
                                    .vocalPcm = std::move(vocal),
                                    .keysPcm = std::move(keys)};
@@ -239,6 +243,19 @@ void expectPreparedVocal(std::shared_ptr<const M5PreparationPcmSource> vocal,
     for (std::uint64_t i = 0; i < mod->frameCount(); ++i) {
         ModulationFrame frame{};
         ASSERT_EQ(mod->readFrameByIndex(i, frame), M5ControlStatus::Valid);
+        const bool validTempo =
+            std::isfinite(tempoBpm) && tempoBpm >= dsp::kMinBpm && tempoBpm <= dsp::kMaxBpm;
+        if (validTempo) {
+            EXPECT_TRUE((frame.validFlags & ModulationFrame::ValidTempo) != 0);
+            EXPECT_FLOAT_EQ(frame.bpm, static_cast<float>(tempoBpm));
+            const auto expectedBeatPhase =
+                std::fmod(static_cast<double>(frame.frameIndex) * tempoBpm / (60.0 * kRate), 1.0);
+            EXPECT_NEAR(frame.beatPhase, expectedBeatPhase, 1e-6);
+        } else {
+            EXPECT_EQ(frame.validFlags & ModulationFrame::ValidTempo, 0u);
+            EXPECT_FLOAT_EQ(frame.bpm, static_cast<float>(dsp::kDefaultBpm));
+            EXPECT_FLOAT_EQ(frame.beatPhase, 0.0F);
+        }
         if (audible) {
             EXPECT_GT(frame.vocalEnvelope, 0.0f);
             vocalPitch |= (frame.validFlags & ModulationFrame::ValidPitch) &&
@@ -290,6 +307,18 @@ TEST(M5RenderPreparationTest, SilentVocalKeepsBreathAndPitchNeutral) {
 TEST(M5RenderPreparationTest, AudibleVocalDrivesEnvelopeAndBassPitchCorrection) {
     expectPreparedVocal(stereoTones({226.0, 452.0}), stereoTones({261.626, 329.628, 391.995}),
                         true);
+}
+
+TEST(M5RenderPreparationTest, CommittedTempoProjectsToAbsoluteModulationFrames) {
+    expectPreparedVocal(stereoTones({226.0, 452.0}), stereoTones({261.626, 329.628, 391.995}), true,
+                        90.0);
+}
+
+TEST(M5RenderPreparationTest, InvalidCommittedTempoUsesDeterministicFallback) {
+    const auto vocal = stereoTones({226.0, 452.0});
+    const auto keys = stereoTones({261.626, 329.628, 391.995});
+    expectPreparedVocal(vocal, keys, true, std::numeric_limits<double>::quiet_NaN());
+    expectPreparedVocal(vocal, keys, true, dsp::kMaxBpm + 1.0);
 }
 
 TEST(M5RenderPreparationTest, BassOnlyDoesNotBecomeGhostLead) {
@@ -424,6 +453,7 @@ TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame)
     work.vocalPcm = stereoTones({226.0, 452.0});
     work.keysPcm = stereoTones({261.626, 329.628, 391.995});
     work.sourcePcm = stereoTones({65.406, 130.812});
+    work.tempoBpm = 90.0;
 
     CompletionProbe probe;
     work.renderFunction =
@@ -448,6 +478,13 @@ TEST(M5RenderPreparationTest, WorkerPublishesOwningBundleAndProcessesEveryFrame)
     EXPECT_EQ(bundle->readiness(), M5RenderBundle::Readiness::Ready);
     EXPECT_EQ(bundle->completedMask(), kStreams);
     EXPECT_EQ(coordinator.activeBundle()->generation, kGeneration);
+    const auto *modulationProvider =
+        bundle->timelineResource(Stream::Modulation)->modulationProvider();
+    ASSERT_NE(modulationProvider, nullptr);
+    ModulationFrame firstFrame{};
+    ASSERT_EQ(modulationProvider->readFrameByIndex(0, firstFrame), M5ControlStatus::Valid);
+    EXPECT_TRUE((firstFrame.validFlags & ModulationFrame::ValidTempo) != 0);
+    EXPECT_FLOAT_EQ(firstFrame.bpm, 90.0F);
 
     ASSERT_EQ(probe.count, 4u);
     const std::array dependencies{id.sourcePcm, id.modulation, id.harmonic, kKeysRevision};

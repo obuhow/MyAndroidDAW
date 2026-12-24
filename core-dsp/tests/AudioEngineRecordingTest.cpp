@@ -2773,6 +2773,24 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
             engine->addPreparedClip(track, track + 11, payload, firstSample, 0, totalFrames));
     }
 
+    void loadPitchStep(std::size_t track, int firstPeriod, int secondPeriod, std::int64_t stepFrame,
+                       std::int64_t totalFrames = frames) {
+        std::vector<float> pcm(2 * totalFrames);
+        for (std::int64_t frame = 0; frame < totalFrames; ++frame) {
+            const auto period = frame < stepFrame ? firstPeriod : secondPeriod;
+            const auto phase = 6.283185307179586 * (frame % period) / period;
+            pcm[2 * frame] = static_cast<float>(0.32 * std::sin(phase));
+            pcm[2 * frame + 1] = static_cast<float>(0.29 * std::sin(phase + 0.17));
+        }
+        dsp::WavWriter writer;
+        ASSERT_TRUE(writer.open(tracks[track].wavPath, 48000, 2, dsp::WavFormat::Float32));
+        ASSERT_TRUE(writer.writeFrames(pcm.data(), totalFrames));
+        ASSERT_TRUE(writer.close());
+        auto payload = std::make_shared<const Payload>(std::move(pcm), 48000, 2, totalFrames);
+        ASSERT_TRUE(
+            engine->addPreparedClip(track, track + 11, payload, firstSample, 0, totalFrames));
+    }
+
     void loadGappedVocal(std::int64_t clipFrames, std::int64_t resumeSample,
                          std::vector<dsp::MixdownTrackSpec> &clips) {
         constexpr std::size_t vocal = 1;
@@ -2833,13 +2851,118 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
 
     void prepareAuthored(const Engine::M5ProjectContext &context,
                          const std::filesystem::path &cache) {
-        ASSERT_EQ(engine->submitCurrentM5Preparation(context.projectId, context.sessionGeneration,
-                                                     streams, std::nullopt, cache, &context),
-                  Result::Accepted);
-        before.entered.acquire();
-        before.resume.release();
-        ASSERT_TRUE(stopped(captures.back()));
-        ASSERT_EQ(engine->advanceM5Preparation().state, State::Ready);
+        const auto result = engine->submitCurrentM5Preparation(
+            context.projectId, context.sessionGeneration, streams, std::nullopt, cache, &context);
+        ASSERT_TRUE(result == Result::Accepted || result == Result::Coalesced);
+        if (result == Result::Accepted) {
+            before.entered.acquire();
+            before.resume.release();
+            ASSERT_TRUE(stopped(captures.back()));
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto status = engine->advanceM5Preparation();
+            if (status.state != State::Ready || !status.ready || !status.requestedIdentity ||
+                *status.requestedIdentity != status.ready->identity ||
+                status.ready->identity.project != context.projectKey ||
+                status.ready->identity.sourceRevision != context.sourceRevision ||
+                status.preparationGeneration != status.ready->generation)
+                continue;
+            const auto snapshot = engine->captureM5ExportSnapshot();
+            if (snapshot && snapshot->identity == status.ready->identity &&
+                snapshot->generation == status.ready->generation &&
+                snapshot->configurationIdentity == context.settingsRevision &&
+                snapshot->configurationIdentity == status.settingsRevision)
+                return;
+            std::this_thread::yield();
+        }
+        const auto status = engine->m5PreparationStatus();
+        ASSERT_TRUE(status.ready) << "authored preparation did not publish Ready";
+        ASSERT_TRUE(status.requestedIdentity);
+        ASSERT_EQ(*status.requestedIdentity, status.ready->identity);
+        ASSERT_EQ(status.ready->identity.project, context.projectKey);
+        ASSERT_EQ(status.ready->identity.sourceRevision, context.sourceRevision);
+        ASSERT_NE(status.ready->identity.settingsRevision, 0u);
+        ASSERT_EQ(status.preparationGeneration, status.ready->generation);
+        const auto snapshot = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->identity, status.ready->identity);
+        EXPECT_EQ(snapshot->generation, status.ready->generation);
+        EXPECT_EQ(snapshot->configurationIdentity, context.settingsRevision);
+        EXPECT_EQ(snapshot->configurationIdentity, status.settingsRevision);
+    }
+
+    void renderAuthored(const Engine::M5ConfigurationRequest &request, const std::string &label,
+                        std::optional<Snapshot> &snapshot, std::vector<float> &live,
+                        std::vector<float> &offline, std::size_t renderFrames = frames,
+                        std::int64_t renderEnd = end,
+                        std::span<const dsp::MixdownTrackSpec> exportClips = {}) {
+        const auto ack = engine->updateM5Configuration(request);
+        ASSERT_EQ(ack.result, ConfigurationResult::Accepted) << label;
+        const auto committed = engine->m5ProjectContext().value();
+        ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+        snapshot = engine->captureM5ExportSnapshot();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->configurationIdentity, ack.configurationIdentity);
+        if (request.glue.enabled) {
+            EXPECT_EQ(snapshot->config.glue, request.glue);
+        }
+        if (request.breath.enabled) {
+            EXPECT_EQ(snapshot->config.breath, request.breath);
+        }
+        if (request.ghost.enabled) {
+            EXPECT_EQ(snapshot->config.ghost, request.ghost);
+            EXPECT_EQ(snapshot->config.ghostSelector, request.ghostSelector);
+        }
+        ASSERT_TRUE(startAt());
+        live = liveAudio(renderFrames, 128, PathStatus::Ready);
+        const auto status = engine->m5PreparationStatus();
+        ASSERT_TRUE(status.effective);
+        ASSERT_NO_FATAL_FAILURE(
+            exportAudio(firstSample, 257, &*snapshot, offline, renderEnd, exportClips));
+        ASSERT_GE(offline.size(), live.size());
+        offline.resize(live.size());
+        compare(label, live, offline, firstSample, 128, 257, status.effectiveLatencySamples, false);
+        engine->stopTransport();
+    }
+
+    void expectAuthoredPair(
+        const std::string &label,
+        const std::function<void(Engine::M5ConfigurationRequest &)> &configureBase,
+        const std::function<void(Engine::M5ConfigurationRequest &)> &configureVariant,
+        std::size_t renderFrames = frames, std::int64_t renderEnd = end,
+        std::span<const dsp::MixdownTrackSpec> exportClips = {}) {
+        auto context = engine->m5ProjectContext().value();
+        auto base = authoredRequest(context, 0);
+        configureBase(base);
+        std::optional<Snapshot> baseSnapshot;
+        std::vector<float> baseLive, baseExport;
+        ASSERT_NO_FATAL_FAILURE(renderAuthored(base, label + "_base", baseSnapshot, baseLive,
+                                               baseExport, renderFrames, renderEnd, exportClips));
+
+        context = engine->m5ProjectContext().value();
+        auto variant = authoredRequest(context, 0);
+        configureBase(variant);
+        configureVariant(variant);
+        std::optional<Snapshot> variantSnapshot;
+        std::vector<float> variantLive, variantExport;
+        ASSERT_NO_FATAL_FAILURE(renderAuthored(variant, label + "_variant", variantSnapshot,
+                                               variantLive, variantExport, renderFrames, renderEnd,
+                                               exportClips));
+        ASSERT_TRUE(baseSnapshot && variantSnapshot);
+        EXPECT_NE(baseSnapshot->configurationIdentity, variantSnapshot->configurationIdentity);
+        ASSERT_EQ(baseLive.size(), variantLive.size());
+        ASSERT_EQ(baseExport.size(), variantExport.size());
+        float liveDelta = 0.0F, exportDelta = 0.0F;
+        for (std::size_t i = 0; i < baseLive.size(); ++i) {
+            liveDelta = std::max(liveDelta, std::abs(baseLive[i] - variantLive[i]));
+            exportDelta = std::max(exportDelta, std::abs(baseExport[i] - variantExport[i]));
+        }
+        RecordProperty(label + "_live_ab_peak_delta", testing::PrintToString(liveDelta));
+        RecordProperty(label + "_export_ab_peak_delta", testing::PrintToString(exportDelta));
+        EXPECT_GT(liveDelta, 1e-6F) << label;
+        EXPECT_GT(exportDelta, 1e-6F) << label;
     }
 
     void exportAudio(std::int64_t start, std::size_t partition, const Snapshot *snapshot,
@@ -2931,6 +3054,222 @@ class AudioEngineM5ProductionParity : public AudioEngineM5StoppedBoundary {
     dsp::ReverbParams reverb{};
 };
 
+TEST_F(AudioEngineM5ProductionParity, AuthoredTunerFieldsHaveIndependentProductionAB) {
+    constexpr std::int64_t tunerFrames = 24576;
+    constexpr auto tunerEnd = firstSample + tunerFrames;
+    ASSERT_TRUE(engine->removeTrackClip(0, 11));
+    ASSERT_TRUE(engine->removeTrackClip(1, 12));
+    ASSERT_NO_FATAL_FAILURE(loadTone(0, 432, tunerFrames, tunerFrames));
+    ASSERT_NO_FATAL_FAILURE(loadPitchStep(1, 216, 192, tunerFrames / 2, tunerFrames));
+
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.tuner.followAmount01 = .5F;
+        request.tuner.fusionFrictionCents = 6;
+        request.tuner.maxShiftCents = 30;
+        request.tuner.slewCentsPerSec = 20;
+        request.tuner.applyAuthoredCommand = true;
+    };
+    expectAuthoredPair(
+        "tuner_fusion", configure, [](auto &request) { request.tuner.fusionFrictionCents = 10; },
+        tunerFrames, tunerEnd);
+    expectAuthoredPair(
+        "tuner_max_shift", configure, [](auto &request) { request.tuner.maxShiftCents = 12; },
+        tunerFrames, tunerEnd);
+    expectAuthoredPair(
+        "tuner_slew", configure, [](auto &request) { request.tuner.slewCentsPerSec = 400; },
+        tunerFrames, tunerEnd);
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredBreathFieldsHaveIndependentProductionAB) {
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.breath = {.enabled = true, .maxDuckDb = 1.0, .bellowsPolarity = true};
+        request.tremolo = {.enabled = true, .depth = .5, .division = 2, .stereoPhaseDeg = 90};
+        request.microDetune = {.enabled = true, .amplitudeMs = .15, .stereoPhaseDeg = 90};
+    };
+    expectAuthoredPair("breath_max_duck", configure,
+                       [](auto &request) { request.breath.maxDuckDb = 2.0; });
+    expectAuthoredPair("breath_polarity", configure,
+                       [](auto &request) { request.breath.bellowsPolarity = false; });
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredTremoloFieldsHaveIndependentProductionAB) {
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.breath = {.enabled = true, .maxDuckDb = 1.0, .bellowsPolarity = true};
+        request.tremolo = {
+            .enabled = true, .depth = .25, .rateHz = 0.0, .division = 2, .stereoPhaseDeg = 90};
+        request.microDetune = {.enabled = true, .amplitudeMs = .15, .stereoPhaseDeg = 90};
+    };
+    expectAuthoredPair("tremolo_depth", configure,
+                       [](auto &request) { request.tremolo.depth = .75; });
+    expectAuthoredPair("tremolo_division", configure,
+                       [](auto &request) { request.tremolo.division = 4; });
+    expectAuthoredPair("tremolo_phase", configure,
+                       [](auto &request) { request.tremolo.stereoPhaseDeg = 180; });
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredDetuneFieldsHaveIndependentProductionAB) {
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.breath = {.enabled = true, .maxDuckDb = 1.0, .bellowsPolarity = true};
+        request.tremolo = {.enabled = true, .depth = .5, .division = 2, .stereoPhaseDeg = 90};
+        request.microDetune = {
+            .enabled = true, .amplitudeMs = .08, .rateHz = 1.0, .stereoPhaseDeg = 90};
+    };
+    expectAuthoredPair("detune_amplitude", configure,
+                       [](auto &request) { request.microDetune.amplitudeMs = .18; });
+    expectAuthoredPair("detune_rate", configure,
+                       [](auto &request) { request.microDetune.rateHz = 4.0; });
+    expectAuthoredPair("detune_phase", configure,
+                       [](auto &request) { request.microDetune.stereoPhaseDeg = 180; });
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredGlueFieldsHaveIndependentProductionAB) {
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.glue = {.enabled = true, .driveDb = 6, .bias = .08, .mix = .625};
+    };
+    expectAuthoredPair("glue_drive", configure, [](auto &request) { request.glue.driveDb = 11; });
+    expectAuthoredPair("glue_bias", configure, [](auto &request) { request.glue.bias = .24; });
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredGhostFieldsHaveIndependentProductionAB) {
+    constexpr std::int64_t ghostFrames = 24576;
+    constexpr auto ghostEnd = firstSample + ghostFrames;
+    ASSERT_TRUE(engine->removeTrackClip(0, 11));
+    ASSERT_TRUE(engine->removeTrackClip(1, 12));
+    ASSERT_NO_FATAL_FAILURE(loadTone(0, 432, ghostFrames, ghostFrames));
+    ASSERT_NO_FATAL_FAILURE(loadTone(1, 216, ghostFrames, ghostFrames));
+
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.ghost = {.levelDb = -27, .releaseMs = 600, .enabled = true, .lpfHz = 2500};
+        request.ghostSelector = {.allowSixths = false,
+                                 .justIntonation = true,
+                                 .minSustainMs = 151,
+                                 .intervalMask = 1 << 3};
+    };
+    expectAuthoredPair(
+        "ghost_level", configure, [](auto &request) { request.ghost.levelDb = -24; }, ghostFrames,
+        ghostEnd);
+    expectAuthoredPair(
+        "ghost_cutoff", configure, [](auto &request) { request.ghost.lpfHz = 3800; }, ghostFrames,
+        ghostEnd);
+    expectAuthoredPair(
+        "ghost_ji", configure, [](auto &request) { request.ghostSelector.justIntonation = false; },
+        ghostFrames, ghostEnd);
+    const auto configureSixths = [&configure](Engine::M5ConfigurationRequest &request) {
+        configure(request);
+        request.ghostSelector.allowSixths = true;
+        // Restrict the base to a sixth so the A/B actually exercises the
+        // allowSixths branch. With the A3/A2 fixture, interval 3 otherwise
+        // wins the selector score in both configurations.
+        request.ghostSelector.intervalMask = 1 << 8;
+    };
+    expectAuthoredPair(
+        "ghost_sixths", configureSixths,
+        [](auto &request) { request.ghostSelector.allowSixths = false; }, ghostFrames, ghostEnd);
+    expectAuthoredPair(
+        "ghost_intervals", configure,
+        [](auto &request) { request.ghostSelector.intervalMask = 1 << 4; }, ghostFrames, ghostEnd);
+    constexpr std::int64_t ghostClipFrames = 16384;
+    constexpr auto ghostResume = firstSample + 20000;
+    std::vector<dsp::MixdownTrackSpec> ghostClips;
+    ASSERT_TRUE(engine->removeTrackClip(0, 11));
+    ASSERT_TRUE(engine->removeTrackClip(1, 12));
+    ASSERT_NO_FATAL_FAILURE(loadTone(0, 432, ghostFrames, ghostFrames));
+    ASSERT_NO_FATAL_FAILURE(loadGappedVocal(ghostClipFrames, ghostResume, ghostClips));
+    expectAuthoredPair(
+        "ghost_gate", configure, [](auto &request) { request.ghost.releaseMs = 400; }, ghostFrames,
+        ghostEnd, ghostClips);
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredKeysRoleFieldsHaveIndependentProductionAB) {
+    using namespace dsp;
+    engine->setTrackRole(2, TrackRole::Keys);
+    engine->setTrackM5KeysRole(2, M5KeysRole::Bass);
+    engine->setTrackRole(3, TrackRole::Keys);
+    engine->setTrackM5KeysRole(3, M5KeysRole::Riff);
+    tracks[2].role = tracks[3].role = TrackRole::Keys;
+    tracks[2].m5KeysRole = M5KeysRole::Bass;
+    tracks[3].m5KeysRole = M5KeysRole::Riff;
+    constexpr std::array<float, 8> unmaskBand{432, 2, -60, 4, 5, 50, -12, 1};
+    constexpr std::array<float, 11> noReverb{500, 6000, 25, -20, 3, 5, 150, 1.8F, .3F, -12, 0};
+    const auto style = Engine::M4StyleRequest{{}, unmaskBand, noReverb, false, true, 2, false};
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.keysRolesEnabled = true;
+        request.bassProtection01 = .5F;
+        request.riffMaxCutDb = 1;
+        request.riffDuckDb = 2;
+    };
+    const auto configureWithStyle = [&configure, &style](Engine::M5ConfigurationRequest &request) {
+        configure(request);
+        request.style = style;
+    };
+    expectAuthoredPair("keys_bass_protection", configureWithStyle,
+                       [](auto &request) { request.bassProtection01 = 0.0F; });
+    expectAuthoredPair("keys_riff_cut", configureWithStyle,
+                       [](auto &request) { request.riffMaxCutDb = 12; });
+    expectAuthoredPair("keys_riff_duck", configureWithStyle,
+                       [](auto &request) { request.riffDuckDb = 6; });
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredKeysTailFieldsHaveIndependentProductionAB) {
+    reverb.enabled = true;
+    engine->setMasterReverbParams(reverb);
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.keysTail = {.followAmount01 = .4F,
+                            .maxShiftCents = 30,
+                            .returnLevelDb = -6,
+                            .tailHpfHz = 400,
+                            .tailLpfHz = 5000,
+                            .holdMs = 800,
+                            .releaseMs = 200};
+    };
+    expectAuthoredPair("keys_tail_follow", configure,
+                       [](auto &request) { request.keysTail.followAmount01 = .6F; });
+    const auto configureCap = [&configure](Engine::M5ConfigurationRequest &request) {
+        configure(request);
+        request.keysTail.maxShiftCents = 5;
+    };
+    expectAuthoredPair("keys_tail_cap", configureCap,
+                       [](auto &request) { request.keysTail.maxShiftCents = 30; });
+    const auto configureHpf = [&configure](Engine::M5ConfigurationRequest &request) {
+        configure(request);
+        request.keysTail.maxShiftCents = 29;
+    };
+    expectAuthoredPair("keys_tail_hpf", configureHpf,
+                       [](auto &request) { request.keysTail.tailHpfHz = 480; });
+    expectAuthoredPair("keys_tail_lpf", configure,
+                       [](auto &request) { request.keysTail.tailLpfHz = 3500; });
+}
+
+TEST_F(AudioEngineM5ProductionParity, AuthoredKeysTailHoldAndReleaseHaveIndependentProductionAB) {
+    constexpr std::int64_t clipFrames = 3072;
+    constexpr auto gapStart = firstSample + clipFrames;
+    constexpr auto resumeSample = gapStart + 15360;
+    constexpr std::size_t renderFrames = 24576;
+    constexpr auto renderEnd = firstSample + renderFrames;
+    std::vector<dsp::MixdownTrackSpec> clips;
+    reverb = {.enabled = true, .roomSize = 0.65F};
+    engine->setMasterReverbParams(reverb);
+    ASSERT_TRUE(engine->removeTrackClip(2, 13));
+    ASSERT_NO_FATAL_FAILURE(loadTone(2, 109, renderFrames, renderFrames));
+    ASSERT_NO_FATAL_FAILURE(loadGappedVocal(clipFrames, resumeSample, clips));
+
+    const auto configure = [](Engine::M5ConfigurationRequest &request) {
+        request.keysTail = {.followAmount01 = .4F,
+                            .maxShiftCents = 20,
+                            .returnLevelDb = -6,
+                            .tailHpfHz = 400,
+                            .tailLpfHz = 5000,
+                            .holdMs = 100,
+                            .releaseMs = 60};
+    };
+    expectAuthoredPair(
+        "keys_tail_hold", configure, [](auto &request) { request.keysTail.holdMs = 1500; },
+        renderFrames, renderEnd, clips);
+    expectAuthoredPair(
+        "keys_tail_release", configure, [](auto &request) { request.keysTail.releaseMs = 400; },
+        renderFrames, renderEnd, clips);
+}
+
 TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
     std::vector<float> zeroMix, zeroMixExport;
     std::optional<Snapshot> zeroPin;
@@ -3003,6 +3342,36 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredGlueMixChangesLiveAndExport) {
             EXPECT_GT(exportPeakDelta, 1e-4);
         }
     }
+}
+
+TEST_F(AudioEngineM5ProductionParity, RepeatedAuthoredPreparationWaitsForCoalescedReady) {
+    const auto context = engine->m5ProjectContext().value();
+    const auto request = authoredRequest(context, 0.0F);
+    ASSERT_EQ(engine->updateM5Configuration(request).result, ConfigurationResult::Accepted);
+    const auto committed = engine->m5ProjectContext().value();
+
+    heldStream = dsp::m5::M5RenderStream::Pcm;
+    holdCompletion.store(true);
+    ASSERT_EQ(engine->submitCurrentM5Preparation(committed.projectId, committed.sessionGeneration,
+                                                 streams, std::nullopt, directory.path() / "m5",
+                                                 &committed),
+              Result::Accepted);
+    before.entered.acquire();
+    before.resume.release();
+    delivery.entered.acquire();
+
+    ASSERT_EQ(engine->submitCurrentM5Preparation(committed.projectId, committed.sessionGeneration,
+                                                 streams, std::nullopt, directory.path() / "m5",
+                                                 &committed),
+              Result::Coalesced);
+    delivery.resume.release();
+
+    ASSERT_NO_FATAL_FAILURE(prepareAuthored(committed, directory.path() / "m5"));
+    const auto status = engine->m5PreparationStatus();
+    ASSERT_TRUE(status.ready);
+    EXPECT_EQ(status.ready->identity.sourceRevision, committed.sourceRevision);
+    EXPECT_EQ(status.ready->identity.settingsRevision, committed.settingsRevision);
+    EXPECT_EQ(status.preparationGeneration, status.ready->generation);
 }
 
 TEST_F(AudioEngineM5ProductionParity, AuthoredBreathChangesLiveAndExportWithoutReprepare) {
@@ -4982,8 +5351,7 @@ TEST_F(AudioEngineM5ProductionParity, AuthoredVoiceGapMatchesLiveAndPinnedExport
     noSendClips[1].reverbSend = 0.0F;
     noSendClips.back().reverbSend = 0.0F;
     std::vector<float> noSendExport, sendExport;
-    ASSERT_NO_FATAL_FAILURE(
-        exportAudio(firstSample, 257, nullptr, noSendExport, end, noSendClips));
+    ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, nullptr, noSendExport, end, noSendClips));
     ASSERT_NO_FATAL_FAILURE(exportAudio(firstSample, 257, nullptr, sendExport, end, clips));
     ASSERT_GE(sendExport.size(), noSendExport.size());
     noSendExport.resize(sendExport.size(), 0.0F);

@@ -1839,6 +1839,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                                  .startSample = id.startSample,
                                  .endSample = id.endSample,
                                  .sampleRate = id.sampleRate,
+                                 .tempoBpm = metronome_.bpm(),
                                  .sourcePcm = std::allocate_shared<const PreparationPcm>(
                                      allocator, pcm, PreparationRole::Bass),
                                  .budget = budget,
@@ -2552,6 +2553,8 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         identity.roles = nonzero(roles);
         identity.leadVocal = *vocalTrack + 1U;
         identity.modulation = nonzero(append(vocalInput, identity.leadVocal));
+        identity.modulation =
+            nonzero(append(identity.modulation, std::bit_cast<std::uint64_t>(metronome_.bpm())));
         identity.harmonic = nonzero(append(keysInput, bassInput));
         // The dry slot contains exactly one rendered target. Include its role
         // and post-insert mix without adding dependencies on the other bus.
@@ -3036,6 +3039,7 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     request.residentTimelineBytes = reserve.residentTimeline;
     request.aggregateBytes = reserve.aggregate;
     request.diskCacheBytes = reserve.diskCache;
+    request.tempoBpm = work->tempoBpm;
     request.sourcePcm = std::move(work->sourcePcm);
     request.vocalPcm = std::move(work->vocalPcm);
     request.keysPcm = std::move(work->keysPcm);

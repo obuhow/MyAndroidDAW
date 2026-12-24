@@ -1,5 +1,6 @@
 #include "dsp/m5/M5RenderPreparation.h"
 #include "M5PreparationMemoryScope.h"
+#include "dsp/TempoGrid.h"
 #include "dsp/m5/HarmonicContextAnalyzer.h"
 #include "dsp/m5/M5FeatureExtractor.h"
 
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <new>
+#include <type_traits>
 #include <unistd.h>
 
 namespace dsp::m5 {
@@ -199,11 +201,33 @@ std::shared_ptr<M5CacheDirectory> makeDirectory(const std::filesystem::path &roo
 
 struct TimelineSink {
     M5TimelineStore &store;
+    double tempoBpm = 0.0;
+    std::int32_t sampleRate = 0;
     bool resourceLimited = false;
+
+    bool hasTempo() const noexcept {
+        return std::isfinite(tempoBpm) && tempoBpm >= kMinBpm && tempoBpm <= kMaxBpm;
+    }
 
     template <typename Frame> static bool append(void *context, const Frame &frame) noexcept {
         auto &sink = *static_cast<TimelineSink *>(context);
         try {
+            if constexpr (std::is_same_v<Frame, ModulationFrame>) {
+                auto committed = frame;
+                committed.bpm = sink.hasTempo() ? static_cast<float>(sink.tempoBpm)
+                                                : static_cast<float>(kDefaultBpm);
+                committed.beatPhase =
+                    sink.hasTempo()
+                        ? static_cast<float>(std::fmod(static_cast<double>(committed.frameIndex) *
+                                                           sink.tempoBpm / (60.0 * sink.sampleRate),
+                                                       1.0))
+                        : 0.0F;
+                if (sink.hasTempo())
+                    committed.validFlags |= ModulationFrame::ValidTempo;
+                else
+                    committed.validFlags &= ~ModulationFrame::ValidTempo;
+                return sink.store.append(committed);
+            }
             return sink.store.append(frame);
         } catch (const std::bad_alloc &) {
             sink.resourceLimited = true;
@@ -224,7 +248,7 @@ Status analyze(const M5RenderWorkRequest &work, const Layout &layout, std::size_
     std::optional<TimelineSink> modulationSink, harmonicSink;
     const auto &id = work.identity;
     if (modulationStore) {
-        modulationSink.emplace(*modulationStore);
+        modulationSink.emplace(*modulationStore, work.tempoBpm, work.sampleRate);
         modulation.emplace(M5FeatureExtractor{});
         if (!modulation->prepare(id.modulation, id.startSample, layout.frames))
             return Status::Failed;

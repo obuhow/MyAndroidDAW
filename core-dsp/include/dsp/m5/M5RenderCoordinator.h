@@ -57,6 +57,7 @@ class M5RenderCoordinator {
         std::uint64_t residentTimelineBytes = 0;
         std::uint64_t aggregateBytes = 0;
         std::uint64_t diskCacheBytes = 0;
+        double tempoBpm = 0.0;
         // Optional immutable input for the real non-RT preparation path.  A
         // request without this snapshot keeps the deterministic manual
         // completion seam used by the coordinator tests.
@@ -197,6 +198,7 @@ class M5RenderCoordinator {
         bool submitted = false;
         M5RenderWorker::RenderFunction renderFunction;
         std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
+        double tempoBpm = 0.0;
         std::shared_ptr<const M5PreparationPcmSource> vocalPcm;
         std::shared_ptr<const M5PreparationPcmSource> keysPcm;
         std::shared_ptr<const M5PreparationPcmSource> keysSendPcm;

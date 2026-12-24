@@ -55,6 +55,10 @@ struct M5RenderWorkRequest {
     std::int64_t startSample = 0;
     std::int64_t endSample = 0;
     std::int32_t sampleRate = 0;
+    // Committed project tempo captured with the preparation request. A zero,
+    // non-finite, or out-of-range value uses the deterministic fallback and
+    // must not enable ValidTempo.
+    double tempoBpm = 0.0;
     std::shared_ptr<const M5PreparationPcmSource> sourcePcm;
     M5RenderBudget budget{};
     // Optional aligned stereo roles. keysPcm is the unsent dry Riff target;

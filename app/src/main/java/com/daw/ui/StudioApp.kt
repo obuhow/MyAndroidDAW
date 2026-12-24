@@ -1916,6 +1916,9 @@ fun StudioApp() {
                                 }
                             }
                         },
+                        onRetry = {
+                            styleDialogScope.launch { session.retryM5Preparation() }
+                        },
                     )
                     factoryPresets.forEach { entry ->
                         val preset = entry.preset

@@ -190,7 +190,10 @@ internal class StylePresetStore(
     }
 
     private companion object {
-        val FACTORY_IDS = listOf("intimate_vocal", "wide_ambient", "dry_punchy", "vintage_warmth")
+        val FACTORY_IDS = listOf(
+            "intimate_vocal", "wide_ambient", "dry_punchy", "vintage_warmth",
+            "chest_felt", "falsetto_air", "ghost_duet", "bellows_room",
+        )
         const val MAX_DOCUMENT_CHARS = 256 * 1024
     }
 }

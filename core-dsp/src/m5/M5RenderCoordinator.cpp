@@ -405,6 +405,7 @@ M5RenderCoordinator::request(const Request &requestValue) noexcept {
     entry->workerStopped = false;
     entry->renderFunction = std::move(renderFunction);
     entry->sourcePcm = requestValue.sourcePcm;
+    entry->tempoBpm = requestValue.tempoBpm;
     entry->vocalPcm = requestValue.vocalPcm;
     entry->keysPcm = requestValue.keysPcm;
     entry->keysSendPcm = requestValue.keysSendPcm;
@@ -500,31 +501,32 @@ std::size_t M5RenderCoordinator::advance(Reclamation &reclamation) noexcept {
 
 bool M5RenderCoordinator::submit(Entry &entry) noexcept {
     const auto &published = entry.published;
-    M5RenderWorkRequest work{published.identity,
-                             entry.generation,
-                             published.requiredStreams,
-                             published.startSample,
-                             published.endSample,
-                             published.identity.sampleRate,
-                             entry.sourcePcm,
-                             {entry.workerTempBytes, entry.residentPcmBytes,
-                              entry.residentTimelineBytes, entry.aggregateBytes,
-                              entry.diskCacheBytes},
-                             entry.vocalPcm,
-                             entry.keysPcm,
-                             entry.keysSendPcm,
-                             entry.tuneKeys,
-                             entry.engineEpoch,
-                             entry.projectProvenance,
-                             entry.diskReservation,
-                             entry.memoryReservation,
-                             entry.cacheRoot,
-                             entry.backings,
-                             entry.preparationLimit,
-                             entry.tuner,
-                             entry.keysWet,
-                             entry.voicePolicy,
-                             entry.voiceDecisionReservation};
+    M5RenderWorkRequest work{};
+    work.identity = published.identity;
+    work.requestGeneration = entry.generation;
+    work.requiredStreams = published.requiredStreams;
+    work.startSample = published.startSample;
+    work.endSample = published.endSample;
+    work.sampleRate = published.identity.sampleRate;
+    work.tempoBpm = entry.tempoBpm;
+    work.sourcePcm = entry.sourcePcm;
+    work.budget = {entry.workerTempBytes, entry.residentPcmBytes, entry.residentTimelineBytes,
+                   entry.aggregateBytes, entry.diskCacheBytes};
+    work.vocalPcm = entry.vocalPcm;
+    work.keysPcm = entry.keysPcm;
+    work.keysSendPcm = entry.keysSendPcm;
+    work.tuneKeys = entry.tuneKeys;
+    work.engineEpoch = entry.engineEpoch;
+    work.projectProvenance = entry.projectProvenance;
+    work.diskReservation = entry.diskReservation;
+    work.memoryReservation = entry.memoryReservation;
+    work.cacheRoot = entry.cacheRoot;
+    work.backings = entry.backings;
+    work.preparationLimit = entry.preparationLimit;
+    work.tuner = entry.tuner;
+    work.keysWet = entry.keysWet;
+    work.voicePolicy = entry.voicePolicy;
+    work.voiceDecisionReservation = entry.voiceDecisionReservation;
     try {
         entry.submitted = worker_->submit(std::move(work), entry.renderFunction);
         if (entry.submitted)

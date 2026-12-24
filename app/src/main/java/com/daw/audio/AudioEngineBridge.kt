@@ -149,6 +149,7 @@ object AudioEngineBridge {
         cacheRoot: String,
     ): Int
     external fun nativeCancelM5Preparation(handle: Long)
+    external fun nativeRetryM5Preparation(handle: Long): Int
     external fun nativeAdvanceM5Preparation(handle: Long): LongArray?
     external fun nativeStartRecording(
         handle: Long,

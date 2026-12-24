@@ -51,6 +51,7 @@ internal fun M5Panel(
     voiceSections: List<ProjectVoiceSection>,
     onCalibrate: (String) -> Unit,
     onApply: (M5StyleSettings, List<ProjectVoiceSection>) -> Unit,
+    onRetry: () -> Unit,
 ) {
     var draft by remember(settings) { mutableStateOf(settings) }
     var sectionDraft by remember(voiceSections) {
@@ -66,6 +67,12 @@ internal fun M5Panel(
     Column(Modifier.fillMaxWidth().testTag("m5_panel"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("Адаптивная акустика · M5", style = StudioText.Mono)
         Text(m5StatusText(settings, status, acceptedConfiguration), Modifier.testTag("m5_status"))
+        if (status?.state == com.daw.ui.studio.M5PreparationState.Failed ||
+            status?.state == com.daw.ui.studio.M5PreparationState.ResourceLimited) {
+            TextButton(onClick = onRetry, modifier = Modifier.testTag("m5_retry")) {
+                Text("Повторить подготовку")
+            }
+        }
         M5Switch("Запросить M5", acoustics.enabled, "m5_enabled") {
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(enabled = it))
         }

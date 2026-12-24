@@ -296,6 +296,21 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::int64_t projectSample;
     };
 
+    enum class M5PreparationFailureReason : std::uint8_t {
+        None,
+        InvalidContext,
+        InvalidStreams,
+        InvalidRange,
+        MissingBassPcm,
+        MissingVocalPcm,
+        MissingKeysSendPcm,
+        InvalidPcmSource,
+        InvalidVoicePolicy,
+        ResourceLimited,
+        WorkerFailed,
+        ActivationUnavailable,
+    };
+
     struct M5PreparationStatus {
         enum class VoiceMode { Base, Manual, Auto, Section };
         dsp::m5::M5RenderCoordinator::State state = dsp::m5::M5RenderCoordinator::State::Disabled;
@@ -319,6 +334,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t preparationGeneration = 0;
         std::uint32_t completedStreams = 0;
         std::uint32_t requiredStreams = 0;
+        M5PreparationFailureReason failureReason = M5PreparationFailureReason::None;
         VoiceMode effectiveVoiceMode = VoiceMode::Base;
         std::optional<dsp::m5::VoiceProfileObservation> voiceObservation{};
     };
@@ -441,6 +457,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
                                std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
                                std::filesystem::path cacheRoot,
                                const M5ProjectContext *expected = nullptr);
+    dsp::m5::M5RenderCoordinator::RequestResult retryM5Preparation();
     // Controlled native entry point. The engine assigns identity.request; the other
     // identity fields and the exact caller context must describe the current project.
     dsp::m5::M5RenderCoordinator::RequestResult
@@ -686,7 +703,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     std::optional<dsp::m5::M5RenderWorkRequest> captureM5PreparationRequestLocked(
         const dsp::m5::M5RenderIdentity &, std::string_view, std::uint64_t sessionGeneration,
         std::uint64_t engineEpoch, std::uint64_t generation, std::uint32_t requiredStreams,
-        std::optional<std::size_t> vocalTrack, dsp::m5::M5RenderBudget);
+        std::optional<std::size_t> vocalTrack, dsp::m5::M5RenderBudget,
+        M5PreparationFailureReason *failureReason = nullptr);
     void rememberM5BackingsLocked() noexcept;
     void invalidateM5PreparationLocked(bool keepBackings = false) noexcept;
     void bumpM5SourceRevisionLocked() noexcept;
@@ -723,6 +741,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
         std::uint64_t engineEpoch;
         std::uint64_t sessionGeneration;
         std::size_t vocalTrack;
+        bool tuneKeys;
     };
     struct M5PreparationIntent {
         dsp::m5::M5RenderIdentity identity;
@@ -740,12 +759,15 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     dsp::m5::M5RenderCoordinator::RequestResult
     admitM5PreparationLocked(const M5PreparationIntent &, ControlLock &, bool allowTransportChange);
     std::optional<M5CurrentPreparation> m5CurrentPreparation_;
+    std::optional<M5PreparationIntent> m5CurrentPreparationIntent_;
     std::optional<M5CurrentPreparation> m5ActivePreparation_;
     dsp::m5::M5PreparedBackings m5ReusableBackings_;
     std::uint64_t m5ActiveConfigurationIdentity_ = 0;
     std::optional<M5PreparationIntent> m5DeferredPreparation_;
+    std::optional<M5PreparationIntent> m5FailedPreparation_;
     dsp::m5::M5RenderCoordinator::State m5UnavailableState_ =
         dsp::m5::M5RenderCoordinator::State::Disabled;
+    M5PreparationFailureReason m5FailureReason_ = M5PreparationFailureReason::None;
     // Lock order: m5OperationMutex_ -> streamOperationMutex_ -> controlMutex_.
     // Submit and pump retain the preparation lock through deferred reclamation.
     std::mutex m5OperationMutex_;

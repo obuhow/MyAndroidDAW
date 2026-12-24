@@ -7,6 +7,11 @@ enum class M5PreparationState {
 enum class M5PathStatus { Disabled, Ready, Missing, Stale, Invalid, Unavailable }
 enum class M5VoiceMode { Base, Manual, Auto, Section }
 enum class M5VoiceRegister { Unknown, Chest, Falsetto }
+enum class M5PreparationFailureReason {
+    None, InvalidContext, InvalidStreams, InvalidRange, MissingBassPcm, MissingVocalPcm,
+    MissingKeysSendPcm, InvalidPcmSource, InvalidVoicePolicy, ResourceLimited, WorkerFailed,
+    ActivationUnavailable,
+}
 
 data class M5VoiceObservation(
     val sampleIndex: Long,
@@ -71,6 +76,7 @@ data class M5PreparationStatus(
     val effectiveGhostEnabled: Boolean? = null,
     val effectiveVoiceMode: M5VoiceMode = M5VoiceMode.Base,
     val voiceObservation: M5VoiceObservation? = null,
+    val failureReason: M5PreparationFailureReason = M5PreparationFailureReason.None,
 ) {
     val fallbackReason: M5PathStatus?
         get() = if (requestedStreams != 0 && effectiveStreams == 0) {
@@ -87,6 +93,7 @@ data class M5PreparationStatus(
                 3L -> 20
                 4L -> 21
                 5L -> 30
+                6L -> 31
                 else -> return null
             }
             if (values == null || values.size != width) return null
@@ -118,10 +125,15 @@ data class M5PreparationStatus(
             if (ghost != null && (ghost !in -1L..1L ||
                     (ghost != -1L) != (block == M5PathStatus.Ready && values[10] != 0L))
             ) return null
-            val voiceMode = if (width == 30) {
+            val failure = values.getOrNull(30)?.let {
+                M5PreparationFailureReason.entries.getOrNull(it.toInt())
+            } ?: M5PreparationFailureReason.None
+            if (values.getOrNull(30) != null && failure == M5PreparationFailureReason.None &&
+                values[30] != 0L) return null
+            val voiceMode = if (width >= 30) {
                 M5VoiceMode.entries.firstOrNull { it.ordinal.toLong() == values[21] } ?: return null
             } else M5VoiceMode.Base
-            val voice = if (width != 30) null else if (values[22] == -1L) {
+            val voice = if (width < 30) null else if (values[22] == -1L) {
                 if (voiceMode != M5VoiceMode.Base || (23..28).any { values[it] != 0L } || values[29] != -1L)
                     return null
                 null
@@ -150,6 +162,7 @@ data class M5PreparationStatus(
                 effectiveConfiguration?.takeIf { it != 0L },
                 ghost?.takeIf { it != -1L }?.let { it == 1L },
                 voiceMode, voice,
+                failure,
             )
         }
     }
@@ -168,6 +181,11 @@ internal class M5PreparationPump {
     private var attempted: M5PreparationInput? = null
     private var submission: M5Submission? = null
 
+    fun reset() {
+        attempted = null
+        submission = null
+    }
+
     fun turn(
         advance: () -> M5PreparationStatus?,
         submit: (M5PreparationInput, Int) -> M5Submission,
@@ -185,9 +203,20 @@ internal class M5PreparationPump {
         if (attempted != input || revoked) {
             attempted = input
             submission = submit(input, status.requestedStreams)
-            when (submission) {
-                M5Submission.Invalid, M5Submission.ResourceLimited -> Unit
-                else -> return advance()
+            val refreshed = advance()
+            return when (submission) {
+                M5Submission.Invalid -> refreshed?.copy(
+                    state = M5PreparationState.Failed,
+                    selection = M5PathStatus.Invalid,
+                ) ?: status.copy(state = M5PreparationState.Failed, selection = M5PathStatus.Invalid)
+                M5Submission.ResourceLimited -> refreshed?.copy(
+                    state = M5PreparationState.ResourceLimited,
+                    selection = M5PathStatus.Unavailable,
+                ) ?: status.copy(
+                    state = M5PreparationState.ResourceLimited,
+                    selection = M5PathStatus.Unavailable,
+                )
+                else -> refreshed
             }
         }
         return when (submission) {

@@ -259,12 +259,13 @@ class M5StylePresetTest {
         val directory = folder.newFolder()
         val library = store(directory)
         val factories = library.list()
-        assertEquals(4, factories.size)
+        assertEquals(8, factories.size)
         val bytes = factories.associate { it.id to factory(it.id).readBytes().toList() }
         for (entry in factories) {
             assertTrue(entry.factory)
             assertEquals("factory", entry.preset.presetOrigin)
-            assertFalse(entry.preset.m5.sessionConfiguration().enabled)
+            assertEquals(entry.id in setOf("chest_felt", "falsetto_air", "ghost_duet", "bellows_room"),
+                entry.preset.m5.sessionConfiguration().enabled)
             assertThrows(IllegalArgumentException::class.java) { library.rename(entry.id, "Changed") }
             assertThrows(IllegalArgumentException::class.java) { library.delete(entry.id) }
         }
@@ -299,6 +300,38 @@ class M5StylePresetTest {
         assertEquals(before, directory.listFiles().orEmpty().associate { it.name to it.readText() })
         StylePresetSerializer.serializeToString(preset).reader().use(library::import)
         assertEquals(active, library.resolve(active.id, null))
+    }
+
+    @Test
+    fun m5FactoryRecipesKeepTheirM4BaseAndUseApprovedAuthoredValues() {
+        val library = store(folder.newFolder())
+        val recipes = mapOf(
+            "chest_felt" to ("dry_punchy" to listOf(3)),
+            "falsetto_air" to ("intimate_vocal" to listOf(4)),
+            "ghost_duet" to ("vintage_warmth" to listOf(8, 9)),
+            "bellows_room" to ("wide_ambient" to null),
+        )
+        for ((id, mapping) in recipes) {
+            val recipe = library.resolve(id, null)!!.preset
+            val base = library.resolve(mapping.first, null)!!.preset
+            assertTrue(recipe.hasSameM4Settings(base))
+            assertTrue(recipe.m5.adaptiveAcoustics.enabled)
+            assertEquals(
+                mapOf("chest_felt" to 4f, "falsetto_air" to 8f, "ghost_duet" to 10f, "bellows_room" to 6f)[id],
+                recipe.m5.adaptiveAcoustics.microTuner.fusionFrictionCents,
+            )
+            val ghost = recipe.m5.adaptiveAcoustics.ghostHarmony
+            assertEquals(id != "bellows_room", ghost.enabled)
+            assertEquals(mapping.second, ghost.allowedIntervals)
+        }
+        val ghostMirror = library.resolve("ghost_duet", null)!!.preset.m5.adaptiveAcoustics.timbralMirror
+        assertEquals(
+            PresetTimbralMirror(deepLowMaxDb = 0f, airMaxDb = 0f, lowerMidMaxCutDb = 0f, articulationMaxDb = 0f),
+            ghostMirror,
+        )
+        val calibration = StylePresetSerializer.serialize(library.resolve("chest_felt", null)!!.preset)
+        assertFalse(calibration.has("m5VoiceCalibration"))
+        assertFalse(calibration.getJSONObject("style").has("m5VoiceCalibration"))
     }
 
     @Test

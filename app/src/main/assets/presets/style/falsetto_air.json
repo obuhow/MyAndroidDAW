@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 5,
+  "presetName": "Falsetto Air",
+  "author": "DAW",
+  "description": "M5 factory recipe: light upper-register vocal with air.",
+  "createdAt": "2026-12-02T14:30:00Z",
+  "style": {
+    "vocalDynamicEq": { "bands": [
+      { "frequencyHz": 200, "q": 1.5, "thresholdDb": -24, "ratio": 3.0, "attackMs": 10, "releaseMs": 100, "depthDb": -4, "isActive": true },
+      { "frequencyHz": 600, "q": 2.5, "thresholdDb": -20, "ratio": 4.0, "attackMs": 8, "releaseMs": 80, "depthDb": -5, "isActive": true },
+      { "frequencyHz": 7500, "q": 1.8, "thresholdDb": -20, "ratio": 5.0, "attackMs": 2, "releaseMs": 50, "depthDb": -6, "isActive": true }
+    ], "enabled": true },
+    "synthUnmasking": { "mode": "sidechain_dynamic", "bands": [
+      { "frequencyHz": 720, "q": 3.0, "thresholdDb": -21, "ratio": 3.0, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -6, "isActive": true },
+      { "frequencyHz": 1240, "q": 2.5, "thresholdDb": -21, "ratio": 2.5, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -4, "isActive": true },
+      { "frequencyHz": 2650, "q": 3.5, "thresholdDb": -20, "ratio": 3.0, "attackMs": 5, "releaseMs": 50, "maxReductionDb": -5, "isActive": true }
+    ], "enabled": true, "vocalFormants": [720, 1240, 2650] },
+    "smartReverb": { "wetHpfFreqHz": 500, "wetLpfFreqHz": 6000, "preDelayMs": 20, "duckThresholdDb": -18, "duckRatio": 3.0, "duckAttackMs": 5, "duckReleaseMs": 120, "decayTime": 1.6, "damping": 0.35, "wetGainDb": -7, "dryGainDb": 0, "enabled": true },
+    "presetOrigin": "factory",
+    "adaptiveAcoustics": {
+      "enabled": true,
+      "microTuner": { "enabled": true, "followAmount01": 1.0, "fusionFrictionCents": 8.0, "maxShiftCents": 50.0, "slewCentsPerSec": 40.0, "justIntonation": false, "jiScope": "track_global" },
+      "timbralMirror": { "enabled": true, "deepLowMaxDb": 3.0, "airMaxDb": 2.5, "lowerMidMaxCutDb": 3.5, "articulationMaxDb": 2.0, "smoothingMs": 15.0 },
+      "sympatheticResonator": { "enabled": true, "maxVoices": 8, "mode": "modal_biquad", "q": 160.0, "wetGainDb": -18.0 },
+      "breathGroove": { "enabled": true, "maxDuckDb": 1.5, "bellowsPolarity": false, "tremoloDepth": 0.35, "tremoloDivision": 2, "stereoPhaseDeg": 90, "microDetuneMs": 0.1 },
+      "glue": { "enabled": true, "driveDb": 6.0, "bias": 0.08, "mix": 1.0, "oversample2x": true },
+      "ghostHarmony": { "enabled": true, "levelDb": -28.0, "lpfHz": 3000.0, "minSustainMs": 150, "justIntonation": false, "allowSixths": true, "allowedIntervals": [4] }
+    }
+  }
+}

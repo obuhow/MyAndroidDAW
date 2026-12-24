@@ -1701,11 +1701,20 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
     const dsp::m5::M5RenderIdentity &id, std::string_view projectId,
     std::uint64_t sessionGeneration, std::uint64_t engineEpoch, std::uint64_t generation,
     std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
-    dsp::m5::M5RenderBudget budget) {
+    dsp::m5::M5RenderBudget budget, M5PreparationFailureReason *failureReason) {
     using namespace dsp::m5;
-    if (!validM5CaptureLocked(id, projectId, sessionGeneration, engineEpoch, vocalTrack) ||
-        generation == 0)
+    const auto fail = [&](M5PreparationFailureReason reason)
+        -> std::optional<M5RenderWorkRequest> {
+        if (failureReason)
+            *failureReason = reason;
         return std::nullopt;
+    };
+    if (!validM5CaptureLocked(id, projectId, sessionGeneration, engineEpoch, vocalTrack))
+        return fail(id.startSample >= id.endSample || id.endSample < 0
+                        ? M5PreparationFailureReason::InvalidRange
+                        : M5PreparationFailureReason::InvalidContext);
+    if (generation == 0)
+        return fail(M5PreparationFailureReason::InvalidContext);
 
     const auto wet = keysWetConfig(currentStyleSnapshot_, m5RequestedKeysTail_);
     const bool needsKeysSend =
@@ -1731,7 +1740,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
             {PreparationSnapshot::ClipList(allocator), PreparationSnapshot::ClipList(allocator),
              PreparationSnapshot::ClipList(allocator), PreparationSnapshot::ClipList(allocator)},
             {},
-            m5RequestedConfig_.requireTunedKeys};
+            false};
         {
             bool anySolo = false;
             for (std::size_t track = 0; track < trackSolo_.size(); ++track)
@@ -1790,12 +1799,12 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                         continue;
                     if (start < 0 || length < 0 ||
                         length > std::numeric_limits<std::int64_t>::max() - start)
-                        return std::nullopt;
+                        return fail(M5PreparationFailureReason::InvalidPcmSource);
                     if (!slot.controlDescriptor.overlaps(id.startSample, id.endSample))
                         continue;
                     const auto end = start + length;
                     if (role == dsp::TrackRole::Vocal && track != *vocalTrack)
-                        return std::nullopt; // Lead and audible Vocal aggregate must coincide.
+                        return fail(M5PreparationFailureReason::InvalidPcmSource);
                     if (pcm != slot.owner.get() ||
                         !std::cmp_equal(pcm->sampleRate, id.sampleRate) ||
                         (pcm->channels != 1 && pcm->channels != 2) ||
@@ -1803,14 +1812,14 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                         pcm->samples.size() / pcm->channels != pcm->totalFrames || trim < 0 ||
                         std::cmp_greater(trim, pcm->totalFrames) ||
                         std::cmp_greater(length, pcm->totalFrames - static_cast<std::size_t>(trim)))
-                        return std::nullopt;
+                        return fail(M5PreparationFailureReason::InvalidPcmSource);
                     auto pin = std::ranges::find(pinned, pcm, &PcmPin::get);
                     if (pin == pinned.end()) {
                         if (pcm->byteSize() > remainingBytes)
-                            return std::nullopt;
+                            return fail(M5PreparationFailureReason::ResourceLimited);
                         auto backing = pinM5SourcePcmLocked(slot.owner);
                         if (!backing)
-                            return std::nullopt;
+                            return fail(M5PreparationFailureReason::InvalidPcmSource);
                         pinned.push_back(std::move(backing));
                         pin = std::prev(pinned.end());
                         remainingBytes -= pcm->byteSize();
@@ -1827,10 +1836,16 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
 
         const bool hasKeys = !snapshot.clipsFor(PreparationRole::KeysDry).empty();
         const bool hasKeysSend = !snapshot.clipsFor(PreparationRole::KeysSend).empty();
+        const bool tuneKeys = m5RequestedConfig_.requireTunedKeys && hasKeys;
         if (snapshot.clipsFor(PreparationRole::Bass).empty() ||
             snapshot.clipsFor(PreparationRole::Vocal).empty() ||
-            (!hasKeys && m5RequestedConfig_.requireTunedKeys) || (!hasKeysSend && needsKeysSend))
-            return std::nullopt;
+            (!hasKeysSend && needsKeysSend))
+            return fail(snapshot.clipsFor(PreparationRole::Bass).empty()
+                            ? M5PreparationFailureReason::MissingBassPcm
+                        : snapshot.clipsFor(PreparationRole::Vocal).empty()
+                            ? M5PreparationFailureReason::MissingVocalPcm
+                            : M5PreparationFailureReason::MissingKeysSendPcm);
+        snapshot.tuneKeys = tuneKeys;
         const auto pcm =
             std::allocate_shared<const PreparationSnapshot>(allocator, std::move(snapshot));
         M5RenderWorkRequest work{.identity = id,
@@ -1839,6 +1854,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
                                  .startSample = id.startSample,
                                  .endSample = id.endSample,
                                  .sampleRate = id.sampleRate,
+                                 .tempoBpm = metronome_.bpm(),
                                  .sourcePcm = std::allocate_shared<const PreparationPcm>(
                                      allocator, pcm, PreparationRole::Bass),
                                  .budget = budget,
@@ -1852,25 +1868,28 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
         if (hasKeysSend)
             work.keysSendPcm = std::allocate_shared<const PreparationPcm>(
                 allocator, pcm, PreparationRole::KeysSend);
-        work.tuneKeys = m5RequestedConfig_.requireTunedKeys;
+        work.tuneKeys = tuneKeys;
         work.keysWet = wet;
         if (m5RequestedConfig_.enabled && (requiredStreams & M5ModulationStream) != 0 &&
             (m5AuthoredVoiceProfiles_.presentMask != 0 || m5AuthoredVoiceProfiles_.mode != 0 ||
              m5AuthoredVoiceProfiles_.sectionCount != 0)) {
             VoiceProfileProjectionConfig policy{};
             if (!stageM5VoicePolicyLocked(policy, id.settingsRevision))
-                return std::nullopt;
+                return fail(M5PreparationFailureReason::InvalidVoicePolicy);
             // Keep a trace for stopped observation, including neutral Auto decisions.
             policy.enabled = true;
             work.voicePolicy =
                 std::allocate_shared<const VoiceProfileProjectionConfig>(allocator, policy);
         }
-        if (M5RenderPreparation::validPcmRequest(work))
+        if (M5RenderPreparation::validPcmRequest(work)) {
+            if (failureReason)
+                *failureReason = M5PreparationFailureReason::None;
             return work;
+        }
     } catch (const std::bad_alloc &) {
-        return std::nullopt;
+        return fail(M5PreparationFailureReason::ResourceLimited);
     }
-    return std::nullopt;
+    return fail(M5PreparationFailureReason::InvalidPcmSource);
 }
 
 void AudioEngine::rememberM5BackingsLocked() noexcept {
@@ -1897,7 +1916,10 @@ void AudioEngine::invalidateM5PreparationLocked(bool keepBackings) noexcept {
     if (m5CurrentPreparation_ || m5DeferredPreparation_) {
         m5Coordinator_.invalidateRequested();
         m5CurrentPreparation_.reset();
+        m5CurrentPreparationIntent_.reset();
         m5DeferredPreparation_.reset();
+        m5FailedPreparation_.reset();
+        m5FailureReason_ = M5PreparationFailureReason::None;
         m5UnavailableState_ = dsp::m5::M5RenderCoordinator::State::Stale;
         if (m5RequestedConfig_.enabled && !m5Coordinator_.activeBundle())
             m5Selection_ = dsp::m5::M5PathStatus::Stale;
@@ -2425,14 +2447,19 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
             projectId != m5ProjectContext_.projectId ||
             sessionGeneration != m5ProjectContext_.sessionGeneration ||
             (vocalTrack && *vocalTrack >= dsp::kMaxTracks))
+        {
+            m5FailureReason_ = M5PreparationFailureReason::InvalidContext;
             return Result::Invalid;
+        }
 
         const std::uint32_t expectedStreams =
             M5PcmStream | (m5RequestedConfig_.requireModulation ? M5ModulationStream : 0U) |
             (m5RequestedConfig_.requireHarmonic ? M5HarmonicStream : 0U) |
             (m5RequestedConfig_.keysTailEnabled ? M5KeysWetStream : 0U);
-        if (requiredStreams != expectedStreams)
+        if (requiredStreams != expectedStreams) {
+            m5FailureReason_ = M5PreparationFailureReason::InvalidStreams;
             return Result::Invalid;
+        }
 
         const auto append = appendM5Fingerprint<std::uint64_t>;
         constexpr auto offset = kM5FingerprintOffset;
@@ -2521,8 +2548,10 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
                 }
                 const auto &clip = slot.controlDescriptor;
                 if (clip.start < 0 ||
-                    clip.length > std::numeric_limits<std::int64_t>::max() - clip.start)
+                    clip.length > std::numeric_limits<std::int64_t>::max() - clip.start) {
+                    m5FailureReason_ = M5PreparationFailureReason::InvalidRange;
                     return Result::Invalid;
+                }
                 const auto clipEnd = clip.start + clip.length;
                 start = std::min(start, clip.start);
                 end = std::max(end, clipEnd);
@@ -2535,8 +2564,10 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         }
         if (!vocalTrack)
             vocalTrack = audibleVocal ? audibleVocal : recordedVocal;
-        if (!vocalTrack || start == std::numeric_limits<std::int64_t>::max() || start >= end)
+        if (!vocalTrack || start == std::numeric_limits<std::int64_t>::max() || start >= end) {
+            m5FailureReason_ = M5PreparationFailureReason::InvalidRange;
             return Result::Invalid;
+        }
 
         const auto nonzero = [](std::uint64_t value) noexcept { return value == 0 ? 1 : value; };
         identity.project = m5ProjectContext_.projectKey;
@@ -2552,6 +2583,8 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         identity.roles = nonzero(roles);
         identity.leadVocal = *vocalTrack + 1U;
         identity.modulation = nonzero(append(vocalInput, identity.leadVocal));
+        identity.modulation =
+            nonzero(append(identity.modulation, std::bit_cast<std::uint64_t>(metronome_.bpm())));
         identity.harmonic = nonzero(append(keysInput, bassInput));
         // The dry slot contains exactly one rendered target. Include its role
         // and post-insert mix without adding dependencies on the other bus.
@@ -2755,6 +2788,7 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     }
     auto config = m5RequestedConfig_;
     config.projectSample = playheadFrames_.load(std::memory_order_relaxed);
+    config.requireTunedKeys = m5CurrentPreparation_->tuneKeys;
     if (identity.sampleRate != config.sampleRate ||
         identity.algorithm != kM5PreparationAlgorithmVersion ||
         identity.cacheFormat != M5PcmStore::kFormatVersion ||
@@ -2846,6 +2880,12 @@ void AudioEngine::selectM5Locked(ControlLock &lock) {
     }
     detachM5Locked();
     m5Selection_ = selection == M5PathStatus::Disabled ? M5PathStatus::Unavailable : selection;
+    if (selection == M5PathStatus::Unavailable && m5CurrentPreparation_ &&
+        m5CurrentPreparationIntent_) {
+        m5FailedPreparation_ = *m5CurrentPreparationIntent_;
+        m5UnavailableState_ = M5RenderCoordinator::State::Failed;
+        m5FailureReason_ = M5PreparationFailureReason::ActivationUnavailable;
+    }
 }
 
 bool AudioEngine::compatibleM5RefreshLocked(const M5PreparationIntent &intent) const noexcept {
@@ -2888,14 +2928,23 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
     constexpr auto allStreams =
         M5PcmStream | M5ModulationStream | M5HarmonicStream | M5KeysWetStream;
     if (!validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch, vocalTrack) ||
-        requiredStreams == 0 || (requiredStreams & ~allStreams) != 0)
+        requiredStreams == 0 || (requiredStreams & ~allStreams) != 0) {
+        m5FailureReason_ = !validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch,
+                                                  vocalTrack)
+                               ? M5PreparationFailureReason::InvalidContext
+                           : (requiredStreams == 0 || (requiredStreams & ~allStreams) != 0)
+                               ? M5PreparationFailureReason::InvalidStreams
+                               : M5PreparationFailureReason::InvalidContext;
         return Result::Invalid;
+    }
     M5PreparationIntent intent{identity,         sessionGeneration, engineEpoch,
                                requiredStreams,  *vocalTrack,       budget,
                                m5RequestedTuner_};
     const auto &path = cacheRoot.native();
-    if (path.size() >= intent.cacheRoot.size() || path.find('\0') != path.npos)
+    if (path.size() >= intent.cacheRoot.size() || path.find('\0') != path.npos) {
+        m5FailureReason_ = M5PreparationFailureReason::InvalidContext;
         return Result::Invalid;
+    }
     std::ranges::copy(path, intent.cacheRoot.begin());
 
     const auto matchesRequest = [&](const auto &other) {
@@ -2960,9 +3009,14 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     // without changing the session generation or closing the context.
     auto work = captureM5PreparationRequestLocked(
         identity, m5ProjectContext_.projectId, intent.sessionGeneration, intent.engineEpoch,
-        generation, intent.requiredStreams, intent.vocalTrack, intent.budget);
+        generation, intent.requiredStreams, intent.vocalTrack, intent.budget, &m5FailureReason_);
     if (!work)
+    {
+        m5FailedPreparation_ = intent;
+        m5UnavailableState_ = M5RenderCoordinator::State::Failed;
+        m5Selection_ = M5PathStatus::Invalid;
         return Result::Invalid;
+    }
 #ifdef AUDIO_ENGINE_HOST_TEST
     if (test::afterM5Capture)
         test::afterM5Capture(*work);
@@ -3025,6 +3079,10 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
 #endif
             };
     } catch (const std::bad_alloc &) {
+        m5FailedPreparation_ = intent;
+        m5UnavailableState_ = M5RenderCoordinator::State::ResourceLimited;
+        m5Selection_ = M5PathStatus::Unavailable;
+        m5FailureReason_ = M5PreparationFailureReason::ResourceLimited;
         return Result::ResourceLimited;
     }
     request.identity = identity;
@@ -3036,6 +3094,7 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     request.residentTimelineBytes = reserve.residentTimeline;
     request.aggregateBytes = reserve.aggregate;
     request.diskCacheBytes = reserve.diskCache;
+    request.tempoBpm = work->tempoBpm;
     request.sourcePcm = std::move(work->sourcePcm);
     request.vocalPcm = std::move(work->vocalPcm);
     request.keysPcm = std::move(work->keysPcm);
@@ -3049,7 +3108,8 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
         stopActiveM5Locked(lock);
     invalidateM5PreparationLocked();
     m5CurrentPreparation_ = {identity, generation, intent.engineEpoch, intent.sessionGeneration,
-                             intent.vocalTrack};
+                             intent.vocalTrack, work->tuneKeys};
+    m5CurrentPreparationIntent_ = intent;
     m5UnavailableState_ = M5RenderCoordinator::State::Pending;
     {
         M5RenderCoordinator::Reclamation retired;
@@ -3058,11 +3118,44 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     }
     lock.lock();
     const auto result = m5Coordinator_.request(request);
-    if (result != Result::Accepted)
+    if (result != Result::Accepted) {
+        m5FailedPreparation_ = intent;
+        m5UnavailableState_ = result == Result::ResourceLimited
+                                  ? M5RenderCoordinator::State::ResourceLimited
+                                  : M5RenderCoordinator::State::Failed;
+        m5Selection_ = result == Result::ResourceLimited ? M5PathStatus::Unavailable
+                                                          : M5PathStatus::Invalid;
+        m5FailureReason_ = result == Result::ResourceLimited
+                               ? M5PreparationFailureReason::ResourceLimited
+                               : M5PreparationFailureReason::WorkerFailed;
         return result;
-    if (!m5Coordinator_.beginRendering(identity))
+    }
+    if (!m5Coordinator_.beginRendering(identity)) {
+        m5FailedPreparation_ = intent;
+        m5UnavailableState_ = M5RenderCoordinator::State::ResourceLimited;
+        m5Selection_ = M5PathStatus::Unavailable;
+        m5FailureReason_ = M5PreparationFailureReason::ResourceLimited;
         return Result::ResourceLimited;
+    }
+    m5FailureReason_ = M5PreparationFailureReason::None;
+    m5FailedPreparation_.reset();
     return result;
+}
+
+dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::retryM5Preparation() {
+    using Result = dsp::m5::M5RenderCoordinator::RequestResult;
+    const std::lock_guard operation(m5OperationMutex_);
+    const std::lock_guard streamOperation(streamOperationMutex_);
+    ControlLock lock(controlMutex_);
+    if (m5UnavailableState_ == dsp::m5::M5RenderCoordinator::State::Shutdown)
+        return Result::Shutdown;
+    if (!m5FailedPreparation_)
+        return Result::Invalid;
+    const auto intent = *m5FailedPreparation_;
+    if (!matchesM5ContextLocked(intent.identity, m5ProjectContext_.projectId,
+                                intent.sessionGeneration, intent.engineEpoch))
+        return Result::Stale;
+    return admitM5PreparationLocked(intent, lock, true);
 }
 
 bool AudioEngine::cancelM5Preparation() {
@@ -3133,6 +3226,16 @@ AudioEngine::M5PreparationStatus AudioEngine::advanceM5Preparation() {
             test::insideM5PublicationLock();
 #endif
         m5Coordinator_.advance(retired);
+        if (m5CurrentPreparation_ && m5CurrentPreparationIntent_ &&
+            m5Coordinator_.requestedIdentity() == m5CurrentPreparation_->identity) {
+            const auto state = m5Coordinator_.state();
+            if (state == Coordinator::State::Failed || state == Coordinator::State::ResourceLimited) {
+                m5FailedPreparation_ = *m5CurrentPreparationIntent_;
+                m5FailureReason_ = state == Coordinator::State::ResourceLimited
+                                       ? M5PreparationFailureReason::ResourceLimited
+                                       : M5PreparationFailureReason::WorkerFailed;
+            }
+        }
         if (!m5DeferredPreparation_ || !m5Coordinator_.hasReplacementSlot())
             return m5PreparationStatusLocked();
     }
@@ -3151,10 +3254,18 @@ AudioEngine::M5PreparationStatus AudioEngine::advanceM5Preparation() {
         const auto result = admitM5PreparationLocked(intent, lock, false);
         if (m5DeferredPreparation_) {
             // A failed capture is terminal. A later pump cannot recapture it.
+            const auto failedIntent = m5FailedPreparation_;
+            const auto failureReason = m5FailureReason_;
             invalidateM5PreparationLocked();
+            m5FailedPreparation_ = failedIntent;
             m5UnavailableState_ = result == Coordinator::RequestResult::ResourceLimited
                                       ? Coordinator::State::ResourceLimited
                                       : Coordinator::State::Failed;
+            m5FailureReason_ = result == Coordinator::RequestResult::ResourceLimited
+                                   ? M5PreparationFailureReason::ResourceLimited
+                               : failureReason != M5PreparationFailureReason::None
+                                   ? failureReason
+                                   : M5PreparationFailureReason::WorkerFailed;
         }
     }
     return m5PreparationStatusLocked();
@@ -3196,7 +3307,8 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
     M5PreparationStatus result{.state = m5UnavailableState_,
                                .selection = m5Selection_,
                                .declaredLatencySamples = m5DeclaredLatency_,
-                               .lastTransition = m5LastTransition_};
+                               .lastTransition = m5LastTransition_,
+                               .failureReason = m5FailureReason_};
     if (m5RequestedConfig_.enabled)
         result.requested = m5RequestedConfig_;
     if (hasM5ProjectContextLocked()) {
@@ -3257,10 +3369,24 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
         result.requestedIdentity = m5DeferredPreparation_->identity;
     else if (currentM5PreparationIsFreshLocked())
         result.requestedIdentity = m5CurrentPreparation_->identity;
-    if (!currentM5PreparationIsFreshLocked() ||
-        m5Coordinator_.requestedIdentity() != m5CurrentPreparation_->identity)
+    else if (m5FailedPreparation_)
+        result.requestedIdentity = m5FailedPreparation_->identity;
+    if (!currentM5PreparationIsFreshLocked() && !m5FailedPreparation_ && !m5DeferredPreparation_)
+        return result;
+    if (!currentM5PreparationIsFreshLocked()) {
+        const auto &intent = m5DeferredPreparation_ ? *m5DeferredPreparation_ : *m5FailedPreparation_;
+        result.requiredStreams = std::popcount(intent.requiredStreams);
+        return result;
+    }
+    if (m5Coordinator_.requestedIdentity() != m5CurrentPreparation_->identity)
         return result;
     result.state = m5Coordinator_.state();
+    if (m5FailedPreparation_ && m5FailedPreparation_->identity == m5CurrentPreparation_->identity) {
+        result.state = m5FailureReason_ == M5PreparationFailureReason::ResourceLimited
+                           ? M5RenderCoordinator::State::ResourceLimited
+                           : M5RenderCoordinator::State::Failed;
+        result.requiredStreams = std::popcount(m5FailedPreparation_->requiredStreams);
+    }
     if (const auto *bundle = m5Coordinator_.requestedBundle();
         bundle && bundle->generation == m5CurrentPreparation_->generation) {
         result.preparationGeneration = bundle->generation;
@@ -3812,6 +3938,7 @@ std::optional<dsp::M5ExportSnapshot> AudioEngine::captureM5ExportSnapshot(bool *
         (config.requireModulation && !current(modulation)) ||
         (config.requireHarmonic && !current(harmonic)) || (config.keysTailEnabled && !current(wet)))
         return std::nullopt;
+    config.requireTunedKeys = m5CurrentPreparation_->tuneKeys;
     config.tunedBass = {};
     config.tunedKeys = {};
     config.keysTail = {};

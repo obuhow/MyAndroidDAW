@@ -254,6 +254,24 @@ class M5SessionIntegrationTest {
         )
         assertNull(M5PreparationStatus.decode(withAuto.copyOf().also { it[26] = Float.NaN.toBits().toLong() }))
         assertNull(M5PreparationStatus.decode(withAuto.copyOf().also { it[29] = -1 }))
+
+        val failedV6 = payload.copyOf(31).also {
+            it[0] = 6
+            it[1] = M5PreparationState.Failed.ordinal.toLong()
+            it[2] = M5PathStatus.Invalid.ordinal.toLong()
+            it[13] = 0
+            it[14] = 0
+            it[15] = 0
+            it[18] = -1
+            it[20] = -1
+            it[22] = -1
+            it[29] = -1
+            it[30] = M5PreparationFailureReason.WorkerFailed.ordinal.toLong()
+        }
+        assertEquals(M5PreparationFailureReason.WorkerFailed,
+            M5PreparationStatus.decode(failedV6)?.failureReason)
+        assertEquals(M5PreparationFailureReason.None, M5PreparationStatus.decode(withAuto)?.failureReason)
+        assertNull(M5PreparationStatus.decode(failedV6.copyOf().also { it[30] = 99 }))
     }
 
     private fun status(state: M5PreparationState = M5PreparationState.Stale) =

@@ -455,26 +455,39 @@ class StudioSession(context: Context) {
         }
     }
 
-    private suspend fun advanceM5Preparation(): M5PreparationStatus? =
-        m5PumpMutex.withLock {
-            val epoch = synchronized(engineLock) { m5ObservationEpoch }
-            // The JNI registry owns in-flight calls even if release() retires
-            // the handle. Do not hold engineLock across native reclamation.
-            lifecycle.runReady { handle ->
-                m5Pump.turn(
-                    advance = { M5PreparationStatus.decode(AudioEngineBridge.nativeAdvanceM5Preparation(handle)) },
-                    submit = { input, streams ->
-                        M5Submission.decode(AudioEngineBridge.nativeSubmitM5Preparation(
-                            handle, input.generation, input.sourceRevision, input.settingsRevision, streams, m5CacheRoot,
-                        ))
-                    },
-                )
-            }.also { status ->
-                synchronized(engineLock) {
-                    if (m5ObservationEpoch == epoch) lifecycle.publish { mutableM5Status.value = status }
-                }
+    private fun advanceM5PreparationLocked(): M5PreparationStatus? {
+        val epoch = synchronized(engineLock) { m5ObservationEpoch }
+        // The JNI registry owns in-flight calls even if release() retires
+        // the handle. Do not hold engineLock across native reclamation.
+        return lifecycle.runReady { handle ->
+            m5Pump.turn(
+                advance = { M5PreparationStatus.decode(AudioEngineBridge.nativeAdvanceM5Preparation(handle)) },
+                submit = { input, streams ->
+                    M5Submission.decode(AudioEngineBridge.nativeSubmitM5Preparation(
+                        handle, input.generation, input.sourceRevision, input.settingsRevision, streams, m5CacheRoot,
+                    ))
+                },
+            )
+        }.also { status ->
+            synchronized(engineLock) {
+                if (m5ObservationEpoch == epoch) lifecycle.publish { mutableM5Status.value = status }
             }
         }
+    }
+
+    private suspend fun advanceM5Preparation(): M5PreparationStatus? = m5PumpMutex.withLock {
+        advanceM5PreparationLocked()
+    }
+
+    internal suspend fun retryM5Preparation(): Boolean = m5PumpMutex.withLock {
+        val result = lifecycle.runReady { handle ->
+            M5Submission.decode(AudioEngineBridge.nativeRetryM5Preparation(handle))
+        } ?: return@withLock false
+        if (result != M5Submission.Accepted && result != M5Submission.Coalesced &&
+            result != M5Submission.Backpressured) return@withLock false
+        m5Pump.reset()
+        advanceM5PreparationLocked() != null
+    }
 
     /** Polls the engine snapshot (30-60 Hz, outside the audio callback). */
     suspend fun poll() = readyOnIo(Unit) {

@@ -18,4 +18,15 @@
 | §2, immutable capture и независимые версии | Spec 021 §§6–9: wire version описывает кодировку, algorithm version — совместимость вычисленных результатов, cache version — совместимость хранимого формата. Изменение wire само по себе не инвалидирует PCM. Admission, worker, остановленная активация Live, export pin и effective status используют совместимые проекции одной принятой конфигурации. Движок выводит зависимости сам; флаги наличия потоков не включают модули. Сохраняются selective invalidation, полный Policy C fallback и отсутствие hot recovery. | T8-C07/C08, T73C-C05–C11, T74-C04–C08: совпадение принятой identity вплоть до измеренного production Live/Export, изоляция export pin, reuse PCM для совместимых изменений, прямое сравнение fallback с M4. |
 | [ADR-M5-13](ADR-M5-13.md), D8 | Удаление применённого пресета становится долговечным после native ack, атомарного rename в tombstone и синхронизации каталога. Перезапуск завершает закоммиченное удаление; отказ чтения библиотеки не снимает встроенный стиль. | T8-C03/C04/C11: отказы и перезапуски с обеих сторон commit point, повторяемость, история, autosave, factory protection. |
 
-Открыты точные таблицы новых factory-рецептов и их M4 bases, переносимость статистики калибровки, конфликты ролевого сопоставления EQ/Sends, владение shared nonlinear inserts, новые send taps, profile-specific Bass Follow, неоднозначное mixed clip routing и миграция ранее сохранённых неподдерживаемых значений. Детали из DESIGN, для которых Decision Record не устанавливает полный нормативный порядок (включая исключения при reacquisition/slew), остаются предложениями. При конфликте с действующим численным witness нужно сохранить обе стороны конфликта и получить отдельное решение.
+На 2026-12-24 владелец утвердил точную таблицу четырёх factory-рецептов и их
+M4 bases: `chest_felt` ← `dry_punchy`, `falsetto_air` ← `intimate_vocal`,
+`ghost_duet` ← `vintage_warmth`, `bellows_room` ← `wide_ambient`; значения
+Fusion/Ghost/Mirror зафиксированы в [журнале выполнения](../tasks/M5-EXECUTION.md#принятая-таблица-factory-recipes).
+Project-local calibration statistics не переносятся в portable Style Preset.
+Остались открытыми конфликты ролевого сопоставления EQ/Sends, владение shared
+nonlinear inserts, новые send taps, profile-specific Bass Follow, неоднозначное
+mixed clip routing и миграция ранее сохранённых неподдерживаемых значений.
+Детали из DESIGN, для которых Decision Record не устанавливает полный
+нормативный порядок (включая исключения при reacquisition/slew), остаются
+предложениями. При конфликте с действующим численным witness нужно сохранить
+обе стороны конфликта и получить отдельное решение.

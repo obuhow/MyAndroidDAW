@@ -1,6 +1,9 @@
 # M5-T8.1d — Voice projection / observation checkpoint
 
-**PARTIAL / NOT ACCEPTED.** Branch: `feat/m5-t81d-voice-register`.
+**M5 software RC checkpoint — SOFTWARE QUALIFIED; owner HIL pending.** Branch:
+`feat/m5-final-rc-candidate`. This handoff preserves the historical T8.1d
+records below; current status is tracked in the M5 execution ledger and RC
+qualification report.
 Base: `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6`.
 Initial candidate: `511b4b740caf2cca7380fa9575bcd53280af6e00`.
 Section-policy candidate: `613a39fd63b9d26a21dc401503638323f761d156`.
@@ -15,6 +18,51 @@ Calibration admission hardening candidate: `38dfc9678f83acdbe104e6cf605006b53cc0
 Estimator Auto validity candidate: `7fb8bcc5200eec7389ca11d488728b546979460a`.
 No main merge or release is authorized.
 Historical T8.1c acceptance is not superseded by this checkpoint.
+
+## Активный checkpoint M5-FINAL-COMPLETION
+
+Ветка и remote: `23aa5a1bc2c02d103fc59330edf2722b7a1b72c9`, tree
+`b52eecef4113e217b53f308c158383dca480288c`; интеграция: `3fe6388`.
+Текущий статус и полный Task Metrics Report — в
+[журнале M5](../tasks/M5-EXECUTION.md#m5-final-completion--активная-очередь).
+Сводка и матрица гейтов — в [RC qualification report](../reports/M5-RC-QUALIFICATION.md).
+
+- F02: после замечания к компонентному witness появился production
+  Live/pinned Export тест с разрывом вокала, переходом профиля и повтором.
+  Он выявил зависимость выхода EQ от границы блока. Исправление подаёт
+  нули в профильный insert в пустом Live-блоке и сохраняет хвост фильтра.
+  Focused host 41/41, 0 битовых расхождений, XML под exact SHA. Scoped source
+   GO от обоих обзоров на `11fb371`. Дополнительный тест Chest→base выявил
+   494 битовых расхождения в разрыве; `0288455` исправил их, 6 144 значения
+   совпали побитно. Focused host 78/78, allocation probe для тихих
+   профильных блоков 0/0. Production fixture дополнен A/B Vocal-send delta
+   относительно zero-extended no-send baseline и complete-M4 fallback на
+   Vocal-gap timeline; focused local Release subset прошёл 12/12. На текущем
+   checkpoint F02 source scope закрыт; exact-SHA Full Extended подтвердил общий
+   software gate, а физический HIL остаётся отдельным F10.
+- F03: calibrated/neutral Auto, dwell, authored секции, stop/seek и Live/Export
+  подтверждены на хосте. На APK `0288455` подтверждены обе Android-калибровки,
+  effective Auto в Live и побитный Export после холодного запуска.
+- F04: независимый source GO на `11fb371`; AVD PASS на APK `0288455` — P08
+  EQ/send/zero, Active после холодного запуска, custom Export, явный M4
+  при Missing, побитные WAV для Undo/Redo, SAF import/export с отменой,
+  отклонением malformed JSON и отказом провайдера на чтении.
+  APK artifact `17733201916`.
+- Для `0288455` [Mandatory 51500727379](https://github.com/obuhow/MyAndroidDAW/actions/runs/51500727379)
+  PASS 5/5 (881/881 нативных тестов, Kotlin 271/271), APK `17733201916`.
+  [Full Extended 51500729496](https://github.com/obuhow/MyAndroidDAW/actions/runs/51500729496)
+  PASS 6/6: Release и оба sanitizer jobs по 881/881, numerical 17/17,
+  leak detection, storage 5/30 минут и preparation memory PASS.
+   Этот run остаётся историческим evidence для предыдущего кандидата.
+   F06 recipe/calibration disposition принят владельцем.
+   Evidence: `~/projects/ci-evidence/m5-final/<полный SHA>/`.
+   Текущий RC `23aa5a1` получил terminal Full Extended PASS; integration, main
+   и release не продвинуты.
+  F06 disposition: четыре v5 factory recipes реализованы отдельными IDs
+  (`chest_felt`, `falsetto_air`, `ghost_duet`, `bellows_room`) на утверждённых
+  M4 bases; project-local Auto calibration не входит в portable preset.
+  Targeted Kotlin suite для recipe registry/round-trip прошёл 47/47 локально;
+  это не заменяет exact-SHA CI или независимую приёмку.
 
 Continuation artifacts:
 
@@ -1247,6 +1295,135 @@ extended witnesses and device/HIL remain unverified.
   acceptance until Full Extended exact-SHA and the remaining product,
   independent-review and T9/HIL criteria are also green.
 
+### Mandatory exact-SHA cancellation — candidate `245fc5c`
+
+- Mandatory run [51260324483](https://github.com/obuhow/MyAndroidDAW/actions/runs/51260324483)
+  reached terminal `cancelled` on the exact pushed SHA
+  `245fc5c3cfca240dd4ed4910b70e6f604ebdf108` for
+  `feat/m5-t81d-voice-register`. The run duration was 22m51s. `clang-format`,
+  `core-dsp Release`, `core-dsp TSan` and `Android debug APK` completed
+  `success`; `core-dsp ASan + UBSan` was cancelled during its `Build` step
+  after checkout and sanitizer configuration succeeded. Its `Test`, evidence
+  upload and stopped-boundary repetition steps never started.
+- The Actions UI exposes only the owner cancellation annotation; the public
+  job-log endpoint returns `403` and no compiler, CTest or sanitizer diagnostic
+  is available. This is an infrastructure/runner interruption, not a
+  reproduced source failure, so no source correction is justified. Mandatory
+  is not green and no product gate advanced. Auto remains disabled; Full
+  Extended, T8.1e/P08, independent review and T9/HIL remain open.
+- Required next step: rerun the failed Mandatory job on this same exact SHA
+  and obtain terminal ASan/UBSan and stopped-boundary evidence before
+  advancing the remaining product gates.
+
+### Mandatory exact-SHA success after rerun — candidate `245fc5c`
+
+- Mandatory run [51260324483](https://github.com/obuhow/MyAndroidDAW/actions/runs/51260324483)
+  attempt 2 completed `success` on the exact full SHA
+  `245fc5c3cfca240dd4ed4910b70e6f604ebdf108` for
+  `feat/m5-t81d-voice-register`. The Actions API reports all five jobs
+  terminal `success`: `clang-format`, `core-dsp Release`, `core-dsp ASan +
+  UBSan`, `core-dsp TSan` and `Android debug APK`/Kotlin tests. The rerun's
+  ASan/UBSan job completed its full test, ASan/UBSan evidence upload and
+  stopped-boundary repetition steps successfully.
+- Together with the focused Release witness, this closes the production
+  stopped-seek lookup and the authored Manual/section Live versus pinned
+  Export comparison on the common absolute sample-indexed scale for this
+  checkpoint. It does not enable or prove production Auto. Full Extended
+  exact-SHA, T8.1e/P08, independent review and T9/HIL remain open; Auto stays
+  disabled and no acceptance is claimed.
+- Next required gate: run DSP Extended Verification with profile `full`,
+  explicit `candidate_sha` equal to this exact SHA and both sanitizer profiles.
+
+### Full Extended dispatch blocker — candidate `245fc5c`
+
+- No DSP Extended Verification run exists for exact SHA
+  `245fc5c3cfca240dd4ed4910b70e6f604ebdf108`; the Actions API lists only
+  Mandatory run `51260324483` for this SHA.
+- The repository workflow exposes `workflow_dispatch` with the required
+  `full`/candidate/Sanitizer inputs, but the current GitHub session has no
+  dispatch permission: `gh auth status` reports no authenticated GitHub host,
+  the public REST dispatch request returned HTTP `401 Requires authentication`,
+  and the workflow UI exposes no `Run workflow` control. No Full Extended
+  evidence can therefore be claimed or substituted from another SHA.
+- Mandatory remains green on the exact candidate, and the production
+  stopped-seek plus common sample-indexed authored Live/pinned Export witnesses
+  remain valid. Full Extended, T8.1e/P08, independent review and T9/HIL remain
+  open; Auto stays disabled and acceptance is not claimed. Required next action
+  is an authenticated dispatch of `dsp-extended.yml` on this SHA with
+   `profile=full`, `candidate_sha=245fc5c3cfca240dd4ed4910b70e6f604ebdf108`
+   and `sanitizer_profile=both`, followed by exact-SHA terminal verification.
+
+### T8.1e/P08 source checkpoint and Mandatory success — candidate `66e6970`
+
+- Source checkpoint `66e697090eb50d09d7f350940db4431c02a9d524` adds authored
+  project voice-section controls to the M5 user layer. The panel edits absolute
+  project-sample `[startSample, endSample)` intervals, selects `chest` or
+  `falsetto`, adds/removes sections, and applies validated sections atomically
+  with M5 settings through the existing `commitStyleEdit` transaction. Existing
+  native admission rules remain authoritative: non-negative ordered bounds,
+  no overlap, valid profile identity and at most 128 sections. Production Auto
+  remains disabled and is not inferred from missing active profile state.
+- Mandatory run [51268855203](https://github.com/obuhow/MyAndroidDAW/actions/runs/51268855203)
+  completed `success` on the exact full SHA
+  `66e697090eb50d09d7f350940db4431c02a9d524` for
+  `feat/m5-t81d-voice-register`. The Actions API observed all five jobs at
+  terminal `success`: `clang-format`, `core-dsp Release`, `core-dsp ASan +
+  UBSan`, `core-dsp TSan` and `Android debug APK`/Kotlin tests. ASan/UBSan
+  completed its test and evidence path successfully; the run aggregate was
+  terminal `success` with the same exact `head_sha`.
+- This closes the source implementation checkpoint for T8.1e/P08 together
+  with the already recorded stopped-seek and common absolute sample-indexed
+  authored Live/pinned Export witnesses. It does not enable or prove
+  production Auto. At that checkpoint, Full Extended exact-SHA, independent
+  review and T9/HIL remained open; no overall acceptance was claimed. The
+  earlier dispatch blocker was resolved; see the later Full Extended results.
+
+### Full Extended remediation and exact-SHA results
+
+- Full Extended [51272962997](https://github.com/obuhow/MyAndroidDAW/actions/runs/51272962997)
+  ran on `66e697090eb50d09d7f350940db4431c02a9d524` with `profile=full` and
+  `sanitizer_profile=both`. Strict Release + manifest, ASan/UBSan and TSan
+  passed. Storage Witness failed at `production_ownership`; Aggregate report
+  reported `FAIL` with missing `witness-30min-metrics` and `memory-evidence`
+  after the preparation witness exited before writing metrics. The report
+  nevertheless recorded 864/864 tests and 17/17 numerical tests passed.
+- At `retiring_and_ready`, the failed log showed `worker=0`, both resident
+  generations' full PCM and timeline charges (8,403,424 and 4,067,680 bytes),
+  and both disk reservations (548,256 bytes). The aggregate matched live
+  tracked requested bytes (12,481,807). The old lower bound doubled the
+  Active aggregate, which included DSP delay buffers released by transport
+  stop. The witness now checks the two resident generations and both disk
+  reservations directly; allocation/aggregate reconciliation and the later
+  reclamation checks are retained.
+- Witness-only checkpoint `aa50416aef9ff0cd74d8e0c692dedf9a6126ddef` was
+  pushed to `feat/m5-t81d-voice-register`. `clang-format`, `git diff --check`
+  and strict syntax checking passed. Focused CTest passed 21/21 using the
+  existing Release binary; the patched witness was not run locally under
+  RESOURCE-GUARD-02.
+- Exact-SHA Mandatory [51280384140](https://github.com/obuhow/MyAndroidDAW/actions/runs/51280384140)
+  completed terminal `success` on the full candidate SHA. All five jobs passed:
+  clang-format, Release, ASan/UBSan, TSan and Android debug APK/Kotlin tests.
+  Full Extended [51280453337](https://github.com/obuhow/MyAndroidDAW/actions/runs/51280453337)
+  completed terminal `success` on the same full SHA. All six jobs passed:
+  Resolve candidate SHA, Storage Witness, ASan/UBSan, TSan, Strict Release +
+  manifest and Aggregate report. The downloaded report is bound to candidate
+  SHA `aa50416aef9ff0cd74d8e0c692dedf9a6126ddef`, has
+  `final_automated_verdict=PASS`, `missing_evidence=[]`, 864/864 tests passed
+  and 17/17 numerical tests passed. ASan/UBSan, TSan and leak detection are
+  PASS; the 5-minute and 30-minute storage witnesses and preparation memory
+  witness are PASS.
+- The 30-minute storage artifact recorded 86,400,000 looped source frames,
+  420 measured wet transitions matching 420 expected transitions, bitwise
+  float equality across 172,800,000 PCM values and repeated cross-page seek.
+  Preparation metrics recorded `lifecycle_pass=1`, `cleanup_retry_pass=1` and
+  `retained_after_bytes=0`; production aggregate reserved peak was 16,682,744
+  bytes against the 234,881,024-byte aggregate limit.
+- `adb devices -l` found no connected device in this session. Android/JNI/SAF,
+  process-death, directory-fsync, power-loss and owner-device HIL evidence
+  remain open. Independent standards/spec review of the ownership correction
+  found no issues; formal architect acceptance remains open. Production Auto
+  remains disabled and no overall acceptance is claimed.
+
 ## Stopped seek к подготовленному решению
 
 - `AudioEngine::captureM5VoiceDecisionAtStoppedPlayhead` — read-only host/native
@@ -1262,29 +1439,24 @@ extended witnesses and device/HIL remain unverified.
   authored Manual/section решения в Live и pinned Export на общей sample-indexed
   шкале; это не доказывает production Auto.
 
-## Remaining gates — not deferred by this checkpoint
+## Remaining gates — current status
 
-1. Selected-clip calibration and explicit Manual/Auto/section policy in authored
-   Kotlin state, persistence and native transaction. Portable bands and explicit
-   mode intent cross the transaction, but do not activate a production consumer.
-   Selected-clip statistics can be measured, saved and admitted at the current
-   media revision. Section authoring UI and activation policy remain missing. `active == null`
-   must not implicitly mean Auto. Portable calibration policy remains an owner
-   decision; do not invent statistics or derive calibration from clip IDs.
-2. Production Auto activation remains intentionally disabled. A future gate must
-   define and verify calibration-backed Auto through the same prepared Live and
-   pinned Export sample-indexed path; this checkpoint proves only authored
-   Manual/section policy consumption.
-3. Shared M4 ownership for vocal and Keys profile bands, intensity/bypass,
-   aligned transitions, and no duplicate base/profile EQ or send processing.
-   The current vocal-bus projection is an internal disabled-by-default seam.
-4. Mirror production feature input, project/bundle identity in observations,
-   lifecycle-safe native status transport, JNI decode and Compose meter.
-5. T8.1e, mandatory and extended CI on the exact candidate SHA, and independent
-   architect / standards / spec gates remain open. No acceptance ID is closed by
-   these unit tests.
-6. APK, Android JNI/SAF, capture/overdub, process-death, directory-fsync,
-   power-loss and owner device HIL remain unverified until matching T9 evidence.
+1. Current source checkpoint `23aa5a1` carries the authored Mirror/Resonator
+   fields through Kotlin → JNI → native configuration, snapshot identity and
+   invalid-admission. Dedicated production Live/Export A/B and the 23/23
+   authored inventory are complete; component, codec and UI evidence remain
+   traceability evidence.
+2. Mandatory `51584265910` is PASS 5/5 and Full Extended `51584352320` is
+   terminal PASS 6/6 on the exact SHA. Aggregate report: 894/894 primary,
+   17/17 numerical, `missing_evidence=[]`, sanitizers/leak detection PASS,
+   storage 5/30 minutes PASS and preparation memory PASS.
+3. The Mandatory APK artifact is ready for owner attestation: artifact
+   `17767366637`, SHA-256
+   `ea2967ba7fcb5d2c5b0924e64d6c9f79c0098440f36e24c11d40a98b039b1ba8`.
+   Earlier AVD P08/Auto evidence belongs to the previous APK and does not
+   replace owner verification of the RC package.
+4. F07 integration advancement remains unauthorized. F10 device HIL on Xiaomi
+   Pad 7 + Scarlett Solo 3rd Gen and F11 release authorization remain open.
 
 Mixed-clip routing and global `defaultRole` remain deferred. Existing acceptance
 IDs and historical final-acceptance reports are unchanged.
@@ -1297,10 +1469,10 @@ IDs and historical final-acceptance reports are unchanged.
 | Task ID / Complexity | M5-T8.1d host projection checkpoint / L |
 | Model / Provider | GPT-5.6 Sol / OpenAI |
 | Base SHA | `3fe6388bb895e5ec8a9161cba0c1859e40d9a8f6` |
-| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`; context-owned capture `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`; coherent M4/voice capture `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`; calibration admission `38dfc9678f83acdbe104e6cf605006b53cc0bd66`; estimator Auto validity `7fb8bcc5200eec7389ca11d488728b546979460a` |
+| Final SHA | Initial `511b4b740caf2cca7380fa9575bcd53280af6e00`; section `613a39fd63b9d26a21dc401503638323f761d156`; bands `cb2e6d491d8c925ef5ede63222a8b617ca9807a6`; mode `19cdc396bd0ffdeb2d1b9ccdde4b683b5e113f24`; project sections `7bbb1a044e2b90fc619cb41fcbf47557b33a5e1e`; Manual-unspecified `5b5625757542f8fc726e123539f676988ddf5f28`; authored conversion `bf9ed1c4cc0f2f24defa1356688577611e9b3d40`; context-owned capture `fbe2fcf90c1aa03341f6fc8f8a7bfd0e9d906160`; coherent M4/voice capture `b26ec61b38ade083fa8812cd7cf20ded7fc8b96b`; calibration admission `38dfc9678f83acdbe104e6cf605006b53cc0bd66`; estimator Auto validity `7fb8bcc5200eec7389ca11d488728b546979460a`; authored project voice-section UI `66e697090eb50d09d7f350940db4431c02a9d524` |
 | Task created | UNKNOWN |
 | Execution started / finished | UNKNOWN; checkpoint timestamp available from Git |
-| Acceptance finished | UNKNOWN — gates remain open |
+| Acceptance finished | Software qualification `2026-12-24T13:10:58Z`; overall product acceptance remains open for F07, owner APK attestation, F10 and F11 |
 | Estimated duration / Actual elapsed time | UNKNOWN / UNKNOWN |
 | CI waiting time / Blocked time | No long CI wait in this checkpoint / UNKNOWN |
 | Rework time / Human intervention time | UNKNOWN / UNKNOWN |
@@ -1310,14 +1482,14 @@ IDs and historical final-acceptance reports are unchanged.
 | Tool errors | Earlier wrong test executable path; corrected. GitHub CLI has no authenticated host; public API used. Conversion first compile exposed 6-slot M4 vs 8-slot VoiceProfile sidechain arrays; corrected to bounded prefix copy with capacity static_asserts. First capture suite exposed a test-only assumption that incoherent resource completion restores context; corrected to the existing lifecycle contract. Coherent capture first suite: invalid disabled unmask wire mode in fixture; corrected input 0 to 2, keeping effective-mode-0 assertion. |
 | Acceptance attempts / First pass acceptance | 0 / UNKNOWN |
 | Defects found | Unsafe plain cross-thread observation API; sparse dwell evidence; retained prior calibration; untracked EQ buffer capacity; malformed feature handling; inactive EQ history; unchecked calibration sample rate/order/revisions and lost calibration provenance |
-| Defects fixed | Host seam changes address these boundaries, including explicit calibration admission before narrowing/duration arithmetic and retained source revision. Estimator successor also rejects invalid raw Auto features before classifying a synthetic zero vector and clears dwell through the neutral path; production integration remains open |
+| Defects fixed | Host seam changes address these boundaries, including explicit calibration admission before narrowing/duration arithmetic and retained source revision. Estimator successor also rejects invalid raw Auto features before classifying a synthetic zero vector and clears dwell through the neutral path; F07 integration advancement remains owner-gated |
 | Tests before | Earlier 3/3 projection tests are historical working-tree evidence only |
-| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); exact-SHA CI 5/5 success. Coherent M4/voice capture: format/diff PASS; strict Release build PASS; final focused CTest 39/39 PASS (1.07 s); exact-SHA CI 5/5 success. Calibration admission: format/diff PASS; strict Release build PASS; final focused CTest 52/52 PASS (1.06 s); exact-SHA CI 5/5 success. Estimator Auto validity: before fix 2/2 new regression cases red (0 ms); final strict Release PASS; focused CTest 54/54 PASS (1.08 s); exact-SHA CI 5/5 success |
-| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. Context-owned capture: run 50975431131, 5/5 success on exact SHA. Coherent M4/voice capture: run 50979013299, 5/5 success on exact SHA. ZIP validation absent. Calibration admission: run 50986831466, 5/5 success on exact SHA. Estimator Auto validity: run 50992087843, 5/5 success on exact SHA. Extended workflow requires explicit dispatch for this branch |
+| Tests after | Initial: strict Release PASS; targeted CTest 60/60, including 12 projection tests, 0.74 s. Section: strict Release PASS; targeted CTest 64/64, including 16 projection tests, 0.74 s. Bands and mode: exact-SHA CI 5/5 success each. Project sections: format/diff, static JNI declaration check PASS and exact-SHA CI 5/5 success. Manual-unspecified: targeted Release build PASS; focused CTest 26/26 PASS (0.28 s); exact-SHA CI 5/5 success. Authored conversion: format/diff PASS; strict Release build PASS; final focused CTest 33/33 PASS (0.29 s). Context-owned capture: format/diff PASS; strict Release build PASS; final focused CTest 37/37 PASS (0.35 s); exact-SHA CI 5/5 success. Coherent M4/voice capture: format/diff PASS; strict Release build PASS; final focused CTest 39/39 PASS (1.07 s); exact-SHA CI 5/5 success. Calibration admission: format/diff PASS; strict Release build PASS; final focused CTest 52/52 PASS (1.06 s); exact-SHA CI 5/5 success. Estimator Auto validity: before fix 2/2 new regression cases red (0 ms); final strict Release PASS; focused CTest 54/54 PASS (1.08 s); exact-SHA CI 5/5 success. Authored project voice-section UI: `git diff --check` PASS; `:app:compileDebugKotlin` PASS; exact-SHA Mandatory 5/5 success. Ownership witness correction: format/diff/syntax PASS; focused CTest 21/21 PASS (1.36 s) against existing Release binary. Exact-SHA Mandatory 51280384140 and Full Extended 51280453337: terminal success; Full Extended report 864/864 and 17/17 numerical PASS, 5/30-minute storage PASS, preparation memory PASS, leak detection PASS |
+| CI status | Initial: run 50937420193, 5/5 success. Section: run 50941812076, 5/5 success. Bands: run 50945668383, 5/5 success. Mode: run 50951069783, 5/5 success on exact SHA. Project sections: run 50955573494, 5/5 success on exact SHA. Manual-unspecified: run 50965214922, 5/5 success on exact SHA. Authored conversion: run 50968775603, 5/5 success on exact SHA. Context-owned capture: run 50975431131, 5/5 success on exact SHA. Coherent M4/voice capture: run 50979013299, 5/5 success on exact SHA. ZIP validation absent. Calibration admission: run 50986831466, 5/5 success on exact SHA. Estimator Auto validity: run 50992087843, 5/5 success on exact SHA. Authored project voice-section UI: Mandatory run 51268855203, 5/5 success on exact SHA `66e697090eb50d09d7f350940db4431c02a9d524`. Ownership witness correction `aa50416aef9ff0cd74d8e0c692dedf9a6126ddef`: Mandatory run 51280384140 success; Full Extended run 51280453337 success on exact SHA |
 | Independent review | NOT REQUESTED / NOT ACCEPTED |
-| Current checkpoint / exact SHA | Estimator Auto validity `7fb8bcc5200eec7389ca11d488728b546979460a`; run 50992087843, 5/5 success. Calibration admission `38dfc9678f83acdbe104e6cf605006b53cc0bd66`; run 50986831466, 5/5 success. |
-| Current regression / checks | Before fix: 2/2 new regression cases red (0 ms). Final strict Release PASS; focused CTest 54/54 PASS (1.08 s); format/diff PASS; exact-SHA CI 5/5 success. |
-| Final status | PARTIAL — internal DSP/observation, calibration admission hardening, explicit Manual/Auto semantics, authored bands/mode/project-section transport/conversion and coherent non-RT M4/voice capture; production consumer and acceptance gates remain open |
+| Current checkpoint / exact SHA | RC candidate `23aa5a1bc2c02d103fc59330edf2722b7a1b72c9`, tree `b52eecef4113e217b53f308c158383dca480288c`. Mandatory `51584265910` is terminal success 5/5; Full Extended `51584352320` is terminal success 6/6 on the exact SHA. |
+| Current regression / checks | Source delta: 47 production parity tests, 23/23 authored inventory, 17/17 numerical identities, Mirror/Resonator transaction and dedicated Live/Export A/B. Mandatory evidence: native 894/894, stopped boundary 1/1, Kotlin 273/273 with zero failures/errors/skips. Full Extended: 894/894 primary, 17/17 numerical, sanitizers/leak detection/storage/preparation PASS, `missing_evidence=[]`. |
+| Final status | SOFTWARE QUALIFIED — F07 integration advancement, owner APK attestation, F10 device HIL and F11 release authorization remain open. |
 
 ### Analysis
 

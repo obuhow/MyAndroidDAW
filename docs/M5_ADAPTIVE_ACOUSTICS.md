@@ -1080,14 +1080,14 @@ M5 расширяет Author Style Preset из M4 (schema v4) объектом `
 
 | Название | Fusion/Friction | Timbral Mirror | Ghost Harmony | Сценарий |
 |---|---:|---|---|---|
-| **Chest & Felt** | `+4 ¢` | грудь: срез нижней середины, артикуляция | m3, `-30 dB` | тёплый низкий вокал с басом |
-| **Falsetto Air** | `+8 ¢` | фальцет: глубокий низ + воздух | M3, `-28 dB` | лёгкий верхний вокал |
-| **Ghost Duet** | `+10 ¢` | нейтральный | m6/M6, `-27 dB` | развитие слуха, «второй голос» |
-| **Bellows Room** | `+6 ¢` | лёгкий air | выключен | дыхание аккомпанемента без гармонии |
+| **Chest & Felt** (`chest_felt`, base `dry_punchy`) | `+4 ¢` | `lowerMid=3.5 dB`, `articulation=2 dB` | m3 (`{3}`), `-30 dB` | тёплый низкий вокал с басом |
+| **Falsetto Air** (`falsetto_air`, base `intimate_vocal`) | `+8 ¢` | `deepLow=3 dB`, `air=2.5 dB` | M3 (`{4}`), `-28 dB` | лёгкий верхний вокал |
+| **Ghost Duet** (`ghost_duet`, base `vintage_warmth`) | `+10 ¢` | нейтральный: все четыре authored maxima `0 dB` | m6/M6 (`{8,9}`), `-27 dB` | развитие слуха, «второй голос» |
+| **Bellows Room** (`bellows_room`, base `wide_ambient`) | `+6 ¢` | `air=2.5 dB` | выключен | дыхание аккомпанемента без гармонии |
 
 ### 5.4 Пользовательские пресеты: хранение и происхождение
 
-- Factory-пресеты остаются в `app/src/main/assets/presets/style/*.json` и не изменяются.
+- Существующие четыре factory v4-пресета остаются в `app/src/main/assets/presets/style/*.json` неизменными; четыре v5 recipe assets добавлены отдельными IDs.
 - Пользовательские пресеты хранятся в `filesDir/presets/style/<presetId>.json`; `presetId` — стабильный идентификатор, имя может меняться.
 - Проект хранит `presetId` применённого пресета (не только имя), поэтому переименование пресета не ломает проект.
 - `presetOrigin: measured` означает, что полосы созданы из `VoiceAnalyzer` и пользователь их ещё не правил. После первой правки происхождение становится `user`.

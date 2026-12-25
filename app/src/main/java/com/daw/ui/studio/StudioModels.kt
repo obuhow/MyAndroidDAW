@@ -482,6 +482,7 @@ data class EngineSnapshot(
     val channelDifference: Float = 0f,
     val channelDuplicationDetected: Boolean = false,
     val streamDiagnostics: String = "Input stream not opened",
+    val outputStreamDiagnostics: String = "Output stream not opened",
     val recordingError: String = "",
     val latencyMs: Double = 0.0,
     val autoLatencyEnabled: Boolean = true,
@@ -493,6 +494,7 @@ data class EngineSnapshot(
     val recordingActive: Boolean = false,
     val playbackActive: Boolean = false,
     val transportActive: Boolean = false,
+    val outputLive: Boolean = false,
     val outputStreamError: Boolean = false,
     val playheadFrames: Long = 0,
     val recordedFrames: Long = 0,
@@ -515,6 +517,8 @@ data class EngineSnapshot(
 /** Connection state shown in the USB status pill of the Top Transport Bar. */
 data class UsbStatusUi(
     val connected: Boolean = false,
+    val live: Boolean = false,
+    val error: Boolean = false,
     val deviceName: String = "No input",
     val sampleRate: Int = 0,
     val latencyMs: Float = 0f,

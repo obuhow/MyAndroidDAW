@@ -209,10 +209,12 @@ private fun UsbStatusPill(
     status: UsbStatusUi,
     onClick: () -> Unit,
 ) {
-    val statusColor = if (status.connected) {
+    val statusColor = if (status.error || (!status.connected && !status.live)) {
+        StudioColors.StatusWarning
+    } else if (status.live) {
         StudioColors.StatusConnected
     } else {
-        StudioColors.StatusWarning
+        StudioColors.TextMuted
     }
     Surface(
         color = StudioColors.SurfaceElevated,
@@ -244,10 +246,14 @@ private fun UsbStatusPill(
                 modifier = Modifier.widthIn(max = 140.dp),
             )
             Text(
-                text = if (status.sampleRate > 0) {
-                    "${status.sampleRate / 1000}k · ${"%.0f".format(status.latencyMs)}ms"
+                text = if (status.error || (!status.connected && !status.live)) {
+                    "output unavailable"
+                } else if (status.live && status.sampleRate > 0) {
+                    "${status.sampleRate / 1000}k · output ready"
+                } else if (status.live) {
+                    "output ready"
                 } else {
-                    "no stream"
+                    "output idle"
                 },
                 style = StudioText.MonoSmall,
                 color = StudioColors.TextMuted,

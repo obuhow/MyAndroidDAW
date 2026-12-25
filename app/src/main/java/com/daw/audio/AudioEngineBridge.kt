@@ -195,6 +195,7 @@ object AudioEngineBridge {
     external fun nativeGetBarBeatTick(handle: Long): IntArray
     external fun nativeGetMasterPeaks(handle: Long): FloatArray
     external fun nativeIsTransportActive(handle: Long): Boolean
+    external fun nativeHasLiveOutput(handle: Long): Boolean
     external fun nativeHasOutputStreamError(handle: Long): Boolean
     external fun nativeGetRecordedFrames(handle: Long): Long
 
@@ -430,10 +431,12 @@ object AudioEngineBridge {
     external fun nativeGetDetectorSelfTest(): Float
     external fun nativeIsChannelDuplicationDetected(handle: Long): Boolean
     external fun nativeGetInputStreamDiagnostics(handle: Long): String
+    external fun nativeGetOutputStreamDiagnostics(handle: Long): String
     external fun nativeGetRecordingError(handle: Long): String
     external fun nativeGetEstimatedLatencyMs(handle: Long): Double
     external fun nativeGetCaptureOverrunCount(handle: Long): Long
     external fun nativeGetOutputXRunCount(handle: Long): Int
+    external fun nativeSetOutputDeviceId(handle: Long, deviceId: Int)
     external fun nativeIsRecordingActive(handle: Long): Boolean
     external fun nativeIsPlaybackActive(handle: Long): Boolean
     external fun nativeSetManualLatencyOffsetMs(handle: Long, offsetMs: Float)

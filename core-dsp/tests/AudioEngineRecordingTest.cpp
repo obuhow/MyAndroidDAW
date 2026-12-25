@@ -8163,6 +8163,32 @@ TEST_F(AudioEngineRecording, OutputFailureInvalidatesTelemetryAndIgnoresRetiredS
     EXPECT_EQ(engine->masterPeaks()[0], 0.0F);
 }
 
+TEST_F(AudioEngineRecording, SelectedOutputDeviceIsUsedForPlaybackAndReportedLive) {
+    ASSERT_TRUE(engine->addTrackClip(0, 42, makeClip(48000), 0, 0, 0));
+    ASSERT_TRUE(engine->startTransport());
+    ASSERT_NE(Streams::output, nullptr);
+    Streams::output->process(std::array<float, 128>{}.data(), 64);
+    const auto position = engine->playheadFrames();
+    const auto previousOutput = Streams::output;
+
+    engine->setOutputDeviceId(7);
+
+    ASSERT_NE(Streams::output, previousOutput);
+    EXPECT_EQ(Streams::outputOpenAttempts, 2u);
+    EXPECT_EQ(Streams::output->getDeviceId(), 7);
+    EXPECT_TRUE(engine->hasLiveOutput());
+    EXPECT_TRUE(engine->isTransportActive());
+    EXPECT_FALSE(engine->hasOutputStreamError());
+    EXPECT_EQ(engine->playheadFrames(), position);
+    EXPECT_NE(engine->outputStreamDiagnostics().find("Device ID=7"), std::string::npos);
+
+    Streams::output->process(std::array<float, 128>{}.data(), 64);
+    EXPECT_EQ(engine->playheadFrames(), position + 64);
+    engine->stopTransport();
+    EXPECT_FALSE(engine->hasLiveOutput());
+    EXPECT_FALSE(engine->isTransportActive());
+}
+
 TEST_F(AudioEngineRecording, ConcurrentToneCommandsKeepFrequencyAndDurationTogether) {
     using Block = std::array<float, 256>;
     auto render = [&] {

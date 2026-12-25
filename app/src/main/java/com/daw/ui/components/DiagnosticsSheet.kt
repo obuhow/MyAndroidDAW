@@ -70,8 +70,11 @@ fun DiagnosticsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showAdvancedProfiles by remember { mutableStateOf(false) }
-    val telemetry = remember(snapshot.streamDiagnostics) {
+    val inputTelemetry = remember(snapshot.streamDiagnostics) {
         parseStreamTelemetry(snapshot.streamDiagnostics)
+    }
+    val outputTelemetry = remember(snapshot.outputStreamDiagnostics) {
+        parseStreamTelemetry(snapshot.outputStreamDiagnostics)
     }
 
     ModalBottomSheet(
@@ -160,18 +163,30 @@ fun DiagnosticsSheet(
             TelemetryRow("Reduction updates", snapshot.reductionUpdateBlocks.toString())
             TelemetryRow("Spectrum drops", snapshot.spectrumDroppedBlocks.toString())
 
-            SectionTitle("Oboe telemetry")
-            TelemetryRow("API", telemetry["API"] ?: "n/a")
-            TelemetryRow("ChannelCount", telemetry["Channels"] ?: "n/a")
-            TelemetryRow("SampleRate", telemetry["SampleRate"] ?: "n/a")
-            TelemetryRow("FramesPerBurst", telemetry["FramesPerBurst"] ?: "n/a")
-            TelemetryRow("SharingMode", telemetry["SharingMode"] ?: "n/a")
+            SectionTitle("Playback output")
+            Text(
+                text = snapshot.outputStreamDiagnostics,
+                style = StudioText.MonoSmall,
+                color = if (snapshot.outputStreamError) StudioColors.Rec else StudioColors.TextMuted,
+            )
+            TelemetryRow("Device ID", outputTelemetry["Device ID"] ?: "n/a")
+            TelemetryRow("ChannelCount", outputTelemetry["Channels"] ?: "n/a")
+            TelemetryRow("SampleRate", outputTelemetry["SampleRate"] ?: "n/a")
+            TelemetryRow("FramesPerBurst", outputTelemetry["FramesPerBurst"] ?: "n/a")
+            TelemetryRow("Format", outputTelemetry["Format"] ?: "n/a")
+
+            SectionTitle("Recording input")
+            TelemetryRow("API", inputTelemetry["API"] ?: "n/a")
+            TelemetryRow("ChannelCount", inputTelemetry["Channels"] ?: "n/a")
+            TelemetryRow("SampleRate", inputTelemetry["SampleRate"] ?: "n/a")
+            TelemetryRow("FramesPerBurst", inputTelemetry["FramesPerBurst"] ?: "n/a")
+            TelemetryRow("SharingMode", inputTelemetry["SharingMode"] ?: "n/a")
             TelemetryRow("Estimated Latency", "%.2f ms".format(snapshot.latencyMs))
             TelemetryRow("Capture queue overruns", snapshot.captureOverruns.toString())
             TelemetryRow("Output device XRuns", snapshot.outputXRuns.takeIf { it >= 0 }?.toString() ?: "n/a")
-            TelemetryRow("InputPreset", telemetry["InputPreset"] ?: "n/a")
-            TelemetryRow("ChannelMask", telemetry["ChannelMask"] ?: "n/a")
-            TelemetryRow("PerformanceMode", telemetry["PerformanceMode"] ?: "n/a")
+            TelemetryRow("InputPreset", inputTelemetry["InputPreset"] ?: "n/a")
+            TelemetryRow("ChannelMask", inputTelemetry["ChannelMask"] ?: "n/a")
+            TelemetryRow("PerformanceMode", inputTelemetry["PerformanceMode"] ?: "n/a")
 
             if (!snapshot.hasOpenStream) {
                 Text(
@@ -183,7 +198,7 @@ fun DiagnosticsSheet(
             }
             if (snapshot.outputStreamError) {
                 Text(
-                    text = "Output stream error: the metronome cannot be monitored.",
+                    text = "Playback output is unavailable. Select/reconnect an output device and press Play again.",
                     style = StudioText.MonoSmall,
                     color = StudioColors.Rec,
                 )

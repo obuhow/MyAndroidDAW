@@ -398,6 +398,8 @@ class StudioSession(context: Context) {
     var autoSelectUsbInput by mutableStateOf(true)
     var allowDuplicatedCapture by mutableStateOf(false)
     var availableInputs by mutableStateOf(emptyList<AudioDeviceInfo>())
+    var availableOutputs by mutableStateOf(emptyList<AudioDeviceInfo>())
+    var selectedOutputDeviceId by mutableIntStateOf(0)
 
     /** Take currently being written by the native capture worker. */
     internal var pendingTake by mutableStateOf<RecordingTake?>(null)
@@ -431,12 +433,24 @@ class StudioSession(context: Context) {
         val devices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).toList()
         fun AudioDeviceInfo.routeIdentity(): String = "$type:${address.length}:$address:$productName"
         val inputs = devices.associate { it.id to it.routeIdentity() }
-        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .associate { it.id to it.routeIdentity() }
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+        val outputRoutes = outputs.associate { it.id to it.routeIdentity() }
         engineCommand { engineHandle ->
             val previousInput = selectedDeviceId
+            val previousOutput = selectedOutputDeviceId
+            val previousOutputRoutes = this@StudioSession.outputRoutes
+            val selectedOutput = outputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }?.id ?: 0
+            val nextOutput = if (previousOutput != 0 && outputs.any { it.id == previousOutput }) {
+                previousOutput
+            } else {
+                selectedOutput
+            }
             lifecycle.publish {
                 availableInputs = devices
+                availableOutputs = outputs
                 if (selectedDeviceId != 0 && devices.none { it.id == selectedDeviceId }) {
                     selectedDeviceId = 0
                     autoSelectUsbInput = true
@@ -447,12 +461,17 @@ class StudioSession(context: Context) {
                             it.type == AudioDeviceInfo.TYPE_USB_HEADSET
                     }?.id ?: 0
                 }
+                selectedOutputDeviceId = nextOutput
             }
-            val routeChanged = selectedDeviceId != previousInput || inputRoutes != inputs || outputRoutes != outputs
+            val routeChanged = selectedDeviceId != previousInput || inputRoutes != inputs ||
+                previousOutputRoutes != outputRoutes || nextOutput != previousOutput
             inputRoutes = inputs
-            outputRoutes = outputs
+            this@StudioSession.outputRoutes = outputRoutes
             if (routeChanged) {
                 resetCalibrationLocked(engineHandle)
+            }
+            if (nextOutput != previousOutput || previousOutputRoutes != outputRoutes) {
+                AudioEngineBridge.nativeSetOutputDeviceId(engineHandle, nextOutput)
             }
         }
     }
@@ -566,6 +585,8 @@ class StudioSession(context: Context) {
                     AudioEngineBridge.nativeIsChannelDuplicationDetected(engineHandle),
                 streamDiagnostics =
                     AudioEngineBridge.nativeGetInputStreamDiagnostics(engineHandle),
+                outputStreamDiagnostics =
+                    AudioEngineBridge.nativeGetOutputStreamDiagnostics(engineHandle),
                 recordingError = AudioEngineBridge.nativeGetRecordingError(engineHandle),
                 latencyMs = latency,
                 autoLatencyEnabled = AudioEngineBridge.nativeIsAutoLatencyEnabled(engineHandle),
@@ -577,6 +598,7 @@ class StudioSession(context: Context) {
                 recordingActive = AudioEngineBridge.nativeIsRecordingActive(engineHandle),
                 playbackActive = AudioEngineBridge.nativeIsPlaybackActive(engineHandle),
                 transportActive = AudioEngineBridge.nativeIsTransportActive(engineHandle),
+                outputLive = AudioEngineBridge.nativeHasLiveOutput(engineHandle),
                 outputStreamError = AudioEngineBridge.nativeHasOutputStreamError(engineHandle),
                 playheadFrames = AudioEngineBridge.nativeGetPlayheadFrames(engineHandle),
                 recordedFrames = AudioEngineBridge.nativeGetRecordedFrames(engineHandle),

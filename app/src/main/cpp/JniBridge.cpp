@@ -787,8 +787,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeCan
 } catch (...) {
 }
 
-extern "C" JNIEXPORT jint JNICALL Java_com_daw_audio_AudioEngineBridge_nativeRetryM5Preparation(
-    JNIEnv *, jobject, jlong handle) try {
+extern "C" JNIEXPORT jint JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeRetryM5Preparation(JNIEnv *, jobject, jlong handle) try {
     using Result = dsp::m5::M5RenderCoordinator::RequestResult;
     const auto engine = fromHandle(handle);
     return engine ? static_cast<jint>(engine->retryM5Preparation())
@@ -1038,6 +1038,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSet
         engine->setMasterGainDb(static_cast<float>(gainDb));
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_daw_audio_AudioEngineBridge_nativeSetOutputDeviceId(
+    JNIEnv *env, jobject, jlong handle, jint deviceId) try {
+    if (auto engine = fromHandle(handle))
+        engine->setOutputDeviceId(static_cast<std::int32_t>(deviceId));
+} catch (...) {
+    reportNativeFailure(env);
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeGetPlayheadFrames(JNIEnv *, jobject, jlong handle) {
     if (auto engine = fromHandle(handle))
@@ -1077,6 +1085,13 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_daw_audio_AudioEngineBridge_nativeIsTransportActive(JNIEnv *, jobject, jlong handle) {
     if (auto engine = fromHandle(handle))
         return engine->isTransportActive() ? JNI_TRUE : JNI_FALSE;
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeHasLiveOutput(JNIEnv *, jobject, jlong handle) {
+    if (auto engine = fromHandle(handle))
+        return engine->hasLiveOutput() ? JNI_TRUE : JNI_FALSE;
     return JNI_FALSE;
 }
 
@@ -1138,6 +1153,18 @@ Java_com_daw_audio_AudioEngineBridge_nativeGetInputStreamDiagnostics(JNIEnv *env
     return env->NewStringUTF("Audio engine unavailable");
 } catch (...) {
     return env->ExceptionCheck() ? nullptr : env->NewStringUTF("Input diagnostics unavailable");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_daw_audio_AudioEngineBridge_nativeGetOutputStreamDiagnostics(JNIEnv *env, jobject,
+                                                                      jlong handle) try {
+    if (auto engine = fromHandle(handle)) {
+        const std::string diagnostics = engine->outputStreamDiagnostics();
+        return env->NewStringUTF(diagnostics.c_str());
+    }
+    return env->NewStringUTF("Audio engine unavailable");
+} catch (...) {
+    return env->ExceptionCheck() ? nullptr : env->NewStringUTF("Output diagnostics unavailable");
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_daw_audio_AudioEngineBridge_nativeGetRecordingError(

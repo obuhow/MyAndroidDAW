@@ -186,6 +186,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     void setTimeSignature(int numerator, int denominator);
     void setMetronomeGain(float gain) noexcept;
     void setMasterGainDb(float gainDb) noexcept;
+    void setOutputDeviceId(std::int32_t deviceId);
     void playReferenceTone(float freqHz, std::int32_t durationMs = 450) noexcept;
     [[nodiscard]] std::int64_t playheadFrames() const noexcept;
     [[nodiscard]] std::int64_t recordedFrames() const noexcept;
@@ -198,6 +199,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] std::array<std::int32_t, 3> barBeatTick() const;
     [[nodiscard]] std::array<float, 2> masterPeaks() const noexcept;
     [[nodiscard]] bool isTransportActive() const noexcept;
+    [[nodiscard]] bool hasLiveOutput() const noexcept;
     [[nodiscard]] bool hasOutputStreamError() const noexcept;
 
     [[nodiscard]] float rawInputPeakLeft() const noexcept;
@@ -207,6 +209,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     [[nodiscard]] bool channelDuplicationDetected() const noexcept;
     [[nodiscard]] static float channelIndependenceSelfTest() noexcept;
     [[nodiscard]] std::string inputStreamDiagnostics() const;
+    [[nodiscard]] std::string outputStreamDiagnostics() const;
     [[nodiscard]] std::string recordingError() const;
     [[nodiscard]] double estimatedLatencyMs();
     [[nodiscard]] std::uint64_t captureOverrunCount() const noexcept;
@@ -838,7 +841,8 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     static constexpr std::uintptr_t kFailedOutput = 1;
     static_assert(std::atomic<std::uintptr_t>::is_always_lock_free);
     std::atomic<std::uintptr_t> outputIdentity_{0};
-    [[nodiscard]] bool hasLiveOutput() const noexcept;
+    std::atomic<int> outputStreamErrorCode_{0};
+    std::int32_t outputDeviceId_ = oboe::kUnspecified;
     std::atomic<float> rawInputPeakLeft_{0.0F};
     std::atomic<float> rawInputPeakRight_{0.0F};
     std::atomic<float> routedPeak_{0.0F};
@@ -987,6 +991,7 @@ class AudioEngine final : public oboe::AudioStreamDataCallback,
     dsp::InputSource recordingSource_ = dsp::InputSource::MonoIn1;
     std::uint16_t recordingChannels_ = 1;
     std::string inputStreamDiagnostics_ = "Input stream not opened";
+    std::string outputStreamDiagnostics_ = "Output stream not opened";
     std::string recordingError_;
 
     // Last member: joins its M5 worker before any other engine members are destroyed.

@@ -905,7 +905,10 @@ bool AudioEngine::prepareTransportOutputLocked(ControlLock &lock, std::int32_t s
     outputStream_ = std::move(candidate);
     if (result != oboe::Result::OK || !outputStream_) {
         closeOutputStream(lock);
-        recordingError_ = "Could not open an output stream at the project rate";
+        outputStreamErrorCode_.store(static_cast<int>(result), std::memory_order_release);
+        outputStreamDiagnostics_ = "Output stream open failed (Oboe result " +
+                                   std::to_string(static_cast<int>(result)) + ")";
+        recordingError_ = outputStreamDiagnostics_;
         outputIdentity_.store(kFailedOutput, std::memory_order_release);
         return false;
     }
@@ -918,9 +921,16 @@ bool AudioEngine::prepareTransportOutputLocked(ControlLock &lock, std::int32_t s
         "Output stream: rate=%d channels=%d format=%s framesPerBurst=%d (requested rate=%d)",
         actualSampleRate, actualChannels, audioFormatName(actualFormat), actualFramesPerBurst,
         sampleRate);
+    outputStreamDiagnostics_ = "Device ID=" + std::to_string(outputStream_->getDeviceId()) +
+                               " · SampleRate=" + std::to_string(actualSampleRate) +
+                               " · Channels=" + std::to_string(actualChannels) +
+                               " · Format=" + audioFormatName(actualFormat) +
+                               " · FramesPerBurst=" + std::to_string(actualFramesPerBurst);
+    outputStreamErrorCode_.store(0, std::memory_order_release);
     if (actualSampleRate != sampleRate || actualChannels != 2 ||
         actualFormat != oboe::AudioFormat::Float) {
-        recordingError_ = "Output cannot deliver stereo float PCM at the project rate";
+        outputStreamDiagnostics_ += "; incompatible with stereo float PCM at the project rate";
+        recordingError_ = outputStreamDiagnostics_;
         closeOutputStream(lock);
         if (m5RequestedConfig_.enabled)
             m5Selection_ = dsp::m5::M5PathStatus::Invalid;
@@ -945,7 +955,8 @@ bool AudioEngine::prepareTransportOutputLocked(ControlLock &lock, std::int32_t s
     } catch (const std::bad_alloc &) {
         lock.lock();
         closeOutputStream(lock);
-        recordingError_ = "Could not allocate output processing buffers";
+        outputStreamDiagnostics_ = "Output processing buffers could not be allocated";
+        recordingError_ = outputStreamDiagnostics_;
         outputIdentity_.store(kFailedOutput, std::memory_order_release);
         return false;
     }
@@ -966,6 +977,10 @@ bool AudioEngine::startPreparedOutputLocked(ControlLock &lock) {
     lock.lock();
     if (result != oboe::Result::OK) {
         closeOutputStream(lock);
+        outputStreamErrorCode_.store(static_cast<int>(result), std::memory_order_release);
+        outputStreamDiagnostics_ = "Output stream start failed (Oboe result " +
+                                   std::to_string(static_cast<int>(result)) + ")";
+        recordingError_ = outputStreamDiagnostics_;
         outputIdentity_.store(kFailedOutput, std::memory_order_release);
         isPlaying_.store(false, std::memory_order_release);
         reductionPublication_.invalidate();
@@ -1703,8 +1718,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
     std::uint32_t requiredStreams, std::optional<std::size_t> vocalTrack,
     dsp::m5::M5RenderBudget budget, M5PreparationFailureReason *failureReason) {
     using namespace dsp::m5;
-    const auto fail = [&](M5PreparationFailureReason reason)
-        -> std::optional<M5RenderWorkRequest> {
+    const auto fail = [&](M5PreparationFailureReason reason) -> std::optional<M5RenderWorkRequest> {
         if (failureReason)
             *failureReason = reason;
         return std::nullopt;
@@ -1838,8 +1852,7 @@ std::optional<dsp::m5::M5RenderWorkRequest> AudioEngine::captureM5PreparationReq
         const bool hasKeysSend = !snapshot.clipsFor(PreparationRole::KeysSend).empty();
         const bool tuneKeys = m5RequestedConfig_.requireTunedKeys && hasKeys;
         if (snapshot.clipsFor(PreparationRole::Bass).empty() ||
-            snapshot.clipsFor(PreparationRole::Vocal).empty() ||
-            (!hasKeysSend && needsKeysSend))
+            snapshot.clipsFor(PreparationRole::Vocal).empty() || (!hasKeysSend && needsKeysSend))
             return fail(snapshot.clipsFor(PreparationRole::Bass).empty()
                             ? M5PreparationFailureReason::MissingBassPcm
                         : snapshot.clipsFor(PreparationRole::Vocal).empty()
@@ -2446,8 +2459,7 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitCurrentM5Preparat
         if (!hasM5ProjectContextLocked() || !m5RequestedConfig_.enabled ||
             projectId != m5ProjectContext_.projectId ||
             sessionGeneration != m5ProjectContext_.sessionGeneration ||
-            (vocalTrack && *vocalTrack >= dsp::kMaxTracks))
-        {
+            (vocalTrack && *vocalTrack >= dsp::kMaxTracks)) {
             m5FailureReason_ = M5PreparationFailureReason::InvalidContext;
             return Result::Invalid;
         }
@@ -2929,12 +2941,12 @@ dsp::m5::M5RenderCoordinator::RequestResult AudioEngine::submitM5Preparation(
         M5PcmStream | M5ModulationStream | M5HarmonicStream | M5KeysWetStream;
     if (!validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch, vocalTrack) ||
         requiredStreams == 0 || (requiredStreams & ~allStreams) != 0) {
-        m5FailureReason_ = !validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch,
-                                                  vocalTrack)
-                               ? M5PreparationFailureReason::InvalidContext
-                           : (requiredStreams == 0 || (requiredStreams & ~allStreams) != 0)
-                               ? M5PreparationFailureReason::InvalidStreams
-                               : M5PreparationFailureReason::InvalidContext;
+        m5FailureReason_ =
+            !validM5CaptureLocked(identity, projectId, sessionGeneration, engineEpoch, vocalTrack)
+                ? M5PreparationFailureReason::InvalidContext
+            : (requiredStreams == 0 || (requiredStreams & ~allStreams) != 0)
+                ? M5PreparationFailureReason::InvalidStreams
+                : M5PreparationFailureReason::InvalidContext;
         return Result::Invalid;
     }
     M5PreparationIntent intent{identity,         sessionGeneration, engineEpoch,
@@ -3010,8 +3022,7 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     auto work = captureM5PreparationRequestLocked(
         identity, m5ProjectContext_.projectId, intent.sessionGeneration, intent.engineEpoch,
         generation, intent.requiredStreams, intent.vocalTrack, intent.budget, &m5FailureReason_);
-    if (!work)
-    {
+    if (!work) {
         m5FailedPreparation_ = intent;
         m5UnavailableState_ = M5RenderCoordinator::State::Failed;
         m5Selection_ = M5PathStatus::Invalid;
@@ -3107,8 +3118,9 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
     if (allowTransportChange && !compatibleM5RefreshLocked(intent))
         stopActiveM5Locked(lock);
     invalidateM5PreparationLocked();
-    m5CurrentPreparation_ = {identity, generation, intent.engineEpoch, intent.sessionGeneration,
-                             intent.vocalTrack, work->tuneKeys};
+    m5CurrentPreparation_ = {identity,           generation,
+                             intent.engineEpoch, intent.sessionGeneration,
+                             intent.vocalTrack,  work->tuneKeys};
     m5CurrentPreparationIntent_ = intent;
     m5UnavailableState_ = M5RenderCoordinator::State::Pending;
     {
@@ -3123,8 +3135,8 @@ AudioEngine::admitM5PreparationLocked(const M5PreparationIntent &intent, Control
         m5UnavailableState_ = result == Result::ResourceLimited
                                   ? M5RenderCoordinator::State::ResourceLimited
                                   : M5RenderCoordinator::State::Failed;
-        m5Selection_ = result == Result::ResourceLimited ? M5PathStatus::Unavailable
-                                                          : M5PathStatus::Invalid;
+        m5Selection_ =
+            result == Result::ResourceLimited ? M5PathStatus::Unavailable : M5PathStatus::Invalid;
         m5FailureReason_ = result == Result::ResourceLimited
                                ? M5PreparationFailureReason::ResourceLimited
                                : M5PreparationFailureReason::WorkerFailed;
@@ -3229,7 +3241,8 @@ AudioEngine::M5PreparationStatus AudioEngine::advanceM5Preparation() {
         if (m5CurrentPreparation_ && m5CurrentPreparationIntent_ &&
             m5Coordinator_.requestedIdentity() == m5CurrentPreparation_->identity) {
             const auto state = m5Coordinator_.state();
-            if (state == Coordinator::State::Failed || state == Coordinator::State::ResourceLimited) {
+            if (state == Coordinator::State::Failed ||
+                state == Coordinator::State::ResourceLimited) {
                 m5FailedPreparation_ = *m5CurrentPreparationIntent_;
                 m5FailureReason_ = state == Coordinator::State::ResourceLimited
                                        ? M5PreparationFailureReason::ResourceLimited
@@ -3374,7 +3387,8 @@ AudioEngine::M5PreparationStatus AudioEngine::m5PreparationStatusLocked() const 
     if (!currentM5PreparationIsFreshLocked() && !m5FailedPreparation_ && !m5DeferredPreparation_)
         return result;
     if (!currentM5PreparationIsFreshLocked()) {
-        const auto &intent = m5DeferredPreparation_ ? *m5DeferredPreparation_ : *m5FailedPreparation_;
+        const auto &intent =
+            m5DeferredPreparation_ ? *m5DeferredPreparation_ : *m5FailedPreparation_;
         result.requiredStreams = std::popcount(intent.requiredStreams);
         return result;
     }
@@ -4277,6 +4291,7 @@ oboe::Result AudioEngine::openOutputStream(std::int32_t sampleRate,
         // instead of failing to open - or worse, handing the callback a foreign format.
         ->setFormatConversionAllowed(true)
         ->setChannelCount(2)
+        ->setDeviceId(outputDeviceId_)
         ->setSampleRate(sampleRate)
         ->setDataCallback(outputCallback_)
         ->setErrorCallback(outputCallback_);
@@ -4903,12 +4918,12 @@ void AudioEngine::onErrorBeforeClose(oboe::AudioStream *stream, oboe::Result err
 }
 
 void AudioEngine::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error) {
-    static_cast<void>(error);
     if (stream == nullptr)
         return;
     if (stream->getDirection() == oboe::Direction::Output) {
         auto identity = reinterpret_cast<std::uintptr_t>(stream);
-        outputIdentity_.compare_exchange_strong(identity, kFailedOutput);
+        if (outputIdentity_.compare_exchange_strong(identity, kFailedOutput))
+            outputStreamErrorCode_.store(static_cast<int>(error), std::memory_order_release);
     } else {
         invalidateAlignment();
     }
@@ -4943,6 +4958,15 @@ float AudioEngine::channelIndependenceSelfTest() noexcept {
 std::string AudioEngine::inputStreamDiagnostics() const {
     std::lock_guard<std::mutex> lock(controlMutex_);
     return inputStreamDiagnostics_;
+}
+
+std::string AudioEngine::outputStreamDiagnostics() const {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    const auto error = outputStreamErrorCode_.load(std::memory_order_acquire);
+    if (error != 0 && hasOutputStreamError()) {
+        return outputStreamDiagnostics_ + " · error=" + std::to_string(error);
+    }
+    return outputStreamDiagnostics_;
 }
 
 std::string AudioEngine::recordingError() const {
@@ -5196,6 +5220,28 @@ void AudioEngine::setMetronomeGain(float gain) noexcept { metronome_.setGain(gai
 void AudioEngine::setMasterGainDb(float gainDb) noexcept {
     const float safeGainDb = std::clamp(gainDb, -60.0F, kMaxMasterGainDb);
     masterGainLinear_.store(std::pow(10.0F, safeGainDb / 20.0F), std::memory_order_relaxed);
+}
+
+void AudioEngine::setOutputDeviceId(std::int32_t deviceId) {
+    const std::int32_t requested = deviceId == 0 ? oboe::kUnspecified : deviceId;
+    const std::lock_guard operation(streamOperationMutex_);
+    ControlLock lock(controlMutex_);
+    if (outputDeviceId_ == requested || recordingActive_.load(std::memory_order_acquire))
+        return;
+    const bool restart = isTransportActive();
+    const auto position = playheadFrames();
+    outputDeviceId_ = requested;
+    if (!restart)
+        return;
+    isPlaying_.store(false, std::memory_order_release);
+    playbackActive_.store(false, std::memory_order_release);
+    closeOutputStream(lock);
+    pendingSeekFrame_.store(position, std::memory_order_release);
+    if (!openTransportOutputLocked(lock, loadedTrackSampleRateLocked())) {
+        isPlaying_.store(false, std::memory_order_release);
+        return;
+    }
+    publishPlaybackActiveLocked();
 }
 
 void AudioEngine::playReferenceTone(float freqHz, std::int32_t durationMs) noexcept {

@@ -1265,13 +1265,15 @@ fun StudioApp() {
         scope.launch { session.stopTransport() }
     }
 
-    val usbStatus = remember(snapshot, session.availableInputs, session.selectedDeviceId) {
-        val telemetry = parseStreamTelemetry(snapshot.streamDiagnostics)
-        val device = session.availableInputs.firstOrNull { it.id == session.selectedDeviceId }
+    val usbStatus = remember(snapshot, session.availableOutputs, session.selectedOutputDeviceId) {
+        val telemetry = parseStreamTelemetry(snapshot.outputStreamDiagnostics)
+        val device = session.availableOutputs.firstOrNull { it.id == session.selectedOutputDeviceId }
         UsbStatusUi(
-            connected = snapshot.hasOpenStream,
+            connected = device != null,
+            live = snapshot.outputLive,
+            error = snapshot.outputStreamError,
             deviceName = device?.productName?.toString()
-                ?: if (snapshot.hasOpenStream) "Input" else "No input",
+                ?: if (snapshot.outputLive) "Output" else "No output",
             sampleRate = telemetry["SampleRate"]?.toIntOrNull() ?: 0,
             latencyMs = snapshot.latencyMs.toFloat(),
         )

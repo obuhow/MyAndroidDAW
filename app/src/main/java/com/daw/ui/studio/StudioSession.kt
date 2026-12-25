@@ -140,6 +140,7 @@ class StudioSession(context: Context) {
     private val m5PumpMutex = Mutex()
     private val m5Pump = M5PreparationPump()
     private var m5ObservationEpoch = 0L // guarded by engineLock
+    private var m5ActivationRequest: M5PreparationInput? = null
     private val mutableM5Status = MutableStateFlow<M5PreparationStatus?>(null)
     val m5Status = mutableM5Status.asStateFlow()
 
@@ -179,6 +180,7 @@ class StudioSession(context: Context) {
 
     private fun invalidateM5ObservationLocked() {
         m5ObservationEpoch++
+        m5ActivationRequest = null
         lifecycle.publish { mutableM5Status.value = null }
     }
 
@@ -455,11 +457,11 @@ class StudioSession(context: Context) {
         }
     }
 
-    private fun advanceM5PreparationLocked(): M5PreparationStatus? {
+    private suspend fun advanceM5PreparationLocked(restartLive: Boolean = true): M5PreparationStatus? {
         val epoch = synchronized(engineLock) { m5ObservationEpoch }
         // The JNI registry owns in-flight calls even if release() retires
         // the handle. Do not hold engineLock across native reclamation.
-        return lifecycle.runReady { handle ->
+        val status = lifecycle.runReady { handle ->
             m5Pump.turn(
                 advance = { M5PreparationStatus.decode(AudioEngineBridge.nativeAdvanceM5Preparation(handle)) },
                 submit = { input, streams ->
@@ -468,15 +470,46 @@ class StudioSession(context: Context) {
                     ))
                 },
             )
-        }.also { status ->
+        } ?: return null
+        val input = status.input
+        if (restartLive && status.state == M5PreparationState.Ready && status.ready &&
+            input != null &&
+            engineCommand { handle ->
+                if (!AudioEngineBridge.nativeIsTransportActive(handle) ||
+                    AudioEngineBridge.nativeIsRecordingActive(handle)) {
+                    false
+                } else {
+                    m5ActivationRequest != input
+                }
+            } == true
+        ) {
+            transportMutex.withLock {
+                lifecycle.runReady { handle ->
+                    val active = AudioEngineBridge.nativeIsTransportActive(handle) &&
+                        !AudioEngineBridge.nativeIsRecordingActive(handle)
+                    if (active) {
+                        val position = AudioEngineBridge.nativeGetPlayheadFrames(handle)
+                        AudioEngineBridge.nativeStopTransport(handle)
+                        AudioEngineBridge.nativeSetPlayheadFrames(handle, position)
+                        if (AudioEngineBridge.nativeStartTransport(handle)) {
+                            synchronized(engineLock) {
+                                if (m5ObservationEpoch == epoch) m5ActivationRequest = input
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return status.also { status ->
             synchronized(engineLock) {
                 if (m5ObservationEpoch == epoch) lifecycle.publish { mutableM5Status.value = status }
             }
         }
     }
 
-    private suspend fun advanceM5Preparation(): M5PreparationStatus? = m5PumpMutex.withLock {
-        advanceM5PreparationLocked()
+    private suspend fun advanceM5Preparation(restartLive: Boolean = true): M5PreparationStatus? =
+        m5PumpMutex.withLock {
+        advanceM5PreparationLocked(restartLive)
     }
 
     internal suspend fun retryM5Preparation(): Boolean = m5PumpMutex.withLock {
@@ -1574,7 +1607,7 @@ class StudioSession(context: Context) {
             while (captureFailure == M5PathStatus.Missing && publication.isCurrent() &&
                 SystemClock.elapsedRealtime() < deadline
             ) {
-                when (advanceM5Preparation()?.state) {
+                when (advanceM5Preparation(restartLive = false)?.state) {
                     M5PreparationState.Ready, M5PreparationState.Active -> {
                         // An editor commit may supersede Ready before capture obtains the pin.
                         captureFailure = null

@@ -77,11 +77,11 @@ internal fun M5Panel(
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(enabled = it))
         }
 
-        Text("MicroTuner · подготовка клавишного баса", style = StudioText.Mono)
+        Text("MicroTuner · подстройка клавиш к вокалу", style = StudioText.Mono)
         M5Switch("Подстройка клавишного баса", tuner.enabled, "m5_tuner_enabled") {
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(enabled = it)))
         }
-        M5Slider("Слежение за голосом", "MicroTuner подстраивает клавишный бас относительно вокальной опоры.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
+        M5Slider("Сила подстройки", "0 % = исходная высота клавиш; 100 % = полное следование вокалу.", tuner.followAmount01, 0f..1f, "m5_follow_amount", ::percent) {
             draft = draft.copy(adaptiveAcoustics = acoustics.copy(microTuner = tuner.copy(followAmount01 = it)))
         }
         Text("Профиль голоса · набор формант и полос для выбранного регистра")
@@ -332,7 +332,7 @@ private fun List<VoiceSectionDraft>.toProjectVoiceSections(): List<ProjectVoiceS
 private fun M5AdvancedSettings(settings: M5StyleSettings, change: (M5StyleSettings) -> Unit) {
     val a = settings.adaptiveAcoustics
     fun edit(value: com.daw.ui.studio.AdaptiveAcoustics) = change(settings.copy(adaptiveAcoustics = value))
-    M5Slider("Fusion ↔ Friction · 0 / 6 / 12 ¢", "От точного слияния до лёгких биений.", a.microTuner.fusionFrictionCents, 0f..12f, "m5_fusion_friction", { "${decimal(it)} ¢" }, snap = { value ->
+    M5Slider("Биения: Fusion ↔ Friction · 0 / 6 / 12 ¢", "0 ¢ = чистое слияние; 6–12 ¢ = заметные биения.", a.microTuner.fusionFrictionCents, 0f..12f, "m5_fusion_friction", { "${decimal(it)} ¢" }, snap = { value ->
         listOf(0f, 6f, 12f).firstOrNull { abs(it - value) < 0.35f } ?: value
     }) { edit(a.copy(microTuner = a.microTuner.copy(fusionFrictionCents = it))) }
     M5Switch("Резонанс · голос возбуждает ноты клавиш", a.sympatheticResonator.enabled, "m5_sympathetic") {
@@ -378,7 +378,7 @@ private fun M5AdvancedSettings(settings: M5StyleSettings, change: (M5StyleSettin
     M5Switch("Разрешить сексты Ghost Harmony", a.ghostHarmony.allowSixths, "m5_ghost_sixths") {
         edit(a.copy(ghostHarmony = a.ghostHarmony.copy(allowSixths = it)))
     }
-    M5Switch("Чистый строй · интервалы по простым отношениям частот", a.microTuner.justIntonation, "m5_just_intonation") {
+    M5Switch("Чистый строй MicroTuner · простые отношения частот", a.microTuner.justIntonation, "m5_just_intonation") {
         edit(a.copy(microTuner = a.microTuner.copy(justIntonation = it)))
     }
     M5Switch("Запрос движку · насыщение Glue (2×)", a.glue.enabled, "m5_glue_enabled") {

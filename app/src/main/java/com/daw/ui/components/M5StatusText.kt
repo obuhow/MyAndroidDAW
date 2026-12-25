@@ -30,7 +30,7 @@ internal fun m5StatusText(
         M5PreparationState.Rendering -> "Подготовка M5 · ${status.completedStreams}/${status.requiredStreamCount}"
         M5PreparationState.Deferred -> "Подготовка M5 отложена"
         M5PreparationState.Ready -> if (status.ready) {
-            "M5 готов · включится при следующем запуске транспорта"
+            "M5 готов · включается на границе текущего воспроизведения"
         } else {
             "M5 запрошен · ожидание подготовки"
         }

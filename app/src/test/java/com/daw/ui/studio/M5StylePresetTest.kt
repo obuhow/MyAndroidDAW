@@ -424,7 +424,7 @@ class M5StylePresetTest {
         }
         assertTrue(text(M5PreparationState.Pending).contains("в очереди"))
         assertTrue(text(M5PreparationState.Rendering, completed = 2).contains("2/4"))
-        assertTrue(text(M5PreparationState.Ready, completed = 4).contains("при следующем запуске"))
+        assertTrue(text(M5PreparationState.Ready, completed = 4).contains("границе текущего воспроизведения"))
         assertTrue(text(M5PreparationState.Active, effective = 15).contains("первого аудиоблока"))
         val effective = text(M5PreparationState.Active, block = M5PathStatus.Ready, effective = 15)
         assertTrue(effective.contains("59 отсч."))
